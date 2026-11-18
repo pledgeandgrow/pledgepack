@@ -226,7 +226,7 @@ fn inline_markdown(text: &str) -> String {
     while let Some(start) = result.find("**") {
         if let Some(end) = result[start + 2..].find("**") {
             let inner = &result[start + 2..start + 2 + end];
-            let replacement = format!("<strong>{}</strong>", inner);
+            let replacement = format!("<strong>{}</strong>", escape_jsx(inner));
             result.replace_range(start..start + 2 + end + 2, &replacement);
         } else {
             break;
@@ -237,7 +237,7 @@ fn inline_markdown(text: &str) -> String {
     while let Some(start) = result.find('*') {
         if let Some(end) = result[start + 1..].find('*') {
             let inner = &result[start + 1..start + 1 + end];
-            let replacement = format!("<em>{}</em>", inner);
+            let replacement = format!("<em>{}</em>", escape_jsx(inner));
             result.replace_range(start..start + 1 + end + 1, &replacement);
         } else {
             break;
@@ -261,7 +261,23 @@ fn inline_markdown(text: &str) -> String {
             if let Some(url_end) = result[start + text_end + 2..].find(')') {
                 let text = &result[start + 1..start + text_end];
                 let url = &result[start + text_end + 2..start + text_end + 2 + url_end];
-                let replacement = format!("<a href=\"{}\">{}</a>", url, text);
+                // javascript:/data:/vbscript: URLs in markdown links become
+                // live XSS sinks in the generated HTML — drop the scheme.
+                let trimmed = url.trim();
+                let lower = trimmed.to_ascii_lowercase();
+                let safe_url = if lower.starts_with("javascript:")
+                    || lower.starts_with("vbscript:")
+                    || lower.starts_with("data:")
+                {
+                    "#"
+                } else {
+                    trimmed
+                };
+                let replacement = format!(
+                    "<a href=\"{}\">{}</a>",
+                    crate::html_escape(safe_url),
+                    escape_jsx(text)
+                );
                 result.replace_range(start..start + text_end + 2 + url_end + 1, &replacement);
             } else {
                 break;
@@ -287,12 +303,17 @@ fn escape_jsx(s: &str) -> String {
 fn generate_mdx_module(jsx: &str, frontmatter: &HashMap<String, String>) -> String {
     let mut code = String::new();
 
-    // Export frontmatter as named exports
+    // Export frontmatter as named exports — only keys that are valid JS
+    // identifiers, with JSON-escaped values (a raw `"`/`${`/backslash in a
+    // .mdx frontmatter value previously broke out of the literal).
     for (key, value) in frontmatter {
+        if !crate::is_valid_js_ident(key) {
+            continue;
+        }
         code.push_str(&format!(
-            "export const {} = \"{}\";\n",
+            "export const {} = {};\n",
             key,
-            value.replace('"', "\\\"")
+            crate::bundle::js_str_pub(value)
         ));
     }
 
@@ -300,7 +321,13 @@ fn generate_mdx_module(jsx: &str, frontmatter: &HashMap<String, String>) -> Stri
     code.push_str("export const frontmatter = ");
     let fm_json: Vec<String> = frontmatter
         .iter()
-        .map(|(k, v)| format!("\"{}\": \"{}\"", k, v.replace('"', "\\\"")))
+        .map(|(k, v)| {
+            format!(
+                "{}: {}",
+                serde_json::to_string(k).unwrap_or_else(|_| "\"\"".to_string()),
+                serde_json::to_string(v).unwrap_or_else(|_| "\"\"".to_string())
+            )
+        })
         .collect();
     code.push_str(&format!("{{ {} }};\n", fm_json.join(", ")));
 
@@ -460,21 +487,24 @@ pub fn graphql_to_module(source: &str) -> String {
     let doc = parse_graphql(source);
     let mut code = String::new();
 
-    // Export each operation as a string constant
+    // Export each operation as a string constant. `${` inside a template
+    // literal would interpolate — use a plain quoted string instead, and
+    // only emit operation names that are valid JS identifiers.
     for op in &doc.operations {
+        if !crate::is_valid_js_ident(&op.name) {
+            continue;
+        }
         code.push_str(&format!(
-            "export const {} = `{} {} {}`;\n",
+            "export const {} = {};\n",
             op.name,
-            op.kind.as_str(),
-            op.name,
-            op.body
+            crate::bundle::js_str_pub(&format!("{} {} {}", op.kind.as_str(), op.name, op.body))
         ));
     }
 
     // Export the raw document
     code.push_str(&format!(
-        "export const document = `{}`;\n",
-        source.replace('`', "\\`")
+        "export const document = {};\n",
+        crate::bundle::js_str_pub(source)
     ));
 
     // Default export
@@ -619,7 +649,11 @@ pub fn transform_csv(source: &str) -> String {
             .enumerate()
             .map(|(i, h)| {
                 let val = row.get(i).map(|s| s.as_str()).unwrap_or("");
-                format!("\"{}\": \"{}\"", h, val.replace('"', "\\\""))
+                format!(
+                    "{}: {}",
+                    serde_json::to_string(h).unwrap_or_else(|_| "\"\"".to_string()),
+                    serde_json::to_string(val).unwrap_or_else(|_| "\"\"".to_string())
+                )
             })
             .collect();
         objects.push(format!("{{ {} }}", pairs.join(", ")));
@@ -702,13 +736,18 @@ pub fn generate_picture_element(
     for (format, url) in &formats[..formats.len().saturating_sub(1)] {
         html.push_str(&format!(
             "  <source srcset=\"{}\" type=\"image/{}\" />\n",
-            url, format
+            crate::html_escape(url),
+            crate::html_escape(format)
         ));
     }
 
     // Fallback <img> with the last format
     if let Some((_, fallback_url)) = formats.last() {
-        let mut img = format!("  <img src=\"{}\" alt=\"{}\"", fallback_url, alt);
+        let mut img = format!(
+            "  <img src=\"{}\" alt=\"{}\"",
+            crate::html_escape(fallback_url),
+            crate::html_escape(alt)
+        );
         if let Some(w) = width {
             img.push_str(&format!(" width=\"{}\"", w));
         }

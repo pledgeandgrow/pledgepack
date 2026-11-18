@@ -2139,6 +2139,25 @@ dependencies = [
 ]
 
 [[package]]
+name = "h2"
+version = "0.4.15"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "6cb093c84e8bd9b188d4c4a8cb6579fc016968d14c99882163cd3ff402a4f155"
+dependencies = [
+ "atomic-waker",
+ "bytes",
+ "fnv",
+ "futures-core",
+ "futures-sink",
+ "http",
+ "indexmap",
+ "slab",
+ "tokio",
+ "tokio-util",
+ "tracing",
+]
+
+[[package]]
 name = "half"
 version = "2.7.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2293,6 +2312,7 @@ dependencies = [
  "bytes",
  "futures-channel",
  "futures-core",
+ "h2",
  "http",
  "http-body",
  "httparse",
@@ -4239,6 +4259,7 @@ dependencies = [
  "pledgepack-core",
  "serde",
  "serde_json",
+ "tempfile",
  "tracing",
 ]
 
@@ -4286,6 +4307,7 @@ dependencies = [
  "blake3",
  "dashmap",
  "ed25519-dalek",
+ "hex",
  "memmap2",
  "rand 0.8.7",
  "reqwest 0.12.28",
@@ -4293,6 +4315,7 @@ dependencies = [
  "serde_json",
  "tokio",
  "tracing",
+ "zeroize",
  "zstd",
 ]
 
@@ -4328,12 +4351,14 @@ dependencies = [
  "pledgepack-optimizer",
  "pledgepack-resolver",
  "rayon",
+ "regex",
  "schemars",
  "serde",
  "serde_json",
  "tempfile",
  "tikv-jemallocator",
  "tokio",
+ "tower",
  "tower-http",
  "tracing",
  "tracing-subscriber",
@@ -4389,6 +4414,7 @@ dependencies = [
  "toml 1.1.3+spec-1.1.0",
  "tracing",
  "ureq",
+ "zeroize",
 ]
 
 [[package]]
@@ -4400,6 +4426,8 @@ dependencies = [
  "base64 0.23.0",
  "bytemuck",
  "futures-util",
+ "hyper",
+ "hyper-util",
  "libc",
  "local-ip-address",
  "notify",
@@ -4457,6 +4485,7 @@ name = "pledgepack-optimizer"
 version = "0.4.2"
 dependencies = [
  "anyhow",
+ "criterion",
  "globset",
  "oxc",
  "pledgepack-core",
@@ -5160,6 +5189,7 @@ dependencies = [
  "base64 0.22.1",
  "bytes",
  "futures-core",
+ "futures-util",
  "http",
  "http-body",
  "http-body-util",
@@ -5178,12 +5208,14 @@ dependencies = [
  "sync_wrapper",
  "tokio",
  "tokio-rustls",
+ "tokio-util",
  "tower",
  "tower-http",
  "tower-service",
  "url",
  "wasm-bindgen",
  "wasm-bindgen-futures",
+ "wasm-streams",
  "web-sys",
 ]
 
@@ -6780,6 +6812,19 @@ dependencies = [
  "indexmap",
  "wasm-encoder 0.254.0",
  "wasmparser 0.254.0",
+]
+
+[[package]]
+name = "wasm-streams"
+version = "0.5.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "9d1ec4f6517c9e11ae630e200b2b65d193279042e28edd4a2cda233e46670bbb"
+dependencies = [
+ "futures-util",
+ "js-sys",
+ "wasm-bindgen",
+ "wasm-bindgen-futures",
+ "web-sys",
 ]
 
 [[package]]

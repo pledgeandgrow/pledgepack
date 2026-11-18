@@ -71,7 +71,7 @@
                                     });
                                 } else {
                                     // No accept callback — reload the changed script tag
-                                    const links = document.querySelectorAll('script[src="' + data.path + '"]');
+                                    const links = document.querySelectorAll('script[src="' + CSS.escape(data.path) + '"]');
                                     links.forEach(link => {
                                         const newLink = document.createElement('script');
                                         newLink.type = 'module';
@@ -88,7 +88,7 @@
                                 if (depPath.endsWith('.css')) {
                                     fetchPledgeCSS(depPath);
                                 } else {
-                                    const depLinks = document.querySelectorAll('script[src="' + depPath + '"]');
+                                    const depLinks = document.querySelectorAll('script[src="' + CSS.escape(depPath) + '"]');
                                     depLinks.forEach(link => {
                                         const newLink = document.createElement('script');
                                         newLink.type = 'module';
@@ -163,7 +163,8 @@
                 overlay.style.cssText = 'position:fixed;inset:0;z-index:99999;background:rgba(0,0,0,0.92);font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;padding:2rem;overflow:auto;display:flex;flex-direction:column;';
                 document.body.appendChild(overlay);
             }
-            let fileHtml = file ? '<div style="color:#888;margin-bottom:1rem;font-size:0.9rem;">' + file + (line ? ':' + line + (column ? ':' + column : '') : '') + '</div>' : '';
+            function __pledge_esc(s) { return String(s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;'); }
+            let fileHtml = file ? '<div style="color:#888;margin-bottom:1rem;font-size:0.9rem;">' + __pledge_esc(file) + (line ? ':' + Number(line) + (column ? ':' + Number(column) : '') : '') + '</div>' : '';
             // Try to extract source context from error message
             let sourceContext = '';
             let lines = message.split('\n');

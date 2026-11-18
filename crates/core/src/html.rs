@@ -62,6 +62,27 @@ pub fn process_html(html_path: &PathBuf) -> Result<HtmlEntry> {
     })
 }
 
+/// Escape a value for use inside a double-quoted HTML attribute
+/// (SECURITY-100 goal 7). Config/adapter-supplied strings are *data*, not
+/// markup — a `"` or `<` must never break out of the attribute.
+pub fn escape_html_attr(value: &str) -> String {
+    value
+        .replace('&', "&amp;")
+        .replace('"', "&quot;")
+        .replace('\'', "&#x27;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+}
+
+/// Escape a value for use as HTML text content (element bodies like
+/// `<title>`) — quotes don't need escaping outside attributes.
+pub fn escape_html_text(value: &str) -> String {
+    value
+        .replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+}
+
 /// Generate production HTML with hashed asset references
 /// Supports multiple entry scripts, CSS links, module preloads, preload/prefetch hints
 pub fn generate_production_html(
@@ -106,7 +127,13 @@ pub fn generate_production_html_with_base(
     // Inject CSS <link> tags before </head>
     let css_links: String = css_files
         .iter()
-        .map(|css| format!(r#"    <link rel="stylesheet" href="{}/{}" />"#, prefix, css))
+        .map(|css| {
+            format!(
+                r#"    <link rel="stylesheet" href="{}/{}" />"#,
+                prefix,
+                escape_html_attr(css)
+            )
+        })
         .collect::<Vec<_>>()
         .join("\n");
 
@@ -117,7 +144,13 @@ pub fn generate_production_html_with_base(
     // Inject additional meta tags
     let meta_tags: String = additional_meta
         .iter()
-        .map(|(name, content)| format!(r#"    <meta name="{}" content="{}" />"#, name, content))
+        .map(|(name, content)| {
+            format!(
+                r#"    <meta name="{}" content="{}" />"#,
+                escape_html_attr(name),
+                escape_html_attr(content)
+            )
+        })
         .collect::<Vec<_>>()
         .join("\n");
 
@@ -178,7 +211,7 @@ pub fn generate_production_html_with_preloads_and_base(
     // Replace script src references with hashed versions for all entry scripts
     for (original, hashed) in entry_scripts {
         let old_src = format!(r#"src="{}""#, original);
-        let new_src = format!(r#"src="{}/{}""#, prefix, hashed);
+        let new_src = format!(r#"src="{}/{}""#, prefix, escape_html_attr(hashed));
         html = html.replace(&old_src, &new_src);
     }
 
@@ -188,7 +221,8 @@ pub fn generate_production_html_with_preloads_and_base(
     for css in css_files {
         head_injections.push_str(&format!(
             r#"    <link rel="stylesheet" href="{}/{}" />"#,
-            prefix, css
+            prefix,
+            escape_html_attr(css)
         ));
         head_injections.push('\n');
     }
@@ -198,7 +232,8 @@ pub fn generate_production_html_with_preloads_and_base(
         for chunk in async_chunks {
             head_injections.push_str(&format!(
                 r#"    <link rel="modulepreload" href="{}/{}" />"#,
-                prefix, chunk
+                prefix,
+                escape_html_attr(chunk)
             ));
             head_injections.push('\n');
         }
@@ -208,7 +243,8 @@ pub fn generate_production_html_with_preloads_and_base(
     if preload && !css_files.is_empty() {
         head_injections.push_str(&format!(
             r#"    <link rel="preload" href="{}/{}" as="style" />"#,
-            prefix, css_files[0]
+            prefix,
+            escape_html_attr(&css_files[0])
         ));
         head_injections.push('\n');
     }
@@ -218,7 +254,8 @@ pub fn generate_production_html_with_preloads_and_base(
         for chunk in async_chunks {
             head_injections.push_str(&format!(
                 r#"    <link rel="prefetch" href="{}/{}" />"#,
-                prefix, chunk
+                prefix,
+                escape_html_attr(chunk)
             ));
             head_injections.push('\n');
         }
@@ -228,7 +265,8 @@ pub fn generate_production_html_with_preloads_and_base(
     for (name, content) in additional_meta {
         head_injections.push_str(&format!(
             r#"    <meta name="{}" content="{}" />"#,
-            name, content
+            escape_html_attr(name),
+            escape_html_attr(content)
         ));
         head_injections.push('\n');
     }
@@ -261,9 +299,9 @@ pub fn generate_default_html_with_base(entry: &str, title: &str, base: &str) -> 
     <script type="module" src="{base}/{entry}"></script>
 </body>
 </html>"#,
-        title = title,
-        base = base,
-        entry = entry,
+        title = escape_html_text(title),
+        base = escape_html_attr(base),
+        entry = escape_html_attr(entry),
     )
 }
 
@@ -511,5 +549,28 @@ mod tests {
             meta.get("viewport"),
             Some(&"width=device-width".to_string())
         );
+    }
+
+    #[test]
+    fn goal7_meta_values_are_attr_escaped() {
+        // SECURITY-100 goal 7: config/adapter-supplied strings are data —
+        // a quote must not break out of the attribute.
+        let mut meta = HashMap::new();
+        meta.insert("desc".to_string(), "x\" onload=\"alert(1)".to_string());
+        let out =
+            generate_production_html("<html><head></head><body></body></html>", &[], &[], &meta);
+        assert!(!out.contains("\" onload="), "{out}");
+        assert!(out.contains("&quot;"), "{out}");
+    }
+
+    #[test]
+    fn goal7_title_and_entry_escaped() {
+        let out = generate_default_html(
+            "app\"></script><script>evil()//",
+            "x</title><img onerror=1>",
+        );
+        assert!(!out.contains("</title><img"), "{out}");
+        assert!(out.contains("&lt;/title&gt;"), "{out}");
+        assert!(out.contains("&quot;"), "{out}");
     }
 }

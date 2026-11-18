@@ -817,10 +817,26 @@ impl PledgeStackAdapter {
         Ok(Some((src, dst)))
     }
 
-    /// Write the route manifest to a JSON file
+    /// Write the route manifest to a JSON file. When
+    /// `PLEDGE_DIST_SIGN_KEY` is set the manifest is signed: `signature`
+    /// and `public_key` envelope fields are added over the canonical JSON
+    /// form (see `pledgepack_core::security::canonical_json`), which
+    /// PledgeStack's `pledge start` verifies against
+    /// `PLEDGE_DIST_TRUSTED_KEYS` before trusting the route table.
     pub fn write_manifest(&self, out_path: &Path) -> Result<()> {
         let manifest = self.manifest();
-        let json = serde_json::to_string_pretty(&manifest)?;
+        let mut value = serde_json::to_value(&manifest)?;
+        if let Some((signature, public_key)) = pledgepack_core::security::sign_document_with_env_key(
+            &value,
+            pledgepack_core::security::DIST_SIGN_KEY_ENV,
+        )? {
+            let obj = value
+                .as_object_mut()
+                .expect("route manifest serializes to an object");
+            obj.insert("signature".into(), signature.into());
+            obj.insert("public_key".into(), public_key.into());
+        }
+        let json = serde_json::to_string_pretty(&value)?;
         if let Some(parent) = out_path.parent() {
             std::fs::create_dir_all(parent)?;
         }
@@ -1174,6 +1190,53 @@ mod tests {
         );
     }
 
+    /// PRODUCTION-READINESS-100 goal 30: `prepare_psx_files` must refuse to
+    /// copy a `.psx` source that is a symlink — `std::fs::copy` follows
+    /// links, so without the check a `server/api/x.psx -> /etc/passwd`
+    /// symlink would exfiltrate arbitrary file content into the build
+    /// output. Unix-only: symlink creation needs no privilege there, unlike
+    /// Windows (developer mode / SeCreateSymbolicLinkPrivilege).
+    #[cfg(unix)]
+    #[test]
+    fn symlinked_psx_source_is_refused_not_copied() {
+        let root = tempfile::tempdir().unwrap();
+        let out = tempfile::tempdir().unwrap();
+        // Secret file outside the project root.
+        let secret = tempfile::tempdir().unwrap();
+        let secret_path = secret.path().join("secret.txt");
+        std::fs::write(&secret_path, "SECRET_CONTENT").unwrap();
+        // A `.psx` route file inside the project that is a symlink to it.
+        let api_dir = root.path().join("server/api");
+        std::fs::create_dir_all(&api_dir).unwrap();
+        std::os::unix::fs::symlink(&secret_path, api_dir.join("evil.psx")).unwrap();
+
+        let mut adapter = PledgeStackAdapter::new(root.path());
+        adapter.backend_routes.push(BackendRoute {
+            method: "GET".to_string(),
+            path: "/api/evil".to_string(),
+            file: "server/api/evil.psx".to_string(),
+            handler: "evil".to_string(),
+            ext: BackendExt::Psx,
+            params: vec![],
+        });
+
+        let copied = adapter.prepare_psx_files(out.path()).unwrap();
+        assert!(copied.is_empty(), "symlinked source must not be copied");
+        let dst = out.path().join("server/api/evil.rs");
+        assert!(
+            !dst.exists(),
+            "no output file may be written for a symlinked source"
+        );
+        if dst.exists() {
+            assert!(
+                !std::fs::read_to_string(&dst)
+                    .unwrap()
+                    .contains("SECRET_CONTENT"),
+                "symlink target content leaked into build output"
+            );
+        }
+    }
+
     #[test]
     fn test_extract_fn_name() {
         assert_eq!(
@@ -1186,5 +1249,38 @@ mod tests {
         );
         assert_eq!(extract_fn_name("fn not_pub("), Some("not_pub".to_string()));
         assert_eq!(extract_fn_name("not a function"), None);
+    }
+
+    /// PP-10: `write_manifest` emits the signature envelope only when
+    /// `PLEDGE_DIST_SIGN_KEY` is set — one test so the env mutation can't
+    /// race a sibling.
+    #[test]
+    fn write_manifest_signs_only_when_dist_key_set() {
+        let root = tempfile::tempdir().unwrap();
+        let adapter = PledgeStackAdapter::new(root.path());
+        let out = tempfile::tempdir().unwrap();
+        let manifest_path = out.path().join("__pledge_ps_manifest.json");
+
+        // SAFETY: this is the only test in the crate touching the var.
+        unsafe { std::env::remove_var(pledgepack_core::security::DIST_SIGN_KEY_ENV) };
+        adapter.write_manifest(&manifest_path).unwrap();
+        let unsigned: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&manifest_path).unwrap()).unwrap();
+        assert!(unsigned.get("signature").is_none());
+        assert!(unsigned.get("public_key").is_none());
+
+        unsafe {
+            std::env::set_var(pledgepack_core::security::DIST_SIGN_KEY_ENV, "test-seed-pp10")
+        };
+        adapter.write_manifest(&manifest_path).unwrap();
+        unsafe { std::env::remove_var(pledgepack_core::security::DIST_SIGN_KEY_ENV) };
+        let signed: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&manifest_path).unwrap()).unwrap();
+        let sig = signed["signature"].as_str().expect("signature emitted");
+        let pk = signed["public_key"].as_str().expect("public_key emitted");
+        assert_eq!(sig.len(), 128, "64-byte hex signature");
+        assert_eq!(pk.len(), 64, "32-byte hex verifying key");
+        assert!(sig.chars().all(|c| c.is_ascii_hexdigit()));
+        assert!(pk.chars().all(|c| c.is_ascii_hexdigit()));
     }
 }

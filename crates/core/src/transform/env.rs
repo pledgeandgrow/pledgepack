@@ -35,7 +35,7 @@ pub(super) fn replace_env_vars(code: &str, config: &PledgeConfig) -> String {
 /// values are arbitrary and not known until build time, and nothing depends
 /// on constant-folding them away (no `if (process.env.API_URL) {}` dead-code
 /// pattern to worry about here).
-pub(super) fn inline_process_env(
+pub(crate) fn inline_process_env(
     code: &str,
     _is_production: bool,
     env_prefix: &[String],
@@ -57,9 +57,11 @@ pub(super) fn inline_process_env(
         // baked it into the shipped client bundle — the same exposure rule
         // as `import.meta.env` now applies. Unmatched references are left as
         // `process.env.X`, which is an `undefined` read at runtime rather
-        // than a leak.
+        // than a leak. Internal build-only vars (signing seeds, the dev
+        // token) match the default PLEDGE_ prefix — denylist overrides.
         let allowed = !var_name.is_empty()
             && var_name != "NODE_ENV"
+            && !crate::env::is_internal_env(&var_name)
             && env_prefix.iter().any(|p| var_name.starts_with(p.as_str()));
         if allowed {
             let pattern = format!("process.env.{}", var_name);
@@ -81,7 +83,10 @@ pub(super) fn inline_process_env(
         } else {
             serde_json::to_string(&value).unwrap_or_else(|_| "\"\"".to_string())
         };
-        result = result.replace(&pattern, &replacement);
+        // Boundary-aware: `process.env.PLEDGE_AB` is a prefix of
+        // `process.env.PLEDGE_ABCD` — a plain replace corrupts the longer
+        // identifier into `<value>CD`.
+        result = replace_ident_boundary(&result, &pattern, &replacement);
     }
 
     result
@@ -184,9 +189,36 @@ pub(super) fn apply_define(
         } else {
             serde_json::to_string(&value).unwrap_or_else(|_| "\"\"".to_string())
         };
-        result = result.replace(key, &replacement);
+        // Boundary-aware: a define key `APP` must not rewrite inside `APPLY`
+        // or `myAPP` — the chars on both sides must not be identifier
+        // characters. (Keys like `process.env.NODE_ID` contain dots, which
+        // is why we don't require the key itself be a bare identifier.)
+        result = replace_ident_boundary(&result, key, &replacement);
     }
     result
+}
+
+/// Replace `pattern` only where it is not immediately preceded or followed
+/// by an identifier character (`[A-Za-z0-9_$]`).
+fn replace_ident_boundary(code: &str, pattern: &str, replacement: &str) -> String {
+    let is_ident =
+        |c: Option<char>| c.is_some_and(|c| c.is_ascii_alphanumeric() || c == '_' || c == '$');
+    let mut out = String::with_capacity(code.len());
+    let mut rest = code;
+    while let Some(pos) = rest.find(pattern) {
+        let end = pos + pattern.len();
+        let before = rest[..pos].chars().next_back();
+        let after = rest[end..].chars().next();
+        out.push_str(&rest[..pos]);
+        if is_ident(before) || is_ident(after) {
+            out.push_str(&rest[pos..end]);
+        } else {
+            out.push_str(replacement);
+        }
+        rest = &rest[end..];
+    }
+    out.push_str(rest);
+    out
 }
 
 /// Expand import.meta.glob() calls into static module maps.
@@ -287,8 +319,11 @@ pub(super) fn expand_import_meta_glob(
                         serde_json::to_string(&content).unwrap_or_else(|_| "\"\"".to_string())
                     ));
                 } else {
-                    imports_prefix
-                        .push_str(&format!("import * as {} from '{}';\n", var_name, rel_path));
+                    imports_prefix.push_str(&format!(
+                        "import * as {} from {};\n",
+                        var_name,
+                        crate::bundle::js_str_pub(rel_path)
+                    ));
                 }
                 let export_value = if import_filter == "default" {
                     format!("{}.default", var_name)
@@ -310,15 +345,15 @@ pub(super) fn expand_import_meta_glob(
                     // that are only needed on demand at runtime.
                     // The `?raw` suffix is a convention for raw string imports.
                     map_entries.push(format!(
-                        "{}: () => import('{}?raw').then(m => m.default)",
+                        "{}: () => import({}).then(m => m.default)",
                         serde_json::to_string(rel_path).unwrap_or_else(|_| "\"\"".to_string()),
-                        rel_path
+                        crate::bundle::js_str_pub(&format!("{}?raw", rel_path))
                     ));
                 } else {
                     map_entries.push(format!(
-                        "{}: () => import('{}')",
+                        "{}: () => import({})",
                         serde_json::to_string(rel_path).unwrap_or_else(|_| "\"\"".to_string()),
-                        rel_path
+                        crate::bundle::js_str_pub(rel_path)
                     ));
                 }
             }
@@ -444,13 +479,23 @@ fn glob_walk(
         for entry in entries.flatten() {
             let path = entry.path();
 
-            if path.is_dir() {
+            // Symlinked directories escape the project root (e.g. `link ->
+            // /etc`): `path.is_dir()` follows the link and `?raw` would then
+            // inline arbitrary files into the bundle. Skip links entirely.
+            let Ok(ft) = entry.file_type() else {
+                continue;
+            };
+            if ft.is_symlink() {
+                continue;
+            }
+
+            if ft.is_dir() {
                 let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
                 if name == "node_modules" || name == "target" || name.starts_with('.') {
                     continue;
                 }
                 glob_walk(&path, matcher, root, results);
-            } else if path.is_file() {
+            } else if ft.is_file() {
                 let name = entry.file_name().to_string_lossy().to_string();
                 if matcher.is_match(&name)
                     && let Ok(rel) = path.strip_prefix(root)
@@ -460,5 +505,35 @@ fn glob_walk(
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    /// PJ-74 contract: process.env.* inlining honors the internal denylist —
+    /// `process.env.PLEDGE_DIST_SIGN_KEY` must stay a runtime-undefined read,
+    /// never a baked-in seed. `inline_process_env` reads the OS env directly,
+    /// so the var is set here to prove the deny isn't just var-absence.
+    #[test]
+    fn process_env_inline_respects_internal_denylist() {
+        const KEY: &str = "PLEDGE_DIST_SIGN_KEY";
+        let code = format!("const k = process.env.{KEY};");
+        // SAFETY: this is the only test in the crate touching this var.
+        unsafe { std::env::set_var(KEY, "denylist-test-seed") };
+        let out = super::inline_process_env(&code, false, &["PLEDGE_".to_string()]);
+        unsafe { std::env::remove_var(KEY) };
+        assert_eq!(out, code, "internal seed must not be inlined");
+    }
+
+    /// Sanity check the deny isn't a blanket: a normal prefixed var still
+    /// inlines when present in the OS env.
+    #[test]
+    fn process_env_inline_still_inlines_public_vars() {
+        const KEY: &str = "PLEDGE_TEST_PUBLIC_INLINE";
+        let code = format!("const u = process.env.{KEY};");
+        unsafe { std::env::set_var(KEY, "https://api.example") };
+        let out = super::inline_process_env(&code, false, &["PLEDGE_".to_string()]);
+        unsafe { std::env::remove_var(KEY) };
+        assert!(out.contains("https://api.example"), "got: {out}");
     }
 }

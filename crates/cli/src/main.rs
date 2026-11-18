@@ -46,6 +46,9 @@ use tracing_subscriber::EnvFilter;
 ///
 /// Keeping these in one place makes it trivial to bump versions across all
 /// templates (cached and from-scratch) without hunting through string literals.
+mod env_cmds;
+mod redact;
+
 mod template_versions {
     /// React + ReactDOM (used by pledge, react, next, and tanstack templates)
     pub const REACT: &str = "^19.0.0";
@@ -358,6 +361,11 @@ enum Commands {
         #[arg(long)]
         https: bool,
 
+        /// Read the dev access token from this file instead of the CLI/env —
+        /// keeps it out of shell history (0600 recommended)
+        #[arg(long)]
+        token_file: Option<String>,
+
         /// Unix socket path to listen on (Unix only, overrides --port/--host)
         #[arg(long)]
         socket: Option<String>,
@@ -591,6 +599,44 @@ enum Commands {
         #[arg(long)]
         version: Option<String>,
     },
+
+    /// Verify a build output directory against its signed .pledge-manifest.json
+    /// (SECURITY-100 goal 10) — recomputes sha256 for every file and checks
+    /// the Ed25519 signature against PLEDGE_DIST_TRUSTED_KEYS
+    VerifyDist {
+        /// Output directory containing .pledge-manifest.json (default: dist)
+        #[arg(default_value = "dist")]
+        dir: std::path::PathBuf,
+    },
+
+    /// Environment surface audit and .env tooling (SECURITY-100 goals 11, 13, 14)
+    Env {
+        #[command(subcommand)]
+        action: EnvAction,
+    },
+
+    /// Git hook management — install a pre-commit secret scanner (goal 12)
+    Hooks {
+        #[command(subcommand)]
+        action: HooksAction,
+    },
+}
+
+#[derive(Subcommand)]
+enum EnvAction {
+    /// Report which env vars will be inlined into the client bundle and run
+    /// .env hygiene checks (world-readable, git-tracked, gitignore coverage)
+    Audit,
+    /// Emit .env.example with values stripped (safe to commit)
+    Example,
+}
+
+#[derive(Subcommand)]
+enum HooksAction {
+    /// Install a pre-commit hook scanning staged diffs for secrets
+    Install,
+    /// Scan staged changes (invoked by the installed hook)
+    Run,
 }
 
 #[derive(Subcommand)]
@@ -674,7 +720,9 @@ enum CacheAction {
 #[tokio::main]
 async fn main() {
     if let Err(e) = run().await {
-        let msg = format!("{:#}", e);
+        // SECURITY-100 goal 15: error chains can embed env values (e.g. a
+        // failing config line) — scrub known credential values before print.
+        let msg = redact::redact_known_secrets(&format!("{:#}", e));
         // Source diagnostics arrive already rendered as `error: ...` with a
         // code frame; anything else gets the prefix.
         if msg.starts_with("error:") {
@@ -693,11 +741,14 @@ async fn run() -> Result<()> {
     }))
     .ok();
 
-    // Initialize logging
+    // Initialize logging — through a redacting writer so credential-named
+    // env values (SECRET/TOKEN/KEY/…) can never reach log output
+    // (SECURITY-100 goal 15).
     tracing_subscriber::fmt()
         .with_env_filter(
             EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")),
         )
+        .with_writer(redact::RedactingMakeWriter)
         .init();
 
     let cli = Cli::parse();
@@ -788,6 +839,7 @@ async fn run() -> Result<()> {
             host,
             open,
             https,
+            token_file,
             socket,
         } => {
             if let Some(p) = port {
@@ -800,8 +852,21 @@ async fn run() -> Result<()> {
                 config.dev_server.open = true;
             }
             if https && config.https.is_none() {
-                let cert_dir = std::env::temp_dir().join("pledgepack-certs");
+                // SECURITY-100 goal 23: per-project private dir, not shared
+                // /tmp — a world-readable temp dir leaks the dev private key
+                // to every local account. 0700 on the dir, 0600 on the key.
+                let cert_dir = config.root.join(".pledge").join("dev-certs");
                 std::fs::create_dir_all(&cert_dir).ok();
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    let _ =
+                        std::fs::set_permissions(&cert_dir, std::fs::Permissions::from_mode(0o700));
+                }
+                let _ = std::fs::write(
+                    cert_dir.join(".gitignore"),
+                    "# generated dev TLS material — never commit\n*\n",
+                );
                 config.https = Some(pledgepack_core::config::HttpsConfig {
                     cert: cert_dir.join("dev-cert.pem"),
                     key: cert_dir.join("dev-key.pem"),
@@ -810,6 +875,21 @@ async fn run() -> Result<()> {
             if let Some(ref sock) = socket {
                 config.dev_server.unix_socket = Some(sock.clone());
             }
+            // SECURITY-100 goal 19: `--token-file` handoff — read the token
+            // from a file so it never appears in shell history/bookmarks.
+            // Recorded in PLEDGE_DEV_TOKEN_FILE so the rotation endpoint can
+            // keep the file in sync.
+            if let Some(ref tf) = token_file {
+                let tok = std::fs::read_to_string(tf)
+                    .map(|s| s.trim().to_string())
+                    .map_err(|e| anyhow::anyhow!("--token-file {tf}: {e}"))?;
+                if tok.is_empty() {
+                    anyhow::bail!("--token-file {tf} is empty");
+                }
+                config.dev_server.access_token = Some(tok);
+                unsafe { std::env::set_var("PLEDGE_DEV_TOKEN_FILE", tf) };
+            }
+            apply_dev_token_env(&mut config);
             config.mode = pledgepack_core::config::BuildMode::Development;
 
             let protocol = if config.https.is_some() {
@@ -923,6 +1003,12 @@ async fn run() -> Result<()> {
             if let Some(ref fed_cfg) = config.federation
                 && let Some(parsed) = pledgepack_core::advanced::parse_federation_config(fed_cfg)
             {
+                // Remote containers are import()ed into the page's origin —
+                // plain-HTTP remote code is a trivial MITM-to-XSS. HTTPS or
+                // same-origin paths only (SECURITY-100 goal 9).
+                for (name, remote) in &parsed.remotes {
+                    pledgepack_core::advanced::validate_remote_url(name, &remote.url)?;
+                }
                 let bootstrap =
                     pledgepack_core::advanced::generate_federation_host_bootstrap(&parsed);
                 let bootstrap_path = config.out_dir.join("__pledge_federation__.js");
@@ -1059,6 +1145,13 @@ async fn run() -> Result<()> {
             // Convert optimizer chunks to core EmitChunk and emit as chunk files
             // instead of per-module files. This wires the optimizer's code-splitting
             // decisions (vendor/shared/entry chunks) into the final output.
+            // Export-demand analysis from the optimizer drives
+            // statement-level export pruning during emit (dead `export`
+            // declarations/getters are dropped inside kept modules).
+            let export_demand = pledgepack_core::engine::ExportDemand {
+                used: optimizer.used_exports().clone(),
+                opaque: optimizer.export_opaque().clone(),
+            };
             let mut emit_chunks: Vec<pledgepack_core::engine::EmitChunk> = chunks
                 .iter()
                 .map(|c| pledgepack_core::engine::EmitChunk {
@@ -1067,6 +1160,7 @@ async fn run() -> Result<()> {
                     is_entry: c.chunk_type == pledgepack_optimizer::ChunkType::Entry,
                     is_async: false,
                     stubbed: Vec::new(),
+                    export_demand: Some(export_demand.clone()),
                 })
                 .collect();
 
@@ -1136,6 +1230,7 @@ async fn run() -> Result<()> {
                                 is_entry: false,
                                 is_async: true,
                                 stubbed: Vec::new(),
+                                export_demand: Some(export_demand.clone()),
                             });
                         }
                     }
@@ -1563,10 +1658,67 @@ async fn run() -> Result<()> {
 
                 if sec_cfg.csp == "auto" && html_path.exists() {
                     let html = std::fs::read_to_string(&html_path)?;
-                    let csp =
-                        pledgepack_core::security::generate_csp_from_build(&html, &out_dir_full);
+                    // Inline `on*=` handlers can't run under CSP without
+                    // 'unsafe-inline' — strict refuses to ship them, other
+                    // presets warn loudly (SECURITY-100 goal 8).
+                    let handlers = pledgepack_core::security::detect_inline_handlers(&html);
+                    if !handlers.is_empty() {
+                        let strict = config.is_security_strict();
+                        let msg = format!(
+                            "inline event handler(s) in emitted HTML: {}",
+                            handlers.join(", ")
+                        );
+                        if strict {
+                            anyhow::bail!(
+                                "Build refused (security preset 'strict'): {msg}. \
+                                 Move handlers into a bundled script — inline \
+                                 handlers require 'unsafe-inline' and defeat the CSP."
+                            );
+                        }
+                        eprintln!("  \x1b[33m⚠\x1b[0m {}", msg);
+                    }
+                    let csp = pledgepack_core::security::generate_csp_from_build(
+                        &html,
+                        &out_dir_full,
+                        sec_cfg,
+                    );
+                    // `_headers` only applies on Netlify-style hosts — also
+                    // embed the policy as a <meta> tag so it works anywhere.
+                    let html_with_csp = pledgepack_core::security::inject_csp_meta(&html, &csp);
+                    if html_with_csp != html {
+                        std::fs::write(&html_path, &html_with_csp)?;
+                    }
                     tracing::info!("CSP generated: {}", csp);
-                    println!("  \x1b[32m✓ CSP\x1b[0m _headers file generated");
+                    println!("  \x1b[32m✓ CSP\x1b[0m _headers file + <meta> fallback generated");
+                }
+            }
+
+            // Post-build secret re-scan: the emit-time scan runs before sw.js,
+            // the SRI-rewritten index.html, and the CSP _headers file exist —
+            // re-scan now so files written by post-build steps are verified too.
+            if config
+                .security
+                .as_ref()
+                .map(|s| s.secret_scan)
+                .unwrap_or(true)
+            {
+                engine.scan_emitted_for_secrets(&config.root.join(&config.out_dir))?;
+            }
+
+            // Signed output manifest (SECURITY-100 goal 10) — every emitted
+            // file is sha256'd into dist/.pledge-manifest.json; with
+            // PLEDGE_DIST_SIGN_KEY set it's Ed25519-signed for `verify-dist`.
+            {
+                let out_dir_full = config.root.join(&config.out_dir);
+                match pledgepack_core::security::write_dist_manifest(&out_dir_full, &config) {
+                    Ok(true) => println!(
+                        "  \x1b[32m✓ manifest\x1b[0m .pledge-manifest.json written + signed"
+                    ),
+                    Ok(false) => println!(
+                        "  \x1b[32m✓ manifest\x1b[0m .pledge-manifest.json written \
+                         (unsigned — set PLEDGE_DIST_SIGN_KEY to sign)"
+                    ),
+                    Err(e) => tracing::warn!("failed to write dist manifest: {}", e),
                 }
             }
 
@@ -1719,14 +1871,27 @@ async fn run() -> Result<()> {
                 );
             }
 
-            println!(
-                "\n  \x1b[36mpledgepack preview\x1b[0m — serving {} on http://{}:{}\n",
-                pledgepack_core::display_path(&out_dir),
-                host,
-                port
+            let (app, serve_token) = apply_serve_gate(
+                static_site_service(&out_dir),
+                &host,
+                config.dev_server.access_token.clone(),
             );
-
-            let app = static_site_service(&out_dir);
+            if let Some(tok) = &serve_token {
+                println!(
+                    "\n  \x1b[36mpledgepack preview\x1b[0m — serving {} on http://{}:{}?token={}\n  \x1b[33m(preview server — for build verification, not production exposure)\x1b[0m\n",
+                    pledgepack_core::display_path(&out_dir),
+                    host,
+                    port,
+                    tok
+                );
+            } else {
+                println!(
+                    "\n  \x1b[36mpledgepack preview\x1b[0m — serving {} on http://{}:{}\n",
+                    pledgepack_core::display_path(&out_dir),
+                    host,
+                    port
+                );
+            }
 
             let addr = format!("{}:{}", host, port);
             let listener = tokio::net::TcpListener::bind(&addr).await?;
@@ -3289,14 +3454,27 @@ export default defineConfig({
                 return Ok(());
             }
 
-            println!(
-                "\n  \x1b[36mpledgepack serve\x1b[0m — serving {} on http://{}:{}\n",
-                pledgepack_core::display_path(&out_dir),
-                host,
-                port
+            let (app, serve_token) = apply_serve_gate(
+                static_site_service(&out_dir),
+                &host,
+                config.dev_server.access_token.clone(),
             );
-
-            let app = static_site_service(&out_dir);
+            if let Some(tok) = &serve_token {
+                println!(
+                    "\n  \x1b[36mpledgepack serve\x1b[0m — serving {} on http://{}:{}?token={}\n  \x1b[33m(preview server — for build verification, not production exposure)\x1b[0m\n",
+                    pledgepack_core::display_path(&out_dir),
+                    host,
+                    port,
+                    tok
+                );
+            } else {
+                println!(
+                    "\n  \x1b[36mpledgepack serve\x1b[0m — serving {} on http://{}:{}\n",
+                    pledgepack_core::display_path(&out_dir),
+                    host,
+                    port
+                );
+            }
 
             let addr = format!("{}:{}", host, port);
             let listener = tokio::net::TcpListener::bind(&addr).await?;
@@ -4244,6 +4422,20 @@ export default defineConfig({
             println!("\n  \x1b[36mpledgepack update\x1b[0m — checking for updates...\n");
 
             let target_version = version.unwrap_or_else(|| "latest".to_string());
+            // `pledgepack@{version}` becomes an npm spec — a URL
+            // (`pledgepack@https://evil/x.tgz`) or flag-like value must not
+            // reach the package manager.
+            let valid_spec = !target_version.is_empty()
+                && target_version.len() <= 64
+                && target_version.chars().all(|c| {
+                    c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-' | '+' | '^' | '~')
+                });
+            if !valid_spec {
+                anyhow::bail!(
+                    "Invalid version '{}': expected a semver version or dist-tag like `latest`, `1.2.3`, `beta.2`",
+                    target_version
+                );
+            }
 
             // Check if installed via npm (global). On Windows `npm` is a
             // `npm.cmd` batch shim — `Command::new("npm")` can't resolve it,
@@ -4284,6 +4476,63 @@ export default defineConfig({
             println!("    npm:    npm install -g pledgepack@{}", target_version);
             println!("    cargo:  cargo install pledgepack\n");
         }
+
+        Commands::VerifyDist { dir } => {
+            let report = pledgepack_core::security::verify_dist_manifest(&dir)?;
+            let mut failed = false;
+            if report.missing_manifest {
+                eprintln!(
+                    "  \x1b[31m✗\x1b[0m no {} in {}",
+                    pledgepack_core::security::DIST_MANIFEST_NAME,
+                    dir.display()
+                );
+                failed = true;
+            } else {
+                for f in &report.changed_files {
+                    eprintln!("  \x1b[31m✗ changed:\x1b[0m {}", f);
+                    failed = true;
+                }
+                for f in &report.missing_files {
+                    eprintln!("  \x1b[31m✗ missing:\x1b[0m {}", f);
+                    failed = true;
+                }
+                for f in &report.extra_files {
+                    eprintln!("  \x1b[33m⚠ extra (not in manifest):\x1b[0m {}", f);
+                }
+                match report.signature_valid {
+                    Some(true) => println!("  \x1b[32m✓\x1b[0m signature valid"),
+                    Some(false) => {
+                        eprintln!("  \x1b[31m✗\x1b[0m signature INVALID");
+                        failed = true;
+                    }
+                    None => {
+                        eprintln!(
+                            "  \x1b[33m⚠\x1b[0m manifest is unsigned — set {} at build time to sign",
+                            pledgepack_core::security::DIST_SIGN_KEY_ENV
+                        );
+                    }
+                }
+                for e in &report.errors {
+                    eprintln!("  \x1b[33m⚠\x1b[0m {}", e);
+                }
+                if !failed {
+                    println!("  \x1b[32m✓\x1b[0m all files verified against manifest");
+                }
+            }
+            if failed {
+                anyhow::bail!("dist verification failed for {}", dir.display());
+            }
+        }
+
+        Commands::Env { action } => match action {
+            EnvAction::Audit => env_cmds::env_audit(&config)?,
+            EnvAction::Example => env_cmds::env_example(&config)?,
+        },
+
+        Commands::Hooks { action } => match action {
+            HooksAction::Install => env_cmds::hooks_install(&config.root)?,
+            HooksAction::Run => env_cmds::hooks_run(&config.root, &config)?,
+        },
     }
 
     Ok(())
@@ -4392,6 +4641,25 @@ fn anchor_config_to_root(config: &mut PledgeConfig, root_path: std::path::PathBu
     }
 }
 
+/// PledgeStack integration: `pledge dev` spawns this binary with
+/// `PLEDGEPACK_DEV_TOKEN` set — the token the Node dev proxy attaches to
+/// every forwarded request (`X-Pledge-Token`). It always wins over the
+/// config file value, and consume-and-remove keeps it out of the process
+/// environment the engine scans for envPrefix inlining (the name sits
+/// outside the default `PLEDGE_` prefix, but a permissive envPrefix could
+/// still catch it).
+fn apply_dev_token_env(config: &mut PledgeConfig) {
+    if let Ok(tok) = std::env::var("PLEDGEPACK_DEV_TOKEN") {
+        if !tok.is_empty() {
+            config.dev_server.access_token = Some(tok);
+        }
+        // SAFETY: called before any env reader other than this one runs —
+        // BuildEngine::new in the dev branch is the first env consumer and
+        // happens after this removal.
+        unsafe { std::env::remove_var("PLEDGEPACK_DEV_TOKEN") };
+    }
+}
+
 /// Static-file service shared by `pledgepack preview` and `pledgepack serve`:
 ///
 /// * pre-compressed `.br` / `.gz` siblings are served (with the right
@@ -4416,6 +4684,109 @@ fn static_site_service(out_dir: &std::path::Path) -> axum::Router {
     axum::Router::new()
         .fallback_service(serve_dir)
         .layer(axum::middleware::from_fn(static_response_headers))
+}
+
+/// SECURITY-100 goal 26: `serve`/`preview` are verification tools, not a
+/// production server — when bound to a non-loopback address they must not
+/// be an open file server. This gate (a) requires an access token via
+/// `?token=`, the `X-Pledge-Token` header, or the `__Host-pledge_token`/
+/// `pledge_token` cookie, and (b) rejects requests whose `Host` header is
+/// not the bound host or a loopback name (DNS-rebinding defense). Returns
+/// the token actually in force so the caller can print the gated URL.
+fn apply_serve_gate(
+    app: axum::Router,
+    host: &str,
+    configured: Option<String>,
+) -> (axum::Router, Option<String>) {
+    use axum::http::{StatusCode, header};
+    use axum::response::IntoResponse;
+
+    if pledgepack_core::config::is_loopback_host(host) {
+        return (app, None);
+    }
+    let token = configured
+        .filter(|t| !t.is_empty())
+        .unwrap_or_else(|| pledgepack_core::security::generate_random_token(16));
+    let expected = std::sync::Arc::new(token);
+    let bound_host = host.to_string();
+
+    let expected_gate = expected.clone();
+    let gated = app.layer(axum::middleware::from_fn(
+        move |req: axum::extract::Request, next: axum::middleware::Next| {
+            let expected = expected_gate.clone();
+            let bound_host = bound_host.clone();
+            async move {
+                // Host allowlist: the bound host itself or a loopback name —
+                // blocks DNS-rebinding via attacker-controlled names resolving
+                // to the listen address.
+                let host_ok = req
+                    .headers()
+                    .get(header::HOST)
+                    .and_then(|v| v.to_str().ok())
+                    .map(|h| {
+                        let name = h
+                            .rsplit(':')
+                            .next()
+                            .map_or(h, |rest| h.strip_suffix(&format!(":{rest}")).unwrap_or(h));
+                        let bare = name.trim_matches(|c| c == '[' || c == ']');
+                        bare.eq_ignore_ascii_case(&bound_host)
+                            || matches!(bare, "localhost" | "127.0.0.1" | "::1" | "0.0.0.0")
+                            || bare
+                                .parse::<std::net::Ipv4Addr>()
+                                .is_ok_and(|ip| ip.is_loopback())
+                    })
+                    .unwrap_or(false);
+                if !host_ok {
+                    return (StatusCode::FORBIDDEN, "host not allowed").into_response();
+                }
+
+                let ct_eq = |a: &str, b: &str| {
+                    let (x, y) = (a.as_bytes(), b.as_bytes());
+                    let mut diff = x.len() ^ y.len();
+                    for i in 0..x.len().max(y.len()) {
+                        diff |= (x.get(i).copied().unwrap_or(0) ^ y.get(i).copied().unwrap_or(0))
+                            as usize;
+                    }
+                    diff == 0
+                };
+                let from_query = req.uri().query().and_then(|q| {
+                    q.split('&').find_map(|p| {
+                        let (k, v) = p.split_once('=')?;
+                        (k == "token").then(|| v.to_string())
+                    })
+                });
+                let from_header = req
+                    .headers()
+                    .get("x-pledge-token")
+                    .and_then(|v| v.to_str().ok())
+                    .map(str::to_string);
+                let from_cookie = req
+                    .headers()
+                    .get(header::COOKIE)
+                    .and_then(|v| v.to_str().ok())
+                    .and_then(|c| {
+                        c.split(';').find_map(|kv| {
+                            let (k, v) = kv.trim().split_once('=')?;
+                            (k == "pledge_token" || k == "__Host-pledge_token")
+                                .then(|| v.to_string())
+                        })
+                    });
+                let ok = [from_query, from_header, from_cookie]
+                    .into_iter()
+                    .flatten()
+                    .any(|c| ct_eq(c.as_str(), expected.as_str()));
+                if !ok {
+                    return (
+                        StatusCode::UNAUTHORIZED,
+                        "pledgepack serve: an access token is required on non-loopback binds",
+                    )
+                        .into_response();
+                }
+                next.run(req).await
+            }
+        },
+    ));
+    (gated, Some((*expected).clone()))
 }
 
 /// Whether the request path names a file (`/a/b.js`, `/.env`) rather than a
@@ -4474,6 +4845,14 @@ async fn static_response_headers(
         next.run(req).await
     };
 
+    // Security headers — parity with the PledgeStack Node server's
+    // DEFAULT_SECURITY_HEADERS so `pledge serve`/`preview` doesn't silently
+    // downgrade the security posture relative to `pledge start`. CSP is
+    // intentionally NOT emitted here: the build already injects a <meta>
+    // policy (or _headers on hosts that support it), and a blanket header
+    // would break apps whose markup relies on inline styles/scripts.
+    // HSTS is omitted too — this server is plain HTTP and the header is
+    // ignored (and useless) without TLS anyway.
     let headers = res.headers_mut();
     headers.insert(
         header::X_CONTENT_TYPE_OPTIONS,
@@ -4482,6 +4861,37 @@ async fn static_response_headers(
     headers.insert(
         header::REFERRER_POLICY,
         HeaderValue::from_static("strict-origin-when-cross-origin"),
+    );
+    headers.insert(header::X_FRAME_OPTIONS, HeaderValue::from_static("DENY"));
+    headers.insert(
+        // Explicitly 0 — the legacy XSS auditor created more vectors than it
+        // stopped; modern protection is CSP.
+        header::X_XSS_PROTECTION,
+        HeaderValue::from_static("0"),
+    );
+    headers.insert(
+        header::HeaderName::from_static("permissions-policy"),
+        HeaderValue::from_static("camera=(), microphone=(), geolocation=(), browsing-topics=()"),
+    );
+    headers.insert(
+        header::HeaderName::from_static("cross-origin-opener-policy"),
+        HeaderValue::from_static("same-origin-allow-popups"),
+    );
+    headers.insert(
+        header::HeaderName::from_static("cross-origin-resource-policy"),
+        HeaderValue::from_static("same-origin"),
+    );
+    headers.insert(
+        header::HeaderName::from_static("origin-agent-cluster"),
+        HeaderValue::from_static("?1"),
+    );
+    headers.insert(
+        header::HeaderName::from_static("x-permitted-cross-domain-policies"),
+        HeaderValue::from_static("none"),
+    );
+    headers.insert(
+        header::HeaderName::from_static("x-dns-prefetch-control"),
+        HeaderValue::from_static("off"),
     );
     if res.status().is_success() && path.ends_with(".map") {
         res.headers_mut().insert(
@@ -4578,12 +4988,14 @@ mod tests {
                 open,
                 https,
                 socket,
+                token_file,
             } => {
                 assert_eq!(port, None);
                 assert_eq!(host, None);
                 assert!(!open);
                 assert!(!https);
                 assert_eq!(socket, None);
+                assert_eq!(token_file, None);
             }
             _ => panic!("expected Commands::Dev"),
         }
@@ -4999,5 +5411,158 @@ mod tests {
         let (head, body) = get("/some/client/route", None).await;
         assert!(head.starts_with("http/1.1 200"), "{head}");
         assert_eq!(body, b"<html>INDEX</html>");
+    }
+
+    #[tokio::test]
+    async fn static_service_applies_security_headers() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        std::fs::write(dir.join("index.html"), "<html></html>").unwrap();
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let app = static_site_service(dir);
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let (head, _) = tokio::task::spawn_blocking(move || http_get(addr, "/", None))
+            .await
+            .unwrap();
+
+        for expected in [
+            "x-content-type-options: nosniff",
+            "referrer-policy: strict-origin-when-cross-origin",
+            "x-frame-options: deny",
+            "x-xss-protection: 0",
+            "permissions-policy: camera=(), microphone=(), geolocation=(), browsing-topics=()",
+            "cross-origin-opener-policy: same-origin-allow-popups",
+            "cross-origin-resource-policy: same-origin",
+            "origin-agent-cluster: ?1",
+            "x-permitted-cross-domain-policies: none",
+            "x-dns-prefetch-control: off",
+        ] {
+            assert!(
+                head.contains(expected),
+                "missing header {expected:?} in:\n{head}"
+            );
+        }
+        // No HSTS on plain HTTP.
+        assert!(!head.contains("strict-transport-security"), "{head}");
+    }
+
+    // ── PLEDGEPACK_DEV_TOKEN contract ──────────────────────────────────
+
+    /// Single test covering all env-var cases — Rust runs tests on parallel
+    /// threads of one process, so env mutation must live in exactly one test.
+    #[test]
+    fn dev_token_env_contract() {
+        // Set → token applied to config and consumed from the environment.
+        // SAFETY: this is the only test that touches PLEDGEPACK_DEV_TOKEN.
+        unsafe { std::env::set_var("PLEDGEPACK_DEV_TOKEN", "tok-123") };
+        let mut config = PledgeConfig::default();
+        config.dev_server.access_token = Some("config-tok".to_string());
+        apply_dev_token_env(&mut config);
+        assert_eq!(config.dev_server.access_token.as_deref(), Some("tok-123"));
+        assert!(std::env::var("PLEDGEPACK_DEV_TOKEN").is_err());
+
+        // Empty → does not enable the gate, still consumed.
+        unsafe { std::env::set_var("PLEDGEPACK_DEV_TOKEN", "") };
+        let mut config = PledgeConfig::default();
+        apply_dev_token_env(&mut config);
+        assert_eq!(config.dev_server.access_token, None);
+        assert!(std::env::var("PLEDGEPACK_DEV_TOKEN").is_err());
+
+        // Unset → config value untouched.
+        let mut config = PledgeConfig::default();
+        config.dev_server.access_token = Some("config-tok".to_string());
+        apply_dev_token_env(&mut config);
+        assert_eq!(
+            config.dev_server.access_token.as_deref(),
+            Some("config-tok")
+        );
+    }
+
+    // ── SECURITY-100 goal 26: serve/preview non-loopback gate ──────────
+
+    /// A one-route router used as the gated app below.
+    fn gated_app() -> axum::Router {
+        axum::Router::new().route("/", axum::routing::get(|| async { "ok" }))
+    }
+
+    #[tokio::test]
+    async fn serve_gate_is_open_on_loopback() {
+        use tower::ServiceExt;
+        let (app, token) = apply_serve_gate(gated_app(), "127.0.0.1", None);
+        assert!(token.is_none(), "loopback binds generate no token");
+        let resp = app
+            .oneshot(
+                axum::http::Request::get("/")
+                    .header("host", "anything.example")
+                    .body(axum::body::Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 200);
+    }
+
+    #[tokio::test]
+    async fn serve_gate_requires_token_and_allowed_host_on_lan_binds() {
+        use tower::ServiceExt;
+        let (app, token) = apply_serve_gate(gated_app(), "0.0.0.0", None);
+        let token = token.expect("non-loopback bind must generate a token");
+
+        // No token → 401.
+        let resp = app
+            .clone()
+            .oneshot(
+                axum::http::Request::get("/")
+                    .header("host", "127.0.0.1:4000")
+                    .body(axum::body::Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 401);
+
+        // DNS-rebinding: attacker host name → 403 even with the token.
+        let resp = app
+            .clone()
+            .oneshot(
+                axum::http::Request::get(&format!("/?token={token}"))
+                    .header("host", "evil.example")
+                    .body(axum::body::Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 403);
+
+        // Correct token via query on the bound host → through.
+        let resp = app
+            .clone()
+            .oneshot(
+                axum::http::Request::get(&format!("/?token={token}"))
+                    .header("host", "0.0.0.0:4000")
+                    .body(axum::body::Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 200);
+
+        // Correct token via header → through.
+        let resp = app
+            .oneshot(
+                axum::http::Request::get("/")
+                    .header("host", "localhost:4000")
+                    .header("x-pledge-token", token)
+                    .body(axum::body::Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 200);
     }
 }

@@ -133,6 +133,11 @@ pub const RUNTIME_PRELUDE: &str = concat!(
 );
 
 /// Quote a string for embedding in generated JS.
+///
+/// `<` is escaped as `<` so the literal is safe to embed inside an
+/// inline `<script>` block — a raw `</script>` or `<!--` in a filename,
+/// route path, or package.json field would otherwise terminate the tag and
+/// inject markup (supply-chain reachable via a malicious dependency).
 fn js_str(s: &str) -> String {
     let mut out = String::with_capacity(s.len() + 2);
     out.push('"');
@@ -143,6 +148,7 @@ fn js_str(s: &str) -> String {
             '\n' => out.push_str("\\n"),
             '\r' => out.push_str("\\r"),
             '\t' => out.push_str("\\t"),
+            '<' => out.push_str("\\u003c"),
             c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
             c => out.push(c),
         }
@@ -333,6 +339,96 @@ fn slice_with_edits(code: &str, span: Span, pending: &mut Vec<Edit>) -> String {
     apply_edits(slice, inner)
 }
 
+/// Collect every `IdentifierReference` name in the program — used to decide
+/// whether a top-level binding is still referenced after its export is
+/// pruned. Over-counting is safe (the binding is kept, never wrongly
+/// dropped); under-counting is not, so this visits references only, not
+/// binding positions.
+fn referenced_names(program: &Program) -> std::collections::HashSet<String> {
+    struct V {
+        names: std::collections::HashSet<String>,
+    }
+    impl<'a> Visit<'a> for V {
+        fn visit_identifier_reference(&mut self, it: &IdentifierReference<'a>) {
+            self.names.insert(it.name.to_string());
+        }
+    }
+    let mut v = V {
+        names: std::collections::HashSet::new(),
+    };
+    v.visit_program(program);
+    v.names
+}
+
+/// Is `expr` free of run-time side effects — safe to drop when the binding
+/// it initializes is dead. Mirrors the conservative classifier in
+/// `pledgepack_optimizer::side_effects` (kept local: core cannot depend on
+/// the optimizer crate).
+fn pure_expr(expr: &Expression) -> bool {
+    match expr {
+        Expression::CallExpression(_)
+        | Expression::NewExpression(_)
+        | Expression::AwaitExpression(_)
+        | Expression::AssignmentExpression(_)
+        | Expression::UpdateExpression(_)
+        | Expression::YieldExpression(_)
+        | Expression::TaggedTemplateExpression(_)
+        | Expression::ChainExpression(_)
+        | Expression::ImportExpression(_) => false,
+        Expression::ParenthesizedExpression(p) => pure_expr(&p.expression),
+        Expression::UnaryExpression(u) => {
+            !matches!(u.operator, UnaryOperator::Delete) && pure_expr(&u.argument)
+        }
+        Expression::BinaryExpression(b) => pure_expr(&b.left) && pure_expr(&b.right),
+        Expression::TSAsExpression(e) => pure_expr(&e.expression),
+        Expression::TSSatisfiesExpression(e) => pure_expr(&e.expression),
+        Expression::TSNonNullExpression(e) => pure_expr(&e.expression),
+        Expression::TSTypeAssertion(e) => pure_expr(&e.expression),
+        Expression::TemplateLiteral(t) => t.expressions.iter().all(pure_expr),
+        Expression::LogicalExpression(l) => pure_expr(&l.left) && pure_expr(&l.right),
+        Expression::ConditionalExpression(c) => {
+            pure_expr(&c.test) && pure_expr(&c.consequent) && pure_expr(&c.alternate)
+        }
+        Expression::SequenceExpression(s) => s.expressions.iter().all(pure_expr),
+        Expression::ArrayExpression(a) => a.elements.iter().all(|el| match el {
+            ArrayExpressionElement::SpreadElement(s) => pure_expr(&s.argument),
+            e => e.as_expression().is_none_or(pure_expr),
+        }),
+        Expression::ObjectExpression(o) => o.properties.iter().all(|p| match p {
+            ObjectPropertyKind::ObjectProperty(p) => pure_expr(&p.value),
+            ObjectPropertyKind::SpreadProperty(s) => pure_expr(&s.argument),
+        }),
+        _ => true,
+    }
+}
+
+/// Is a top-level declaration safe to drop entirely — nothing it evaluates
+/// at module-eval time has an observable effect. `extends` clauses and
+/// `static {}` blocks execute when the class is defined.
+fn pure_decl(decl: &Declaration) -> bool {
+    match decl {
+        Declaration::VariableDeclaration(v) => v
+            .declarations
+            .iter()
+            .all(|d| d.init.as_ref().is_none_or(pure_expr)),
+        Declaration::FunctionDeclaration(_) => true,
+        Declaration::ClassDeclaration(c) => {
+            c.super_class.as_ref().is_none_or(|s| pure_expr(s))
+                && c.body
+                    .body
+                    .iter()
+                    .all(|el| !matches!(el, ClassElement::StaticBlock(_)))
+        }
+        // TS-only declarations never emit.
+        Declaration::TSTypeAliasDeclaration(_)
+        | Declaration::TSInterfaceDeclaration(_)
+        | Declaration::TSEnumDeclaration(_)
+        | Declaration::TSModuleDeclaration(_)
+        | Declaration::TSImportEqualsDeclaration(_) => true,
+        _ => false,
+    }
+}
+
 /// Lower transformed `code` into a `__pp`-wrapped module body.
 ///
 /// `resolve` maps each encountered specifier to a module key or external.
@@ -341,9 +437,25 @@ fn slice_with_edits(code: &str, span: Span, pending: &mut Vec<Edit>) -> String {
 ///   * `Ok(chunk_file)` — `__pp.dyn("key")` via manifest (caller ensures the
 ///     manifest maps the key; pass `None` for same-chunk targets)
 ///
+/// `keep_exports` — `None` keeps every export (the default, used by all
+/// non-optimizer paths). `Some(set)` enables statement-level export
+/// pruning (PRODUCTION-READINESS-100 goal 33): export getters whose names
+/// are absent from `set` are dropped, and an `export <decl>` whose
+/// exported names are all unused is removed entirely when the declaration
+/// is side-effect-free and its local bindings are referenced nowhere else
+/// in the module. Callers must only pass `Some` for modules whose import
+/// demand was fully tracked — the optimizer's `export_opaque` set marks
+/// the modules (star imports, dynamic `import()`, unmatched edges,
+/// entries) where pruning is *unsafe* and `None` must be passed instead.
+///
 /// Simpler contract: `resolve` returns the module key; the caller separately
 /// tells us via `is_same_chunk` whether a dynamic target lives in this chunk.
-pub fn lower_module<R, S>(code: &str, mut resolve: R, mut is_same_chunk: S) -> Lowered
+pub fn lower_module<R, S>(
+    code: &str,
+    mut resolve: R,
+    mut is_same_chunk: S,
+    keep_exports: Option<&std::collections::HashSet<String>>,
+) -> Lowered
 where
     R: FnMut(&str) -> SpecResolution,
     S: FnMut(&str, &SpecResolution) -> bool,
@@ -400,6 +512,11 @@ where
     }
 
     // Pass 2 — top-level module declarations.
+    // When export pruning is on, we need the set of identifiers referenced
+    // anywhere in the module to decide whether a dead export's declaration
+    // is still used internally. Computed lazily (one pass) only then.
+    let ref_names = keep_exports.map(|_| referenced_names(&program));
+    let keep_name = |n: &str| keep_exports.is_none_or(|k| k.contains(n));
     let mut stmt_edits: Vec<Edit> = Vec::new();
     let mut hoisted_imports: Vec<String> = Vec::new();
     let mut export_getters: Vec<(String, String)> = Vec::new(); // (name, getter expr)
@@ -473,17 +590,29 @@ where
                     let key = match resolve(&src.value) {
                         SpecResolution::Module(k) | SpecResolution::External(k) => k,
                     };
-                    let tmp_name = format!("__pp_e{tmp}");
-                    tmp += 1;
-                    let mut text = format!("var {tmp_name}=__pp.req({});", js_str(&key));
-                    for s in &d.specifiers {
-                        let exported = export_key(&s.exported);
-                        let access = local_access(&tmp_name, &s.local);
-                        text.push_str(&format!(
-                            "__pp.live(exports,{},function(){{return {access}}});",
-                            js_str(&exported)
-                        ));
-                    }
+                    let live: Vec<&oxc::ast::ast::ExportSpecifier> = d
+                        .specifiers
+                        .iter()
+                        .filter(|s| keep_name(&export_key(&s.exported)))
+                        .collect();
+                    let text = if live.is_empty() {
+                        // Every re-exported name is dead — still evaluate the
+                        // target module (it may have side effects).
+                        format!("__pp.req({});", js_str(&key))
+                    } else {
+                        let tmp_name = format!("__pp_e{tmp}");
+                        tmp += 1;
+                        let mut text = format!("var {tmp_name}=__pp.req({});", js_str(&key));
+                        for s in live {
+                            let exported = export_key(&s.exported);
+                            let access = local_access(&tmp_name, &s.local);
+                            text.push_str(&format!(
+                                "__pp.live(exports,{},function(){{return {access}}});",
+                                js_str(&exported)
+                            ));
+                        }
+                        text
+                    };
                     stmt_edits.push(Edit {
                         start: d.span.start,
                         end: d.span.end,
@@ -491,7 +620,6 @@ where
                     });
                 } else if let Some(decl) = &d.declaration {
                     // export <decl> — keep the declaration, install getters at end.
-                    let inner = slice_with_edits(code, decl.span(), &mut expr_edits);
                     let mut names = Vec::new();
                     match decl {
                         Declaration::VariableDeclaration(v) => {
@@ -511,18 +639,40 @@ where
                         }
                         _ => {}
                     }
-                    for n in names {
-                        export_getters.push((n.clone(), n));
+                    // Statement-level DCE: when every exported name is dead,
+                    // the declaration may be dropped entirely — but only if
+                    // evaluating it is provably effect-free and none of its
+                    // bindings are referenced elsewhere in the module.
+                    let all_dead = !names.is_empty() && names.iter().all(|n| !keep_name(n));
+                    let droppable = all_dead
+                        && pure_decl(decl)
+                        && names
+                            .iter()
+                            .all(|n| !ref_names.as_ref().is_some_and(|r| r.contains(n.as_str())));
+                    let text = if droppable {
+                        String::new()
+                    } else {
+                        slice_with_edits(code, decl.span(), &mut expr_edits)
+                    };
+                    if !all_dead {
+                        for n in &names {
+                            if keep_name(n) {
+                                export_getters.push((n.clone(), n.clone()));
+                            }
+                        }
                     }
                     stmt_edits.push(Edit {
                         start: d.span.start,
                         end: d.span.end,
-                        text: inner,
+                        text,
                     });
                 } else {
                     // export { a, b as c } — no source, no declaration.
                     for s in &d.specifiers {
                         let exported = export_key(&s.exported);
+                        if !keep_name(&exported) {
+                            continue;
+                        }
                         let local = match &s.local {
                             ModuleExportName::IdentifierName(n) => n.name.to_string(),
                             ModuleExportName::IdentifierReference(n) => n.name.to_string(),
@@ -541,16 +691,34 @@ where
             Statement::ExportDefaultDeclaration(d) => {
                 is_esm = true;
                 let span = d.span;
+                // Statement-level DCE: a dead default export drops its
+                // getter; the declaration/expression itself survives only
+                // if it is referenced or effectful (see `export <decl>`).
+                let default_dead = !keep_name("default");
                 let text = match &d.declaration {
                     ExportDefaultDeclarationKind::FunctionDeclaration(f) => {
                         let inner = slice_with_edits(code, f.span, &mut expr_edits);
                         match &f.id {
                             Some(id) => {
                                 let name = id.name.to_string();
-                                export_getters.push(("default".to_string(), name));
-                                inner
+                                let referenced =
+                                    ref_names.as_ref().is_none_or(|r| r.contains(name.as_str()));
+                                if !default_dead {
+                                    export_getters.push(("default".to_string(), name));
+                                    inner
+                                } else if referenced {
+                                    inner
+                                } else {
+                                    String::new()
+                                }
                             }
-                            None => format!("exports.default={inner}"),
+                            None => {
+                                if default_dead {
+                                    String::new()
+                                } else {
+                                    format!("exports.default={inner}")
+                                }
+                            }
                         }
                     }
                     ExportDefaultDeclarationKind::ClassDeclaration(c) => {
@@ -558,16 +726,50 @@ where
                         match &c.id {
                             Some(id) => {
                                 let name = id.name.to_string();
-                                export_getters.push(("default".to_string(), name));
-                                inner
+                                let referenced =
+                                    ref_names.as_ref().is_none_or(|r| r.contains(name.as_str()));
+                                // A static block / `extends <expr>` runs at
+                                // class-definition time — keep it even when
+                                // the binding itself is dead.
+                                let effectful =
+                                    c.super_class.as_ref().is_some_and(|s| !pure_expr(s))
+                                        || c.body
+                                            .body
+                                            .iter()
+                                            .any(|el| matches!(el, ClassElement::StaticBlock(_)));
+                                if !default_dead {
+                                    export_getters.push(("default".to_string(), name));
+                                    inner
+                                } else if referenced || effectful {
+                                    inner
+                                } else {
+                                    String::new()
+                                }
                             }
-                            None => format!("exports.default={inner}"),
+                            None => {
+                                if default_dead {
+                                    String::new()
+                                } else {
+                                    format!("exports.default={inner}")
+                                }
+                            }
                         }
                     }
                     ExportDefaultDeclarationKind::TSInterfaceDeclaration(_) => String::new(),
                     other => {
                         let inner = slice_with_edits(code, other.span(), &mut expr_edits);
-                        format!("exports.default={inner};")
+                        if default_dead {
+                            // `export default <expr>` with a dead export: drop
+                            // the assignment; keep the expression itself only
+                            // when evaluating it has an observable effect.
+                            if other.as_expression().is_none_or(pure_expr) {
+                                String::new()
+                            } else {
+                                format!("{inner};")
+                            }
+                        } else {
+                            format!("exports.default={inner};")
+                        }
                     }
                 };
                 stmt_edits.push(Edit {
@@ -1003,6 +1205,17 @@ mod tests {
             src,
             |spec| SpecResolution::Module(spec.trim_start_matches("./").to_string()),
             |_, _| true,
+            None,
+        )
+    }
+
+    fn lower_keep(src: &str, keep: &[&str]) -> Lowered {
+        let keep: std::collections::HashSet<String> = keep.iter().map(|s| s.to_string()).collect();
+        lower_module(
+            src,
+            |spec| SpecResolution::Module(spec.trim_start_matches("./").to_string()),
+            |_, _| true,
+            Some(&keep),
         )
     }
 
@@ -1069,5 +1282,115 @@ mod tests {
         // create a new async boundary the way a function body does.
         let lowered = lower("if (cond) { await ready(); }");
         assert!(lowered.has_top_level_await);
+    }
+
+    // Statement-level export DCE (PRODUCTION-READINESS-100 goals 33/36):
+    // `keep_exports` drops provably-dead export declarations and getters.
+
+    #[test]
+    fn pruning_removes_an_unused_named_export_from_a_kept_module() {
+        // The goal-36 regression shape: `used` is imported, `unused` is not —
+        // the unused declaration must disappear from the emitted body.
+        let lowered = lower_keep(
+            "export const used = 1;\nexport const unused = \"PAYLOAD_MARKER\";",
+            &["used"],
+        );
+        assert!(lowered.body.contains("const used = 1"), "{}", lowered.body);
+        assert!(
+            !lowered.body.contains("PAYLOAD_MARKER"),
+            "dead export must be dropped: {}",
+            lowered.body
+        );
+        // The surviving export still gets its live-binding getter.
+        assert!(lowered.body.contains("__pp.live(exports,\"used\""));
+        assert!(!lowered.body.contains("\"unused\""));
+    }
+
+    #[test]
+    fn pruning_keeps_a_dead_export_referenced_elsewhere_in_the_module() {
+        // `dead` is not exported on demand, but `used` reads it — dropping
+        // the declaration would break the module. The getter alone goes.
+        let lowered = lower_keep(
+            "const dead = 42;\nexport { dead };\nexport const used = dead + 1;",
+            &["used"],
+        );
+        assert!(lowered.body.contains("const dead = 42"), "{}", lowered.body);
+        assert!(!lowered.body.contains("\"dead\""));
+        assert!(lowered.body.contains("__pp.live(exports,\"used\""));
+    }
+
+    #[test]
+    fn pruning_keeps_a_dead_export_with_side_effectful_init() {
+        // `register()` runs at module-eval time — the export is dead but
+        // the call's effect must survive.
+        let lowered = lower_keep(
+            "export const tag = register();\nexport const used = 1;",
+            &["used"],
+        );
+        assert!(lowered.body.contains("register()"), "{}", lowered.body);
+        assert!(!lowered.body.contains("\"tag\""));
+    }
+
+    #[test]
+    fn pruning_drops_default_export_expression_when_pure() {
+        let lowered = lower_keep(
+            "export default { huge: true };\nexport const used = 1;",
+            &["used"],
+        );
+        assert!(
+            !lowered.body.contains("exports.default"),
+            "{}",
+            lowered.body
+        );
+        assert!(!lowered.body.contains("huge"), "{}", lowered.body);
+    }
+
+    #[test]
+    fn pruning_keeps_default_export_expression_when_effectful() {
+        // The assignment dies; the call must still run.
+        let lowered = lower_keep("export default init();\nexport const used = 1;", &["used"]);
+        assert!(
+            !lowered.body.contains("exports.default"),
+            "{}",
+            lowered.body
+        );
+        assert!(lowered.body.contains("init();"), "{}", lowered.body);
+    }
+
+    #[test]
+    fn pruning_keeps_class_with_static_block_even_when_dead() {
+        let lowered = lower_keep(
+            "export default class C { static { boot(); } }\nexport const used = 1;",
+            &["used"],
+        );
+        assert!(lowered.body.contains("boot()"), "{}", lowered.body);
+    }
+
+    #[test]
+    fn pruning_filters_export_list_getters() {
+        let lowered = lower_keep("const a = 1; const b = 2;\nexport { a, b };", &["a"]);
+        assert!(
+            lowered.body.contains("__pp.live(exports,\"a\""),
+            "{}",
+            lowered.body
+        );
+        assert!(!lowered.body.contains("\"b\""), "{}", lowered.body);
+    }
+
+    #[test]
+    fn pruning_reexport_with_no_live_specifiers_still_evaluates_target() {
+        // `export { a } from './m'` with `a` dead: the getter goes, but the
+        // target module must still be required — it may have side effects.
+        let lowered = lower_keep("export { a } from './m';", &[]);
+        assert!(lowered.body.contains("__pp.req(\"m\")"), "{}", lowered.body);
+        assert!(!lowered.body.contains("__pp.live"), "{}", lowered.body);
+    }
+
+    #[test]
+    fn no_keep_set_preserves_every_export() {
+        // `None` (all non-optimizer paths) must not prune anything.
+        let lowered = lower("export const used = 1;\nexport const unused = 2;");
+        assert!(lowered.body.contains("__pp.live(exports,\"used\""));
+        assert!(lowered.body.contains("\"unused\""));
     }
 }

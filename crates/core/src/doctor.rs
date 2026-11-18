@@ -797,9 +797,22 @@ fn check_security(root: &Path) -> Vec<DiagnosticCheck> {
         });
     }
 
-    // Supply-chain pass: known-vulnerable dependencies.
-    // 1. Offline advisory database — always runs, no network needed.
-    let vulns = crate::security::scan_vulnerabilities(root);
+    // Supply-chain pass: known-vulnerable dependencies (OSV.dev, cached
+    // offline). An unavailable scan is reported, not hidden.
+    let scan = crate::security::scan_vulnerabilities(root);
+    if scan.source == crate::security::VulnScanSource::Unavailable {
+        checks.push(DiagnosticCheck {
+            category: DiagnosticCategory::Security,
+            status: DiagnosticStatus::Warn,
+            name: "Vulnerability scan unavailable".to_string(),
+            message: "OSV.dev unreachable and no cached results — dependencies were NOT checked"
+                .to_string(),
+            suggestion: Some(
+                "Run `pledge doctor` while online to populate the OSV cache".to_string(),
+            ),
+        });
+    }
+    let vulns = scan.vulnerabilities;
     for v in &vulns {
         checks.push(DiagnosticCheck {
             category: DiagnosticCategory::Security,

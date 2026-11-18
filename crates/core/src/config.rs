@@ -828,6 +828,16 @@ pub struct RemoteCacheSettings {
     pub region: Option<String>,
     /// Namespace prefix for cache keys
     pub namespace: Option<String>,
+    /// Extra trusted Ed25519 public keys (hex) allowed to sign remote entries
+    #[serde(default)]
+    pub trusted_keys: Vec<String>,
+    /// Explicitly allow non-HTTPS endpoints (insecure, dev only)
+    #[serde(default)]
+    pub allow_insecure_http: bool,
+    /// Explicitly accept unsigned/unauthenticated remote entries (INSECURE —
+    /// a compromised cache endpoint can inject code into your builds)
+    #[serde(default)]
+    pub allow_unsigned: bool,
 }
 
 impl Default for CacheConfig {
@@ -1383,6 +1393,94 @@ impl PledgeConfig {
         }
         // tree_shake and split_chunks are always enabled in production builds
         // via the optimizer. These flags are informational.
+        self.apply_security_preset();
+    }
+
+    /// Whether the strict preset is in force — from config OR from
+    /// `PLEDGE_SECURITY_PRESET=strict` (the PledgeStack passthrough env:
+    /// `security: "strict"` in pledge.config propagates to every spawned
+    /// pledgepack process). The env var can only RAISE a deployment to
+    /// strict, never lower a file-configured strict back to standard.
+    pub fn is_security_strict(&self) -> bool {
+        let file_strict = self
+            .security
+            .as_ref()
+            .is_some_and(|s| s.preset.eq_ignore_ascii_case("strict"));
+        let env_strict = std::env::var("PLEDGE_SECURITY_PRESET")
+            .is_ok_and(|v| v.eq_ignore_ascii_case("strict"));
+        file_strict || env_strict
+    }
+
+    /// Apply `security: { preset: "strict" }` — tighten the derived
+    /// configuration to the hardened set. Per-field settings may only be
+    /// stricter than the preset, never weaker; known-dangerous combinations
+    /// are rejected loudly rather than silently overridden.
+    fn apply_security_preset(&mut self) {
+        if !self.is_security_strict() {
+            return;
+        }
+        let sec = self.security.get_or_insert_with(SecurityConfig::default);
+        sec.sri = true;
+        sec.secret_scan = true;
+        if sec.csp == "off" {
+            sec.csp = "auto".to_string();
+        }
+        // Source maps must not ship `sourcesContent` — it embeds every
+        // original source file verbatim.
+        if self.build.source_map_mode != "nosources" {
+            tracing::warn!(
+                "security preset 'strict': sourceMapMode '{}' → 'nosources' \
+                 (sourcesContent leaks original sources)",
+                self.build.source_map_mode
+            );
+            self.build.source_map_mode = "nosources".to_string();
+        }
+        if !self.plugin_security.require_signed {
+            tracing::warn!(
+                "security preset 'strict': pluginSecurity.requireSigned forced to true — \
+                 unsigned plugins are refused"
+            );
+            self.plugin_security.require_signed = true;
+        }
+        if self.env_prefix.is_empty() || self.env_prefix.iter().any(|p| p.is_empty()) {
+            tracing::warn!(
+                "security preset 'strict': env_prefix is empty — ALL environment \
+                 variables would be bundled; restricting to [\"PLEDGE_\"]"
+            );
+            self.env_prefix = vec!["PLEDGE_".to_string()];
+        }
+    }
+
+    /// SECURITY-100 goal 98: under `security.preset = "strict"` the remote
+    /// cache's insecure escape hatches are refused outright — they exist
+    /// for dev/debugging and must not be reachable in a strict deployment.
+    /// Called at build start; a violation is a hard error, not a warning.
+    pub fn validate_strict_remote_policy(&self) -> anyhow::Result<()> {
+        if !self.is_security_strict() || !self.cache.remote.enabled {
+            return Ok(());
+        }
+        let r = &self.cache.remote;
+        if r.allow_unsigned {
+            anyhow::bail!(
+                "security preset 'strict': remoteCache.allowUnsigned is refused — \
+                 unsigned cache entries let a compromised endpoint inject code \
+                 into your build. Sign entries (PLEDGE_CACHE_SIGN_KEY) instead."
+            );
+        }
+        if r.allow_insecure_http {
+            anyhow::bail!(
+                "security preset 'strict': remoteCache.allowInsecureHttp is refused — \
+                 cache entries over plain HTTP can be rewritten on the wire."
+            );
+        }
+        if r.endpoint.starts_with("http://") {
+            anyhow::bail!(
+                "security preset 'strict': remoteCache.endpoint '{}' is plain HTTP — \
+                 use an https:// endpoint.",
+                r.endpoint
+            );
+        }
+        Ok(())
     }
 
     /// Resolve the app directory for file-based routing.
@@ -1489,6 +1587,8 @@ impl PledgeConfig {
         let issues = raw
             .map(|v| crate::config_validate::find_unknown_fields(&v))
             .unwrap_or_default();
+        let mut config = config;
+        config.apply_security_preset();
         Ok((config, issues))
     }
 
@@ -1788,6 +1888,36 @@ pub struct SecurityConfig {
     /// findings warn. Set `secretScan: false` to disable.
     #[serde(default = "default_secret_scan")]
     pub secret_scan: bool,
+    /// Emit `Cross-Origin-Embedder-Policy: require-corp` + tighten COOP to
+    /// `same-origin` in the generated `_headers` (default: false). Enables
+    /// cross-origin isolation — required for SharedArrayBuffer — but breaks
+    /// embedding third-party resources that don't send CORP themselves.
+    #[serde(default)]
+    pub coep: bool,
+    /// Add `require-trusted-types-for 'script'` to the generated CSP so
+    /// browsers refuse raw-string assignments into script sinks
+    /// (innerHTML/eval). Requires the app to route DOM writes through a
+    /// Trusted Types policy.
+    #[serde(default)]
+    pub trusted_types: bool,
+    /// CSP violation-report endpoint emitted as `report-uri` (e.g.
+    /// `/__pledge_csp_report` in dev, or an external collector URL).
+    #[serde(default)]
+    pub report_uri: Option<String>,
+    /// Org-specific credential regexes merged into the secret scanner's
+    /// hard-finding tier (SECURITY-100 goal 18) — e.g. an internal token
+    /// prefix like `"corp_[a-z0-9]{32}"`.
+    #[serde(default)]
+    pub secret_patterns: Vec<String>,
+    /// Security preset: "standard" (default) or "strict". Under "strict":
+    /// SRI is injected, CSP is generated (header file + <meta>), secret
+    /// scanning's entropy tier fails the build instead of warning, source
+    /// maps ship without `sourcesContent`, signed plugins are mandatory,
+    /// emitted HTML may not carry inline `on*=` event handlers, and the
+    /// env prefix cannot be empty. Explicit per-field settings may
+    /// tighten further but cannot loosen the preset.
+    #[serde(default = "default_security_preset")]
+    pub preset: String,
 }
 
 impl Default for SecurityConfig {
@@ -1796,8 +1926,17 @@ impl Default for SecurityConfig {
             sri: false,
             csp: default_csp_mode(),
             secret_scan: true,
+            coep: false,
+            trusted_types: false,
+            report_uri: None,
+            secret_patterns: Vec::new(),
+            preset: default_security_preset(),
         }
     }
+}
+
+fn default_security_preset() -> String {
+    "standard".to_string()
 }
 
 fn default_secret_scan() -> bool {
@@ -1926,5 +2065,38 @@ mod base_path_tests {
         };
         assert_eq!(config.asset_url("js/index.js"), "/my-app/js/index.js");
         assert_eq!(config.asset_url("/js/index.js"), "/my-app/js/index.js");
+    }
+
+    #[test]
+    fn strict_preset_refuses_insecure_remote_cache() {
+        // goal 98: the insecure escape hatches must not be reachable under
+        // security.preset = "strict".
+        let mut config = PledgeConfig {
+            security: Some(SecurityConfig {
+                preset: "strict".to_string(),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        config.cache.remote.enabled = true;
+        config.cache.remote.endpoint = "https://cache.example.com".into();
+
+        // Clean strict config passes.
+        assert!(config.validate_strict_remote_policy().is_ok());
+
+        config.cache.remote.allow_unsigned = true;
+        assert!(config.validate_strict_remote_policy().is_err());
+        config.cache.remote.allow_unsigned = false;
+
+        config.cache.remote.allow_insecure_http = true;
+        assert!(config.validate_strict_remote_policy().is_err());
+        config.cache.remote.allow_insecure_http = false;
+
+        config.cache.remote.endpoint = "http://cache.example.com".into();
+        assert!(config.validate_strict_remote_policy().is_err());
+
+        // Standard preset tolerates the same insecure settings.
+        config.security = Some(SecurityConfig::default());
+        assert!(config.validate_strict_remote_policy().is_ok());
     }
 }

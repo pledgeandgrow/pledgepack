@@ -1,0 +1,81 @@
+# Security Policy
+
+PledgePack is designed for security-conscious builds. This document describes
+the threat model, what the built-in controls do and do not guarantee, and how
+to configure the strict preset.
+
+## Reporting a vulnerability
+
+Report security issues privately via GitHub Security Advisories on this
+repository. Do not open public issues for exploitable vulnerabilities.
+
+## Threat model
+
+### Trust boundaries
+
+| Boundary | Trust assumption |
+|---|---|
+| Project source files | **Untrusted input.** Filenames, directory names, and file contents are escaped before reaching generated code. |
+| Dependencies / `node_modules` | **Untrusted.** Post-emit secret scanning covers all output formats (incl. `.map`, `.svg`, `sw.js`). Supply-chain content cannot inject JS into emitted bundles through codegen sinks. |
+| JS plugins | **Trusted code.** Plugins run in a QuickJS sandbox but their `resolveId`/`transform` output feeds the bundle. Signed plugins are required by default (`plugin_security.require_signed = true`); `false` is an explicit, warned opt-out. Plugin-declared capabilities are default-deny: only `fs:read`, `cache`, `stdout` are granted unless `plugin_security.allow_capabilities` adds more. |
+| WASM plugins | **Sandboxed.** The Wasmtime host links only `wasi:cli/environment` (returns an empty environment) and `wasi:cli/exit`. No filesystem, sockets, clock, or stdio is linked. Fuel and memory limits are enforced. |
+| Dev server | **Developer-local.** Loopback binds are open; non-loopback binds require a 128-bit access token (constant-time compare, rate limited). Host/Origin/DNS-rebinding validation applies to HTTP and WebSocket. `fs_guard` serves only canonicalized paths inside allowed roots; UNC/device paths, NULs, trailing dots/spaces, `.env*` and key material are refused. |
+| Local cache (`node_modules/.pledge-cache`) | **Integrity-protected.** Packs and `module_graph.bin` carry a keyed BLAKE3 MAC (key from `PLEDGE_LOCAL_CACHE_KEY` or a per-project key file in `~/.pledge/keys/`). Tampered or foreign entries are rejected and rebuilt. |
+| Remote cache | **Signed + transport-secured.** Entries are Ed25519-signed envelopes verified against `trusted_keys` before decode. `http://` endpoints are refused unless `cache.remote.allow_insecure_http` is set. Bearer auth is sent on GET/PUT. With no signing material configured the remote cache is disabled — it never silently trusts unsigned remote output. |
+
+### What is NOT guaranteed
+
+- **JS plugins are not a security sandbox.** The QuickJS runtime limits
+  memory and hook time, but a signed/trusted plugin's output *is* bundle
+  input. Plugin signing is the boundary; audit your signers.
+- **Secret scanning is best-effort detection**, not proof of absence.
+  High-entropy findings warn by default; `security: "strict"` fails on them.
+- **The dev server is not a production server.** Do not expose it; use
+  `pledgepack preview`/`serve` semantics only for local development.
+
+## Strict preset
+
+```jsonc
+// pledge.config.json
+{ "security": { "preset": "strict" } }
+```
+
+Strict mode:
+
+- Enables SRI (SHA-384), CSP generation (`auto`), and secret scanning.
+- Fails the build on high-entropy secret-scan findings (not just warnings).
+- Forces `sourceMapMode: "nosources"` (source maps never embed
+  `sourcesContent`).
+- Forces `plugin_security.require_signed = true`.
+- Refuses an empty `env_prefix` (which would inline every OS env var).
+- Environment values participate in transform cache keys — rotated secrets
+  cannot persist through stale transforms.
+
+## Remote cache configuration
+
+```jsonc
+{
+  "cache": {
+    "remote": {
+      "url": "https://cache.example.com",
+      "signing_seed": "<hex>",        // signs entries this build uploads
+      "trusted_keys": ["<hex-pub>"],  // verifies entries this build downloads
+      "auth_token": "<bearer>",
+      "allow_unsigned": false,        // default; set true only for testing
+      "allow_insecure_http": false    // default; refuses http:// endpoints
+    }
+  }
+}
+```
+
+## Dependency and supply-chain policy
+
+- `deny.toml` restricts registries, forbids git/wildcard deps, enforces a
+  license allowlist, and rejects duplicate versions.
+- `cargo audit` runs in CI; dated advisory ignores expire.
+- Vulnerability scanning queries OSV.dev (results are offline-cached and
+  labelled by source; the scanner reports degraded mode when offline).
+- The npm postinstall verifies a SHA-256 sidecar for the native binary
+  (missing/mismatch is fatal) and verifies a cosign `verify-blob` attestation
+  when present.
+- GitHub Actions are pinned by commit SHA, not tags.

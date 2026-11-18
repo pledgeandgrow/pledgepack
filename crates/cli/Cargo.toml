@@ -49,6 +49,7 @@ miette = { workspace = true, features = ["fancy"] }
 clap_mangen = { workspace = true }
 schemars = { workspace = true }
 dirs = "6"
+regex = { workspace = true }
 
 [features]
 default = []
@@ -61,3 +62,4 @@ tikv-jemallocator = { workspace = true, optional = true }
 
 [dev-dependencies]
 tempfile = { workspace = true }
+tower = { version = "0.5", features = ["util"] }

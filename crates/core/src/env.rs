@@ -12,9 +12,43 @@ use crate::config::BuildMode;
 use std::collections::HashMap;
 use std::path::Path;
 
+/// Internal operator/build-only variables that must NEVER reach a browser
+/// bundle — regardless of `env_prefix`. All of these start with `PLEDGE_`
+/// so they *do* match the default prefix: without this denylist the
+/// signing seeds and the dev-server token would be inlined into shipped
+/// client code. Kept in `vars` so the secret scanner can still detect
+/// leaks of these exact values in emitted code; only browser emit paths
+/// filter them (PJ-74 / SECURITY-100 contract with PledgeStack).
+pub const INTERNAL_ENV_DENYLIST: &[&str] = &[
+    // Ed25519 signing seeds + local cache MAC key — these are THE secrets.
+    "PLEDGE_DIST_SIGN_KEY",
+    "PLEDGE_CACHE_SIGN_KEY",
+    "PLEDGE_LOCAL_CACHE_KEY",
+    // The PledgeStack dev-proxy token (consumed-and-removed by the CLI,
+    // but denylist protects every other path that could inline it).
+    "PLEDGEPACK_DEV_TOKEN",
+    // Trust pins + binary resolution — operator-side only.
+    "PLEDGE_DIST_TRUSTED_KEYS",
+    "PLEDGE_MANIFEST_TRUSTED_KEYS",
+    "PLEDGEPACK_BINARY",
+];
+
+/// Whether `name` is an internal build-only variable that browser emit
+/// paths must never inline, even when it matches `env_prefix`.
+pub fn is_internal_env(name: &str) -> bool {
+    INTERNAL_ENV_DENYLIST.contains(&name)
+}
+
 /// Loaded environment variables from .env files + process environment
 pub struct EnvVars {
     vars: HashMap<String, String>,
+    /// Tracks `.env` keys whose value was produced by `${SOURCE}` expansion,
+    /// mapping the `.env` key to each source variable name it expanded from.
+    /// A prefixed var that expands from a non-prefixed OS variable
+    /// (`PLEDGE_X=${AWS_SECRET_ACCESS_KEY}`) is a secret-exfiltration path —
+    /// the emitted bundle will contain the OS variable's value while the
+    /// scanner's "non-prefixed vars only" rule would never flag it.
+    pub expanded_from: HashMap<String, Vec<String>>,
 }
 
 impl EnvVars {
@@ -35,13 +69,14 @@ impl EnvVars {
         ];
 
         let mut vars = HashMap::new();
+        let mut expanded_from = HashMap::new();
 
         // Load .env files first (later files override earlier)
         for path in &candidates {
             if path.exists()
                 && let Ok(content) = std::fs::read_to_string(path)
             {
-                Self::parse_env_file(&content, &mut vars);
+                Self::parse_env_file(&content, &mut vars, &mut expanded_from);
             }
         }
 
@@ -71,11 +106,18 @@ impl EnvVars {
         );
         vars.insert("PLEDGE_MODE".to_string(), mode_str.to_string());
 
-        EnvVars { vars }
+        EnvVars {
+            vars,
+            expanded_from,
+        }
     }
 
     /// Parse a .env file content into the vars map
-    fn parse_env_file(content: &str, vars: &mut HashMap<String, String>) {
+    fn parse_env_file(
+        content: &str,
+        vars: &mut HashMap<String, String>,
+        expanded_from: &mut HashMap<String, Vec<String>>,
+    ) {
         for line in content.lines() {
             let line = line.trim();
 
@@ -97,7 +139,7 @@ impl EnvVars {
                 }
 
                 // Expand ${VAR} references
-                value = Self::expand_vars(&value, vars);
+                value = Self::expand_vars(&value, vars, &key, expanded_from);
 
                 vars.insert(key, value);
             }
@@ -105,7 +147,12 @@ impl EnvVars {
     }
 
     /// Expand ${VAR} and $VAR references in a value
-    fn expand_vars(value: &str, vars: &HashMap<String, String>) -> String {
+    fn expand_vars(
+        value: &str,
+        vars: &HashMap<String, String>,
+        key: &str,
+        expanded_from: &mut HashMap<String, Vec<String>>,
+    ) -> String {
         let mut result = value.to_string();
 
         // Expand ${VAR} patterns
@@ -118,6 +165,10 @@ impl EnvVars {
                     .map(|s| s.as_str())
                     .or(env_val.as_deref())
                     .unwrap_or("");
+                expanded_from
+                    .entry(key.to_string())
+                    .or_default()
+                    .push(var_name.to_string());
                 result.replace_range(start..start + end + 1, replacement);
             } else {
                 break;
@@ -132,11 +183,14 @@ impl EnvVars {
         self.vars.get(key).map(|s| s.as_str())
     }
 
-    /// Get all variables matching the given prefixes
+    /// Get all variables matching the given prefixes, minus internal
+    /// build-only names ([`is_internal_env`]) which never reach the client.
     pub fn get_with_prefixes(&self, prefixes: &[String]) -> HashMap<String, String> {
         self.vars
             .iter()
-            .filter(|(k, _)| prefixes.iter().any(|p| k.starts_with(p)))
+            .filter(|(k, _)| {
+                !is_internal_env(k) && prefixes.iter().any(|p| k.starts_with(p))
+            })
             .map(|(k, v)| (k.clone(), v.clone()))
             .collect()
     }
@@ -284,6 +338,7 @@ mod tests {
                 .iter()
                 .map(|(k, v)| (k.to_string(), v.to_string()))
                 .collect(),
+            expanded_from: HashMap::new(),
         }
     }
 
@@ -332,4 +387,40 @@ mod tests {
         assert!(out.contains("import.meta.env.DEVICE"));
         assert!(out.contains("; false;") || out.contains("; true;"));
     }
+
+    /// PJ-74 contract: every internal env var (signing seeds, dev token,
+    /// trust pins) matches the default `PLEDGE_` prefix — the denylist is
+    /// the ONLY thing keeping them out of browser bundles. This test is the
+    /// tripwire if anyone weakens the deny or renames a var without
+    /// updating the list.
+    #[test]
+    fn internal_env_vars_match_default_prefix_but_are_never_emitted() {
+        let prefixes = vec!["PLEDGE_".to_string()];
+        for &name in INTERNAL_ENV_DENYLIST {
+            assert!(
+                name.starts_with("PLEDGE_"),
+                "{name} escaped the default prefix without a denylist"
+            );
+        }
+        let env = env_with(&[
+            ("PLEDGE_DIST_SIGN_KEY", "seed"),
+            ("PLEDGE_CACHE_SIGN_KEY", "seed"),
+            ("PLEDGEPACK_DEV_TOKEN", "tok"),
+            ("PLEDGE_API_URL", "https://api"),
+        ]);
+        let emitted = env.get_with_prefixes(&prefixes);
+        assert!(emitted.contains_key("PLEDGE_API_URL"));
+        for &name in INTERNAL_ENV_DENYLIST {
+            assert!(
+                !emitted.contains_key(name),
+                "{name} would be inlined into the browser bundle"
+            );
+        }
+        // And through the actual emit path:
+        let code = "import.meta.env.PLEDGE_DIST_SIGN_KEY;import.meta.env.PLEDGE_API_URL";
+        let out = env.inject_into_code(code, &prefixes);
+        assert!(out.contains("import.meta.env.PLEDGE_DIST_SIGN_KEY"));
+        assert!(out.contains("\"https://api\""));
+    }
+
 }

@@ -12,6 +12,13 @@ pub fn is_web_component_file(file_path: &str) -> bool {
 
 pub fn compile_web_component(source: &str, file_path: &str) -> Result<String> {
     let component_name = extract_component_name(source, file_path);
+    if !crate::is_valid_js_ident(&component_name) {
+        anyhow::bail!(
+            "web component in {} must export a function whose name is a valid JS identifier (got {:?})",
+            file_path,
+            component_name
+        );
+    }
     let tag_name = to_kebab_case(&component_name);
     let css = extract_scoped_css(source);
     let render_body = extract_render_body(source);
@@ -20,8 +27,8 @@ pub fn compile_web_component(source: &str, file_path: &str) -> Result<String> {
         String::new()
     } else {
         format!(
-            "      const style = document.createElement('style');\n      style.textContent = `{}`;\n      shadow.appendChild(style);",
-            css
+            "      const style = document.createElement('style');\n      style.textContent = {};\n      shadow.appendChild(style);",
+            crate::bundle::js_str_pub(&css)
         )
     };
 
@@ -33,21 +40,21 @@ class {class_name} extends HTMLElement {{
     const shadow = this.attachShadow({{ mode: 'open' }});
 {style_injection}
     const container = document.createElement('div');
-    container.innerHTML = `{render}`;
+    container.innerHTML = {render};
     shadow.appendChild(container);
   }}
   connectedCallback() {{}}
   disconnectedCallback() {{}}
   static get observedAttributes() {{ return []; }}
 }}
-customElements.define('{tag}', {class_name});
+customElements.define({tag}, {class_name});
 export {{ {class_name} }};
 ",
-        file_path = file_path,
+        file_path = file_path.replace(['\n', '\r'], " "),
         class_name = component_name,
         style_injection = style_injection,
-        render = render_body,
-        tag = tag_name,
+        render = crate::bundle::js_str_pub(&render_body),
+        tag = crate::bundle::js_str_pub(&tag_name),
     ))
 }
 
@@ -141,9 +148,62 @@ fn extract_render_body(source: &str) -> String {
 #[derive(Debug, Clone)]
 pub struct FederationConfig {
     pub name: String,
-    pub remotes: HashMap<String, String>,
+    /// remote name → (url, optional sha384 integrity). Remote code is
+    /// `import()`ed into your origin — treat it like a script tag: HTTPS
+    /// only, and pin `integrity` where the remote isn't co-deployed.
+    pub remotes: HashMap<String, RemoteEntry>,
     pub exposes: HashMap<String, String>,
     pub shared: Vec<SharedModule>,
+}
+
+#[derive(Debug, Clone)]
+pub struct RemoteEntry {
+    pub url: String,
+    /// Expected `sha384-…` SRI of the remote container. Verified via
+    /// SubtleCrypto before the blob is imported — dynamic `import()` has no
+    /// native integrity knob, so the generated bootstrap does it by hand.
+    pub integrity: Option<String>,
+}
+
+/// Remote URLs are `import()`ed straight into the page's origin — plain
+/// HTTP remote code is a trivial MITM-to-XSS. Reject anything that isn't
+/// HTTPS (or a same-origin relative path). (SECURITY-100 goal 9)
+pub fn validate_remote_url(name: &str, url: &str) -> Result<()> {
+    if url.starts_with("https://") || url.starts_with('/') {
+        return Ok(());
+    }
+    anyhow::bail!(
+        "federation remote '{}' has non-HTTPS URL '{}' — remote containers \
+         execute in your origin; use https:// or a same-origin path",
+        name,
+        url
+    );
+}
+
+/// Browser-side integrity check + blob import, emitted once per build when
+/// any remote pins `integrity`. Fetches the container, verifies sha384, and
+/// imports it via a blob URL — `import(url)` itself has no integrity knob.
+fn remote_loader_expr(name: &str, entry: &RemoteEntry) -> String {
+    let url = crate::bundle::js_str_pub(&entry.url);
+    let name_q = crate::bundle::js_str_pub(name);
+    match &entry.integrity {
+        Some(sri) => format!(
+            "  {name_q}: () => fetch({url}).then(r => r.text()).then(async code => {{\n\
+            \x20   const digest = await crypto.subtle.digest(\"SHA-384\", new TextEncoder().encode(code));\n\
+            \x20   const b64 = btoa(String.fromCharCode(...new Uint8Array(digest)));\n\
+            \x20   if (\"sha384-\" + b64 !== {sri_q}) throw new Error(\"federation remote failed integrity check\");\n\
+            \x20   return import(URL.createObjectURL(new Blob([code], {{ type: \"text/javascript\" }}))).then(m => m.default || m);\n\
+            \x20 }})",
+            name_q = name_q,
+            url = url,
+            sri_q = crate::bundle::js_str_pub(sri)
+        ),
+        None => format!(
+            "  {name_q}: () => import({url}).then(m => m.default || m)",
+            name_q = name_q,
+            url = url
+        ),
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -158,12 +218,7 @@ pub fn generate_federation_host_bootstrap(cfg: &FederationConfig) -> String {
     let remotes: Vec<String> = cfg
         .remotes
         .iter()
-        .map(|(n, u)| {
-            format!(
-                "  \"{}\": () => import(\"{}\").then(m => m.default || m)",
-                n, u
-            )
-        })
+        .map(|(n, entry)| remote_loader_expr(n, entry))
         .collect();
     let shared: Vec<String> = cfg
         .shared
@@ -230,8 +285,26 @@ pub fn parse_federation_config(raw: &serde_json::Value) -> Option<FederationConf
     let mut remotes = HashMap::new();
     if let Some(r) = raw.get("remotes").and_then(|v| v.as_object()) {
         for (k, v) in r {
-            if let Some(u) = v.as_str() {
-                remotes.insert(k.clone(), u.to_string());
+            // `"app": "https://…"` or the object form
+            // `"app": { "url": "https://…", "integrity": "sha384-…" }`.
+            let entry = if let Some(u) = v.as_str() {
+                Some(RemoteEntry {
+                    url: u.to_string(),
+                    integrity: None,
+                })
+            } else if let Some(o) = v.as_object() {
+                o.get("url").and_then(|u| u.as_str()).map(|u| RemoteEntry {
+                    url: u.to_string(),
+                    integrity: o
+                        .get("integrity")
+                        .and_then(|i| i.as_str())
+                        .map(String::from),
+                })
+            } else {
+                None
+            };
+            if let Some(e) = entry {
+                remotes.insert(k.clone(), e);
             }
         }
     }
@@ -617,7 +690,7 @@ mod tests {
             "export function MyButton() {\n  return <button className=\"btn\">Click</button>;\n}";
         let r = compile_web_component(src, "src/MyButton.wc.tsx").unwrap();
         assert!(r.contains("class MyButton extends HTMLElement"));
-        assert!(r.contains("customElements.define('my-button'"));
+        assert!(r.contains("customElements.define(\"my-button\""));
     }
 
     #[test]
@@ -629,7 +702,13 @@ mod tests {
     #[test]
     fn test_federation_host() {
         let mut m = HashMap::new();
-        m.insert("app1".to_string(), "http://cdn/app1.js".to_string());
+        m.insert(
+            "app1".to_string(),
+            RemoteEntry {
+                url: "https://cdn/app1.js".to_string(),
+                integrity: None,
+            },
+        );
         let cfg = FederationConfig {
             name: "h".into(),
             remotes: m,
@@ -644,6 +723,54 @@ mod tests {
         let b = generate_federation_host_bootstrap(&cfg);
         assert!(b.contains("__pledge_federation__"));
         assert!(b.contains("singleton: true"));
+    }
+
+    #[test]
+    fn federation_remote_https_enforced() {
+        // goal 9: remote containers run in your origin — http:// is rejected.
+        assert!(validate_remote_url("a", "https://cdn/a.js").is_ok());
+        assert!(validate_remote_url("a", "/remotes/a.js").is_ok());
+        assert!(validate_remote_url("a", "http://cdn/a.js").is_err());
+        assert!(validate_remote_url("a", "javascript:x").is_err());
+    }
+
+    #[test]
+    fn federation_remote_integrity_generates_verify_code() {
+        // goal 9: an integrity-pinned remote is fetched, sha384-verified via
+        // SubtleCrypto, then imported through a blob URL.
+        let mut m = HashMap::new();
+        m.insert(
+            "app1".to_string(),
+            RemoteEntry {
+                url: "https://cdn.example.com/app1.js".to_string(),
+                integrity: Some("sha384-AAAA".to_string()),
+            },
+        );
+        let cfg = FederationConfig {
+            name: "h".into(),
+            remotes: m,
+            exposes: HashMap::new(),
+            shared: vec![],
+        };
+        let b = generate_federation_host_bootstrap(&cfg);
+        assert!(b.contains("crypto.subtle.digest"), "{b}");
+        assert!(b.contains("sha384-AAAA"), "{b}");
+        assert!(b.contains("createObjectURL"), "{b}");
+        assert!(!b.contains("import(\"https://cdn"), "{b}");
+    }
+
+    #[test]
+    fn federation_parse_accepts_object_remote() {
+        let raw = serde_json::json!({
+            "name": "h",
+            "remotes": {
+                "app1": "https://cdn/a.js",
+                "app2": { "url": "https://cdn/b.js", "integrity": "sha384-XX" }
+            }
+        });
+        let cfg = parse_federation_config(&raw).unwrap();
+        assert_eq!(cfg.remotes["app1"].url, "https://cdn/a.js");
+        assert_eq!(cfg.remotes["app2"].integrity.as_deref(), Some("sha384-XX"));
     }
 
     #[test]

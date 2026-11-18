@@ -151,6 +151,12 @@ fn lexically_suspicious(raw: &str) -> bool {
     if raw.contains('\0') {
         return true;
     }
+    // `//host/share`, `\\host\share`, `\\?\`, `\.` — UNC/device paths. Joining
+    // them discards the project root, and on Windows canonicalizing them can
+    // trigger an outbound SMB connection (NTLM hash leak) to an attacker host.
+    if raw.starts_with("//") || raw.starts_with("\\\\") || raw.starts_with('\\') {
+        return true;
+    }
     // Strip a leading drive prefix ("C:") before looking for stream colons.
     let b = raw.as_bytes();
     let rest = if b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b':' {
@@ -161,11 +167,55 @@ fn lexically_suspicious(raw: &str) -> bool {
     if rest.contains(':') {
         return true; // NTFS alternate data stream (`.env::$DATA`) or device path
     }
+    // Residual `%XX` escapes mean the string was double-encoded (the router
+    // already percent-decoded once): `%252e%252e%252f` → `%2e%2e%2f` here →
+    // `../` if anything downstream decoded again. Refuse rather than rely on
+    // every downstream consumer never decoding.
+    if raw
+        .as_bytes()
+        .windows(3)
+        .any(|w| w[0] == b'%' && w[1].is_ascii_hexdigit() && w[2].is_ascii_hexdigit())
+    {
+        return true;
+    }
     rest.split(['/', '\\']).any(|seg| {
-        // "." and ".." are handled by canonicalization; a trailing dot or
-        // space on any other segment is silently trimmed by Windows, letting
-        // `.env.` reach `.env`.
-        seg != "." && seg != ".." && !seg.is_empty() && (seg.ends_with('.') || seg.ends_with(' '))
+        if seg.is_empty() || seg == "." || seg == ".." {
+            return false;
+        }
+        // Trailing dot/space on any other segment is silently trimmed by
+        // Windows, letting `.env.` reach `.env`.
+        if seg.ends_with('.') || seg.ends_with(' ') {
+            return true;
+        }
+        // Windows device names are special in *every* directory: `root/CON`
+        // opens the console device, not a file. Compare the stem (the part
+        // before the first `.` — `NUL.txt` is still NUL to Windows).
+        let stem = seg.split('.').next().unwrap_or(seg).to_ascii_uppercase();
+        matches!(
+            stem.as_str(),
+            "CON"
+                | "PRN"
+                | "AUX"
+                | "NUL"
+                | "COM1"
+                | "COM2"
+                | "COM3"
+                | "COM4"
+                | "COM5"
+                | "COM6"
+                | "COM7"
+                | "COM8"
+                | "COM9"
+                | "LPT1"
+                | "LPT2"
+                | "LPT3"
+                | "LPT4"
+                | "LPT5"
+                | "LPT6"
+                | "LPT7"
+                | "LPT8"
+                | "LPT9"
+        )
     })
 }
 
@@ -361,9 +411,62 @@ mod tests {
         assert!(lexically_suspicious(".env."));
         assert!(lexically_suspicious("src/a.js "));
         assert!(lexically_suspicious("a\0.js"));
+        // UNC / device paths must be rejected before canonicalization so a
+        // request cannot trigger an outbound SMB lookup (NTLM leak).
+        assert!(lexically_suspicious("//evil.example/share/a.js"));
+        assert!(lexically_suspicious("\\\\evil.example\\share\\a.js"));
+        assert!(lexically_suspicious("\\\\?\\C:\\proj\\a.js"));
+        assert!(lexically_suspicious("\\Windows\\system.ini"));
         assert!(!lexically_suspicious("C:/proj/src/a.js"));
         assert!(!lexically_suspicious("src/../src/a.js"));
         assert!(!lexically_suspicious("src/a.js"));
+    }
+
+    /// SECURITY-100 goal 28: adversarial corpus — every bypass class must be
+    /// refused at the lexical layer, on every platform.
+    #[test]
+    fn adversarial_corpus_refused() {
+        for p in [
+            // double percent-encoding (%252e → %2e → '.')
+            "%252e%252e%252f.env",
+            "..%252f..%252f.env",
+            "%252e%252e/",
+            // NUL bytes
+            "a\0.js",
+            ".env\0",
+            // NTFS alternate data streams
+            "file.txt:stream",
+            ".env::$DATA",
+            "dir/x.js:hidden",
+            // Windows device names (special in every directory)
+            "CON",
+            "NUL",
+            "con",
+            "nul.txt",
+            "PRN",
+            "AUX",
+            "COM1",
+            "LPT9",
+            "src/CON.js",
+            // device/UNC paths
+            "\\\\.\\pipe\\x",
+            "\\\\?\\C:\\proj\\.env",
+            "//evil.example/share/.env",
+            "\\Windows\\system.ini",
+            // trailing dots/spaces trimmed silently by Windows
+            ".env.",
+            ".env ",
+            "src/.env./x.js",
+            "a.js ",
+        ] {
+            assert!(lexically_suspicious(p), "{p:?} must be refused");
+        }
+        // Legitimate names that must keep working. A literal "%20" in a real
+        // filename is refused too — the cost of the double-decode rule, and
+        // consistent with the fail-closed posture.
+        for p in ["src/a.js", "dir/file-v2.min.js", "one hundred.js"] {
+            assert!(!lexically_suspicious(p), "{p:?} wrongly refused");
+        }
     }
 
     #[test]

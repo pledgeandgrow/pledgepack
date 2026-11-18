@@ -110,8 +110,9 @@ pub(super) fn transform_toml(source: &str, file_path: &str) -> Result<TransformO
         }
     }
 
-    let default_export =
-        serde_json::to_string(&json_value).unwrap_or_else(|_| source.trim().to_string());
+    // Never fall back to emitting the raw TOML source — it is not valid JS
+    // and would inject arbitrary text into the bundle.
+    let default_export = serde_json::to_string(&json_value).unwrap_or_else(|_| "null".to_string());
     code.push_str(&format!("export default {};", default_export));
 
     Ok(TransformOutput {

@@ -231,6 +231,25 @@ pub fn display_path(path: &std::path::Path) -> String {
     strip_verbatim_prefix(&path.to_string_lossy())
 }
 
+/// Whether `s` is a valid bare JS identifier — used before emitting a
+/// user-controlled string (frontmatter key, GraphQL operation name) as
+/// `export const <name>`.
+pub fn is_valid_js_ident(s: &str) -> bool {
+    let mut chars = s.chars();
+    matches!(chars.next(), Some(c) if c.is_ascii_alphabetic() || c == '_' || c == '$')
+        && chars.all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '$')
+}
+
+/// Escape a string for safe interpolation into an HTML attribute value or
+/// element text (`& < > " '`).
+pub fn html_escape(s: &str) -> String {
+    s.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+        .replace('\'', "&#39;")
+}
+
 /// Generate a JSON Schema for `PledgeConfig`, suitable for IDE autocompletion
 /// and config validation. Returns the schema as a `serde_json::Value`.
 ///

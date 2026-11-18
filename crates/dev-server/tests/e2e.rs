@@ -1914,8 +1914,8 @@ async fn test_origin_and_host_validation() {
     );
 }
 
-#[test]
-fn test_unexecutable_middleware_is_rejected() {
+#[tokio::test]
+async fn test_unexecutable_middleware_is_rejected() {
     let temp = tempfile::tempdir().unwrap();
     let mut config = make_test_config(temp.path(), find_free_port());
     config.dev_server.middleware = vec!["(req, res, next) => next()".to_string()];

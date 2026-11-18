@@ -242,13 +242,18 @@ impl SerializableModuleGraph {
             .collect()
     }
 
-    /// Serialize to disk using bincode
-    pub fn save_to_disk(&self, path: &PathBuf) -> Result<()> {
+    /// Serialize to disk using bincode, wrapped in the local-cache MAC
+    /// envelope so a tampered `module_graph.bin` can never feed attacker
+    /// module metadata into a build.
+    pub fn save_to_disk(&self, path: &Path) -> Result<()> {
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)?;
         }
         let data = bincode::serde::encode_to_vec(self, bincode::config::standard())?;
-        std::fs::write(path, data)?;
+        let key =
+            pledgepack_cache::local_integrity_key(path.parent().unwrap_or_else(|| Path::new(".")));
+        let data = pledgepack_cache::protect_blob(&key, &data);
+        pledgepack_cache::atomic_write(path, &data)?;
         info!("Module graph saved: {} modules", self.modules.len());
         Ok(())
     }
@@ -266,8 +271,17 @@ impl SerializableModuleGraph {
             std::fs::read(path)?
         };
 
+        let key =
+            pledgepack_cache::local_integrity_key(path.parent().unwrap_or_else(|| Path::new(".")));
+        let payload = pledgepack_cache::verify_blob(&key, &data).ok_or_else(|| {
+            anyhow::anyhow!(
+                "module graph failed integrity verification (unsigned or tampered): {}",
+                path.display()
+            )
+        })?;
+
         let (graph, _) = bincode::serde::decode_from_slice::<SerializableModuleGraph, _>(
-            &data,
+            payload,
             bincode::config::standard(),
         )?;
         info!("Module graph loaded: {} modules", graph.modules.len());

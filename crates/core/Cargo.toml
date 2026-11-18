@@ -25,6 +25,7 @@ hex = { workspace = true }
 ed25519-dalek = { workspace = true }
 # Constant-time comparison of public keys / hashes in plugin signing.
 subtle = { workspace = true }
+zeroize = { workspace = true }
 # CSPRNG for a genuinely unguessable build-time obfuscation key (was derived
 # from SystemTime::now(), see PRODUCTION-READINESS-100.md goal 15). Pinned to
 # "0.8" to match crates/cache's existing pin rather than adding a 4th locked

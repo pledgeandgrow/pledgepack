@@ -655,6 +655,35 @@ impl TaskSpan {
     }
 }
 
+/// Scrub a telemetry value so absolute paths and machine/user names can't
+/// leave the process (SECURITY-100 goal 20). Anything that looks like an
+/// absolute path — `C:\Users\…`, `/home/…`, `\\server\…`, `~/…` — collapses
+/// to `<path>/<basename>`; everything else is returned unchanged (values
+/// are caller-supplied strings; file *contents* never belong in a span at
+/// all, so long values are also truncated defensively).
+fn scrub_telemetry_value(v: &str) -> String {
+    let looks_absolute = {
+        let b = v.as_bytes();
+        // "/" or "\" start, "X:\" or "X:/" drive prefix, "~/" home prefix
+        v.starts_with('/')
+            || v.starts_with('\\')
+            || v.starts_with("~/")
+            || (b.len() > 2 && b[0].is_ascii_alphabetic() && b[1] == b':'
+                && (b[2] == b'\\' || b[2] == b'/'))
+    };
+    let out = if looks_absolute {
+        let base = v
+            .rsplit(['/', '\\'])
+            .next()
+            .unwrap_or("")
+            .trim_end_matches(['.', ' ']);
+        format!("<path>/{base}")
+    } else {
+        v.to_string()
+    };
+    out.chars().take(256).collect()
+}
+
 /// OTLP exporter that collects spans and exports them.
 pub struct OtlpExporter {
     config: OtlpExportConfig,
@@ -670,8 +699,16 @@ impl OtlpExporter {
         }
     }
 
-    /// Add a span to the exporter.
-    pub fn add_span(&mut self, span: TaskSpan) {
+    /// Add a span to the exporter. Names and attribute values are scrubbed
+    /// at ingest (SECURITY-100 goal 20): telemetry must not carry absolute
+    /// filesystem paths or environment names out of the process — spans end
+    /// up in shared collectors where a `C:\Users\<name>\…` leak is forever.
+    /// Paths are replaced by `<path>/<basename>`.
+    pub fn add_span(&mut self, mut span: TaskSpan) {
+        span.task_name = scrub_telemetry_value(&span.task_name);
+        for (_, v) in span.attributes.iter_mut() {
+            *v = scrub_telemetry_value(v);
+        }
         self.spans.push(span);
     }
 

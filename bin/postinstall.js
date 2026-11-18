@@ -135,7 +135,9 @@ function configuredProxy() {
 // fails for any other network reason) retry once through curl, which honours
 // the proxy configuration. Returns a Buffer or null.
 function curlGet(url) {
-  const args = ['-fsSL', '--proto', '=https,http', '--max-time', String(DOWNLOAD_TIMEOUT_MS / 1000)];
+  // HTTPS only — a plain-http mirror would let a network attacker swap both
+  // the archive AND its .sha256 sidecar.
+  const args = ['-fsSL', '--proto', '=https', '--max-time', String(DOWNLOAD_TIMEOUT_MS / 1000)];
   const proxy = configuredProxy();
   if (proxy) args.push('--proxy', proxy);
   args.push(url);
@@ -208,6 +210,13 @@ async function verifyChecksum(buffer, expectedChecksum) {
 // in transit; it just doesn't prove provenance the way cosign does). See
 // PRODUCTION-READINESS-100.md goal 25 — the cosign signing step in
 // release.yml previously had no consumer at all.
+// PLEDGE_REQUIRE_SIGNATURE=1 turns "cosign missing" / "no published
+// signature" into a hard failure — for locked-down environments that
+// would rather not install than install a provenance-unverified binary.
+function signatureRequired() {
+  return process.env.PLEDGE_REQUIRE_SIGNATURE === '1';
+}
+
 function escapeRegex(text) {
   return text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 }
@@ -215,6 +224,12 @@ function escapeRegex(text) {
 async function verifyCosignSignature(archivePath, downloadUrl) {
   const cosignCheck = spawnSync('cosign', ['version'], { stdio: 'pipe' });
   if (cosignCheck.status !== 0) {
+    if (signatureRequired()) {
+      throw new IntegrityError(
+        'cosign not found and PLEDGE_REQUIRE_SIGNATURE=1 — refusing to install ' +
+          'a binary whose Sigstore signature cannot be verified.',
+      );
+    }
     console.warn(
       '  \x1b[33mpledge\x1b[0m: cosign not found — skipping signature verification (checksum above still applies).',
     );
@@ -238,6 +253,11 @@ async function verifyCosignSignature(archivePath, downloadUrl) {
   }
 
   if (!sigOk) {
+    if (signatureRequired()) {
+      throw new IntegrityError(
+        'No .sig/.pem published for this release and PLEDGE_REQUIRE_SIGNATURE=1 — refusing to install.',
+      );
+    }
     console.warn(
       '  \x1b[33mpledge\x1b[0m: cosign is installed but no .sig/.pem was published for this release — skipping signature verification.',
     );

@@ -130,6 +130,11 @@ pledgepack build --check-budgets  # Bundle size budgets
 pledgepack serve                  # Static files on port 4000
 pledgepack preview                # Alias for serve
 
+# `serve`/`preview` are verification tools, not a production server.
+# On a non-loopback bind (--host 0.0.0.0 or a LAN address) they require an
+# access token (?token= / X-Pledge-Token / cookie) and enforce a Host
+# allowlist — the startup banner prints the gated URL.
+
 # Project scaffolding
 pledgepack create react my-app
 pledgepack create vue my-app
@@ -367,6 +372,11 @@ The transform pipeline lives in `crates/core/src/transform/` and is split into f
 - Cache key: content hash + function ID + params hash (via `blake3`)
 - Automatic persistence to `node_modules/.pledge-cache/`
 - Cache invalidation by content hash
+- Optional remote cache (HTTP/S3/GCS) for CI/team sharing — entries are
+  Ed25519-signed (`PLEDGE_CACHE_SIGN_KEY`), Bearer-authenticated
+  (`PLEDGE_CACHE_AUTH_TOKEN`), HTTPS-required, and the cache disables
+  itself rather than consume unauthenticated entries. See
+  [docs/SECURITY.md](docs/SECURITY.md).
 
 ## Resolver
 
@@ -494,6 +504,13 @@ The native binary can be used programmatically via Rust crates:
 PledgePack is distributed via **npm only** (`npm install -g pledgepack`); the
 Rust crates in this workspace are deliberately **not published to crates.io**
 (`publish = false`). See [CONTRIBUTING.md](CONTRIBUTING.md#distribution--publish-policy).
+
+## Security
+
+Install-time and supply-chain security: SHA-256 checksums verified
+fail-closed, Sigstore/cosign keyless signatures on release artifacts,
+CycloneDX SBOM per release, `npm publish --provenance`, and signed remote
+cache entries. Full details: [docs/SECURITY.md](docs/SECURITY.md).
 
 ## License
 

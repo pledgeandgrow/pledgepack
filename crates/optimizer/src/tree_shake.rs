@@ -203,17 +203,39 @@ struct Edge {
     all: bool,
 }
 
-/// Compute the set of modules that must keep their real implementation.
+/// Full export-demand analysis: which modules must be emitted for real,
+/// which export names each of them must still provide, and which modules
+/// are *opaque* — reached through an edge whose name-level demand cannot
+/// be determined (`import *`, `export *`, dynamic `import()`, aliases or
+/// other unmatched specifiers). Opaque modules keep every export.
+#[derive(Debug, Default)]
+pub struct DemandAnalysis {
+    /// Modules that must keep their real implementation; `reachable`
+    /// members absent from this set are emitted as empty `__pp.def` stubs.
+    pub needed: HashSet<ModuleId>,
+    /// Export names provably demanded of each needed module. Absent from
+    /// the map ⇒ no names demanded (all exports prunable). Only meaningful
+    /// for modules not in [`Self::opaque`].
+    pub used_exports: HashMap<ModuleId, HashSet<String>>,
+    /// Modules whose export set must be kept whole because some demand
+    /// could not be tracked at name granularity (namespace imports,
+    /// `export *`, dynamic `import()`, or any unmatched dep edge), plus
+    /// entry modules (whose exports are not tracked at all).
+    pub opaque: HashSet<ModuleId>,
+}
+
+/// Compute the full export-demand analysis for the reachable graph.
 ///
-/// Everything in the returned set is emitted normally; `reachable` members
-/// absent from it are emitted as empty `__pp.def` stubs by the emit layer.
-pub fn needed_modules(
+/// Everything in `needed` is emitted normally; for non-opaque needed
+/// modules the emit layer may additionally drop export declarations whose
+/// names are absent from `used_exports` (see `bundle::lower_module`).
+pub fn analyze_demand(
     entry_modules: &[ModuleId],
     reachable: &HashSet<ModuleId>,
     modules: &HashMap<ModuleId, ResolvedModule>,
     analyses: &HashMap<ModuleId, ModuleAnalysis>,
     graph: &pledgepack_core::Graph,
-) -> HashSet<ModuleId> {
+) -> DemandAnalysis {
     // Normalized dep paths for specifier matching.
     let dep_paths: HashMap<ModuleId, String> = modules
         .iter()
@@ -329,7 +351,26 @@ pub fn needed_modules(
         }
     }
 
-    needed
+    // Modules whose export demand could not be tracked: namespace/star
+    // edges (`all_used`), dep edges no specifier matched (`unmatched`,
+    // which includes dynamic `import()` targets), and entries (a script's
+    // exports aren't tracked but keep them anyway — conservative).
+    let mut opaque: HashSet<ModuleId> = all_used;
+    opaque.extend(entry_modules.iter().copied());
+    for (&src, rest) in &unmatched {
+        if needed.contains(&src) {
+            opaque.extend(rest.iter().copied());
+        }
+    }
+    // Only needed modules' export sets are meaningful to callers.
+    used.retain(|id, _| needed.contains(id));
+    opaque.retain(|id| needed.contains(id));
+
+    DemandAnalysis {
+        needed,
+        used_exports: used,
+        opaque,
+    }
 }
 
 /// Run the module analysis for every JS-ish module (parallel), returning
@@ -410,13 +451,14 @@ mod tests {
             ("/p/a.js", "export const a = 1;", &[]),
             ("/p/b.js", "export const b = 2;", &[]),
         ]);
-        let needed = needed_modules(
+        let needed = analyze_demand(
             &[0],
             &reachable_all(&modules),
             &modules,
             &analyses(&modules),
             &graph,
-        );
+        )
+        .needed;
         assert!(needed.contains(&0));
         assert!(needed.contains(&1));
         assert!(needed.contains(&2));
@@ -429,13 +471,14 @@ mod tests {
             ("/p/entry.js", "import './dead';\nexport const e = 1;", &[1]),
             ("/p/dead.js", "export const x = 1;", &[]),
         ]);
-        let needed = needed_modules(
+        let needed = analyze_demand(
             &[0],
             &reachable_all(&modules),
             &modules,
             &analyses(&modules),
             &graph,
-        );
+        )
+        .needed;
         assert!(!needed.contains(&1));
     }
 
@@ -449,13 +492,14 @@ mod tests {
             ),
             ("/p/polyfill.js", "globalThis.__x = 1;", &[]),
         ]);
-        let needed = needed_modules(
+        let needed = analyze_demand(
             &[0],
             &reachable_all(&modules),
             &modules,
             &analyses(&modules),
             &graph,
-        );
+        )
+        .needed;
         assert!(needed.contains(&1), "side-effectful dep must survive");
     }
 
@@ -470,13 +514,14 @@ mod tests {
             ),
             ("/p/m.js", "export const x = 1;", &[]),
         ]);
-        let needed = needed_modules(
+        let needed = analyze_demand(
             &[0],
             &reachable_all(&modules),
             &modules,
             &analyses(&modules),
             &graph,
-        );
+        )
+        .needed;
         assert!(needed.contains(&1));
     }
 
@@ -492,13 +537,14 @@ mod tests {
             ("/p/a.js", "export const a = 1;", &[]),
             ("/p/b.js", "export const b = 2;", &[]),
         ]);
-        let needed = needed_modules(
+        let needed = analyze_demand(
             &[0],
             &reachable_all(&modules),
             &modules,
             &analyses(&modules),
             &graph,
-        );
+        )
+        .needed;
         assert!(needed.contains(&3), "export * is opaque — keep");
     }
 
@@ -517,13 +563,14 @@ mod tests {
             ("/p/a.js", "export const a = 1;", &[]),
             ("/p/b.js", "export const b = 2;", &[]),
         ]);
-        let needed = needed_modules(
+        let needed = analyze_demand(
             &[0],
             &reachable_all(&modules),
             &modules,
             &analyses(&modules),
             &graph,
-        );
+        )
+        .needed;
         assert!(needed.contains(&3));
         assert!(!needed.contains(&4));
     }

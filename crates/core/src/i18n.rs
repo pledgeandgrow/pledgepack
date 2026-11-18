@@ -46,13 +46,14 @@ pub fn transform_i18n_imports(code: &str, config: &I18nConfig) -> String {
         let shim = format!(
             r#"// i18n locale detection (#106)
 const __pledge_locales = {};
-const __pledge_defaultLocale = "{}";
+const __pledge_defaultLocale = {};
 const __pledge_locale = (typeof navigator !== 'undefined' && navigator.language)
   ? navigator.language.split('-')[0]
   : __pledge_defaultLocale;
 const __pledge_currentLocale = __pledge_locales.includes(__pledge_locale) ? __pledge_locale : __pledge_defaultLocale;
 "#,
-            locales_json, default_locale,
+            locales_json,
+            crate::bundle::js_str_pub(default_locale),
         );
 
         // Replace the pattern in import statements

@@ -13,7 +13,7 @@ categories = ["web-programming", "compilers"]
 anyhow = { workspace = true }
 tokio = { workspace = true }
 axum = { workspace = true, features = ["ws"] }
-tower-http = { workspace = true, features = ["compression-gzip", "compression-br", "fs", "trace", "limit", "set-header", "cors"] }
+tower-http = { workspace = true, features = ["compression-gzip", "compression-br", "fs", "trace", "limit", "set-header", "cors", "timeout"] }
 tokio-tungstenite = { workspace = true }
 tracing = { workspace = true }
 serde = { workspace = true }
@@ -27,11 +27,16 @@ pledgepack-resolver = { workspace = true }
 pledgepack-js-plugin-host = { workspace = true }
 pledgepack-native-sys = { path = "../../native-sys" }
 oxc = { workspace = true }
-reqwest = { version = "0.13", default-features = false, features = ["rustls-no-provider", "json"] }
+reqwest = { version = "0.13", default-features = false, features = ["rustls-no-provider", "json", "stream"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "logging", "std", "tls12"] }
 rustls-pki-types = { version = "1", features = ["alloc"] }
 tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
 futures-util = "0.3"
+# HTTP/1 header-read timeout + connection cap (SECURITY-100 goal 24):
+# axum::serve cannot configure hyper's header_read_timeout, so the dev
+# server runs its own accept loop over hyper-util.
+hyper = { version = "1", features = ["http1", "http2", "server"] }
+hyper-util = { version = "0.1", features = ["server", "server-auto", "server-graceful", "tokio", "http1", "http2", "service"] }
 similar = { workspace = true }
 base64 = { workspace = true }
 opener = { workspace = true }
@@ -51,5 +56,7 @@ reqwest = { version = "0.13", default-features = false, features = ["rustls-no-p
 windows-sys = { workspace = true }
 bytemuck = "1.21"
 
-[target.'cfg(target_os = "linux")'.dependencies]
+[target.'cfg(unix)'.dependencies]
+# SO_PEERCRED (Linux) / getpeereid (BSD, macOS) for unix-socket peer-uid
+# verification at accept time (SECURITY-100 goal 22).
 libc = { workspace = true }

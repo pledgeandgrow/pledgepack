@@ -11,7 +11,7 @@
 use anyhow::Result;
 use dashmap::DashMap;
 use serde::{Deserialize, Serialize};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 pub mod advanced;
@@ -53,6 +53,109 @@ pub struct CacheEntry {
 /// v2: transform `deps` now includes CJS `require("x")` specifiers — v1
 /// entries would silently drop those edges from the module graph.
 pub const CACHE_FORMAT_VERSION: u32 = 2;
+
+// ─── Local cache integrity ───────────────────────────────────────────
+//
+// Persisted packs and the module graph live under `node_modules/` — a
+// directory every package's lifecycle scripts can write. Each committed
+// file is therefore MAC'd with keyed BLAKE3 under a project key held in
+// `~/.pledge/keys/` (or supplied via `PLEDGE_LOCAL_CACHE_KEY`). A forged or
+// tampered pack fails verification and is skipped — a cache miss, never a
+// code-injection vector.
+//
+// Honest limit: this does NOT defend against an attacker who can both read
+// the key file and write the cache (a running postinstall can do both — at
+// that point it could patch the bundler itself anyway). It defends the
+// realistic cases: blind file-write primitives, a *different* project's
+// scripts tampering with this project's cache, and stale/forged packs left
+// behind by a removed dependency.
+
+/// Environment variable whose value seeds the local-cache integrity key.
+pub const LOCAL_CACHE_KEY_ENV: &str = "PLEDGE_LOCAL_CACHE_KEY";
+
+/// Magic + MAC header prepended to integrity-protected files.
+const PROTECTED_MAGIC: &[u8; 8] = b"PLGMAC01";
+const MAC_LEN: usize = 32;
+
+/// Resolve the local-cache integrity key for a cache directory:
+/// `PLEDGE_LOCAL_CACHE_KEY` seed → per-cache key file under
+/// `~/.pledge/keys/` → ephemeral random key (verifies this process only).
+pub fn local_integrity_key(cache_dir: &Path) -> [u8; 32] {
+    use rand::RngCore;
+    if let Ok(seed) = std::env::var(LOCAL_CACHE_KEY_ENV)
+        && !seed.is_empty()
+    {
+        // Zeroizing so the seed's heap copy is scrubbed on drop rather than
+        // surviving in freed memory (SECURITY-100 goal 16).
+        let seed = zeroize::Zeroizing::new(seed);
+        return *blake3::hash(format!("pledge-local-cache\0{}", seed.as_str()).as_bytes()).as_bytes();
+    }
+    let canonical = std::fs::canonicalize(cache_dir).unwrap_or_else(|_| cache_dir.to_path_buf());
+    let keyid = blake3::hash(canonical.to_string_lossy().as_bytes())
+        .to_hex()
+        .to_string();
+    if let Some(home) = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")) {
+        let dir = Path::new(&home).join(".pledge").join("keys");
+        let path = dir.join(format!("{keyid}.key"));
+        if let Ok(b) = std::fs::read(&path)
+            && b.len() == 32
+        {
+            let b = zeroize::Zeroizing::new(b);
+            return b.as_slice().try_into().unwrap();
+        }
+        if std::fs::create_dir_all(&dir).is_ok() {
+            let mut k = [0u8; 32];
+            rand::rngs::OsRng.fill_bytes(&mut k);
+            if std::fs::write(&path, k).is_ok() {
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
+                }
+                return k;
+            }
+        }
+    }
+    // No persistent key available — ephemeral key: new entries verify within
+    // this process; pre-existing packs all miss.
+    let mut k = [0u8; 32];
+    rand::rngs::OsRng.fill_bytes(&mut k);
+    k
+}
+
+fn mac_bytes(key: &[u8; 32], parts: &[&[u8]]) -> [u8; 32] {
+    let mut h = blake3::Hasher::new_keyed(key);
+    for p in parts {
+        h.update(p);
+    }
+    *h.finalize().as_bytes()
+}
+
+fn ct_eq_32(a: &[u8], b: &[u8]) -> bool {
+    a.len() == b.len() && a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
+}
+
+/// Wrap `payload` as `MAGIC || MAC(payload) || payload`.
+pub fn protect_blob(key: &[u8; 32], payload: &[u8]) -> Vec<u8> {
+    let mac = mac_bytes(key, &[payload]);
+    let mut out = Vec::with_capacity(8 + MAC_LEN + payload.len());
+    out.extend_from_slice(PROTECTED_MAGIC);
+    out.extend_from_slice(&mac);
+    out.extend_from_slice(payload);
+    out
+}
+
+/// Verify a `protect_blob` file; returns the payload on success.
+pub fn verify_blob<'a>(key: &[u8; 32], bytes: &'a [u8]) -> Option<&'a [u8]> {
+    if bytes.len() < 8 + MAC_LEN || &bytes[..8] != PROTECTED_MAGIC {
+        return None;
+    }
+    let (mac, payload) = bytes[8..].split_at(MAC_LEN);
+    if !ct_eq_32(mac, &mac_bytes(key, &[payload])) {
+        return None;
+    }
+    Some(payload)
+}
 
 /// Where one persisted entry lives inside a pack file.
 #[derive(Debug, Clone, Copy)]
@@ -126,6 +229,8 @@ pub struct FunctionCache {
     /// Encoded entries not yet written (key hash, content hash, bytes) and
     /// their total size.
     pending: std::sync::Mutex<(Vec<PendingEntry>, usize)>,
+    /// Keyed-BLAKE3 integrity key for persisted packs.
+    integrity_key: [u8; 32],
 }
 
 impl FunctionCache {
@@ -137,11 +242,18 @@ impl FunctionCache {
     /// cache is [`flush`](Self::flush)ed or dropped.
     pub fn new(cache_dir: PathBuf, persist: bool) -> Self {
         let mut disk = DiskIndex::default();
+        let mut integrity_key = [0u8; 32];
         if persist {
             if let Err(e) = std::fs::create_dir_all(&cache_dir) {
                 tracing::warn!("Failed to create cache directory {:?}: {}", cache_dir, e);
             }
-            load_packs(&cache_dir, &mut disk);
+            // The key is derived from the canonicalized cache dir — this
+            // must run AFTER create_dir_all: canonicalize() fails on a
+            // missing dir, and on Windows a successful canonicalize returns
+            // a `\\?\`-prefixed path, so deriving before creation would
+            // produce a different key than deriving after.
+            integrity_key = local_integrity_key(&cache_dir);
+            load_packs(&cache_dir, &mut disk, &integrity_key);
         }
 
         Self {
@@ -150,6 +262,7 @@ impl FunctionCache {
             persist,
             disk: std::sync::RwLock::new(disk),
             pending: std::sync::Mutex::new((Vec::new(), 0)),
+            integrity_key,
         }
     }
 
@@ -237,7 +350,7 @@ impl FunctionCache {
             data.extend_from_slice(bytes);
         }
         std::fs::create_dir_all(&self.cache_dir)?;
-        let pack = write_pack_files(&self.cache_dir, &data, &rows)?;
+        let pack = write_pack_files(&self.cache_dir, &data, &rows, &self.integrity_key)?;
 
         let mut disk = self.disk.write().unwrap_or_else(|e| e.into_inner());
         let id = disk.packs.len();
@@ -277,7 +390,7 @@ impl FunctionCache {
             });
             data.extend_from_slice(slice);
         }
-        let merged = match write_pack_files(&self.cache_dir, &data, &rows) {
+        let merged = match write_pack_files(&self.cache_dir, &data, &rows, &self.integrity_key) {
             Ok(p) => p,
             Err(e) => {
                 tracing::debug!("Cache compaction skipped: {}", e);
@@ -386,13 +499,24 @@ fn pack_stem() -> String {
 }
 
 /// Write `data` and its index `rows` as a new pack in `dir`. The `.dat` goes
-/// first and the `.idx` last: a pack without an index is ignored.
-fn write_pack_files(dir: &std::path::Path, data: &[u8], rows: &[IndexRow]) -> Result<Pack> {
+/// first and the `.idx` last: a pack without an index is ignored. The `.idx`
+/// is `MAGIC || MAC(dat || rows) || rows` — the MAC authenticates both files.
+fn write_pack_files(
+    dir: &std::path::Path,
+    data: &[u8],
+    rows: &[IndexRow],
+    key: &[u8; 32],
+) -> Result<Pack> {
     let stem = pack_stem();
     let dat = dir.join(format!("{stem}.dat"));
     let idx = dir.join(format!("{stem}.idx"));
     atomic_write(&dat, data)?;
-    let idx_bytes = bincode::serde::encode_to_vec(rows, bincode::config::standard())?;
+    let rows_bytes = bincode::serde::encode_to_vec(rows, bincode::config::standard())?;
+    let mac = mac_bytes(key, &[data, &rows_bytes]);
+    let mut idx_bytes = Vec::with_capacity(8 + MAC_LEN + rows_bytes.len());
+    idx_bytes.extend_from_slice(PROTECTED_MAGIC);
+    idx_bytes.extend_from_slice(&mac);
+    idx_bytes.extend_from_slice(&rows_bytes);
     if let Err(e) = atomic_write(&idx, &idx_bytes) {
         let _ = std::fs::remove_file(&dat);
         return Err(e.into());
@@ -401,8 +525,9 @@ fn write_pack_files(dir: &std::path::Path, data: &[u8], rows: &[IndexRow]) -> Re
 }
 
 /// Load every committed pack (one that has both `.idx` and `.dat`) in the
-/// order they were written, so newer entries win.
-fn load_packs(dir: &std::path::Path, disk: &mut DiskIndex) {
+/// order they were written, so newer entries win. Packs whose MAC fails —
+/// unsigned legacy packs included — are skipped.
+fn load_packs(dir: &std::path::Path, disk: &mut DiskIndex, key: &[u8; 32]) {
     let Ok(rd) = std::fs::read_dir(dir) else {
         return;
     };
@@ -419,8 +544,24 @@ fn load_packs(dir: &std::path::Path, disk: &mut DiskIndex) {
         let Ok(raw) = std::fs::read(&idx) else {
             continue;
         };
+        if raw.len() < 8 + MAC_LEN || &raw[..8] != PROTECTED_MAGIC {
+            tracing::warn!("Cache pack index {:?} is unsigned — ignoring", idx);
+            continue;
+        }
+        let (mac, rows_bytes) = raw[8..].split_at(MAC_LEN);
+        // The MAC covers the data file too — a tampered .dat never verifies.
+        let Ok(dat_bytes) = std::fs::read(&dat) else {
+            continue;
+        };
+        if !ct_eq_32(mac, &mac_bytes(key, &[&dat_bytes, rows_bytes])) {
+            tracing::warn!(
+                "Cache pack {:?} failed integrity verification — ignoring",
+                idx
+            );
+            continue;
+        }
         let Ok((rows, _)) = bincode::serde::decode_from_slice::<Vec<IndexRow>, _>(
-            &raw,
+            rows_bytes,
             bincode::config::standard(),
         ) else {
             continue;

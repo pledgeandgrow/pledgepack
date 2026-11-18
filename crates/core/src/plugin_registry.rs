@@ -178,10 +178,65 @@ pub fn parse_search_response(body: &str) -> Result<Vec<PluginInfo>> {
     Ok(plugins)
 }
 
+/// Validate an npm-style package specifier (`name`, `@scope/name`,
+/// `name@range`, `@scope/name@tag`). Rejects URLs (`pkg@https://...`),
+/// `file:`/`git+`/`link:` protocols, path traversal and anything that could
+/// be parsed as a package-manager flag (`--registry=...`).
+pub fn is_valid_plugin_spec(spec: &str) -> bool {
+    if spec.is_empty() || spec.len() > 214 {
+        return false;
+    }
+    if spec.starts_with('-') || spec.starts_with('.') {
+        return false;
+    }
+    // Split name/version at the last '@' that is not the leading scope sigil.
+    let (name, ver) = match spec.rfind('@').filter(|&i| i > 0) {
+        Some(i) => (&spec[..i], &spec[i + 1..]),
+        None => (spec, ""),
+    };
+    if !ver.is_empty()
+        && (ver.len() > 64
+            || !ver.chars().all(|c| {
+                c.is_ascii_alphanumeric()
+                    || matches!(
+                        c,
+                        '.' | '_' | '-' | '^' | '~' | '*' | '<' | '>' | '=' | '|' | ' ' | '+'
+                    )
+            }))
+    {
+        // A version/tag/range may never contain a URL or path shape
+        // (no '/', '\\', ':').
+        return false;
+    }
+    let (pkg_name, scope_ok): (&str, bool) = if let Some(rest) = name.strip_prefix('@') {
+        match rest.split_once('/') {
+            Some((scope, n)) => (n, !scope.is_empty() && scope.chars().all(valid_name_char)),
+            None => ("", false),
+        }
+    } else {
+        (name, true)
+    };
+    scope_ok
+        && !pkg_name.is_empty()
+        && pkg_name.chars().all(valid_name_char)
+        && !pkg_name.starts_with('.')
+        && !pkg_name.contains("..")
+}
+
+fn valid_name_char(c: char) -> bool {
+    c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, '.' | '_' | '-')
+}
+
 /// Install a plugin using the detected package manager.
 /// Only npm uses `install <pkg>` — pnpm/yarn/bun add packages via `add`,
 /// and each has its own dev-dependency flag.
 pub fn install_plugin(plugin_name: &str, dev: bool) -> Result<()> {
+    if !is_valid_plugin_spec(plugin_name) {
+        anyhow::bail!(
+            "Invalid plugin name '{}': expected an npm package name like `pledge-plugin-foo` or `@scope/name[@version]` (URLs, file paths and flags are not allowed)",
+            plugin_name
+        );
+    }
     let (pm, _args) = detect_package_manager();
 
     let mut cmd_args: Vec<String> = match pm.as_str() {
@@ -865,5 +920,35 @@ mod tests {
         assert!(verify_pinned_plugin(&pin, &tmp).unwrap());
 
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn plugin_spec_validation() {
+        for ok in [
+            "pledge-plugin-sass",
+            "@pledge/css-modules",
+            "lodash@^4.17.21",
+            "@scope/pkg@latest",
+            "pkg@1.2.3-beta.1",
+            "pkg@>=1 <2",
+        ] {
+            assert!(is_valid_plugin_spec(ok), "{ok} should be valid");
+        }
+        for bad in [
+            "--registry=https://evil.example",
+            "pkg@https://evil.example/x.tgz",
+            "pkg@file:../x.tgz",
+            "pkg@git+ssh://evil/x.git",
+            "../../../etc/passwd",
+            "@scope",
+            "@scope/",
+            "-D",
+            "",
+            "UPPERCASE",
+            "pkg; rm -rf /",
+            "a/b",
+        ] {
+            assert!(!is_valid_plugin_spec(bad), "{bad} should be invalid");
+        }
     }
 }

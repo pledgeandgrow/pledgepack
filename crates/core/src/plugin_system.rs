@@ -1318,9 +1318,15 @@ impl CapabilityAuditor {
         version: &str,
         caps: Vec<PluginCapability>,
     ) -> CapabilityAudit {
+        // Allowlist policy: a declared capability is approved only when it
+        // appears in `approved` and not in `denied`. Anything else — including
+        // capabilities nobody thought to list — is refused. The plugin's
+        // signed manifest must ask for what it needs; the host grants the
+        // default set (fs:read, cache, stdout) plus whatever
+        // `plugin_security.allow_capabilities` adds.
         let mut denied_caps = Vec::new();
         for cap in &caps {
-            if self.denied.contains(cap) {
+            if self.denied.contains(cap) || !self.approved.contains(cap) {
                 denied_caps.push(cap.clone());
             }
         }
@@ -1629,7 +1635,28 @@ mod g12_tests {
             vec![PluginCapability::Custom("database:read".to_string())],
         );
 
-        // Custom capabilities are not in the denied list, so they're approved
+        // Custom capabilities are not in the approved list — default-deny.
+        assert!(!audit.approved);
+    }
+
+    #[test]
+    fn g12_36_capability_audit_default_deny() {
+        // Network/fs-write/env must be explicitly granted via
+        // `plugin_security.allow_capabilities` — they no longer pass by
+        // virtue of not being on the deny list.
+        let auditor = CapabilityAuditor::new();
+        for cap in [
+            PluginCapability::Network,
+            PluginCapability::FileSystemWrite,
+            PluginCapability::Environment,
+        ] {
+            let audit = auditor.audit("p", "1.0.0", vec![cap.clone()]);
+            assert!(!audit.approved, "{cap:?} must be denied by default");
+        }
+
+        let mut auditor = CapabilityAuditor::new();
+        auditor.approve(PluginCapability::Network);
+        let audit = auditor.audit("p", "1.0.0", vec![PluginCapability::Network]);
         assert!(audit.approved);
     }
 }

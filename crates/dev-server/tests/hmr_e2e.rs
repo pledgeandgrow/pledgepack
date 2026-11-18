@@ -183,3 +183,48 @@ async fn localhost_binds_both_loopback_families() {
     }
     server.abort();
 }
+
+/// SECURITY-100 goal 25: a client flooding the HMR socket is cut off —
+/// >100 messages inside a 10s window closes the connection.
+#[tokio::test]
+async fn hmr_socket_closes_on_message_flood() {
+    use futures_util::SinkExt;
+    let tmp = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(tmp.path().join("src")).unwrap();
+    std::fs::write(tmp.path().join("src/index.tsx"), "export {};\n").unwrap();
+
+    let (port, server) = start_server(tmp.path(), "127.0.0.1").await;
+    let (mut ws, _) =
+        tokio_tungstenite::connect_async(format!("ws://127.0.0.1:{port}/__pledge_hmr"))
+            .await
+            .expect("ws connect");
+    assert!(
+        next_of_type(&mut ws, "connected", Duration::from_secs(5))
+            .await
+            .is_some(),
+        "no `connected` hello"
+    );
+
+    // Flood past the 100-messages-per-10s window.
+    for _ in 0..150 {
+        if ws.send(Message::Text("x".into())).await.is_err() {
+            break; // server may have already cut us off mid-flood
+        }
+    }
+
+    // The socket must end — either a Close frame, a stream error, or EOF.
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let closed = loop {
+        match tokio::time::timeout(Duration::from_secs(2), ws.next()).await {
+            Ok(Some(Ok(Message::Close(_)))) | Ok(None) => break true,
+            Ok(Some(Err(_))) => break true,
+            Ok(Some(Ok(_))) => {}
+            Err(_) => break false,
+        }
+        if Instant::now() > deadline {
+            break false;
+        }
+    };
+    assert!(closed, "flooding client was not disconnected");
+    server.abort();
+}

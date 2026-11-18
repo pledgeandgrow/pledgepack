@@ -532,65 +532,81 @@ export function getApiHandler(pathname, method) {{
                 // import as namespace, not default
                 let import_name = format!("Api{}", i);
                 imports.push_str(&format!(
-                    "import * as {} from \"{}{}\";\n",
-                    import_name, prefix, route.file
+                    "import * as {} from {};\n",
+                    import_name,
+                    crate::bundle::js_str_pub(&format!("{}{}", prefix, route.file))
                 ));
                 continue;
             }
 
             let import_name = format!("Page{}", i);
             imports.push_str(&format!(
-                "import {} from \"{}{}\";\n",
-                import_name, prefix, route.file
+                "import {} from {};\n",
+                import_name,
+                crate::bundle::js_str_pub(&format!("{}{}", prefix, route.file))
             ));
 
             if let Some(layout) = &route.layout {
                 let layout_name = format!("Layout{}", i);
                 imports.push_str(&format!(
-                    "import {} from \"{}{}\";\n",
-                    layout_name, prefix, layout
+                    "import {} from {};\n",
+                    layout_name,
+                    crate::bundle::js_str_pub(&format!("{}{}", prefix, layout))
                 ));
             }
             if let Some(template) = &route.template {
                 let template_name = format!("Template{}", i);
                 imports.push_str(&format!(
-                    "import {} from \"{}{}\";\n",
-                    template_name, prefix, template
+                    "import {} from {};\n",
+                    template_name,
+                    crate::bundle::js_str_pub(&format!("{}{}", prefix, template))
                 ));
             }
             if let Some(loading) = &route.loading {
                 let loading_name = format!("Loading{}", i);
                 imports.push_str(&format!(
-                    "import {} from \"{}{}\";\n",
-                    loading_name, prefix, loading
+                    "import {} from {};\n",
+                    loading_name,
+                    crate::bundle::js_str_pub(&format!("{}{}", prefix, loading))
                 ));
             }
             if let Some(error) = &route.error_boundary {
                 let error_name = format!("Error{}", i);
                 imports.push_str(&format!(
-                    "import {} from \"{}{}\";\n",
-                    error_name, prefix, error
+                    "import {} from {};\n",
+                    error_name,
+                    crate::bundle::js_str_pub(&format!("{}{}", prefix, error))
                 ));
             }
             if let Some(head) = &route.head {
                 let head_name = format!("Head{}", i);
                 imports.push_str(&format!(
-                    "import {} from \"{}{}\";\n",
-                    head_name, prefix, head
+                    "import {} from {};\n",
+                    head_name,
+                    crate::bundle::js_str_pub(&format!("{}{}", prefix, head))
                 ));
             }
         }
         // Import not-found component
         if let Some(nf) = &self.not_found {
-            imports.push_str(&format!("import NotFound from \"{}{}\";\n", prefix, nf));
+            imports.push_str(&format!(
+                "import NotFound from {};\n",
+                crate::bundle::js_str_pub(&format!("{}{}", prefix, nf))
+            ));
         }
         // Import global error boundary
         if let Some(ge) = &self.global_error {
-            imports.push_str(&format!("import GlobalError from \"{}{}\";\n", prefix, ge));
+            imports.push_str(&format!(
+                "import GlobalError from {};\n",
+                crate::bundle::js_str_pub(&format!("{}{}", prefix, ge))
+            ));
         }
         // Import middleware
         if let Some(mw) = &self.middleware {
-            imports.push_str(&format!("import Middleware from \"{}{}\";\n", prefix, mw));
+            imports.push_str(&format!(
+                "import Middleware from {};\n",
+                crate::bundle::js_str_pub(&format!("{}{}", prefix, mw))
+            ));
         }
         imports
     }
@@ -609,8 +625,8 @@ export function getApiHandler(pathname, method) {{
                 // with named exports (GET, POST, PUT, DELETE, etc.)
                 let handler_name = format!("Api{}", i);
                 routes_js.push_str(&format!(
-                    "  {{ pattern: \"{}\", handler: {}, layout: null, template: null, loading: null, error: null, head: null, type: {} }},\n",
-                    route.pattern, handler_name, type_str
+                    "  {{ pattern: {}, handler: {}, layout: null, template: null, loading: null, error: null, head: null, type: {} }},\n",
+                    crate::bundle::js_str_pub(&route.pattern), handler_name, type_str
                 ));
                 continue;
             }
@@ -648,8 +664,8 @@ export function getApiHandler(pathname, method) {{
                 .unwrap_or_else(|| "null".to_string());
 
             routes_js.push_str(&format!(
-                "  {{ pattern: \"{}\", component: {}, layout: {}, template: {}, loading: {}, error: {}, head: {}, type: {} }},\n",
-                route.pattern, import_name, layout_str, template_str, loading_str, error_str, head_str, type_str
+                "  {{ pattern: {}, component: {}, layout: {}, template: {}, loading: {}, error: {}, head: {}, type: {} }},\n",
+                crate::bundle::js_str_pub(&route.pattern), import_name, layout_str, template_str, loading_str, error_str, head_str, type_str
             ));
         }
         routes_js

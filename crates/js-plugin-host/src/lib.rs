@@ -332,6 +332,15 @@ impl JsPluginHost {
 
     /// Load plugins from the given paths (JS/TS files)
     pub fn load_plugins(&mut self, plugin_paths: &[String]) -> Result<()> {
+        if self.signing_verifier.is_none() && !plugin_paths.is_empty() {
+            warn!(
+                "Loading {} JS plugin(s) with NO signature verification — \
+                 plugins execute as trusted code with full transform access. \
+                 Configure `plugin_security.trusted_keys` and keep \
+                 `require_signed = true` in production.",
+                plugin_paths.len()
+            );
+        }
         for path in plugin_paths {
             let pathbuf = PathBuf::from(path);
             if !pathbuf.exists() {

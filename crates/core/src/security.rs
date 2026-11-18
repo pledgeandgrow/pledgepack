@@ -3,7 +3,8 @@
 
 use base64::{Engine, engine::general_purpose};
 use scraper::{Html, Selector};
-use sha2::{Digest, Sha256};
+use serde::{Deserialize, Serialize};
+use sha2::Digest;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use tracing::{info, warn};
@@ -56,99 +57,206 @@ pub fn generate_random_token(byte_len: usize) -> String {
 
 // ── Feature 81: Subresource Integrity (SRI) hashes ────────────────────
 
-/// Generate SRI hash for a file's content.
+/// Generate SRI hash for a file's content (SHA-384 — the hash function
+/// recommended by the SRI spec and documented for this feature).
 pub fn generate_sri_hash(content: &[u8]) -> String {
-    let hash = simple_sha256(content);
-    let b64 = base64_encode(&hash);
-    format!("sha256-{}", b64)
+    let mut hasher = sha2::Sha384::new();
+    hasher.update(content);
+    let hash = hasher.finalize();
+    format!("sha384-{}", base64_encode(&hash))
+}
+
+/// Byte offset spans of every HTML tag matching `wanted_names`
+/// (case-insensitive) in `html`, returned as `(tag_start, tag_end_exclusive)`
+/// where `tag_end` is just past the closing `>`. Attribute values may contain
+/// `>` inside quotes, so the scan is quote-aware rather than a naive find.
+fn tag_spans(html: &str, wanted_names: &[&str]) -> Vec<(usize, usize)> {
+    let bytes = html.as_bytes();
+    let mut spans = Vec::new();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] != b'<' {
+            i += 1;
+            continue;
+        }
+        let name_start = i + 1;
+        if name_start >= bytes.len() || bytes[name_start] == b'/' || bytes[name_start] == b'!' {
+            i += 1;
+            continue;
+        }
+        let mut j = name_start;
+        while j < bytes.len() && (bytes[j].is_ascii_alphanumeric() || bytes[j] == b'-') {
+            j += 1;
+        }
+        let name = &html[name_start..j];
+        // An empty wanted list scans every tag (used by inline-handler
+        // detection, which cares about attributes, not element names).
+        if !wanted_names.is_empty() && !wanted_names.iter().any(|w| name.eq_ignore_ascii_case(w)) {
+            i = j;
+            continue;
+        }
+        // Scan to the closing '>' honoring quoted attribute values.
+        let mut quote = 0u8;
+        let mut k = j;
+        while k < bytes.len() {
+            match bytes[k] {
+                b'"' | b'\'' => {
+                    if quote == 0 {
+                        quote = bytes[k];
+                    } else if quote == bytes[k] {
+                        quote = 0;
+                    }
+                }
+                b'>' if quote == 0 => break,
+                _ => {}
+            }
+            k += 1;
+        }
+        if k >= bytes.len() {
+            break;
+        }
+        spans.push((i, k + 1));
+        i = k + 1;
+    }
+    spans
+}
+
+/// Extract an attribute value from a tag's text (handles `'`/`"` quoted and
+/// unquoted forms). Case-insensitive on the attribute name.
+fn tag_attr<'a>(tag: &'a str, attr: &str) -> Option<&'a str> {
+    let bytes = tag.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        while i < bytes.len() && (bytes[i].is_ascii_whitespace() || bytes[i] == b'/') {
+            i += 1;
+        }
+        let start = i;
+        while i < bytes.len()
+            && (bytes[i].is_ascii_alphanumeric() || matches!(bytes[i], b'-' | b'_'))
+        {
+            i += 1;
+        }
+        let name = &tag[start..i];
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i < bytes.len() && bytes[i] == b'=' {
+            i += 1;
+            while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+                i += 1;
+            }
+            if i < bytes.len() && (bytes[i] == b'"' || bytes[i] == b'\'') {
+                let q = bytes[i];
+                i += 1;
+                let vstart = i;
+                while i < bytes.len() && bytes[i] != q {
+                    i += 1;
+                }
+                let value = &tag[vstart..i.min(bytes.len())];
+                i += 1;
+                if name.eq_ignore_ascii_case(attr) {
+                    return Some(value);
+                }
+            } else {
+                let vstart = i;
+                while i < bytes.len() && !bytes[i].is_ascii_whitespace() && bytes[i] != b'>' {
+                    i += 1;
+                }
+                if name.eq_ignore_ascii_case(attr) {
+                    return Some(&tag[vstart..i]);
+                }
+            }
+        } else if name.eq_ignore_ascii_case(attr) {
+            return Some("");
+        }
+        // Only force progress when no name was consumed — after a parsed
+        // name `i` already sits at the following attribute, and +1 would
+        // eat its first character (`<script src=` → attr `rc` missed).
+        if i == start {
+            i += 1;
+        }
+    }
+    None
 }
 
 /// Generate SRI integrity attributes for all script and link tags in HTML.
+///
+/// Rewrites tags in place by scanning for real `<script>`/`<link>` elements
+/// (any attribute order — `<script type="module" src=…>` is covered, which a
+/// literal `<script src="…"` substring search silently missed) and inserting
+/// `integrity`/`crossorigin` before the tag's closing `>`. External URLs,
+/// tags that already carry `integrity`, and paths that escape `out_dir` are
+/// left alone.
 pub fn inject_sri_into_html(html: &str, out_dir: &Path) -> String {
-    let mut result = html.to_string();
-    let document = Html::parse_fragment(html);
-
-    // Find all <script src="..."> tags. Selector parsing can only fail for a
-    // malformed selector string — since this one is a static literal, a
-    // failure here means the selector itself is broken, not that this HTML
-    // document is unusual, so skip this pass and log rather than panic the
-    // whole build over a CSS-selector-syntax detail unrelated to the user's
-    // code. See PRODUCTION-READINESS-100.md goal 20.
-    let Ok(script_sel) = Selector::parse("script[src]") else {
-        warn!(
-            "SRI: failed to parse internal selector 'script[src]', skipping script SRI injection"
-        );
+    let spans = tag_spans(html, &["script", "link"]);
+    if spans.is_empty() {
         return html.to_string();
-    };
-    for element in document.select(&script_sel) {
-        let Some(src) = element.value().attr("src") else {
-            continue;
-        };
-        // Skip external URLs — cannot compute SRI without local file access
-        if src.starts_with("http://") || src.starts_with("https://") || src.starts_with("//") {
-            continue;
-        }
-        match safe_path_within(out_dir, src) {
-            Some(file_path) => {
-                if file_path.is_file()
-                    && let Ok(content) = std::fs::read(&file_path)
-                {
-                    let integrity = generate_sri_hash(&content);
-                    let old = format!(r#"<script src="{}""#, src);
-                    let new = format!(
-                        r#"<script src="{}" integrity="{}" crossorigin="anonymous""#,
-                        src, integrity
-                    );
-                    result = result.replace(&old, &new);
-                }
-            }
-            None => {
-                warn!(
-                    "Skipping SRI for script src='{}': path traversal detected",
-                    src
-                );
-            }
-        }
     }
 
-    // Find all <link rel="stylesheet" href="..."> tags
-    let Ok(link_sel) = Selector::parse("link[rel='stylesheet'][href]") else {
-        warn!(
-            "SRI: failed to parse internal selector 'link[rel=stylesheet][href]', skipping stylesheet SRI injection"
-        );
-        return result;
-    };
-    for element in document.select(&link_sel) {
-        let Some(href) = element.value().attr("href") else {
-            continue;
-        };
-        // Skip external URLs — cannot compute SRI without local file access
-        if href.starts_with("http://") || href.starts_with("https://") || href.starts_with("//") {
-            continue;
-        }
-        match safe_path_within(out_dir, href) {
-            Some(file_path) => {
-                if file_path.is_file()
-                    && let Ok(content) = std::fs::read(&file_path)
+    let mut result = String::with_capacity(html.len() + 4096);
+    let mut cursor = 0;
+    for (start, end) in spans {
+        let tag = &html[start..end];
+        let is_script = tag.len() >= 7 && tag[1..7].eq_ignore_ascii_case("script");
+
+        let url = if is_script {
+            tag_attr(tag, "src")
+        } else {
+            // Browsers enforce SRI on <link rel="stylesheet"> and honor
+            // integrity on preload/modulepreload hints — a tampered
+            // preloaded chunk is the same attack surface as a script tag.
+            match tag_attr(tag, "rel") {
+                Some(rel)
+                    if rel.eq_ignore_ascii_case("stylesheet")
+                        || rel.eq_ignore_ascii_case("modulepreload")
+                        || rel.eq_ignore_ascii_case("preload") =>
                 {
-                    let integrity = generate_sri_hash(&content);
-                    let old = format!(r#"href="{}""#, href);
-                    let new = format!(
-                        r#"href="{}" integrity="{}" crossorigin="anonymous""#,
-                        href, integrity
-                    );
-                    result = result.replace(&old, &new);
+                    tag_attr(tag, "href")
+                }
+                _ => None,
+            }
+        };
+
+        let rewritten = match url {
+            Some(u)
+                if !u.starts_with("http://")
+                    && !u.starts_with("https://")
+                    && !u.starts_with("//")
+                    && !u.starts_with("data:")
+                    && tag_attr(tag, "integrity").is_none() =>
+            {
+                match safe_path_within(out_dir, u) {
+                    Some(file_path) => match std::fs::read(&file_path) {
+                        Ok(content) => {
+                            let integrity = generate_sri_hash(&content);
+                            // Insert before the closing '>' (or '/>').
+                            let insert_at = if tag.ends_with("/>") {
+                                tag.len() - 2
+                            } else {
+                                tag.len() - 1
+                            };
+                            format!(
+                                "{} integrity=\"{}\" crossorigin=\"anonymous\"{}",
+                                &tag[..insert_at],
+                                integrity,
+                                &tag[insert_at..]
+                            )
+                        }
+                        Err(_) => tag.to_string(),
+                    },
+                    None => {
+                        warn!("Skipping SRI for '{}': path traversal detected", u);
+                        tag.to_string()
+                    }
                 }
             }
-            None => {
-                warn!(
-                    "Skipping SRI for stylesheet href='{}': path traversal detected",
-                    href
-                );
-            }
-        }
+            _ => tag.to_string(),
+        };
+        result.push_str(&html[cursor..start]);
+        result.push_str(&rewritten);
+        cursor = end;
     }
-
+    result.push_str(&html[cursor..]);
     result
 }
 
@@ -162,6 +270,17 @@ pub struct CspGenerator {
     connect_src: Vec<String>,
     inline_script_hashes: Vec<String>,
     inline_style_hashes: Vec<String>,
+    /// Build emitted `.wasm` — emit `wasm-src` and allow `'wasm-unsafe-eval'`
+    /// in script-src (browsers gate WebAssembly compilation there).
+    wasm: bool,
+    /// Cross-origin isolation (COEP require-corp + COOP same-origin) —
+    /// opt-in, needed for SharedArrayBuffer.
+    coep: bool,
+    /// Require Trusted Types for script sinks.
+    trusted_types: bool,
+    /// `report-uri` endpoint for violation reports (e.g.
+    /// `/__pledge_csp_report` on the dev server, or an external collector).
+    report_uri: Option<String>,
 }
 
 impl CspGenerator {
@@ -174,6 +293,34 @@ impl CspGenerator {
             connect_src: vec!["'self'".to_string()],
             inline_script_hashes: Vec::new(),
             inline_style_hashes: Vec::new(),
+            wasm: false,
+            coep: false,
+            trusted_types: false,
+            report_uri: None,
+        }
+    }
+
+    pub fn set_wasm(&mut self, wasm: bool) {
+        self.wasm = wasm;
+    }
+
+    pub fn set_coep(&mut self, coep: bool) {
+        self.coep = coep;
+    }
+
+    pub fn set_trusted_types(&mut self, enabled: bool) {
+        self.trusted_types = enabled;
+    }
+
+    /// `;` or whitespace in a URI would break out of the directive — reject
+    /// rather than emit a parseable-injection.
+    pub fn set_report_uri(&mut self, uri: Option<&str>) {
+        if let Some(u) = uri {
+            if u.contains(';') || u.chars().any(char::is_whitespace) {
+                warn!("CSP: report URI '{u}' contains illegal characters — skipped");
+                return;
+            }
+            self.report_uri = Some(u.to_string());
         }
     }
 
@@ -191,10 +338,14 @@ impl CspGenerator {
                     if element.value().attr("src").is_some() {
                         continue;
                     }
+                    // CSP hashing is over the element's EXACT text content —
+                    // never trimmed or entity-processed. <script> is a raw-text
+                    // element so html5ever yields the literal source bytes; a
+                    // trimmed hash would not match what the browser computes
+                    // and the policy would block the app's own inline script.
                     let inline_code: String = element.text().collect::<String>();
-                    let trimmed = inline_code.trim();
-                    if !trimmed.is_empty() {
-                        let hash = generate_sri_hash(trimmed.as_bytes());
+                    if !inline_code.is_empty() {
+                        let hash = generate_sri_hash(inline_code.as_bytes());
                         self.inline_script_hashes.push(format!("'{}'", hash));
                     }
                 }
@@ -210,10 +361,10 @@ impl CspGenerator {
             return;
         };
         for element in document.select(&style_sel) {
+            // Same raw-byte rule as scripts — no trimming.
             let inline_css: String = element.text().collect::<String>();
-            let trimmed = inline_css.trim();
-            if !trimmed.is_empty() {
-                let hash = generate_sri_hash(trimmed.as_bytes());
+            if !inline_css.is_empty() {
+                let hash = generate_sri_hash(inline_css.as_bytes());
                 self.inline_style_hashes.push(format!("'{}'", hash));
             }
         }
@@ -233,6 +384,11 @@ impl CspGenerator {
 
         let mut scripts = self.script_src.clone();
         scripts.extend(self.inline_script_hashes.clone());
+        if self.wasm {
+            // WebAssembly compilation is gated by script-src — without
+            // 'wasm-unsafe-eval' a self-hosted .wasm build breaks.
+            scripts.push("'wasm-unsafe-eval'".to_string());
+        }
         directives.push(format!("script-src {}", scripts.join(" ")));
 
         let mut styles = self.style_src.clone();
@@ -244,16 +400,48 @@ impl CspGenerator {
         directives.push(format!("connect-src {}", self.connect_src.join(" ")));
         directives.push("object-src 'none'".to_string());
         directives.push("base-uri 'self'".to_string());
+        directives.push("frame-ancestors 'none'".to_string());
+        directives.push("form-action 'self'".to_string());
+        directives.push("worker-src 'self'".to_string());
+        directives.push("manifest-src 'self'".to_string());
+        if self.wasm {
+            directives.push("wasm-src 'self'".to_string());
+        }
+        if self.trusted_types {
+            directives.push("require-trusted-types-for 'script'".to_string());
+        }
+        if let Some(uri) = &self.report_uri {
+            directives.push(format!("report-uri {}", uri));
+        }
 
         directives.join("; ")
     }
 
+    /// CSP usable inside a `<meta http-equiv>` tag: `frame-ancestors` is
+    /// invalid there (browsers ignore the whole directive with a warning),
+    /// so it is dropped — the rest is identical to the header policy.
+    pub fn generate_meta(&self) -> String {
+        self.generate()
+            .split("; ")
+            .filter(|d| !d.starts_with("frame-ancestors"))
+            .collect::<Vec<_>>()
+            .join("; ")
+    }
+
     pub fn generate_headers_file(&self, _out_dir: &Path) -> String {
         let csp = self.generate();
-        format!(
-            "/*\n  Content-Security-Policy: {}\n  X-Content-Type-Options: nosniff\n  X-Frame-Options: DENY\n  Referrer-Policy: strict-origin-when-cross-origin\n",
-            csp
-        )
+        let coop = if self.coep {
+            "same-origin"
+        } else {
+            "same-origin-allow-popups"
+        };
+        let mut headers = format!(
+            "/*\n  Content-Security-Policy: {csp}\n  X-Content-Type-Options: nosniff\n  X-Frame-Options: DENY\n  Referrer-Policy: strict-origin-when-cross-origin\n  Permissions-Policy: camera=(), microphone=(), geolocation=(), payment=(), usb=()\n  Cross-Origin-Opener-Policy: {coop}\n  Cross-Origin-Resource-Policy: same-origin\n  X-Permitted-Cross-Domain-Policies: none\n  X-DNS-Prefetch-Control: off\n"
+        );
+        if self.coep {
+            headers.push_str("  Cross-Origin-Embedder-Policy: require-corp\n");
+        }
+        headers
     }
 }
 
@@ -263,9 +451,116 @@ impl Default for CspGenerator {
     }
 }
 
-pub fn generate_csp_from_build(html: &str, out_dir: &Path) -> String {
+/// Insert `<meta http-equiv="Content-Security-Policy" content="csp">` right
+/// after `<head ...>` — the `_headers` file only works on Netlify-style
+/// static hosts; the meta tag carries the same policy everywhere else.
+/// If the HTML already has a CSP meta tag it is left untouched.
+pub fn inject_csp_meta(html: &str, csp: &str) -> String {
+    if html.contains("http-equiv=\"Content-Security-Policy\"")
+        || html.contains("http-equiv='Content-Security-Policy'")
+    {
+        return html.to_string();
+    }
+    let Some(head_start) = html.find("<head") else {
+        return html.to_string();
+    };
+    let Some(open_end) = html[head_start..].find('>').map(|i| head_start + i + 1) else {
+        return html.to_string();
+    };
+    let escaped = csp
+        .replace('&', "&amp;")
+        .replace('"', "&quot;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;");
+    format!(
+        "{}<meta http-equiv=\"Content-Security-Policy\" content=\"{}\">\n{}",
+        &html[..open_end],
+        escaped,
+        &html[open_end..]
+    )
+}
+
+/// Scan emitted HTML for inline event handlers (`onclick=`, `onload=` …).
+///
+/// Returns the offending attribute names found. Inline handlers require
+/// `'unsafe-inline'` to run under CSP — emitted markup carrying them either
+/// breaks the policy or silently fails. Under `security.preset = "strict"`
+/// the build refuses to ship them; otherwise they are a loud warning.
+pub fn detect_inline_handlers(html: &str) -> Vec<String> {
+    let mut found = Vec::new();
+    for (start, end) in tag_spans(html, &[]) {
+        let tag = &html[start..end];
+        let bytes = tag.as_bytes();
+        let mut i = 1;
+        // Skip the tag name.
+        while i < bytes.len() && !bytes[i].is_ascii_whitespace() && bytes[i] != b'>' {
+            i += 1;
+        }
+        // Walk attributes; collect names beginning with "on".
+        while i < bytes.len() {
+            while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+                i += 1;
+            }
+            if i >= bytes.len() || bytes[i] == b'>' || bytes[i] == b'/' {
+                break;
+            }
+            let nstart = i;
+            while i < bytes.len()
+                && !bytes[i].is_ascii_whitespace()
+                && bytes[i] != b'='
+                && bytes[i] != b'>'
+            {
+                i += 1;
+            }
+            let name = &tag[nstart..i];
+            while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+                i += 1;
+            }
+            if i < bytes.len() && bytes[i] == b'=' {
+                i += 1;
+                while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+                    i += 1;
+                }
+                if i < bytes.len() && (bytes[i] == b'"' || bytes[i] == b'\'') {
+                    let q = bytes[i];
+                    i += 1;
+                    while i < bytes.len() && bytes[i] != q {
+                        i += 1;
+                    }
+                    i += 1;
+                } else {
+                    while i < bytes.len() && !bytes[i].is_ascii_whitespace() && bytes[i] != b'>' {
+                        i += 1;
+                    }
+                }
+            }
+            if name.len() > 2 && name[..2].eq_ignore_ascii_case("on") {
+                found.push(name.to_ascii_lowercase());
+            }
+        }
+    }
+    found
+}
+
+pub fn generate_csp_from_build(
+    html: &str,
+    out_dir: &Path,
+    sec: &crate::config::SecurityConfig,
+) -> String {
     let mut csp_gen = CspGenerator::new();
     csp_gen.analyze_html(html);
+    csp_gen.set_coep(sec.coep);
+    csp_gen.set_trusted_types(sec.trusted_types);
+    csp_gen.set_report_uri(sec.report_uri.as_deref());
+    // Emit wasm-src + 'wasm-unsafe-eval' only when the build actually
+    // produced WebAssembly — no point widening the policy otherwise.
+    let mut emitted = Vec::new();
+    collect_files(out_dir, &mut std::collections::HashSet::new(), &mut emitted);
+    let has_wasm = emitted.iter().any(|p| {
+        p.extension()
+            .is_some_and(|x| x.eq_ignore_ascii_case("wasm"))
+    });
+    csp_gen.set_wasm(has_wasm);
     let headers = csp_gen.generate_headers_file(out_dir);
 
     let headers_path = out_dir.join("_headers");
@@ -283,7 +578,7 @@ pub fn generate_csp_from_build(html: &str, out_dir: &Path) -> String {
 
 // ── Feature 83: Dependency vulnerability scanning ─────────────────────
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Vulnerability {
     pub package: String,
     pub version: String,
@@ -294,7 +589,7 @@ pub struct Vulnerability {
     pub patch_version: Option<String>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum VulnerabilitySeverity {
     Critical,
     High,
@@ -323,166 +618,351 @@ impl VulnerabilitySeverity {
     }
 }
 
-pub fn scan_vulnerabilities(root: &Path) -> Vec<Vulnerability> {
-    let mut vulns = Vec::new();
-    let pkg_json = root.join("package.json");
-    if !pkg_json.is_file() {
-        return vulns;
+/// Where vulnerability results came from — honest labelling matters: a
+/// "no vulnerabilities found" line means very different things depending on
+/// whether OSV.dev actually answered.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VulnScanSource {
+    /// Live response from OSV.dev.
+    Osv,
+    /// Cached response from a previous successful query (offline run).
+    Cached,
+    /// OSV.dev unreachable and no cache — the scan did NOT happen.
+    Unavailable,
+    /// No installed dependencies found to check.
+    NoDeps,
+}
+
+/// Result of a dependency vulnerability scan.
+#[derive(Debug, Clone)]
+pub struct VulnScan {
+    pub vulnerabilities: Vec<Vulnerability>,
+    pub source: VulnScanSource,
+}
+
+const OSV_ENDPOINT: &str = "https://api.osv.dev/v1/querybatch";
+const OSV_CACHE_FILE: &str = "node_modules/.pledge-cache/osv-cache.json";
+/// Cached OSV results are reused for this long between live refreshes.
+const OSV_CACHE_TTL_SECS: u64 = 24 * 3600;
+
+/// Collect `name -> version` for *installed* packages (concrete versions —
+/// OSV needs an exact version, a `^x.y.z` range cannot be queried).
+fn installed_packages(root: &Path) -> Vec<(String, String)> {
+    let mut deps = Vec::new();
+    let nm = root.join("node_modules");
+    let Ok(entries) = std::fs::read_dir(&nm) else {
+        return deps;
+    };
+    let mut dirs: Vec<PathBuf> = Vec::new();
+    for e in entries.flatten() {
+        let p = e.path();
+        if !p.is_dir() {
+            continue;
+        }
+        let name = e.file_name().to_string_lossy().to_string();
+        if name.starts_with('@') {
+            if let Ok(scoped) = std::fs::read_dir(&p) {
+                for se in scoped.flatten() {
+                    let sp = se.path();
+                    if sp.is_dir() {
+                        dirs.push(sp);
+                    }
+                }
+            }
+        } else {
+            dirs.push(p);
+        }
     }
+    for dir in dirs {
+        let pj = dir.join("package.json");
+        let Ok(content) = std::fs::read_to_string(&pj) else {
+            continue;
+        };
+        let Ok(json) = serde_json::from_str::<serde_json::Value>(&content) else {
+            continue;
+        };
+        let (Some(name), Some(version)) = (
+            json.get("name").and_then(|v| v.as_str()),
+            json.get("version").and_then(|v| v.as_str()),
+        ) else {
+            continue;
+        };
+        deps.push((name.to_string(), version.to_string()));
+    }
+    deps
+}
 
-    let content = match std::fs::read_to_string(&pkg_json) {
-        Ok(c) => c,
-        Err(_) => return vulns,
-    };
-    let json: serde_json::Value = match serde_json::from_str(&content) {
-        Ok(j) => j,
-        Err(_) => return vulns,
-    };
+#[derive(Serialize, Deserialize)]
+struct OsvCache {
+    fetched_at: u64,
+    /// `name@version` -> vulns
+    results: HashMap<String, Vec<Vulnerability>>,
+}
 
-    let mut deps = HashMap::new();
-    for key in &["dependencies", "devDependencies", "peerDependencies"] {
-        if let Some(obj) = json.get(key).and_then(|v| v.as_object()) {
-            for (name, version) in obj {
-                deps.insert(name.clone(), version.as_str().unwrap_or("*").to_string());
+fn osv_cache_path(root: &Path) -> PathBuf {
+    root.join(OSV_CACHE_FILE)
+}
+
+fn read_osv_cache(root: &Path) -> Option<OsvCache> {
+    let raw = std::fs::read_to_string(osv_cache_path(root)).ok()?;
+    serde_json::from_str(&raw).ok()
+}
+
+fn write_osv_cache(root: &Path, results: &HashMap<String, Vec<Vulnerability>>) {
+    let cache = OsvCache {
+        fetched_at: std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0),
+        results: results.clone(),
+    };
+    if let Ok(json) = serde_json::to_string(&cache) {
+        let path = osv_cache_path(root);
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let _ = std::fs::write(&path, json);
+    }
+}
+
+fn severity_from_osv(v: &serde_json::Value) -> VulnerabilitySeverity {
+    // GHSA entries carry database_specific.severity: CRITICAL/HIGH/MODERATE/LOW
+    if let Some(s) = v
+        .get("database_specific")
+        .and_then(|d| d.get("severity"))
+        .and_then(|s| s.as_str())
+    {
+        return match s.to_ascii_uppercase().as_str() {
+            "CRITICAL" => VulnerabilitySeverity::Critical,
+            "HIGH" => VulnerabilitySeverity::High,
+            "MODERATE" | "MEDIUM" => VulnerabilitySeverity::Medium,
+            "LOW" => VulnerabilitySeverity::Low,
+            _ => VulnerabilitySeverity::Info,
+        };
+    }
+    // Unknown severity: report as Medium rather than risk silently
+    // under-labelling a real advisory.
+    VulnerabilitySeverity::Medium
+}
+
+fn osv_vuln_to_finding(pkg: &str, ver: &str, v: &serde_json::Value) -> Vulnerability {
+    let id = v
+        .get("id")
+        .and_then(|i| i.as_str())
+        .unwrap_or("")
+        .to_string();
+    let cve = v
+        .get("aliases")
+        .and_then(|a| a.as_array())
+        .and_then(|a| {
+            a.iter()
+                .filter_map(|x| x.as_str())
+                .find(|x| x.starts_with("CVE-"))
+        })
+        .map(|s| s.to_string());
+    let patch_version = v.get("affected").and_then(|a| a.as_array()).and_then(|a| {
+        a.iter().find_map(|aff| {
+            aff.get("ranges")?.as_array()?.iter().find_map(|r| {
+                r.get("events")?.as_array()?.iter().find_map(|e| {
+                    e.get("fixed")
+                        .and_then(|f| f.as_str())
+                        .map(|s| s.to_string())
+                })
+            })
+        })
+    });
+    Vulnerability {
+        package: pkg.to_string(),
+        version: ver.to_string(),
+        severity: severity_from_osv(v),
+        title: v
+            .get("summary")
+            .and_then(|s| s.as_str())
+            .unwrap_or("Vulnerability reported by OSV")
+            .to_string(),
+        cve,
+        url: Some(format!("https://osv.dev/vulnerability/{}", id)),
+        patch_version,
+    }
+}
+
+/// Query OSV.dev for the given `(name, version)` pairs. Returns a map of
+/// `name@version` -> findings (only entries WITH vulns are present).
+fn query_osv(deps: &[(String, String)]) -> anyhow::Result<HashMap<String, Vec<Vulnerability>>> {
+    let endpoint = std::env::var("PLEDGE_OSV_ENDPOINT")
+        .ok()
+        .filter(|e| !e.is_empty())
+        .unwrap_or_else(|| OSV_ENDPOINT.to_string());
+    let agent: ureq::Agent = ureq::Agent::config_builder()
+        .timeout_global(Some(std::time::Duration::from_secs(20)))
+        .build()
+        .into();
+
+    let mut out: HashMap<String, Vec<Vulnerability>> = HashMap::new();
+    for chunk in deps.chunks(1000) {
+        let queries: Vec<serde_json::Value> = chunk
+            .iter()
+            .map(|(name, version)| {
+                serde_json::json!({
+                    "package": {"name": name, "ecosystem": "npm"},
+                    "version": version,
+                })
+            })
+            .collect();
+        let body = serde_json::json!({ "queries": queries });
+        let mut resp = agent.post(&endpoint).send_json(&body)?;
+        let text = resp.body_mut().read_to_string()?;
+        let parsed: serde_json::Value = serde_json::from_str(&text)?;
+        let Some(results) = parsed.get("results").and_then(|r| r.as_array()) else {
+            continue;
+        };
+        for ((name, version), res) in chunk.iter().zip(results.iter()) {
+            let Some(vulns) = res.get("vulns").and_then(|v| v.as_array()) else {
+                continue;
+            };
+            let findings: Vec<Vulnerability> = vulns
+                .iter()
+                .map(|v| osv_vuln_to_finding(name, version, v))
+                .collect();
+            if !findings.is_empty() {
+                out.insert(format!("{}@{}", name, version), findings);
             }
         }
     }
+    Ok(out)
+}
 
-    for (name, version) in &deps {
-        if let Some(known) = check_advisory_database(name, version) {
-            vulns.extend(known);
+/// Scan installed dependencies against the OSV.dev advisory database.
+/// Results are cached under `node_modules/.pledge-cache/osv-cache.json`
+/// (24h TTL) so offline/CI runs still report findings; when the network is
+/// unavailable the cache is used regardless of age and the result is
+/// honestly labelled `Cached`/`Unavailable`.
+pub fn scan_vulnerabilities(root: &Path) -> VulnScan {
+    let deps = installed_packages(root);
+    if deps.is_empty() {
+        // No node_modules — fall back to declared deps whose spec is an
+        // exact version (ranges are not OSV-queryable).
+        let pkg_json = root.join("package.json");
+        if let Ok(content) = std::fs::read_to_string(&pkg_json)
+            && let Ok(json) = serde_json::from_str::<serde_json::Value>(&content)
+        {
+            let mut declared = Vec::new();
+            for key in &["dependencies", "devDependencies", "peerDependencies"] {
+                if let Some(obj) = json.get(key).and_then(|v| v.as_object()) {
+                    for (name, version) in obj {
+                        let v = version.as_str().unwrap_or("");
+                        if v.chars().next().is_some_and(|c| c.is_ascii_digit()) {
+                            declared.push((name.clone(), v.to_string()));
+                        }
+                    }
+                }
+            }
+            if declared.is_empty() {
+                return VulnScan {
+                    vulnerabilities: Vec::new(),
+                    source: VulnScanSource::NoDeps,
+                };
+            }
+            return scan_with_cache(root, &declared);
+        }
+        return VulnScan {
+            vulnerabilities: Vec::new(),
+            source: VulnScanSource::NoDeps,
+        };
+    }
+    scan_with_cache(root, &deps)
+}
+
+fn scan_with_cache(root: &Path, deps: &[(String, String)]) -> VulnScan {
+    let offline = std::env::var("PLEDGE_OSV_OFFLINE")
+        .ok()
+        .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
+
+    let cache = read_osv_cache(root);
+    let cache_fresh = cache.as_ref().is_some_and(|c| {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        now.saturating_sub(c.fetched_at) < OSV_CACHE_TTL_SECS
+    });
+
+    // Fresh cache (or explicit offline mode) serves without a round-trip.
+    if let Some(c) = &cache
+        && (cache_fresh || offline)
+    {
+        return VulnScan {
+            vulnerabilities: collect_cached(deps, c),
+            source: VulnScanSource::Cached,
+        };
+    }
+
+    match query_osv(deps) {
+        Ok(results) => {
+            write_osv_cache(root, &results);
+            let mut vulns: Vec<Vulnerability> = results.into_values().flatten().collect();
+            vulns.sort_by(|a, b| a.package.cmp(&b.package));
+            info!(
+                "OSV scan: {} vulnerabilities across {} packages",
+                vulns.len(),
+                deps.len()
+            );
+            VulnScan {
+                vulnerabilities: vulns,
+                source: VulnScanSource::Osv,
+            }
+        }
+        Err(e) => {
+            if let Some(c) = &cache {
+                warn!("OSV.dev unreachable ({}); using stale cached results", e);
+                return VulnScan {
+                    vulnerabilities: collect_cached(deps, c),
+                    source: VulnScanSource::Cached,
+                };
+            }
+            warn!("OSV.dev unreachable and no cached results: {}", e);
+            VulnScan {
+                vulnerabilities: Vec::new(),
+                source: VulnScanSource::Unavailable,
+            }
         }
     }
+}
 
-    if vulns.is_empty() {
-        info!("No known vulnerabilities found in {} packages", deps.len());
-    } else {
-        warn!(
-            "Found {} vulnerabilities in {} packages",
-            vulns.len(),
-            deps.len()
-        );
-    }
+fn collect_cached(deps: &[(String, String)], cache: &OsvCache) -> Vec<Vulnerability> {
+    let mut vulns: Vec<Vulnerability> = deps
+        .iter()
+        .filter_map(|(n, v)| cache.results.get(&format!("{}@{}", n, v)))
+        .flatten()
+        .cloned()
+        .collect();
+    vulns.sort_by(|a, b| a.package.cmp(&b.package));
     vulns
 }
 
-fn check_advisory_database(package: &str, version: &str) -> Option<Vec<Vulnerability>> {
-    let advisories: &[(&str, &str, &str, VulnerabilitySeverity, &str, &str, &str)] = &[
-        (
-            "lodash",
-            "<4.17.21",
-            "CVE-2021-23337",
-            VulnerabilitySeverity::High,
-            "Command injection via template",
-            "https://npmjs.com/advisories/1673",
-            "4.17.21",
-        ),
-        (
-            "minimist",
-            "<1.2.6",
-            "CVE-2022-21222",
-            VulnerabilitySeverity::Medium,
-            "Prototype pollution",
-            "https://npmjs.com/advisories/2392",
-            "1.2.6",
-        ),
-        (
-            "axios",
-            "<0.21.1",
-            "CVE-2021-3749",
-            VulnerabilitySeverity::High,
-            "SSRF vulnerability",
-            "https://npmjs.com/advisories/1594",
-            "0.21.1",
-        ),
-        (
-            "ws",
-            "<7.4.6",
-            "CVE-2021-32615",
-            VulnerabilitySeverity::Medium,
-            "DoS via large WebSocket message",
-            "https://npmjs.com/advisories/1748",
-            "7.4.6",
-        ),
-        (
-            "node-forge",
-            "<1.3.0",
-            "CVE-2022-24772",
-            VulnerabilitySeverity::High,
-            "Prototype pollution",
-            "https://npmjs.com/advisories/2501",
-            "1.3.0",
-        ),
-        (
-            "minimatch",
-            "<3.0.5",
-            "CVE-2022-3517",
-            VulnerabilitySeverity::High,
-            "ReDoS via pattern",
-            "https://npmjs.com/advisories/2513",
-            "3.0.5",
-        ),
-        (
-            "json-schema",
-            "<0.4.0",
-            "CVE-2021-27787",
-            VulnerabilitySeverity::High,
-            "Prototype pollution",
-            "https://npmjs.com/advisories/1671",
-            "0.4.0",
-        ),
-    ];
-
-    let mut found = Vec::new();
-    for (pkg, affected, cve, severity, title, url, patch) in advisories {
-        if *pkg == package && version_matches(version, affected) {
-            found.push(Vulnerability {
-                package: package.to_string(),
-                version: version.to_string(),
-                severity: *severity,
-                title: title.to_string(),
-                cve: Some(cve.to_string()),
-                url: Some(url.to_string()),
-                patch_version: Some(patch.to_string()),
-            });
+pub fn format_vulnerability_report(scan: &VulnScan) -> String {
+    let source_line = match scan.source {
+        VulnScanSource::Osv => "  \x1b[90mSource: OSV.dev (live)\x1b[0m\n".to_string(),
+        VulnScanSource::Cached => {
+            "  \x1b[90mSource: OSV.dev (cached — run online to refresh)\x1b[0m\n".to_string()
         }
-    }
-    if found.is_empty() { None } else { Some(found) }
-}
-
-fn version_matches(version: &str, range: &str) -> bool {
-    if range.starts_with('<') {
-        let target = range.trim_start_matches('<').trim();
-        return semver_less_than(version, target);
-    }
-    false
-}
-
-fn semver_less_than(a: &str, b: &str) -> bool {
-    let parse = |s: &str| -> Vec<u32> {
-        s.split('.')
-            .filter_map(|p| p.split('-').next().and_then(|n| n.parse().ok()))
-            .collect()
+        VulnScanSource::Unavailable => {
+            return "  \x1b[33m⚠\x1b[0m Vulnerability scan unavailable — OSV.dev unreachable and no cached results.\n  \x1b[90mThis is NOT a clean bill of health; no dependencies were checked.\x1b[0m".to_string();
+        }
+        VulnScanSource::NoDeps => {
+            return "  \x1b[90m— no installed dependencies found to check\x1b[0m".to_string();
+        }
     };
-    let va = parse(a);
-    let vb = parse(b);
-    for i in 0..va.len().min(vb.len()) {
-        if va[i] < vb[i] {
-            return true;
-        }
-        if va[i] > vb[i] {
-            return false;
-        }
-    }
-    va.len() < vb.len()
-}
-
-pub fn format_vulnerability_report(vulns: &[Vulnerability]) -> String {
+    let vulns = &scan.vulnerabilities;
     if vulns.is_empty() {
-        return "  \x1b[32m✓\x1b[0m No known vulnerabilities found".to_string();
+        return format!(
+            "{}  \x1b[32m✓\x1b[0m No known vulnerabilities found",
+            source_line
+        );
     }
     let mut out = format!(
-        "  \x1b[33m⚠\x1b[0m Found {} vulnerabilities\n\n",
+        "{}  \x1b[33m⚠\x1b[0m Found {} vulnerabilities\n\n",
+        source_line,
         vulns.len()
     );
     for v in vulns {
@@ -770,8 +1250,10 @@ const SECRET_PATTERNS: &[(&str, &str)] = &[
 ];
 
 /// Minimum length for a `.env` value to be worth leak-checking — shorter
-/// values ("true", "8080", "dev") would flag every chunk.
-const MIN_ENV_VALUE_LEN: usize = 12;
+/// values ("true", "8080", "dev") would flag every chunk. 8 chars still
+/// excludes all the common config literals while catching `hunter2`-class
+/// passwords the old threshold (12) let through.
+const MIN_ENV_VALUE_LEN: usize = 8;
 
 /// Shannon entropy of a byte string in bits/char.
 fn shannon_entropy(s: &str) -> f64 {
@@ -803,7 +1285,32 @@ pub fn scan_code_for_secrets(
     file: &str,
     leaked_env: &[(String, String)],
 ) -> Vec<SecretFinding> {
+    scan_code_for_secrets_full(code, file, leaked_env, &[])
+}
+
+/// [`scan_code_for_secrets`] plus caller-supplied regexes
+/// (`security.secretPatterns`, SECURITY-100 goal 18) — org-specific
+/// credential shapes merged into the hard-finding tier.
+pub fn scan_code_for_secrets_full(
+    code: &str,
+    file: &str,
+    leaked_env: &[(String, String)],
+    extra_patterns: &[regex::Regex],
+) -> Vec<SecretFinding> {
     let mut findings = Vec::new();
+
+    for re in extra_patterns {
+        for m in re.find_iter(code) {
+            let line = code[..m.start()].bytes().filter(|&b| b == b'\n').count() + 1;
+            findings.push(SecretFinding {
+                file: file.to_string(),
+                line,
+                kind: "custom secret pattern".to_string(),
+                redacted: redact(m.as_str()),
+                hard: true,
+            });
+        }
+    }
 
     for (kind, pattern) in SECRET_PATTERNS {
         let re = regex::Regex::new(pattern).expect("static secret pattern");
@@ -820,9 +1327,28 @@ pub fn scan_code_for_secrets(
     }
 
     for (name, value) in leaked_env {
-        if value.len() >= MIN_ENV_VALUE_LEN && code.contains(value.as_str()) {
-            // Find the first occurrence's line for the report.
-            let pos = code.find(value.as_str()).unwrap_or(0);
+        if value.len() < MIN_ENV_VALUE_LEN {
+            continue;
+        }
+        // The emitted bundle contains the serde_json-escaped form of the
+        // value (quotes, backslashes, control chars escaped), not the raw
+        // .env text — check both so a secret containing `"` or a newline
+        // is still caught.
+        let json_inner = serde_json::to_string(value).unwrap_or_default();
+        let json_inner = json_inner.trim_matches('"');
+        // Encoded renderings (SECURITY-100 goal 17): a bundler that emits a
+        // base64/hex representation still ships the secret — check those
+        // forms too, not just the raw + JSON-escaped text.
+        let b64 = base64_encode(value.as_bytes());
+        let hex_form = hex::encode(value.as_bytes());
+        let candidates: [&str; 4] =
+            [value.as_str(), json_inner, b64.as_str(), hex_form.as_str()];
+        if let Some((pos, _)) = candidates
+            .iter()
+            .filter(|c| !c.is_empty())
+            .filter_map(|c| code.find(c).map(|p| (p, *c)))
+            .min_by_key(|(p, _)| *p)
+        {
             let line = code[..pos].bytes().filter(|&b| b == b'\n').count() + 1;
             findings.push(SecretFinding {
                 file: file.to_string(),
@@ -876,14 +1402,370 @@ pub fn format_secret_findings(findings: &[SecretFinding]) -> String {
 
 // ── Utility ───────────────────────────────────────────────────────────
 
-fn simple_sha256(data: &[u8]) -> Vec<u8> {
-    let mut hasher = Sha256::new();
-    hasher.update(data);
-    hasher.finalize().to_vec()
-}
-
 fn base64_encode(data: &[u8]) -> String {
     general_purpose::STANDARD.encode(data)
+}
+
+// ── Canonical JSON + document signing ─────────────────────────────────
+//
+// The route manifest (`__pledge_ps_manifest.json`) is signed over a
+// canonical JSON serialization — object keys sorted recursively, compact
+// (no whitespace), primitives in standard JSON form. PledgeStack's
+// `bundler-pledgepack/manifest.ts` reproduces these exact bytes to verify
+// the Ed25519 signature, so the canonical form is a cross-repo contract:
+// DO NOT change it without a matching change there and a bump to
+// `PLEDGESTACK_MANIFEST_SCHEMA_VERSION`.
+//
+// Constraint both sides rely on: the manifest contains only JSON
+// primitives, arrays and objects — numbers are small integers, strings
+// are valid UTF-8. Non-integer floats would serialize differently across
+// serde_json and JSON.stringify.
+
+/// Serialize `v` canonically: sorted object keys recursively, compact.
+pub fn canonical_json(v: &serde_json::Value) -> Vec<u8> {
+    let mut out = Vec::new();
+    write_canonical(v, &mut out);
+    out
+}
+
+fn write_canonical(v: &serde_json::Value, out: &mut Vec<u8>) {
+    use serde_json::Value;
+    match v {
+        Value::Object(map) => {
+            out.push(b'{');
+            // Sort explicitly — serde_json::Map order depends on the
+            // `preserve_order` feature flag elsewhere in the build graph.
+            let mut keys: Vec<&String> = map.keys().collect();
+            keys.sort();
+            for (i, k) in keys.iter().enumerate() {
+                if i > 0 {
+                    out.push(b',');
+                }
+                out.extend_from_slice(
+                    serde_json::to_string(k).unwrap_or_default().as_bytes(),
+                );
+                out.push(b':');
+                write_canonical(&map[*k], out);
+            }
+            out.push(b'}');
+        }
+        Value::Array(items) => {
+            out.push(b'[');
+            for (i, item) in items.iter().enumerate() {
+                if i > 0 {
+                    out.push(b',');
+                }
+                write_canonical(item, out);
+            }
+            out.push(b']');
+        }
+        // Primitives serialize identically under serde_json and
+        // JSON.stringify for this contract's value domain.
+        _ => out.extend_from_slice(serde_json::to_string(v).unwrap_or_default().as_bytes()),
+    }
+}
+
+/// Sign `document`'s canonical JSON form with the Ed25519 key derived
+/// from `sign_env`'s value (same derivation as `PLEDGE_DIST_SIGN_KEY`).
+/// Returns `(signature_hex, verifying_key_hex)`, or `None` when the env
+/// var is unset. `signature`/`public_key` fields already inside the
+/// document are excluded from the payload before signing.
+pub fn sign_document_with_env_key(
+    document: &serde_json::Value,
+    sign_env: &str,
+) -> anyhow::Result<Option<(String, String)>> {
+    let seed = std::env::var(sign_env).ok().map(zeroize::Zeroizing::new);
+    let Some(seed) = seed else {
+        return Ok(None);
+    };
+    let mut unsigned = document.clone();
+    if let Some(obj) = unsigned.as_object_mut() {
+        obj.remove("signature");
+        obj.remove("public_key");
+    }
+    let payload = canonical_json(&unsigned);
+    let (sk, vk) = pledgepack_cache::advanced::derive_signing_keypair(seed.as_bytes());
+    use ed25519_dalek::Signer;
+    Ok(Some((
+        hex::encode(sk.sign(&payload).to_bytes()),
+        hex::encode(vk.to_bytes()),
+    )))
+}
+
+// ── Signed output manifest ────────────────────────────────────────────
+//
+// `dist/.pledge-manifest.json` binds every emitted file to a sha256 digest
+// and — when `PLEDGE_DIST_SIGN_KEY` is set — an Ed25519 signature over the
+// manifest payload. `pledgepack verify-dist <dir>` recomputes the hashes
+// and checks the signature against `PLEDGE_DIST_TRUSTED_KEYS`, so a
+// deployer can prove the artifact they serve is the artifact that was
+// built (tamper-evidence on the CDN/origin side, not just the registry).
+
+pub const DIST_MANIFEST_NAME: &str = ".pledge-manifest.json";
+/// Seed for the Ed25519 signing key (same derivation convention as
+/// `PLEDGE_CACHE_SIGN_KEY`). The raw env value is the seed, not hex.
+pub const DIST_SIGN_KEY_ENV: &str = "PLEDGE_DIST_SIGN_KEY";
+/// Comma-separated hex Ed25519 verifying keys accepted by `verify-dist`.
+pub const DIST_TRUSTED_KEYS_ENV: &str = "PLEDGE_DIST_TRUSTED_KEYS";
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DistManifest {
+    /// Manifest format version — verifiers must refuse unknown versions.
+    pub version: u32,
+    pub tool: String,
+    /// Hash of the build configuration — binds files to the build inputs.
+    pub config_hash: String,
+    /// Relative path → lowercase hex sha256, sorted for canonical output.
+    pub files: std::collections::BTreeMap<String, String>,
+    /// Hex Ed25519 signature over [`manifest_payload`], if signed.
+    pub signature: Option<String>,
+    /// Hex verifying key of the signer. Transport only — trust comes from
+    /// `PLEDGE_DIST_TRUSTED_KEYS`, never from a key the manifest carries.
+    pub public_key: Option<String>,
+}
+
+/// Canonical bytes covered by the signature: JSON of the unsigned fields
+/// (BTreeMap ordering makes this deterministic).
+fn manifest_payload(m: &DistManifest) -> anyhow::Result<Vec<u8>> {
+    #[derive(Serialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Payload<'a> {
+        version: u32,
+        tool: &'a str,
+        config_hash: &'a str,
+        files: &'a std::collections::BTreeMap<String, String>,
+    }
+    serde_json::to_vec(&Payload {
+        version: m.version,
+        tool: &m.tool,
+        config_hash: &m.config_hash,
+        files: &m.files,
+    })
+    .map_err(Into::into)
+}
+
+/// Hash every file under `out_dir` and write `.pledge-manifest.json`,
+/// signing it when `PLEDGE_DIST_SIGN_KEY` is present. The manifest binds
+/// files to a hash of the resolved [`PledgeConfig`] so a manifest produced
+/// under different build settings cannot match. Returns whether the
+/// manifest was signed.
+pub fn write_dist_manifest(
+    out_dir: &Path,
+    config: &crate::config::PledgeConfig,
+) -> anyhow::Result<bool> {
+    let config_json =
+        serde_json::to_vec(config).unwrap_or_else(|_| format!("{:?}", config).into_bytes());
+    let config_hash = hex::encode(sha2::Sha256::digest(&config_json));
+    // Zeroizing so the env-read seed's heap copy is scrubbed after the
+    // keypair is derived (SECURITY-100 goal 16).
+    let seed = std::env::var(DIST_SIGN_KEY_ENV)
+        .ok()
+        .map(zeroize::Zeroizing::new);
+    write_dist_manifest_with_seed(out_dir, &config_hash, seed.as_deref().map(|s| s.as_str()))
+}
+
+/// Recursive file listing without an extra dep; `seen_dirs` holds
+/// canonicalized directories so a symlinked-dir cycle can't loop forever.
+fn collect_files(
+    dir: &Path,
+    seen_dirs: &mut std::collections::HashSet<PathBuf>,
+    out: &mut Vec<PathBuf>,
+) {
+    if let Ok(canon) = std::fs::canonicalize(dir)
+        && !seen_dirs.insert(canon)
+    {
+        return;
+    }
+    let Ok(rd) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in rd.flatten() {
+        let p = entry.path();
+        if p.is_dir() {
+            collect_files(&p, seen_dirs, out);
+        } else if p.is_file() {
+            out.push(p);
+        }
+    }
+}
+
+/// Lower-level variant taking a precomputed `config_hash` and an explicit
+/// signing seed (`None` = unsigned). Tests use this to avoid env races.
+pub fn write_dist_manifest_with_seed(
+    out_dir: &Path,
+    config_hash: &str,
+    signing_seed: Option<&str>,
+) -> anyhow::Result<bool> {
+    let mut files = std::collections::BTreeMap::new();
+    let mut paths = Vec::new();
+    collect_files(out_dir, &mut std::collections::HashSet::new(), &mut paths);
+    for path in paths {
+        let rel = path.strip_prefix(out_dir).unwrap_or(&path);
+        if rel.file_name().is_some_and(|n| n == DIST_MANIFEST_NAME) {
+            continue;
+        }
+        let content = std::fs::read(&path)?;
+        let rel_str = rel.to_string_lossy().replace('\\', "/");
+        files.insert(rel_str, hex::encode(sha2::Sha256::digest(&content)));
+    }
+
+    let mut manifest = DistManifest {
+        version: 1,
+        tool: format!("pledgepack {}", env!("CARGO_PKG_VERSION")),
+        config_hash: config_hash.to_string(),
+        files,
+        signature: None,
+        public_key: None,
+    };
+
+    let signed = if let Some(seed) = signing_seed {
+        let (sk, vk) = pledgepack_cache::advanced::derive_signing_keypair(seed.as_bytes());
+        let payload = manifest_payload(&manifest)?;
+        use ed25519_dalek::Signer;
+        manifest.signature = Some(hex::encode(sk.sign(&payload).to_bytes()));
+        manifest.public_key = Some(hex::encode(vk.to_bytes()));
+        true
+    } else {
+        false
+    };
+
+    let json = serde_json::to_string_pretty(&manifest)?;
+    std::fs::write(out_dir.join(DIST_MANIFEST_NAME), json)?;
+    Ok(signed)
+}
+
+/// What `verify-dist` found wrong — empty means clean.
+pub struct DistVerifyReport {
+    pub missing_manifest: bool,
+    pub unsigned: bool,
+    pub signature_valid: Option<bool>,
+    pub changed_files: Vec<String>,
+    pub missing_files: Vec<String>,
+    pub extra_files: Vec<String>,
+    pub errors: Vec<String>,
+}
+
+/// Recompute every hash in `dir` and compare with the manifest; verify the
+/// Ed25519 signature when trusted keys are available via
+/// `PLEDGE_DIST_TRUSTED_KEYS` (or when the manifest carries its signer key
+/// — reported as self-signed, integrity-only).
+pub fn verify_dist_manifest(dir: &Path) -> anyhow::Result<DistVerifyReport> {
+    let mut report = DistVerifyReport {
+        missing_manifest: false,
+        unsigned: false,
+        signature_valid: None,
+        changed_files: Vec::new(),
+        missing_files: Vec::new(),
+        extra_files: Vec::new(),
+        errors: Vec::new(),
+    };
+
+    let manifest_path = dir.join(DIST_MANIFEST_NAME);
+    let raw = match std::fs::read_to_string(&manifest_path) {
+        Ok(r) => r,
+        Err(_) => {
+            report.missing_manifest = true;
+            return Ok(report);
+        }
+    };
+    let manifest: DistManifest = serde_json::from_str(&raw)?;
+    if manifest.version != 1 {
+        report
+            .errors
+            .push(format!("unknown manifest version {}", manifest.version));
+        return Ok(report);
+    }
+
+    // Hash the files actually on disk.
+    let mut seen = std::collections::BTreeMap::new();
+    let mut paths = Vec::new();
+    collect_files(dir, &mut std::collections::HashSet::new(), &mut paths);
+    for path in paths {
+        let rel = path.strip_prefix(dir).unwrap_or(&path);
+        if rel.file_name().is_some_and(|n| n == DIST_MANIFEST_NAME) {
+            continue;
+        }
+        let rel_str = rel.to_string_lossy().replace('\\', "/");
+        match std::fs::read(&path) {
+            Ok(content) => {
+                seen.insert(rel_str, hex::encode(sha2::Sha256::digest(&content)));
+            }
+            Err(e) => report.errors.push(format!("read {}: {}", rel_str, e)),
+        }
+    }
+    for (path, want) in &manifest.files {
+        match seen.get(path) {
+            Some(got) if got != want => report.changed_files.push(path.clone()),
+            Some(_) => {}
+            None => report.missing_files.push(path.clone()),
+        }
+    }
+    for path in seen.keys() {
+        if !manifest.files.contains_key(path) {
+            report.extra_files.push(path.clone());
+        }
+    }
+
+    match (&manifest.signature, &manifest.public_key) {
+        (Some(sig_hex), _) => {
+            // Trust roots: env-provided keys first; the embedded key is a
+            // self-integrity check only (an attacker could re-sign with a
+            // swapped key, so it is reported but not "trusted").
+            let env_keys: Vec<ed25519_dalek::VerifyingKey> = std::env::var(DIST_TRUSTED_KEYS_ENV)
+                .map(|v| {
+                    v.split(',')
+                        .filter_map(|k| {
+                            let b = hex::decode(k.trim()).ok()?;
+                            let arr: [u8; 32] = b.as_slice().try_into().ok()?;
+                            ed25519_dalek::VerifyingKey::from_bytes(&arr).ok()
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            let embedded_key = manifest.public_key.as_ref().and_then(|k| {
+                let b = hex::decode(k).ok()?;
+                let arr: [u8; 32] = b.as_slice().try_into().ok()?;
+                ed25519_dalek::VerifyingKey::from_bytes(&arr).ok()
+            });
+            let sig_bytes = match hex::decode(sig_hex) {
+                Ok(b) => b,
+                Err(_) => {
+                    report.errors.push("manifest signature is not hex".into());
+                    return Ok(report);
+                }
+            };
+            let sig_arr: [u8; 64] = match sig_bytes.as_slice().try_into() {
+                Ok(a) => a,
+                Err(_) => {
+                    report.errors.push("manifest signature is malformed".into());
+                    return Ok(report);
+                }
+            };
+            let signature = ed25519_dalek::Signature::from_bytes(&sig_arr);
+            let payload = manifest_payload(&manifest)?;
+            use ed25519_dalek::Verifier;
+            let key_pool: Vec<&ed25519_dalek::VerifyingKey> = if env_keys.is_empty() {
+                embedded_key.iter().collect()
+            } else {
+                env_keys.iter().collect()
+            };
+            report.signature_valid = Some(
+                key_pool
+                    .iter()
+                    .any(|k| k.verify(&payload, &signature).is_ok()),
+            );
+            if env_keys.is_empty() {
+                report.errors.push(format!(
+                    "manifest is signed but {DIST_TRUSTED_KEYS_ENV} is unset — \
+                     verified against the embedded key (integrity only, \
+                     authenticity unproven)"
+                ));
+            }
+        }
+        _ => report.unsigned = true,
+    }
+    Ok(report)
 }
 
 #[cfg(test)]
@@ -893,7 +1775,132 @@ mod tests {
     #[test]
     fn test_sri_hash() {
         let hash = generate_sri_hash(b"test content");
-        assert!(hash.starts_with("sha256-"));
+        assert!(hash.starts_with("sha384-"));
+    }
+
+    #[test]
+    fn sri_injects_into_module_scripts_and_stylesheets() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("app.js"), b"console.log(1)").unwrap();
+        std::fs::write(dir.path().join("style.css"), b"body{}").unwrap();
+        let html = r#"<html><head>
+<link rel="stylesheet" href="/style.css">
+<script type="module" src="/app.js"></script>
+<script src="/app.js"></script>
+</head></html>"#;
+        let out = inject_sri_into_html(html, dir.path());
+        assert_eq!(out.matches("integrity=\"sha384-").count(), 3, "{out}");
+        assert_eq!(out.matches("crossorigin=\"anonymous\"").count(), 3);
+    }
+
+    #[test]
+    fn sri_injects_into_preload_hints() {
+        // goal 5: modulepreload/preload fetch the same attack surface as
+        // scripts — they must get integrity too.
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("chunk.js"), b"export default 1").unwrap();
+        let html = r#"<link rel="modulepreload" href="/chunk.js">
+<link rel="preload" href="/chunk.js" as="script">
+<link rel="icon" href="/favicon.ico">"#;
+        let out = inject_sri_into_html(html, dir.path());
+        assert_eq!(out.matches("integrity=\"sha384-").count(), 2, "{out}");
+        assert!(!out.contains("favicon.ico\" integrity"), "{out}");
+    }
+
+    #[test]
+    fn detects_inline_event_handlers() {
+        // goal 8: `on*=` attributes require 'unsafe-inline' — flag them.
+        let html = r#"<button onclick="x()">go</button>
+<img src="a.png" ONERROR=alert(1)>
+<div data-onload="not-a-handler">ok</div>"#;
+        let found = detect_inline_handlers(html);
+        assert!(found.contains(&"onclick".to_string()), "{found:?}");
+        assert!(found.contains(&"onerror".to_string()), "{found:?}");
+        assert!(!found.iter().any(|h| h.contains("data")), "{found:?}");
+        assert!(detect_inline_handlers("<a href=\"/\">clean</a>").is_empty());
+    }
+
+    #[test]
+    fn csp_wasm_and_trusted_types_directives() {
+        // goals 4 + 6: wasm adds wasm-src/'wasm-unsafe-eval'; trusted types
+        // adds the require-trusted-types-for directive.
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("m.wasm"), b"\0asm").unwrap();
+        let sec = crate::config::SecurityConfig {
+            coep: true,
+            trusted_types: true,
+            ..Default::default()
+        };
+        let csp = generate_csp_from_build("<html></html>", dir.path(), &sec);
+        assert!(csp.contains("wasm-src 'self'"), "{csp}");
+        assert!(csp.contains("'wasm-unsafe-eval'"), "{csp}");
+        assert!(csp.contains("require-trusted-types-for 'script'"), "{csp}");
+        let headers = std::fs::read_to_string(dir.path().join("_headers")).unwrap();
+        assert!(headers.contains("Permissions-Policy"), "{headers}");
+        assert!(
+            headers.contains("Cross-Origin-Embedder-Policy: require-corp"),
+            "{headers}"
+        );
+        assert!(
+            headers.contains("Cross-Origin-Opener-Policy: same-origin\n"),
+            "{headers}"
+        );
+    }
+
+    #[test]
+    fn dist_manifest_roundtrip_and_tamper_detection() {
+        // goal 10: emitted manifest verifies a clean dir and flags tampering.
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("index.html"), b"<html/>").unwrap();
+        std::fs::write(dir.path().join("app.js"), b"1+1").unwrap();
+        write_dist_manifest_with_seed(dir.path(), "deadbeef", None).unwrap();
+        assert!(dir.path().join(DIST_MANIFEST_NAME).exists());
+
+        let report = verify_dist_manifest(dir.path()).unwrap();
+        assert!(
+            report.changed_files.is_empty(),
+            "{:?}",
+            report.changed_files
+        );
+        assert!(report.missing_files.is_empty());
+        assert!(report.extra_files.is_empty());
+        assert!(report.unsigned);
+
+        // Tamper: modify one file, add another, delete a third.
+        std::fs::write(dir.path().join("app.js"), b"alert(1)").unwrap();
+        std::fs::write(dir.path().join("evil.js"), b"x").unwrap();
+        let report = verify_dist_manifest(dir.path()).unwrap();
+        assert_eq!(report.changed_files, vec!["app.js".to_string()]);
+        assert_eq!(report.extra_files, vec!["evil.js".to_string()]);
+
+        std::fs::remove_file(dir.path().join("index.html")).unwrap();
+        let report = verify_dist_manifest(dir.path()).unwrap();
+        assert_eq!(report.missing_files, vec!["index.html".to_string()]);
+    }
+
+    #[test]
+    fn dist_manifest_signature_verifies() {
+        // goal 10: signed manifests verify against the embedded key pool.
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("app.js"), b"bundle").unwrap();
+        let signed = write_dist_manifest_with_seed(dir.path(), "c", Some("test-seed")).unwrap();
+        assert!(signed);
+        let report = verify_dist_manifest(dir.path()).unwrap();
+        assert_eq!(report.signature_valid, Some(true));
+        assert!(
+            report.errors.iter().any(|e| e.contains("integrity only")),
+            "expected self-signed warning: {:?}",
+            report.errors
+        );
+    }
+
+    #[test]
+    fn sri_skips_external_and_traversal() {
+        let dir = tempfile::tempdir().unwrap();
+        let html = r#"<script src="https://cdn.example.com/x.js"></script>
+<script src="../escape.js"></script>"#;
+        let out = inject_sri_into_html(html, dir.path());
+        assert!(!out.contains("integrity="), "{out}");
     }
 
     #[test]
@@ -907,15 +1914,29 @@ mod tests {
     }
 
     #[test]
-    fn test_version_matches() {
-        assert!(version_matches("1.2.3", "<1.3.0"));
-        assert!(!version_matches("1.3.0", "<1.3.0"));
+    fn test_osv_vuln_to_finding() {
+        let v = serde_json::json!({
+            "id": "GHSA-xxxx-yyyy-zzzz",
+            "aliases": ["CVE-2024-1234"],
+            "summary": "Prototype pollution",
+            "database_specific": {"severity": "HIGH"},
+            "affected": [{
+                "ranges": [{"events": [{"introduced": "0"}, {"fixed": "4.17.21"}]}]
+            }]
+        });
+        let f = osv_vuln_to_finding("lodash", "4.17.20", &v);
+        assert_eq!(f.package, "lodash");
+        assert_eq!(f.severity, VulnerabilitySeverity::High);
+        assert_eq!(f.cve.as_deref(), Some("CVE-2024-1234"));
+        assert_eq!(f.patch_version.as_deref(), Some("4.17.21"));
+        assert!(f.url.as_deref().unwrap().contains("GHSA-xxxx-yyyy-zzzz"));
     }
 
     #[test]
-    fn test_advisory_database() {
-        assert!(check_advisory_database("lodash", "4.17.20").is_some());
-        assert!(check_advisory_database("lodash", "4.17.21").is_none());
+    fn test_osv_unknown_severity_defaults_medium() {
+        let f = osv_vuln_to_finding("pkg", "1.0.0", &serde_json::json!({"id": "X"}));
+        assert_eq!(f.severity, VulnerabilitySeverity::Medium);
+        assert!(f.cve.is_none());
     }
 
     #[test]
@@ -1002,4 +2023,74 @@ mod tests {
         assert!(!report.contains("AKIAIOSFODNN7EXAMPLE"));
         assert!(report.contains("AKIA"));
     }
+
+    /// PP-10: canonical_json must be byte-stable regardless of input key
+    /// order — this is the exact byte string PledgeStack recomputes.
+    #[test]
+    fn canonical_json_sorts_keys_recursively() {
+        let a: serde_json::Value =
+            serde_json::from_str(r#"{"b":1,"a":{"d":2,"c":[3,4]}}"#).unwrap();
+        let b: serde_json::Value =
+            serde_json::from_str(r#"{"a":{"c":[3,4],"d":2},"b":1}"#).unwrap();
+        let canon = super::canonical_json(&a);
+        assert_eq!(canon, super::canonical_json(&b));
+        assert_eq!(
+            String::from_utf8(canon).unwrap(),
+            r#"{"a":{"c":[3,4],"d":2},"b":1}"#
+        );
+    }
+
+    /// PP-10: sign_document_with_env_key produces a signature that verifies
+    /// under the emitted public key over the canonical payload (excluding
+    /// the envelope fields) — and returns None when the env var is unset.
+    /// One test so the env mutation can't race a sibling.
+    #[test]
+    fn sign_document_with_env_key_round_trip() {
+        let doc: serde_json::Value = serde_json::from_str(
+            r#"{"schema_version":1,"frontend":[{"path":"/","file":"app/page.js"}],"signature":"ignored","public_key":"ignored"}"#,
+        )
+        .unwrap();
+        // SAFETY: a private var name — no other test touches it, so the
+        // mutation can't race (and can't collide with the denylist test in
+        // env.rs, which owns PLEDGE_DIST_SIGN_KEY).
+        const TEST_ENV: &str = "PLEDGE_TEST_SIGN_ENV";
+        unsafe { std::env::remove_var(TEST_ENV) };
+        assert!(
+            super::sign_document_with_env_key(&doc, TEST_ENV)
+                .unwrap()
+                .is_none(),
+            "unset env → unsigned"
+        );
+
+        unsafe { std::env::set_var(TEST_ENV, "canonical-sign-test-seed") };
+        let res = super::sign_document_with_env_key(&doc, TEST_ENV);
+        unsafe { std::env::remove_var(TEST_ENV) };
+        let (sig_hex, pk_hex) = res.unwrap().expect("env var set → signed");
+
+        // Rebuild the payload exactly the way a verifier would: strip the
+        // envelope fields, canonicalize, verify.
+        let mut unsigned = doc.clone();
+        let obj = unsigned.as_object_mut().unwrap();
+        obj.remove("signature");
+        obj.remove("public_key");
+        let payload = super::canonical_json(&unsigned);
+
+        use ed25519_dalek::{Signature, Verifier, VerifyingKey};
+        let pk_bytes = hex::decode(&pk_hex).unwrap();
+        let vk = VerifyingKey::from_bytes(&pk_bytes.try_into().unwrap()).unwrap();
+        let sig_bytes = hex::decode(&sig_hex).unwrap();
+        let sig = Signature::from_slice(&sig_bytes).unwrap();
+        assert!(
+            vk.verify(&payload, &sig).is_ok(),
+            "signature must verify over canonical payload"
+        );
+        // Tampered payload must not verify.
+        let mut tampered = unsigned;
+        tampered["schema_version"] = serde_json::json!(99);
+        assert!(
+            vk.verify(&super::canonical_json(&tampered), &sig).is_err(),
+            "tampered payload must not verify"
+        );
+    }
+
 }

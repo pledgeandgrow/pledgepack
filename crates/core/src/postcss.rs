@@ -8,7 +8,7 @@
 //   - Autoprefixer integration
 
 use std::collections::HashMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 /// Tailwind configuration parsed from tailwind.config.js/ts/mjs
 #[derive(Debug, Clone, Default)]
@@ -808,39 +808,49 @@ fn run_cssnano(css: &str) -> String {
 fn inline_imports(css: &str, file_path: &str, root: &Path) -> String {
     let mut result = String::new();
     let file_dir = Path::new(file_path).parent().unwrap_or(root);
+    let canonical_root = std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+
+    // Resolve a CSS @import specifier to a path *inside* the project root.
+    // `@import "../../../.env"` previously read files outside the project
+    // and inlined them into the emitted CSS bundle — a file-disclosure
+    // primitive. Returns None for anything that escapes the root.
+    let resolve_within_root = |spec: &str| -> Option<PathBuf> {
+        let joined = if spec.starts_with('/') {
+            root.join(spec.trim_start_matches('/'))
+        } else {
+            file_dir.join(spec)
+        };
+        let canonical = std::fs::canonicalize(&joined).ok()?;
+        if canonical.starts_with(&canonical_root) {
+            Some(canonical)
+        } else {
+            None
+        }
+    };
 
     for line in css.lines() {
         let trimmed = line.trim();
         if trimmed.starts_with("@import") {
             // Try quoted string form: @import "..." or @import '...'
-            if let Some(path) = extract_import_path(trimmed) {
-                let resolved = if path.starts_with('/') {
-                    root.join(path.trim_start_matches('/'))
-                } else {
-                    file_dir.join(&path)
-                };
-                if let Ok(imported_css) = std::fs::read_to_string(&resolved) {
-                    result.push_str(&imported_css);
-                    result.push('\n');
-                    continue;
-                }
+            if let Some(path) = extract_import_path(trimmed)
+                && let Some(resolved) = resolve_within_root(&path)
+                && let Ok(imported_css) = std::fs::read_to_string(&resolved)
+            {
+                result.push_str(&imported_css);
+                result.push('\n');
+                continue;
             }
 
             // Try url() form: @import url(...) or @import url("...")
             if let Some(url) = extract_import_url(trimmed)
                 && !url.starts_with("http://")
                 && !url.starts_with("https://")
+                && let Some(resolved) = resolve_within_root(&url)
+                && let Ok(imported_css) = std::fs::read_to_string(&resolved)
             {
-                let resolved = if url.starts_with('/') {
-                    root.join(url.trim_start_matches('/'))
-                } else {
-                    file_dir.join(&url)
-                };
-                if let Ok(imported_css) = std::fs::read_to_string(&resolved) {
-                    result.push_str(&imported_css);
-                    result.push('\n');
-                    continue;
-                }
+                result.push_str(&imported_css);
+                result.push('\n');
+                continue;
             }
 
             // Keep the @import as-is if we couldn't inline it (e.g., external URL

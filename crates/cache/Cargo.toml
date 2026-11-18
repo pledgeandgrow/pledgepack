@@ -21,5 +21,7 @@ dashmap = { workspace = true }
 memmap2 = { workspace = true }
 zstd = { workspace = true }
 ed25519-dalek = { workspace = true }
+zeroize = { workspace = true }
 reqwest = { workspace = true }
 rand = "0.8"
+hex = { workspace = true }

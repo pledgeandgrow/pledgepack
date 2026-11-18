@@ -12,7 +12,7 @@ use axum::{
     extract::{Path, State, WebSocketUpgrade, ws::Message},
     http::{HeaderMap, HeaderName, HeaderValue, StatusCode, header},
     response::{Html, IntoResponse, Response},
-    routing::get,
+    routing::{get, post},
 };
 use futures_util::{SinkExt, StreamExt};
 use pledgepack_core::diagnostics as pledge_diagnostics;
@@ -128,42 +128,8 @@ fn is_path_within(path: &std::path::Path, base: &std::path::Path) -> bool {
     normalized.starts_with(&canonical_base)
 }
 
-/// A TLS listener that wraps a TCP listener with tokio-rustls
-struct TlsListener {
-    listener: tokio::net::TcpListener,
-    acceptor: tokio_rustls::TlsAcceptor,
-}
-
-impl axum::serve::Listener for TlsListener {
-    type Io = tokio_rustls::server::TlsStream<tokio::net::TcpStream>;
-    type Addr = std::net::SocketAddr;
-
-    async fn accept(&mut self) -> (Self::Io, Self::Addr) {
-        loop {
-            match self.listener.accept().await {
-                Ok((stream, addr)) => match self.acceptor.accept(stream).await {
-                    Ok(tls_stream) => return (tls_stream, addr),
-                    Err(e) => {
-                        tracing::warn!("TLS accept error: {}", e);
-                        continue;
-                    }
-                },
-                Err(e) => {
-                    tracing::warn!("TCP accept error: {}", e);
-                    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-                }
-            }
-        }
-    }
-
-    fn local_addr(&self) -> std::io::Result<Self::Addr> {
-        self.listener.local_addr()
-    }
-}
-
-/// A Unix domain socket listener for the dev server (Unix platforms only).
-/// Mirrors `TlsListener` so `axum::serve` can accept connections on a
-/// `tokio::net::UnixListener`.
+/// A Unix domain socket listener for the dev server (Unix platforms only)
+/// so [`serve_conns`] can accept connections on a `tokio::net::UnixListener`.
 #[cfg(unix)]
 struct UnixSocketListener {
     listener: tokio::net::UnixListener,
@@ -191,31 +157,245 @@ impl axum::serve::Listener for UnixSocketListener {
     }
 }
 
-/// Start the dev server on a Unix domain socket instead of TCP (Unix only).
-/// Removes a stale socket file before binding and cleans it up on shutdown.
+/// SECURITY-100 goal 22 (second half): the socket file's 0600 mode stops
+/// other local users from *connecting*, but mode bits can be loosened by
+/// ACLs or an admin — verify the peer's effective uid matches ours at
+/// accept time as the second layer. Fail closed when the platform can't
+/// tell us who connected.
 #[cfg(unix)]
-async fn start_unix_server(app: axum::Router, socket_path: &str) -> Result<()> {
-    // Remove a stale socket file left behind by a previous run, if any
+fn peer_uid_matches(stream: &tokio::net::UnixStream) -> bool {
+    use std::os::unix::io::AsRawFd;
+    let fd = stream.as_raw_fd();
+    #[cfg(target_os = "linux")]
+    unsafe {
+        let mut cred: libc::ucred = std::mem::zeroed();
+        let mut len = std::mem::size_of::<libc::ucred>() as libc::socklen_t;
+        if libc::getsockopt(
+            fd,
+            libc::SOL_SOCKET,
+            libc::SO_PEERCRED,
+            &mut cred as *mut libc::ucred as *mut libc::c_void,
+            &mut len,
+        ) != 0
+        {
+            return false;
+        }
+        return cred.uid == libc::geteuid();
+    }
+    #[cfg(not(target_os = "linux"))]
+    unsafe {
+        let mut uid: libc::uid_t = 0;
+        let mut gid: libc::gid_t = 0;
+        if libc::getpeereid(fd, &mut uid, &mut gid) != 0 {
+            return false;
+        }
+        return uid == libc::geteuid();
+    }
+}
+
+/// Bind the unix socket: remove a stale file left by a previous run, bind,
+/// then restrict the socket to its owner (0600) — SECURITY-100 goal 22.
+/// Without the chmod the umask decides (often 0755), letting any local user
+/// drive the dev server and its filesystem exposure.
+#[cfg(unix)]
+fn bind_unix_listener(socket_path: &str) -> Result<tokio::net::UnixListener> {
     if std::path::Path::new(socket_path).exists() {
         std::fs::remove_file(socket_path)?;
     }
     let listener = tokio::net::UnixListener::bind(socket_path)?;
-    tracing::info!("Dev server listening on unix://{}", socket_path);
-    let shutdown = async {
-        tokio::signal::ctrl_c()
-            .await
-            .expect("Failed to install Ctrl+C handler");
-        tracing::info!("Shutdown signal received, draining connections...");
-    };
-    axum::serve(UnixSocketListener { listener }, app)
-        .with_graceful_shutdown(shutdown)
-        .await?;
-    // Clean up the socket file on shutdown
-    let _ = std::fs::remove_file(socket_path);
-    Ok(())
+    std::fs::set_permissions(
+        socket_path,
+        std::os::unix::fs::PermissionsExt::from_mode(0o600),
+    )?;
+    Ok(listener)
 }
 
-/// Shared state for the dev server, held behind an `Arc` and passed to
+/// Start the dev server on a Unix domain socket instead of TCP (Unix only).
+/// Removes a stale socket file before binding and cleans it up on shutdown.
+#[cfg(unix)]
+async fn start_unix_server(app: axum::Router, socket_path: &str) -> Result<()> {
+    let listener = bind_unix_listener(socket_path)?;
+    tracing::info!("Dev server listening on unix://{}", socket_path);
+    let result = serve_conns(
+        UnixSocketListener { listener },
+        |stream| async move {
+            if peer_uid_matches(&stream) {
+                Some(stream)
+            } else {
+                tracing::warn!("unix-socket client with foreign uid rejected");
+                None
+            }
+        },
+        app,
+        shutdown_signal(),
+    )
+    .await;
+    // Clean up the socket file on shutdown
+    let _ = std::fs::remove_file(socket_path);
+    result
+}
+
+/// An accepted connection that holds a semaphore permit against the global
+/// connection cap for its entire lifetime — dropped (freeing the slot) when
+/// the connection closes.
+struct PermitIo<I> {
+    io: I,
+    _permit: tokio::sync::OwnedSemaphorePermit,
+}
+
+impl<I: tokio::io::AsyncRead + Unpin> tokio::io::AsyncRead for PermitIo<I> {
+    fn poll_read(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.get_mut().io).poll_read(cx, buf)
+    }
+}
+
+impl<I: tokio::io::AsyncWrite + Unpin> tokio::io::AsyncWrite for PermitIo<I> {
+    fn poll_write(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        data: &[u8],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        std::pin::Pin::new(&mut self.get_mut().io).poll_write(cx, data)
+    }
+    fn poll_flush(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.get_mut().io).poll_flush(cx)
+    }
+    fn poll_shutdown(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.get_mut().io).poll_shutdown(cx)
+    }
+    fn poll_write_vectored(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        bufs: &[std::io::IoSlice<'_>],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        std::pin::Pin::new(&mut self.get_mut().io).poll_write_vectored(cx, bufs)
+    }
+    fn is_write_vectored(&self) -> bool {
+        self.io.is_write_vectored()
+    }
+}
+
+/// Drive connections on `listener` through `app` — SECURITY-100 goal 24:
+/// slow-loris and connection-exhaustion defenses that `axum::serve` cannot
+/// express (it hides hyper's own accept loop):
+///
+/// - **Header-read timeout**: a connection that hasn't completed its HTTP/1
+///   request head within `PLEDGE_DEV_HEADER_READ_TIMEOUT_SECS` (default 15)
+///   is dropped by hyper. Body/handler time is covered separately by the
+///   `TimeoutLayer` in the guard stack.
+/// - **Connection cap**: at most `PLEDGE_DEV_MAX_CONNECTIONS` (default 2048,
+///   `0` = unlimited) sockets are held open at once; excess accepts are
+///   closed immediately rather than queued, so a flood of held-open or
+///   stalled sockets can't starve real clients.
+/// - **TLS handshakes run per-connection** inside `wrap` under a timeout —
+///   a client that opens TCP but never completes the handshake used to
+///   stall the whole accept loop.
+///
+/// `wrap` converts an accepted stream into the IO hyper serves, and may
+/// return `None` to refuse (TLS handshake failure, unix peer-uid check).
+/// Graceful drain on Ctrl+C via `GracefulShutdown`.
+async fn serve_conns<L, I, W, Fut>(
+    mut listener: L,
+    wrap: W,
+    app: Router,
+    mut shutdown_rx: tokio::sync::watch::Receiver<bool>,
+) -> Result<()>
+where
+    L: axum::serve::Listener,
+    L::Io: Send + 'static,
+    W: Fn(L::Io) -> Fut + Clone + Send + Sync + 'static,
+    Fut: std::future::Future<Output = Option<I>> + Send,
+    I: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
+{
+    use hyper_util::{
+        rt::{TokioExecutor, TokioIo, TokioTimer},
+        server::{conn::auto, graceful::GracefulShutdown},
+    };
+
+    let max_conns: usize = std::env::var("PLEDGE_DEV_MAX_CONNECTIONS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .map(|n| {
+            if n == 0 {
+                tokio::sync::Semaphore::MAX_PERMITS
+            } else {
+                n
+            }
+        })
+        .unwrap_or(2048);
+    let header_read_timeout = std::time::Duration::from_secs(
+        std::env::var("PLEDGE_DEV_HEADER_READ_TIMEOUT_SECS")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(15),
+    );
+
+    let sem = std::sync::Arc::new(tokio::sync::Semaphore::new(max_conns));
+    let grace = GracefulShutdown::new();
+    let mut conns = tokio::task::JoinSet::new();
+
+    loop {
+        let (stream, _addr) = tokio::select! {
+            biased;
+            _ = shutdown_rx.wait_for(|v| *v) => break,
+            accepted = listener.accept() => accepted,
+        };
+
+        let Ok(permit) = sem.clone().try_acquire_owned() else {
+            tracing::warn!("dev-server connection cap ({max_conns}) reached — dropping connection");
+            drop(stream);
+            continue;
+        };
+
+        let wrap = wrap.clone();
+        let app = app.clone();
+        let watcher = grace.watcher();
+        conns.spawn(async move {
+            let Some(io) = wrap(stream).await else {
+                return; // refused (TLS failure, peer check) — slot freed
+            };
+            let io = PermitIo {
+                io,
+                _permit: permit,
+            };
+            let svc = hyper::service::service_fn(
+                move |req: hyper::Request<hyper::body::Incoming>| {
+                    let app = app.clone();
+                    async move {
+                        tower::ServiceExt::oneshot(app, req.map(axum::body::Body::new))
+                            .await
+                    }
+                },
+            );
+            let mut builder = auto::Builder::new(TokioExecutor::new());
+            builder
+                .http1()
+                .timer(TokioTimer::new())
+                .header_read_timeout(header_read_timeout);
+            builder.http2().timer(TokioTimer::new());
+            let conn =
+                builder.serve_connection_with_upgrades(TokioIo::new(io), svc);
+            if let Err(e) = watcher.watch(conn).await {
+                tracing::debug!("connection error: {e}");
+            }
+        });
+    }
+
+    // Stop accepting, then let in-flight connections drain.
+    grace.shutdown().await;
+    while conns.join_next().await.is_some() {}
+    Ok(())
+}
 /// every axum route handler.
 ///
 /// All mutable fields are behind `RwLock` so handlers can be serviced
@@ -416,10 +596,259 @@ pub fn try_create_app_with_plugin_hooks(
         .route("/@fs/{*path}", get(virtual_fs_handler))
         .route("/@id/{*path}", get(virtual_id_handler))
         .route("/__pledge_public/{*path}", get(public_dir_handler))
+        // CSP violation reports (SECURITY-100 goal 2): point
+        // `report-uri /__pledge_csp_report` at the dev server and violations
+        // land in the dev log. Body capped — reports are tiny and an
+        // unauthenticated endpoint shouldn't buffer attacker-sized bodies.
+        .route(
+            "/__pledge_csp_report",
+            post(csp_report_handler).route_layer(axum::extract::DefaultBodyLimit::max(64 * 1024)),
+        )
         .route("/{*path}", get(app_route_handler))
         .with_state(state);
-    let app = apply_response_headers(app, extra_headers);
-    Ok(apply_origin_guard(app, &config))
+
+    // SECURITY-100 goal 21: the embeddable router must carry the same guard
+    // stack as `serve()` — proxy routes, compression, body limit, security
+    // headers, dev CSP, CORS policy, access-token gate, origin guard, and
+    // rate limiting. Before this it dropped everything except origin guard.
+    let access_token = dev_access_token(&config);
+    Ok(apply_dev_guard_stack(
+        app,
+        &config,
+        access_token,
+        extra_headers,
+    ))
+}
+
+/// Access-token resolution shared by `serve()` and `create_app` (goal 21):
+/// explicit token wins, `""` is an explicit opt-out, and a non-loopback
+/// bind with no configured token auto-generates one.
+fn dev_access_token(config: &PledgeConfig) -> Option<String> {
+    match &config.dev_server.access_token {
+        Some(t) if t.is_empty() => None,
+        Some(t) => Some(t.clone()),
+        None if !pledgepack_core::config::is_loopback_host(&config.dev_server.host) => {
+            Some(pledgepack_core::security::generate_random_token(16))
+        }
+        None => None,
+    }
+}
+
+/// The shared dev-server guard stack (SECURITY-100 goal 21) — applied by
+/// both `serve()` and the embeddable `create_app` router so the two can
+/// never drift apart again.
+///
+/// Order matters: proxy routes are merged before the layers so they sit
+/// behind the token gate and rate limit; the rate limit is outermost (a
+/// token brute-force attempt is limited too); origin guard runs first
+/// among the checks.
+fn apply_dev_guard_stack(
+    app: Router,
+    config: &PledgeConfig,
+    access_token: Option<String>,
+    extra_headers: Vec<(HeaderName, HeaderValue)>,
+) -> Router {
+    // Proxy routes are merged BEFORE the middleware layers below so they sit
+    // behind the same access-token gate, rate limit, and security headers as
+    // every other route (merging them afterwards left them unauthenticated).
+    let app = add_proxy_routes(app, &config.proxy);
+
+    // CORS: default to same-origin only (`CorsLayer::new()` with no
+    // `allow_origin` emits no `Access-Control-*` headers at all, so a
+    // browser's own same-origin policy applies). `DevServerCors::Any` opts
+    // back into the previous unconditional wildcard behavior. See goal 16 —
+    // this previously applied `Access-Control-Allow-Origin: *` to every
+    // route unconditionally, including the raw-filesystem `/@fs/*` handler.
+    let cors_layer = match config.dev_server.cors {
+        pledgepack_core::config::DevServerCors::Any => tower_http::cors::CorsLayer::new()
+            .allow_origin(tower_http::cors::Any)
+            .allow_methods(tower_http::cors::Any)
+            .allow_headers(tower_http::cors::Any),
+        pledgepack_core::config::DevServerCors::SameOrigin => tower_http::cors::CorsLayer::new(),
+    };
+
+    // CSP: wires the existing (previously build-report-only) CspGenerator
+    // into actual dev-server response headers (goal 19). Relaxed relative to
+    // a production CSP — `'unsafe-inline'`/`'unsafe-eval'` are required for
+    // the injected HMR client `<script>` and for HMR's dynamic
+    // module-replacement eval — appropriate for a local dev tool, not
+    // intended as the policy a production build should ship.
+    let dev_csp = {
+        let mut csp = pledgepack_core::security::CspGenerator::new();
+        csp.add_script_src("'unsafe-inline'");
+        csp.add_script_src("'unsafe-eval'");
+        // CJS-only deps (react, react-dom, …) fall back to the esm.sh CDN in
+        // the generated import map when no .pledge-deps pre-bundle exists —
+        // the policy must allow those module fetches or the page can't load.
+        csp.add_script_src("https://esm.sh");
+        csp.add_style_src("'unsafe-inline'");
+        csp.generate()
+    };
+    let csp_header_value = HeaderValue::from_str(&dev_csp)
+        .unwrap_or_else(|_| HeaderValue::from_static("default-src 'self'"));
+
+    let mut app = app
+        .layer(
+            tower_http::compression::CompressionLayer::new()
+                .gzip(true)
+                .br(true)
+                .quality(tower_http::CompressionLevel::Fastest),
+        )
+        .layer(tower_http::limit::RequestBodyLimitLayer::new(
+            10 * 1024 * 1024,
+        ))
+        // SECURITY-100 goal 24: slow-loris / connection-exhaustion defense.
+        // A request that can't finish headers+handler within the window is
+        // dropped; concurrent connections are capped so a flood of held-open
+        // sockets can't starve real clients.
+        .layer(tower_http::timeout::TimeoutLayer::with_status_code(
+            StatusCode::REQUEST_TIMEOUT,
+            std::time::Duration::from_secs(
+                std::env::var("PLEDGE_DEV_REQUEST_TIMEOUT_SECS")
+                    .ok()
+                    .and_then(|v| v.parse().ok())
+                    .unwrap_or(30),
+            ),
+        ))
+        .layer(tower::limit::ConcurrencyLimitLayer::new(
+            std::env::var("PLEDGE_DEV_MAX_CONNECTIONS")
+                .ok()
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(2048),
+        ))
+        .layer(
+            tower_http::set_header::SetResponseHeaderLayer::if_not_present(
+                header::X_FRAME_OPTIONS,
+                HeaderValue::from_static("DENY"),
+            ),
+        )
+        .layer(
+            tower_http::set_header::SetResponseHeaderLayer::if_not_present(
+                header::X_CONTENT_TYPE_OPTIONS,
+                HeaderValue::from_static("nosniff"),
+            ),
+        )
+        .layer(
+            tower_http::set_header::SetResponseHeaderLayer::if_not_present(
+                HeaderName::from_static("referrer-policy"),
+                HeaderValue::from_static("strict-origin-when-cross-origin"),
+            ),
+        )
+        .layer(
+            tower_http::set_header::SetResponseHeaderLayer::if_not_present(
+                header::CONTENT_SECURITY_POLICY,
+                csp_header_value,
+            ),
+        )
+        .layer(
+            tower_http::set_header::SetResponseHeaderLayer::if_not_present(
+                HeaderName::from_static("x-pledgepack-schema-version"),
+                // Stamped on every response (not just `/__pledge_router`) so
+                // any consumer can check compatibility without depending on a
+                // specific route's response shape. Computed from the same
+                // `pledgepack_core::PLEDGESTACK_MANIFEST_SCHEMA_VERSION`
+                // constant `RouteManifest::SCHEMA_VERSION` re-exports, so the
+                // two surfaces can't drift apart.
+                HeaderValue::from_str(
+                    &pledgepack_core::PLEDGESTACK_MANIFEST_SCHEMA_VERSION.to_string(),
+                )
+                .unwrap_or_else(|_| HeaderValue::from_static("0")),
+            ),
+        )
+        .layer(cors_layer);
+
+    // `dev_server.middleware` `headers` entries.
+    app = apply_response_headers(app, extra_headers);
+
+    // Access-token gate (goal 18): only added when a token is actually
+    // required (explicitly configured, or auto-generated because the server
+    // is bound to a non-loopback address). Loopback binds with no explicit
+    // token stay open, matching prior behavior for the common (safe) case.
+    if let Some(expected_token) = access_token {
+        // Shared, rotatable token (SECURITY-100 goal 19): the gate reads the
+        // current value on every request so `POST /__pledge_token_rotate`
+        // can invalidate a leaked token without a restart.
+        let token_lock = Arc::new(std::sync::RwLock::new(expected_token));
+        let tls = config.https.is_some();
+
+        // Rotation endpoint — sits behind the same gate (added before the
+        // layer) so only a caller holding the current token can rotate it.
+        // Body: the new token, or empty to auto-generate. When the token was
+        // loaded from `PLEDGE_DEV_TOKEN_FILE` the file is rewritten (0600)
+        // so the on-disk handoff stays in sync.
+        let rotate_lock = token_lock.clone();
+        app = app.route(
+            "/__pledge_token_rotate",
+            axum::routing::post(move |req: axum::extract::Request| {
+                let lock = rotate_lock.clone();
+                async move {
+                    let body = axum::body::to_bytes(req.into_body(), 1024)
+                        .await
+                        .unwrap_or_default();
+                    let new_token = match std::str::from_utf8(&body).map(str::trim) {
+                        Ok(s) if !s.is_empty() => s.to_string(),
+                        _ => pledgepack_core::security::generate_random_token(16),
+                    };
+                    *lock.write().unwrap() = new_token.clone();
+                    if let Ok(path) = std::env::var("PLEDGE_DEV_TOKEN_FILE")
+                        && let Err(e) = write_token_file(&path, &new_token)
+                    {
+                        tracing::warn!("token rotated but token-file update failed: {e}");
+                    }
+                    info!("Dev-server access token rotated");
+                    axum::Json(serde_json::json!({ "token": new_token })).into_response()
+                }
+            }),
+        );
+
+        app = app.layer(axum::middleware::from_fn(move |req, next| {
+            let lock = token_lock.clone();
+            async move {
+                let expected: Arc<str> = Arc::from(lock.read().unwrap().as_str());
+                require_access_token(expected, tls, req, next).await
+            }
+        }));
+    }
+
+    // Origin/Host validation, added after the token gate so it runs first.
+    app = apply_origin_guard(app, config);
+
+    // Global rate limit: a generous cap (not per-client — `tower`'s
+    // RateLimitLayer has no client-identity concept) against a runaway HMR
+    // reconnect loop or a malicious local script hammering the server.
+    // Applied outermost (added last, so it wraps everything including the
+    // access-token check above — a token brute-force attempt is limited
+    // too). `DEV_SERVER_RATE_LIMIT_PER_SEC` lets this be raised or disabled
+    // (`0` = disabled) for large projects with many legitimately concurrent
+    // requests.
+    let rate_limit_per_sec: u64 = std::env::var("DEV_SERVER_RATE_LIMIT_PER_SEC")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(500);
+    if rate_limit_per_sec > 0 {
+        // `RateLimit<S>`'s inner state (the leaky-bucket counter) can't
+        // implement `Clone` in a way that shares that state across clones —
+        // `BufferLayer` moves the limiter onto a background worker and hands
+        // out Clone channel handles; `HandleErrorLayer` outermost converts
+        // `Buffer`'s `BoxError` into a response (axum requires `Infallible`).
+        let rate_limit_stack = tower::ServiceBuilder::new()
+            .layer(axum::error_handling::HandleErrorLayer::new(
+                |err: tower::BoxError| async move {
+                    tracing::error!("dev-server rate limiter failed: {err}");
+                    (
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        "rate limiter unavailable",
+                    )
+                },
+            ))
+            .layer(tower::buffer::BufferLayer::new(1024))
+            .layer(tower::limit::RateLimitLayer::new(
+                rate_limit_per_sec,
+                std::time::Duration::from_secs(1),
+            ));
+        app = app.layer(rate_limit_stack);
+    }
+    app
 }
 
 /// Attach the response headers configured via `dev_server.middleware`
@@ -624,7 +1053,11 @@ pub async fn serve(engine: BuildEngine, config: &PledgeConfig) -> Result<()> {
         .route("/__pledge_shell", get(shell_preview_handler))
         .route("/@fs/{*path}", get(virtual_fs_handler))
         .route("/@id/{*path}", get(virtual_id_handler))
-        .route("/__pledge_public/{*path}", get(public_dir_handler));
+        .route("/__pledge_public/{*path}", get(public_dir_handler))
+        .route(
+            "/__pledge_csp_report",
+            post(csp_report_handler).route_layer(axum::extract::DefaultBodyLimit::max(64 * 1024)),
+        );
 
     // Add multi-entry routes (e.g., /admin, /mobile) if configured
     {
@@ -643,177 +1076,7 @@ pub async fn serve(engine: BuildEngine, config: &PledgeConfig) -> Result<()> {
         .route("/{*path}", get(app_route_handler))
         .with_state(state.clone());
 
-    // Proxy routes are merged BEFORE the middleware layers below so they sit
-    // behind the same access-token gate, rate limit, and security headers as
-    // every other route (merging them afterwards left them unauthenticated).
-    let app = add_proxy_routes(app, &config.proxy);
-
-    // Apply HTTP middleware: compression, body limits, security headers, and CORS
-    // (feature 12: WebSocket per-message-deflate (RFC 7692) is NOT yet enabled —
-    // axum's built-in WebSocketUpgrade does not expose an API to negotiate the
-    // `permessage-deflate` extension during the handshake. This layer only
-    // handles HTTP response compression (gzip/deflate/br).
-    // Known limitation: enabling it would need a custom WebSocket upgrade layer.)
-    // CORS: default to same-origin only (`CorsLayer::new()` with no
-    // `allow_origin` emits no `Access-Control-*` headers at all, so a
-    // browser's own same-origin policy applies). `DevServerCors::Any` opts
-    // back into the previous unconditional wildcard behavior. See goal 16 —
-    // this previously applied `Access-Control-Allow-Origin: *` to every
-    // route unconditionally, including the raw-filesystem `/@fs/*` handler.
-    let cors_layer = match config.dev_server.cors {
-        pledgepack_core::config::DevServerCors::Any => tower_http::cors::CorsLayer::new()
-            .allow_origin(tower_http::cors::Any)
-            .allow_methods(tower_http::cors::Any)
-            .allow_headers(tower_http::cors::Any),
-        pledgepack_core::config::DevServerCors::SameOrigin => tower_http::cors::CorsLayer::new(),
-    };
-
-    // CSP: wires the existing (previously build-report-only) CspGenerator
-    // into actual dev-server response headers (goal 19). Relaxed relative to
-    // a production CSP — `'unsafe-inline'`/`'unsafe-eval'` are required for
-    // the injected HMR client `<script>` and for HMR's dynamic
-    // module-replacement eval — appropriate for a local dev tool, not
-    // intended as the policy a production build should ship.
-    let dev_csp = {
-        let mut csp = pledgepack_core::security::CspGenerator::new();
-        csp.add_script_src("'unsafe-inline'");
-        csp.add_script_src("'unsafe-eval'");
-        // CJS-only deps (react, react-dom, …) fall back to the esm.sh CDN in
-        // the generated import map when no .pledge-deps pre-bundle exists —
-        // the policy must allow those module fetches or the page can't load.
-        csp.add_script_src("https://esm.sh");
-        csp.add_style_src("'unsafe-inline'");
-        csp.generate()
-    };
-    let csp_header_value = HeaderValue::from_str(&dev_csp)
-        .unwrap_or_else(|_| HeaderValue::from_static("default-src 'self'"));
-
-    let mut app = app
-        .layer(
-            tower_http::compression::CompressionLayer::new()
-                .gzip(true)
-                .br(true)
-                .quality(tower_http::CompressionLevel::Fastest),
-        )
-        .layer(tower_http::limit::RequestBodyLimitLayer::new(
-            10 * 1024 * 1024,
-        ))
-        .layer(
-            tower_http::set_header::SetResponseHeaderLayer::if_not_present(
-                header::X_FRAME_OPTIONS,
-                HeaderValue::from_static("DENY"),
-            ),
-        )
-        .layer(
-            tower_http::set_header::SetResponseHeaderLayer::if_not_present(
-                header::X_CONTENT_TYPE_OPTIONS,
-                HeaderValue::from_static("nosniff"),
-            ),
-        )
-        .layer(
-            tower_http::set_header::SetResponseHeaderLayer::if_not_present(
-                HeaderName::from_static("referrer-policy"),
-                HeaderValue::from_static("strict-origin-when-cross-origin"),
-            ),
-        )
-        .layer(
-            tower_http::set_header::SetResponseHeaderLayer::if_not_present(
-                header::CONTENT_SECURITY_POLICY,
-                csp_header_value,
-            ),
-        )
-        .layer(
-            tower_http::set_header::SetResponseHeaderLayer::if_not_present(
-                HeaderName::from_static("x-pledgepack-schema-version"),
-                // PRODUCTION-READINESS-100.md goal 81: stamped on every
-                // response (not just `/__pledge_router`) so any consumer can
-                // check compatibility without depending on a specific route's
-                // response shape. `/__pledge_router` itself returns a
-                // JavaScript module, not JSON, so a body-embedded version
-                // field wasn't a good fit there — a header works regardless of
-                // content type. Computed from the same
-                // `pledgepack_core::PLEDGESTACK_MANIFEST_SCHEMA_VERSION`
-                // constant `RouteManifest::SCHEMA_VERSION` re-exports, so the
-                // two surfaces can't drift apart.
-                HeaderValue::from_str(
-                    &pledgepack_core::PLEDGESTACK_MANIFEST_SCHEMA_VERSION.to_string(),
-                )
-                .unwrap_or_else(|_| HeaderValue::from_static("0")),
-            ),
-        )
-        .layer(cors_layer);
-
-    // `dev_server.middleware` `headers` entries.
-    app = apply_response_headers(app, extra_headers);
-
-    // Access-token gate (goal 18): only added when a token is actually
-    // required (explicitly configured, or auto-generated above because the
-    // server is bound to a non-loopback address). Loopback binds with no
-    // explicit token stay open, matching prior behavior for the common
-    // (safe) case.
-    if let Some(expected_token) = access_token.clone() {
-        let expected_token: Arc<str> = Arc::from(expected_token.as_str());
-        app = app.layer(axum::middleware::from_fn(move |req, next| {
-            let expected_token = expected_token.clone();
-            async move { require_access_token(expected_token, req, next).await }
-        }));
-    }
-
-    // Origin/Host validation, added after the token gate so it runs first.
-    app = apply_origin_guard(app, config);
-
-    // Global rate limit: a generous cap (not per-client — `tower`'s
-    // RateLimitLayer has no client-identity concept) against a runaway HMR
-    // reconnect loop or a malicious local script hammering the server.
-    // Applied outermost (added last, so it wraps everything including the
-    // access-token check above — a token brute-force attempt is limited
-    // too) via `tower::util::BoxCloneSyncService`-compatible layering.
-    // `DEV_SERVER_RATE_LIMIT_PER_SEC` lets this be raised or disabled
-    // (`0` = disabled) for large projects with many legitimately concurrent
-    // requests, without needing a full config-schema field for what's meant
-    // as an escape hatch, not a tuning knob. See
-    // PRODUCTION-READINESS-100.md goal 74.
-    let rate_limit_per_sec: u64 = std::env::var("DEV_SERVER_RATE_LIMIT_PER_SEC")
-        .ok()
-        .and_then(|v| v.parse().ok())
-        .unwrap_or(500);
-    if rate_limit_per_sec > 0 {
-        // `RateLimit<S>`'s inner state (the leaky-bucket counter) can't
-        // implement `Clone` in a way that shares that state across clones —
-        // a naive Clone would give every cloned instance its own
-        // independent counter, defeating the point. axum's `Router::layer`
-        // requires the layered service to be `Clone`, so this composes
-        // `BufferLayer` (moves the rate limiter onto a background worker
-        // task, handing out a `Clone`-able channel handle instead) and
-        // `RateLimitLayer` into ONE `tower::ServiceBuilder` stack applied
-        // via a single `.layer()` call — applying them as two separate
-        // `Router::layer()` calls doesn't work: axum erases each call's
-        // result back to a boxed `Route` before the next layer sees it, so
-        // `RateLimitLayer` ends up wrapping a fresh `Route` instead of the
-        // already-buffered (and thus Clone) service. `HandleErrorLayer`
-        // goes outermost in the stack (applied first, so it sees
-        // everything inside) to convert `Buffer`'s `BoxError` (surfaced
-        // only if the buffer's worker task itself dies) into a real
-        // response — axum requires the whole layered service's `Error`
-        // type to be `Infallible`, and `HandleErrorLayer` is what makes
-        // that true here.
-        let rate_limit_stack = tower::ServiceBuilder::new()
-            .layer(axum::error_handling::HandleErrorLayer::new(
-                |err: tower::BoxError| async move {
-                    tracing::error!("dev-server rate limiter failed: {err}");
-                    (
-                        StatusCode::INTERNAL_SERVER_ERROR,
-                        "rate limiter unavailable",
-                    )
-                },
-            ))
-            .layer(tower::buffer::BufferLayer::new(1024))
-            .layer(tower::limit::RateLimitLayer::new(
-                rate_limit_per_sec,
-                std::time::Duration::from_secs(1),
-            ));
-        app = app.layer(rate_limit_stack);
-    }
+    let app = apply_dev_guard_stack(app, config, access_token, extra_headers);
 
     // Execute configureServer hooks from JS plugins — same trust policy as
     // `config.plugins` (deny unsigned by default, opt out via
@@ -896,6 +1159,14 @@ pub async fn serve(engine: BuildEngine, config: &PledgeConfig) -> Result<()> {
 
         // Parse cert and key using rustls-pki-types PemObject API
         use rustls_pki_types::pem::PemObject;
+        // Private key material must not be world-readable (SECURITY-100
+        // goal 23) — enforce 0600 on whatever key path is in use, generated
+        // or user-supplied.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(key_path, std::fs::Permissions::from_mode(0o600));
+        }
         let cert_chain = rustls_pki_types::CertificateDer::pem_slice_iter(&cert)
             .collect::<Result<Vec<_>, _>>()
             .map_err(|e| anyhow::anyhow!("Failed to parse cert: {}", e))?;
@@ -912,37 +1183,53 @@ pub async fn serve(engine: BuildEngine, config: &PledgeConfig) -> Result<()> {
 
         announce_listening(scheme, &host, &bound, elapsed_ms);
 
-        // Serve with TLS using a custom Listener implementation
-        let shutdown = shutdown_signal();
+        // TLS handshake happens per connection inside `serve_conns` under a
+        // timeout — a client that opens TCP and stalls the handshake no
+        // longer blocks the accept loop (SECURITY-100 goal 24).
+        let handshake_timeout = std::time::Duration::from_secs(
+            std::env::var("PLEDGE_DEV_HEADER_READ_TIMEOUT_SECS")
+                .ok()
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(15),
+        );
         let servers = listeners.into_iter().map(|listener| {
-            let tls_listener = TlsListener {
-                listener,
-                acceptor: tls_acceptor.clone(),
-            };
-            let mut rx = shutdown.clone();
+            let acceptor = tls_acceptor.clone();
             let app = app.clone();
+            let rx = shutdown_signal();
             async move {
-                axum::serve(tls_listener, app)
-                    .with_graceful_shutdown(async move {
-                        let _ = rx.wait_for(|v| *v).await;
-                    })
-                    .await
+                serve_conns(
+                    listener,
+                    move |stream| {
+                        let acceptor = acceptor.clone();
+                        async move {
+                            match tokio::time::timeout(handshake_timeout, acceptor.accept(stream))
+                                .await
+                            {
+                                Ok(Ok(tls)) => Some(tls),
+                                Ok(Err(e)) => {
+                                    tracing::warn!("TLS handshake error: {e}");
+                                    None
+                                }
+                                Err(_) => {
+                                    tracing::warn!("TLS handshake timed out");
+                                    None
+                                }
+                            }
+                        }
+                    },
+                    app,
+                    rx,
+                )
+                .await
             }
         });
         futures_util::future::try_join_all(servers).await?;
     } else {
         announce_listening(scheme, &host, &bound, elapsed_ms);
-        let shutdown = shutdown_signal();
         let servers = listeners.into_iter().map(|listener| {
-            let mut rx = shutdown.clone();
             let app = app.clone();
-            async move {
-                axum::serve(listener, app)
-                    .with_graceful_shutdown(async move {
-                        let _ = rx.wait_for(|v| *v).await;
-                    })
-                    .await
-            }
+            let rx = shutdown_signal();
+            async move { serve_conns(listener, |s| async move { Some(s) }, app, rx).await }
         });
         futures_util::future::try_join_all(servers).await?;
     }
@@ -1051,7 +1338,13 @@ fn announce_listening(scheme: &str, host: &str, bound: &[std::net::SocketAddr], 
 /// doesn't know to append a token to. Browsers attach cookies to a WS
 /// handshake automatically (it's a plain HTTP GET with an Upgrade header),
 /// so this covers that case with no client-script changes needed.
+/// Cookie names for the dev-server access token (SECURITY-100 goal 30):
+/// `__Host-` prefix is used when serving over TLS — it requires `Secure` +
+/// `Path=/` + no `Domain`, so the cookie can't be set or overridden from a
+/// subdomain. Plain HTTP (loopback dev) can't carry `Secure`, so it keeps
+/// the legacy name; the strongest guarantees only exist where TLS does.
 const ACCESS_TOKEN_COOKIE: &str = "pledge_token";
+const ACCESS_TOKEN_COOKIE_TLS: &str = "__Host-pledge_token";
 
 /// Length-independent-timing comparison so the access token can't be
 /// recovered byte-by-byte from response latency.
@@ -1073,12 +1366,58 @@ fn token_from_query(uri: &axum::http::Uri) -> Option<String> {
     })
 }
 
-fn token_from_cookie(headers: &HeaderMap) -> Option<String> {
+fn token_from_cookie(headers: &HeaderMap, tls: bool) -> Option<String> {
     let cookie_header = headers.get(header::COOKIE)?.to_str().ok()?;
+    // Over TLS only the `__Host-` cookie is honored — a leftover plain-name
+    // cookie (settable by a subdomain under HTTPS) is ignored on purpose.
+    let accepted = if tls {
+        &[ACCESS_TOKEN_COOKIE_TLS][..]
+    } else {
+        &[ACCESS_TOKEN_COOKIE, ACCESS_TOKEN_COOKIE_TLS][..]
+    };
     cookie_header.split(';').find_map(|kv| {
         let (k, v) = kv.trim().split_once('=')?;
-        (k == ACCESS_TOKEN_COOKIE).then(|| v.to_string())
+        accepted.contains(&k).then(|| v.to_string())
     })
+}
+
+/// Write a dev-token handoff file with owner-only permissions (0600) so
+/// `?token=` never has to appear in shell history or bookmarks
+/// (SECURITY-100 goal 19).
+pub fn write_token_file(path: &str, token: &str) -> std::io::Result<()> {
+    std::fs::write(path, format!("{token}\n"))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
+    }
+    Ok(())
+}
+
+/// URI for logs with any `token=`/`key=`/`signature=` query value stripped —
+/// request logs must never contain credentials (SECURITY-100 goal 29).
+pub fn sanitize_uri_for_log(uri: &axum::http::Uri) -> String {
+    let path = uri.path();
+    match uri.query() {
+        None => path.to_string(),
+        Some(q) => {
+            let scrubbed: Vec<String> = q
+                .split('&')
+                .map(|pair| {
+                    let key = pair.split('=').next().unwrap_or("");
+                    if matches!(
+                        key.to_ascii_lowercase().as_str(),
+                        "token" | "key" | "signature" | "sig" | "secret" | "auth" | "password"
+                    ) {
+                        format!("{key}=<redacted>")
+                    } else {
+                        pair.to_string()
+                    }
+                })
+                .collect();
+            format!("{path}?{}", scrubbed.join("&"))
+        }
+    }
 }
 
 fn token_from_header(headers: &HeaderMap) -> Option<String> {
@@ -1095,6 +1434,7 @@ fn token_from_header(headers: &HeaderMap) -> Option<String> {
 /// to repeat it. See PRODUCTION-READINESS-100.md goal 18.
 async fn require_access_token(
     expected_token: Arc<str>,
+    tls: bool,
     req: axum::extract::Request,
     next: axum::middleware::Next,
 ) -> Response {
@@ -1105,7 +1445,7 @@ async fn require_access_token(
     let query_ok = matches(query_token.clone());
     let authorized = query_ok
         || matches(token_from_header(req.headers()))
-        || matches(token_from_cookie(req.headers()));
+        || matches(token_from_cookie(req.headers(), tls));
 
     if !authorized {
         return (
@@ -1122,9 +1462,15 @@ async fn require_access_token(
     // (previously any `?token=` value — even a wrong one, alongside a valid
     // header — caused the cookie to be issued).
     if query_ok
-        && let Ok(cookie) = HeaderValue::from_str(&format!(
-            "{ACCESS_TOKEN_COOKIE}={expected_token}; Path=/; HttpOnly; SameSite=Strict"
-        ))
+        && let Ok(cookie) = HeaderValue::from_str(&if tls {
+            // `__Host-` guarantees: Secure + Path=/ + no Domain — the cookie
+            // can't be planted by a sibling subdomain or sent over HTTP.
+            format!(
+                "{ACCESS_TOKEN_COOKIE_TLS}={expected_token}; Path=/; HttpOnly; SameSite=Strict; Secure"
+            )
+        } else {
+            format!("{ACCESS_TOKEN_COOKIE}={expected_token}; Path=/; HttpOnly; SameSite=Strict")
+        })
     {
         response.headers_mut().insert(header::SET_COOKIE, cookie);
     }
@@ -1152,8 +1498,9 @@ async fn router_handler(State(state): State<Arc<DevServerState>>) -> Response {
             }
             Err(e) => {
                 let error_body = format!(
-                    "console.error('[pledge] Router generation error: {}');\nexport function render() {{ return null; }}",
-                    e
+                    "console.error('[pledge] Router generation error: ' + {});\nexport function render() {{ return null; }}",
+                    serde_json::to_string(&e.to_string())
+                        .unwrap_or_else(|_| "\"unknown\"".to_string())
                 );
                 return (
                     [
@@ -1618,11 +1965,15 @@ fn generate_import_map(
     // versions resolve correctly.
     let scopes = build_import_map_scopes(&node_modules, &imports);
 
-    if scopes.is_empty() {
+    let json = if scopes.is_empty() {
         serde_json::json!({ "imports": imports }).to_string()
     } else {
         serde_json::json!({ "imports": imports, "scopes": scopes }).to_string()
-    }
+    };
+    // The map is embedded inside a `<script type="importmap">` tag: a package
+    // name or package.json field containing `</script>` must not break out.
+    // `<` is valid JSON in escape form and decodes identically.
+    json.replace('<', "\\u003c")
 }
 
 /// Build scoped import map entries for packages with multiple versions.
@@ -1781,6 +2132,31 @@ fn build_import_map_scopes(
 }
 
 /// Error overlay endpoint — returns error info as JSON for programmatic access
+/// Collect CSP violation reports and surface them in the dev log.
+/// Unauthenticated by design (browsers POST reports cross-origin with no
+/// Origin header); the handler only logs — nothing to forge — and the body
+/// cap on the route keeps attacker-sized payloads out of memory.
+async fn csp_report_handler(body: axum::body::Bytes) -> StatusCode {
+    match serde_json::from_slice::<serde_json::Value>(&body) {
+        Ok(report) => {
+            let violation = report.get("csp-report").unwrap_or(&report);
+            warn!(
+                "CSP violation report: {}",
+                serde_json::to_string(violation)
+                    .unwrap_or_default()
+                    .chars()
+                    .take(2000)
+                    .collect::<String>()
+            );
+        }
+        Err(_) => warn!(
+            "CSP violation report: malformed body ({} bytes)",
+            body.len()
+        ),
+    }
+    StatusCode::NO_CONTENT
+}
+
 async fn error_overlay_handler(State(_state): State<Arc<DevServerState>>) -> Response {
     // Return a simple page that can be used to display errors
     let html = r#"<!DOCTYPE html>
@@ -2190,7 +2566,7 @@ if (import.meta.hot) {{
         let css_inject = format!(
             r#"
 const __css = {};
-const __styleId = '{}';
+const __styleId = {};
 let __existing = document.getElementById(__styleId);
 if (!__existing) {{
   __existing = document.createElement('style');
@@ -2200,7 +2576,7 @@ if (!__existing) {{
 __existing.textContent = __css;
 "#,
             serde_json::to_string(extracted_css).unwrap_or_else(|_| "\"\"".to_string()),
-            style_id
+            serde_json::to_string(&style_id).unwrap_or_else(|_| "\"\"".to_string())
         );
         // Prepend CSS injection to the module code
         let transformed = rewrite_imports(
@@ -2362,7 +2738,7 @@ async fn serve_js_module(
         r#"
 // Pledge HMR polyfill — import.meta.hot API
 if (!import.meta.hot) {{
-  const __pledge_hot_id = '{}';
+  const __pledge_hot_id = {};
   const __pledge_hot_data = {{}};
   const __pledge_hot_dispose_callbacks = [];
   const __pledge_hot_accept_callbacks = [];
@@ -2398,7 +2774,7 @@ if (!import.meta.hot) {{
   }};
 }}
 "#,
-        path
+        serde_json::to_string(&path).unwrap_or_else(|_| "\"\"".to_string())
     );
 
     // Add HMR boundary code for JS/TS files
@@ -2499,9 +2875,9 @@ fn rewrite_cjs_requires(source: &str, module_path: &str) -> String {
             let resolved = resolve_relative_require(module_dir, relative_path);
 
             result = format!(
-                "{}require(\"{}\"){}",
+                "{}require({}){}",
                 &result[..start],
-                resolved,
+                serde_json::to_string(&resolved).unwrap_or_else(|_| "\"\"".to_string()),
                 &result[quote_end + 2..]
             );
         } else {
@@ -2519,9 +2895,9 @@ fn rewrite_cjs_requires(source: &str, module_path: &str) -> String {
             let resolved = resolve_relative_require(module_dir, relative_path);
 
             result = format!(
-                "{}require('{}'){}",
+                "{}require({}){}",
                 &result[..start],
-                resolved,
+                serde_json::to_string(&resolved).unwrap_or_else(|_| "\"\"".to_string()),
                 &result[quote_end + 2..]
             );
         } else {
@@ -2741,7 +3117,12 @@ async fn hmr_websocket_handler(
     ws: WebSocketUpgrade,
     State(state): State<Arc<DevServerState>>,
 ) -> Response {
-    ws.on_upgrade(move |socket| handle_hmr_connection(socket, state))
+    // SECURITY-100 goal 25: cap frame/message size so a hostile page can't
+    // exhaust dev-server memory with giant frames; oversized or malformed
+    // frames cause axum to close the socket.
+    ws.max_frame_size(64 * 1024)
+        .max_message_size(256 * 1024)
+        .on_upgrade(move |socket| handle_hmr_connection(socket, state))
 }
 
 async fn handle_hmr_connection(socket: axum::extract::ws::WebSocket, state: Arc<DevServerState>) {
@@ -2806,13 +3187,26 @@ async fn handle_hmr_connection(socket: axum::extract::ws::WebSocket, state: Arc<
         }
     });
 
-    // Keep connection alive — handle incoming messages (ping/pong)
+    // Keep connection alive — handle incoming messages (ping/pong).
+    // SECURITY-100 goal 25: message-rate cap — a client flooding messages
+    // starves the broadcast loop; exceed it and the socket is closed.
+    let mut msg_count: u32 = 0;
+    let mut window_start = std::time::Instant::now();
     while let Some(msg) = socket_rx.next().await {
+        if window_start.elapsed() > std::time::Duration::from_secs(10) {
+            msg_count = 0;
+            window_start = std::time::Instant::now();
+        }
+        msg_count += 1;
+        if msg_count > 100 {
+            tracing::warn!("HMR client exceeded message rate limit — closing");
+            break;
+        }
         match msg {
             Ok(Message::Ping(_)) => {
                 // axum auto-responds to pings, but we can also handle explicitly
             }
-            Ok(Message::Close(_)) => {
+            Ok(Message::Close(_)) | Err(_) => {
                 info!("HMR client disconnected");
                 break;
             }
@@ -3003,24 +3397,47 @@ fn start_native_file_watcher(
         };
 
         for target in targets {
-            // Read the new file content for diff computation
+            // Read the new file content for diff computation. Plugin-returned
+            // module ids must not be able to reach files outside the project
+            // root (or deny-listed secrets) — a plugin's `handleHotUpdate`
+            // return value is plugin-controlled input, not a trusted path.
             let target_path = if target == rel_path {
-                event.path.clone()
+                Some(event.path.clone())
             } else {
-                root.join(&target)
+                let cleaned = target
+                    .split(['?', '#'])
+                    .next()
+                    .unwrap_or(&target)
+                    .trim_start_matches('/');
+                let candidate = root.join(cleaned);
+                match fs_guard::resolve_servable(&root, &target, &candidate) {
+                    Ok(p) => Some(p),
+                    Err(_) => {
+                        // Still broadcast the update (the client re-fetches the
+                        // module through fs_guard anyway) but never attach
+                        // content read from an unverified path.
+                        info!("handleHotUpdate target outside allowed roots: {}", target);
+                        None
+                    }
+                }
             };
-            let target_ext = target_path
+            let target_is_css = target_path
+                .as_deref()
+                .unwrap_or(std::path::Path::new(&target))
                 .extension()
                 .and_then(|e| e.to_str())
-                .unwrap_or(ext);
-            let new_content = std::fs::read_to_string(&target_path).ok();
+                .unwrap_or(ext)
+                == "css";
+            let new_content = target_path
+                .as_ref()
+                .and_then(|p| std::fs::read_to_string(p).ok());
 
             let update = HmrUpdate {
                 update_type: "update".to_string(),
                 path: target,
                 message: None,
                 file: None,
-                css: if target_ext == "css" {
+                css: if target_is_css {
                     new_content.clone()
                 } else {
                     None
@@ -3431,21 +3848,91 @@ fn proxy_upstream_url(
     rewrite: bool,
     request_path: &str,
     query: Option<&str>,
-) -> String {
+) -> Option<String> {
     let target = target.trim_end_matches('/');
     let rest = request_path.strip_prefix(prefix).unwrap_or(request_path);
+    // A `..` (including percent-encoded) in the remainder can escape the
+    // proxied path prefix at the upstream — refuse instead of forwarding.
+    let decoded = percent_decode(rest);
+    if decoded.split('/').any(|seg| seg == "..") {
+        return None;
+    }
     let mut url = if rewrite {
         format!("{target}{rest}")
     } else {
         format!("{target}{prefix}{rest}")
     };
-    if let Some(q) = query
-        && !q.is_empty()
-    {
-        url.push('?');
-        url.push_str(q);
+    // Never forward the dev-server access token to the upstream backend.
+    if let Some(q) = query {
+        let filtered: Vec<&str> = q
+            .split('&')
+            .filter(|pair| {
+                let key = pair.split('=').next().unwrap_or("");
+                !key.eq_ignore_ascii_case("token")
+            })
+            .collect();
+        if !filtered.is_empty() {
+            url.push('?');
+            url.push_str(&filtered.join("&"));
+        }
     }
-    url
+    Some(url)
+}
+
+/// Minimal percent-decoder for the `..`-check above (query strings are left
+/// encoded; only the path remainder is inspected).
+fn percent_decode(s: &str) -> String {
+    let b = s.as_bytes();
+    let mut out = Vec::with_capacity(b.len());
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] == b'%' && i + 2 < b.len() {
+            let hex = |c: u8| -> Option<u8> {
+                match c {
+                    b'0'..=b'9' => Some(c - b'0'),
+                    b'a'..=b'f' => Some(c - b'a' + 10),
+                    b'A'..=b'F' => Some(c - b'A' + 10),
+                    _ => None,
+                }
+            };
+            if let (Some(h), Some(l)) = (hex(b[i + 1]), hex(b[i + 2])) {
+                out.push(h * 16 + l);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(b[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// SECURITY-100 goal 27: upstream allowlist. The proxy target comes from
+/// config, but a hostile/mangled config (or a plugin-generated one) must
+/// not turn the dev server into an SSRF pivot: only `http(s)` schemes and
+/// ports that a dev backend plausibly uses are accepted. `ws://` targets
+/// are refused on purpose — configure `http(s)` and the ws handler derives
+/// `ws(s)://` itself. Privileged ports other than 80/443 (22, 25, 389, …)
+/// are refused; no dev backend lives there.
+fn upstream_target_allowed(target: &str) -> Result<(), String> {
+    let url =
+        reqwest::Url::parse(target).map_err(|e| format!("unparseable target {target:?}: {e}"))?;
+    match url.scheme() {
+        "http" | "https" => {}
+        s => {
+            return Err(format!(
+                "scheme {s:?} not allowed — proxy targets must be http(s)"
+            ));
+        }
+    }
+    let port = url.port_or_known_default().unwrap_or(0);
+    if matches!(port, 80 | 443) || port >= 1024 {
+        Ok(())
+    } else {
+        Err(format!(
+            "upstream port {port} refused — only 80/443 and >=1024 are allowed"
+        ))
+    }
 }
 
 fn is_hop_by_hop(name: &str) -> bool {
@@ -3467,6 +3954,13 @@ fn is_hop_by_hop(name: &str) -> bool {
 /// upgrades on the same route — axum forbids two handlers on one path+method).
 fn add_proxy_routes(mut app: Router, proxies: &[pledgepack_core::config::ProxyConfig]) -> Router {
     for proxy in proxies {
+        if let Err(why) = upstream_target_allowed(&proxy.target) {
+            warn!(
+                "Ignoring proxy entry {} → {}: {why}",
+                proxy.path, proxy.target
+            );
+            continue;
+        }
         let Some(prefix) = normalize_proxy_prefix(&proxy.path) else {
             warn!(
                 "Ignoring proxy entry with empty path (target {}): it would shadow every route",
@@ -3506,13 +4000,19 @@ async fn proxy_request(
     prefix: &str,
     proxy: &pledgepack_core::config::ProxyConfig,
 ) -> Response {
-    let target_url = proxy_upstream_url(
+    let Some(target_url) = proxy_upstream_url(
         &proxy.target,
         prefix,
         proxy.rewrite,
         req.uri().path(),
         req.uri().query(),
-    );
+    ) else {
+        warn!(
+            "proxy: refused upstream escape for {}",
+            sanitize_uri_for_log(req.uri())
+        );
+        return (StatusCode::BAD_REQUEST, "Path escapes proxy prefix").into_response();
+    };
 
     if let Some(ws) = ws
         && proxy.ws
@@ -3565,12 +4065,70 @@ async fn proxy_handler(
         }
     };
 
+    // SECURITY-100 goal 27: cap in-flight upstream connections per host so a
+    // burst of proxied requests can't exhaust the upstream (or the dev
+    // server's own connection pool) — excess requests get a fast 429 rather
+    // than queueing unboundedly.
+    let upstream_host = target_url
+        .split("://")
+        .nth(1)
+        .map(|h| h.split('/').next().unwrap_or("").to_string())
+        .unwrap_or_default();
+    let _permit = {
+        static PERMITS: OnceLock<
+            std::sync::Mutex<std::collections::HashMap<String, Arc<tokio::sync::Semaphore>>>,
+        > = OnceLock::new();
+        let sem = {
+            let mut map = PERMITS
+                .get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+                .lock()
+                .unwrap();
+            map.entry(upstream_host)
+                .or_insert_with(|| Arc::new(tokio::sync::Semaphore::new(128)))
+                .clone()
+        };
+        match tokio::sync::Semaphore::try_acquire_owned(sem) {
+            Ok(p) => p,
+            Err(_) => {
+                return (
+                    StatusCode::TOO_MANY_REQUESTS,
+                    "too many in-flight upstream requests",
+                )
+                    .into_response();
+            }
+        }
+    };
+
     let mut request = client.request(req_method, target_url);
     for (name, value) in parts.headers.iter() {
         let n = name.as_str();
         // `host` must describe the upstream, `content-length` is recomputed,
         // and the dev-server access token must not leak to the backend.
-        if is_hop_by_hop(n) || matches!(n, "host" | "content-length" | "x-pledge-token") {
+        // `referer` is stripped (SECURITY-100 goal 27): the browser address
+        // may carry `?token=` or a private path that must not leak upstream.
+        if is_hop_by_hop(n) || matches!(n, "host" | "content-length" | "x-pledge-token" | "referer")
+        {
+            continue;
+        }
+        if n == "cookie" {
+            // Strip the `pledge_token` cookie pair; forward the rest.
+            if let Ok(raw) = value.to_str() {
+                let kept: Vec<&str> = raw
+                    .split(';')
+                    .map(str::trim)
+                    .filter(|pair| {
+                        !pair
+                            .split('=')
+                            .next()
+                            .unwrap_or("")
+                            .eq_ignore_ascii_case(ACCESS_TOKEN_COOKIE)
+                    })
+                    .collect();
+                if kept.is_empty() {
+                    continue;
+                }
+                request = request.header("cookie", kept.join("; "));
+            }
             continue;
         }
         request = request.header(n, value.as_bytes());
@@ -3584,14 +4142,33 @@ async fn proxy_handler(
         Ok(resp) => {
             let status = resp.status();
             let headers = resp.headers().clone();
-            let body = match resp.bytes().await {
-                Ok(b) => b,
-                Err(e) => {
-                    tracing::warn!("Proxy body read error: {}", e);
-                    return (StatusCode::BAD_GATEWAY, format!("Proxy error: {}", e))
-                        .into_response();
+            // Bound the upstream response: a misbehaving/hijacked backend
+            // must not exhaust dev-server memory.
+            const MAX_UPSTREAM_BODY: usize = 100 * 1024 * 1024;
+            use futures_util::StreamExt;
+            let mut body: Vec<u8> = Vec::new();
+            let mut stream = resp.bytes_stream();
+            let mut too_large = false;
+            while let Some(chunk) = stream.next().await {
+                match chunk {
+                    Ok(c) => {
+                        if body.len() + c.len() > MAX_UPSTREAM_BODY {
+                            too_large = true;
+                            break;
+                        }
+                        body.extend_from_slice(&c);
+                    }
+                    Err(e) => {
+                        tracing::warn!("Proxy body read error: {}", e);
+                        return (StatusCode::BAD_GATEWAY, format!("Proxy error: {}", e))
+                            .into_response();
+                    }
                 }
-            };
+            }
+            if too_large {
+                return (StatusCode::PAYLOAD_TOO_LARGE, "Upstream body too large").into_response();
+            }
+            let body = body;
 
             let mut response = axum::response::Response::new(axum::body::Body::from(body));
             *response.status_mut() =
@@ -4088,13 +4665,23 @@ mod review_regression_tests {
     #[test]
     fn proxy_upstream_url_forwards_query_and_honours_rewrite() {
         assert_eq!(
-            proxy_upstream_url("http://b:1/", "/api", false, "/api/users", Some("id=1&x=2")),
-            "http://b:1/api/users?id=1&x=2"
+            proxy_upstream_url("http://b:1/", "/api", false, "/api/users", Some("id=1&x=2"))
+                .as_deref(),
+            Some("http://b:1/api/users?id=1&x=2")
         );
         assert_eq!(
-            proxy_upstream_url("http://b:1", "/api", true, "/api/users", None),
-            "http://b:1/users"
+            proxy_upstream_url("http://b:1", "/api", true, "/api/users", None).as_deref(),
+            Some("http://b:1/users")
         );
+        // The dev-server access token must never reach the upstream, and a
+        // `..` remainder must not escape the proxy prefix.
+        assert_eq!(
+            proxy_upstream_url("http://b:1", "/api", true, "/api/u", Some("token=abc&id=1"))
+                .as_deref(),
+            Some("http://b:1/u?id=1")
+        );
+        assert!(proxy_upstream_url("http://b:1", "/api", true, "/api/../x", None).is_none());
+        assert!(proxy_upstream_url("http://b:1", "/api", true, "/api/%2e%2e/x", None).is_none());
         assert_eq!(normalize_proxy_prefix("api/"), Some("/api".to_string()));
         assert_eq!(normalize_proxy_prefix("/"), None);
     }
@@ -4297,5 +4884,214 @@ mod hmr_client_tests {
         inject_hmr_client(&mut html);
         assert!(html.contains("<script>"));
         assert!(html.ends_with("</body></html>"));
+    }
+
+    // ── Goal 21: create_app guard-stack parity ────────────────────────
+
+    #[tokio::test]
+    async fn create_app_applies_guard_headers_and_token_gate() {
+        use tower::ServiceExt;
+        let root = std::env::temp_dir().join("pledge-devapp-parity");
+        std::fs::create_dir_all(&root).unwrap();
+        let config = PledgeConfig {
+            root,
+            dev_server: pledgepack_core::config::DevServerConfig {
+                access_token: Some("secret-token".to_string()),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+
+        let app = create_app(config);
+
+        // No token → the same 401 the serve() path returns.
+        let resp = app
+            .clone()
+            .oneshot(
+                axum::http::Request::get("/@fs/src/main.tsx")
+                    .body(axum::body::Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+
+        // Correct token via header → passes the gate; guard headers present.
+        let resp = app
+            .oneshot(
+                axum::http::Request::get("/")
+                    .header("x-pledge-token", "secret-token")
+                    .body(axum::body::Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let h = resp.headers();
+        assert_eq!(h.get(header::X_CONTENT_TYPE_OPTIONS).unwrap(), "nosniff");
+        assert_eq!(h.get(header::X_FRAME_OPTIONS).unwrap(), "DENY");
+        assert!(h.contains_key(header::CONTENT_SECURITY_POLICY));
+        assert!(h.contains_key("x-pledgepack-schema-version"));
+        assert_eq!(
+            h.get("referrer-policy").unwrap(),
+            "strict-origin-when-cross-origin"
+        );
+    }
+
+    #[tokio::test]
+    async fn create_app_csp_report_endpoint_accepts_and_caps() {
+        use tower::ServiceExt;
+        let root = std::env::temp_dir().join("pledge-devapp-csp");
+        std::fs::create_dir_all(&root).unwrap();
+        let config = PledgeConfig {
+            root,
+            ..Default::default()
+        };
+        let app = create_app(config);
+
+        let resp = app
+            .oneshot(
+                axum::http::Request::post("/__pledge_csp_report")
+                    .header("content-type", "application/csp-report")
+                    .body(axum::body::Body::from(
+                        r#"{"csp-report":{"blocked-uri":"eval"}}"#,
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::NO_CONTENT);
+    }
+}
+
+/// SECURITY-100 section C: named regression tests for goals 22/27/29.
+/// (21, 23–26, 28, 30 are covered by `create_app_*`, `adversarial_corpus_*`,
+/// the e2e suites and `fs_guard` tests; 25's caps live on the WS upgrade.)
+#[cfg(test)]
+mod security_100_c_tests {
+    use super::*;
+
+    // ── Goal 29: credentials must never reach access logs ─────────────
+    #[test]
+    fn sanitize_uri_for_log_strips_credential_params() {
+        let uri: axum::http::Uri =
+            "/api/x?token=abc123&id=1&signature=deadbeef&auth=bearer+y&page=2"
+                .parse()
+                .unwrap();
+        let out = sanitize_uri_for_log(&uri);
+        assert!(!out.contains("abc123"), "token leaked: {out}");
+        assert!(!out.contains("deadbeef"), "signature leaked: {out}");
+        assert!(!out.contains("bearer"), "auth value leaked: {out}");
+        assert!(out.contains("token=<redacted>"));
+        assert!(
+            out.contains("id=1") && out.contains("page=2"),
+            "safe params kept: {out}"
+        );
+        // No query at all → plain path.
+        let uri: axum::http::Uri = "/a/b.js".parse().unwrap();
+        assert_eq!(sanitize_uri_for_log(&uri), "/a/b.js");
+    }
+
+    // ── Goal 27: proxy upstream allowlist ──────────────────────────────
+    #[test]
+    fn proxy_upstream_allowlist_accepts_http_https_on_sane_ports() {
+        for t in [
+            "http://localhost:8080",
+            "https://api.internal:443",
+            "http://127.0.0.1",
+            "http://backend:3000/api",
+            "https://edge.example.com:8443",
+        ] {
+            assert!(upstream_target_allowed(t).is_ok(), "{t} wrongly refused");
+        }
+    }
+
+    #[test]
+    fn proxy_upstream_allowlist_refuses_ssrf_pivots() {
+        for t in [
+            "file:///etc/passwd",
+            "gopher://internal:70/x",
+            "ftp://internal/x",
+            "ws://localhost:9000", // configure http(s); ws is derived internally
+            "http://internal:22",
+            "http://internal:25",
+            "https://ldap.internal:389",
+            "not a url",
+        ] {
+            assert!(upstream_target_allowed(t).is_err(), "{t} wrongly allowed");
+        }
+    }
+
+    #[tokio::test]
+    async fn disallowed_proxy_targets_register_no_route() {
+        use tower::ServiceExt;
+        let cfg = pledgepack_core::config::ProxyConfig {
+            path: "/api".into(),
+            target: "gopher://internal:70".into(),
+            rewrite: false,
+            headers: Default::default(),
+            ws: false,
+        };
+        let app = add_proxy_routes(Router::new(), &[cfg]);
+        // A refused target registers nothing — the request falls through to
+        // 404 rather than being proxied to a banned scheme.
+        let resp = app
+            .oneshot(
+                axum::http::Request::get("/api/x")
+                    .body(axum::body::Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+    }
+
+    // ── Goal 24: stalled request heads are dropped ─────────────────────
+    #[tokio::test]
+    async fn header_read_timeout_closes_stalled_connection() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        unsafe { std::env::set_var("PLEDGE_DEV_HEADER_READ_TIMEOUT_SECS", "1") };
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (tx, rx) = tokio::sync::watch::channel(false);
+        let app = Router::new().route("/", get(|| async { "ok" }));
+        tokio::spawn(serve_conns(listener, |s| async move { Some(s) }, app, rx));
+
+        let mut c = tokio::net::TcpStream::connect(("127.0.0.1", port))
+            .await
+            .unwrap();
+        c.write_all(b"GET / HTTP/1.1\r\nHost: x\r\n").await.unwrap();
+        let mut buf = [0u8; 64];
+        let res = tokio::time::timeout(std::time::Duration::from_secs(10), c.read(&mut buf)).await;
+        match res {
+            Ok(Ok(0)) | Ok(Err(_)) => {}
+            Ok(Ok(n)) => panic!("stalled request was served {n} bytes"),
+            Err(_) => panic!("stalled connection not dropped within 10s"),
+        }
+        let _ = tx.send(true);
+    }
+
+    // ── Goal 22: unix socket owner-only + peer uid check ───────────────
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn unix_socket_is_owner_only_and_peer_checked() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("dev.sock");
+        let listener = bind_unix_listener(path.to_str().unwrap()).unwrap();
+
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600, "socket must be owner-only, got {mode:o}");
+
+        // Our own uid connects and passes the peer check.
+        let client = tokio::net::UnixStream::connect(&path).await.unwrap();
+        let (peer, _) = listener.accept().await.unwrap();
+        assert!(peer_uid_matches(&peer));
+        drop(client);
+
+        // A stale file from a previous run is replaced, not a bind error.
+        drop(listener);
+        std::fs::write(&path, b"stale").unwrap();
+        let listener = bind_unix_listener(path.to_str().unwrap()).unwrap();
+        drop(listener);
     }
 }

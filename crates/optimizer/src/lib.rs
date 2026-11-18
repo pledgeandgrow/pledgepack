@@ -16,7 +16,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Mutex;
 
 pub mod side_effects;
-mod tree_shake;
+pub mod tree_shake;
 
 /// The bundle optimizer. Runs tree shaking, code splitting, and chunk
 /// grouping over the full module graph produced by the build engine.
@@ -34,6 +34,14 @@ pub struct Optimizer {
     /// shaking — emitted as empty `__pp.def` stubs so `__pp.req` still
     /// resolves for their (provably unused) import sites.
     stubbed: Vec<ModuleId>,
+    /// Per-module export names provably demanded by importers, for
+    /// modules kept by the last optimization run. Paired with
+    /// `export_opaque` this drives statement-level export pruning at emit.
+    used_exports: HashMap<ModuleId, HashSet<String>>,
+    /// Kept modules whose full export set must be preserved because demand
+    /// could not be tracked (namespace imports, `export *`, dynamic
+    /// `import()`, unmatched edges, entry modules).
+    export_opaque: HashSet<ModuleId>,
 }
 
 /// A group of modules emitted together as one output file.
@@ -80,12 +88,29 @@ impl Optimizer {
             side_effect_modules: HashSet::new(),
             chunks: Vec::new(),
             stubbed: Vec::new(),
+            used_exports: HashMap::new(),
+            export_opaque: HashSet::new(),
         }
     }
 
     /// Modules eliminated by export-demand tree shaking (emit as stubs).
     pub fn stubbed_modules(&self) -> &[ModuleId] {
         &self.stubbed
+    }
+
+    /// Export names provably demanded of each kept module from the last
+    /// optimization run. Modules absent from this map have no demanded
+    /// exports — meaningful only for modules not in
+    /// [`Self::export_opaque`].
+    pub fn used_exports(&self) -> &HashMap<ModuleId, HashSet<String>> {
+        &self.used_exports
+    }
+
+    /// Kept modules that must preserve their entire export surface
+    /// (`import *`, `export *`, dynamic `import()`, unmatched edges,
+    /// entries).
+    pub fn export_opaque(&self) -> &HashSet<ModuleId> {
+        &self.export_opaque
     }
 
     /// Run all optimization passes
@@ -100,6 +125,8 @@ impl Optimizer {
         self.chunks.clear();
         self.side_effect_modules.clear();
         self.stubbed.clear();
+        self.used_exports.clear();
+        self.export_opaque.clear();
 
         // Phase 1: Parse each JS module once — side effects + import edges.
         let analyses = tree_shake::analyze_all(all_modules);
@@ -112,10 +139,13 @@ impl Optimizer {
         // imports are all dead (unused re-exports, side-effect-only imports
         // of `sideEffects:false`/AST-pure packages). Dropped modules are
         // recorded for stub emission, not removed from the module table.
-        let needed =
-            tree_shake::needed_modules(entry_modules, &reachable, all_modules, &analyses, graph);
-        self.stubbed = reachable.difference(&needed).copied().collect();
+        let demand =
+            tree_shake::analyze_demand(entry_modules, &reachable, all_modules, &analyses, graph);
+        self.stubbed = reachable.difference(&demand.needed).copied().collect();
         self.stubbed.sort_unstable();
+        self.used_exports = demand.used_exports;
+        self.export_opaque = demand.opaque;
+        let needed = demand.needed;
 
         // Phase 3: Code splitting — group modules into chunks
         self.split_chunks(entry_modules, &needed, all_modules, graph);
@@ -139,6 +169,8 @@ impl Optimizer {
         self.chunks.clear();
         self.side_effect_modules.clear();
         self.stubbed.clear();
+        self.used_exports.clear();
+        self.export_opaque.clear();
 
         // Phase 1: Parse each JS module once — side effects + import edges.
         let analyses = tree_shake::analyze_all(all_modules);
@@ -148,10 +180,13 @@ impl Optimizer {
         let reachable = self.tree_shake(entry_modules, graph);
 
         // Phase 2b: Export-demand shake — see `optimize`.
-        let needed =
-            tree_shake::needed_modules(entry_modules, &reachable, all_modules, &analyses, graph);
-        self.stubbed = reachable.difference(&needed).copied().collect();
+        let demand =
+            tree_shake::analyze_demand(entry_modules, &reachable, all_modules, &analyses, graph);
+        self.stubbed = reachable.difference(&demand.needed).copied().collect();
         self.stubbed.sort_unstable();
+        self.used_exports = demand.used_exports;
+        self.export_opaque = demand.opaque;
+        let needed = demand.needed;
 
         // Phase 3: Code splitting — group modules into chunks
         self.split_chunks(entry_modules, &needed, all_modules, graph);
@@ -731,4 +766,231 @@ fn module_source_has_side_effects(source: &str) -> bool {
     }
 
     false
+}
+
+#[cfg(test)]
+mod tests {
+    // PRODUCTION-READINESS-100 goal 39: code-splitting classification tests
+    // for the `node_modules` layouts a bundler actually meets — scoped
+    // packages, nested node_modules, pnpm's `.pnpm` virtual store — plus
+    // multi-entry shared-module splitting. The optimizer crate had zero
+    // tests for `split_chunks` before this pass.
+    use super::*;
+    use pledgepack_core::Graph;
+    use pledgepack_core::module::{ModuleKind, ResolvedModule};
+    use std::path::PathBuf;
+
+    fn module(id: ModuleId, path: &str, source: &str) -> ResolvedModule {
+        ResolvedModule {
+            id,
+            path: PathBuf::from(path),
+            kind: ModuleKind::JavaScript,
+            source: source.as_bytes().to_vec(),
+            content_hash: 0,
+        }
+    }
+
+    /// Build graph + module table from `(path, source, deps)` rows.
+    fn fixture(rows: &[(&str, &str, &[usize])]) -> (Graph, HashMap<ModuleId, ResolvedModule>) {
+        let graph = Graph::new();
+        let mut modules = HashMap::new();
+        for (path, source, _) in rows {
+            let id = graph.add_module(path);
+            modules.insert(id, module(id, path, source));
+        }
+        for (i, (_, _, deps)) in rows.iter().enumerate() {
+            for &d in *deps {
+                graph.add_dependency(i as ModuleId, d as ModuleId);
+            }
+        }
+        (graph, modules)
+    }
+
+    fn chunk<'a>(chunks: &'a [Chunk], id: &str) -> &'a Chunk {
+        chunks.iter().find(|c| c.id == id).unwrap_or_else(|| {
+            panic!(
+                "no chunk '{id}' in {:?}",
+                chunks.iter().map(|c| &c.id).collect::<Vec<_>>()
+            )
+        })
+    }
+
+    fn optimize(
+        entries: &[ModuleId],
+        graph: &Graph,
+        modules: &HashMap<ModuleId, ResolvedModule>,
+    ) -> Vec<Chunk> {
+        Optimizer::new().optimize(entries, modules, graph).unwrap()
+    }
+
+    #[test]
+    fn scoped_package_module_lands_in_vendor_chunk() {
+        let (graph, modules) = fixture(&[
+            (
+                "/p/src/entry.js",
+                "import { t } from '@scope/pkg';\nconsole.log(t);",
+                &[1],
+            ),
+            (
+                "/p/node_modules/@scope/pkg/index.js",
+                "export const t = 1;",
+                &[],
+            ),
+        ]);
+        let chunks = optimize(&[0], &graph, &modules);
+        assert!(chunk(&chunks, "vendor").modules.contains(&1));
+        assert!(chunk(&chunks, "entry-0").modules.contains(&0));
+    }
+
+    #[test]
+    fn nested_node_modules_module_lands_in_vendor_chunk() {
+        // A transitive dep hoisted one level down: `a/node_modules/b`.
+        let (graph, modules) = fixture(&[
+            (
+                "/p/src/entry.js",
+                "import { t } from 'a';\nconsole.log(t);",
+                &[1],
+            ),
+            (
+                "/p/node_modules/a/index.js",
+                "import { u } from 'b';\nexport const t = u;",
+                &[2],
+            ),
+            (
+                "/p/node_modules/a/node_modules/b/index.js",
+                "export const u = 1;",
+                &[],
+            ),
+        ]);
+        let chunks = optimize(&[0], &graph, &modules);
+        assert!(chunk(&chunks, "vendor").modules.contains(&1));
+        assert!(chunk(&chunks, "vendor").modules.contains(&2));
+    }
+
+    #[test]
+    fn pnpm_virtual_store_module_lands_in_vendor_chunk() {
+        // pnpm layout: `node_modules/.pnpm/pkg@1.0.0/node_modules/pkg/…`
+        let (graph, modules) = fixture(&[
+            (
+                "/p/src/entry.js",
+                "import { t } from 'pkg';\nconsole.log(t);",
+                &[1],
+            ),
+            (
+                "/p/node_modules/.pnpm/pkg@1.0.0/node_modules/pkg/index.js",
+                "export const t = 1;",
+                &[],
+            ),
+        ]);
+        let chunks = optimize(&[0], &graph, &modules);
+        assert!(chunk(&chunks, "vendor").modules.contains(&1));
+    }
+
+    #[test]
+    fn module_shared_between_two_entries_lands_in_shared_chunk() {
+        let (graph, modules) = fixture(&[
+            (
+                "/p/src/a.js",
+                "import { s } from './shared';\nconsole.log(s);",
+                &[2],
+            ),
+            (
+                "/p/src/b.js",
+                "import { s } from './shared';\nconsole.log(s);",
+                &[2],
+            ),
+            ("/p/src/shared.js", "export const s = 1;", &[]),
+        ]);
+        let chunks = optimize(&[0, 1], &graph, &modules);
+        assert!(chunk(&chunks, "shared").modules.contains(&2));
+        assert!(!chunk(&chunks, "entry-0").modules.contains(&2));
+        assert!(!chunk(&chunks, "entry-1").modules.contains(&2));
+    }
+
+    #[test]
+    fn single_entry_exclusive_source_module_stays_in_entry_chunk() {
+        let (graph, modules) = fixture(&[
+            (
+                "/p/src/entry.js",
+                "import { u } from './util';\nconsole.log(u);",
+                &[1],
+            ),
+            ("/p/src/util.js", "export const u = 1;", &[]),
+        ]);
+        let chunks = optimize(&[0], &graph, &modules);
+        assert!(chunk(&chunks, "entry-0").modules.contains(&1));
+        assert!(!chunks.iter().any(|c| c.id == "vendor"));
+    }
+
+    #[test]
+    fn vendor_module_shared_between_entries_stays_vendor_not_shared() {
+        // node_modules classification wins over the shared heuristic — a
+        // package used by both entries belongs in `vendor`, not `shared`.
+        let (graph, modules) = fixture(&[
+            (
+                "/p/src/a.js",
+                "import { t } from 'pkg';\nconsole.log(t);",
+                &[2],
+            ),
+            (
+                "/p/src/b.js",
+                "import { t } from 'pkg';\nconsole.log(t);",
+                &[2],
+            ),
+            ("/p/node_modules/pkg/index.js", "export const t = 1;", &[]),
+        ]);
+        let chunks = optimize(&[0, 1], &graph, &modules);
+        assert!(chunk(&chunks, "vendor").modules.contains(&2));
+        assert!(!chunks.iter().any(|c| c.id == "shared"));
+    }
+
+    #[test]
+    fn export_demand_tracks_names_for_statement_level_pruning() {
+        // The optimizer must expose which exports are demanded (and mark
+        // opaque modules) so the emit layer can prune dead export decls.
+        let (graph, modules) = fixture(&[
+            (
+                "/p/src/entry.js",
+                "import { a } from './m';\nconsole.log(a);",
+                &[1],
+            ),
+            (
+                "/p/src/m.js",
+                "export const a = 1;\nexport const b = 2;",
+                &[],
+            ),
+        ]);
+        let mut opt = Optimizer::new();
+        opt.optimize(&[0], &modules, &graph).unwrap();
+        assert_eq!(
+            opt.used_exports()
+                .get(&1)
+                .map(|s| s.iter().collect::<Vec<_>>()),
+            Some(vec![&"a".to_string()])
+        );
+        // The entry is opaque (a script's exports are never tracked);
+        // module 1 is not — its `b` export is prunable at emit.
+        assert!(opt.export_opaque().contains(&0));
+        assert!(!opt.export_opaque().contains(&1));
+    }
+
+    #[test]
+    fn dynamic_import_target_is_marked_opaque() {
+        // `import('./lazy')` cannot be name-analyzed — the target must be
+        // opaque so emit keeps its entire export surface.
+        let (graph, modules) = fixture(&[
+            ("/p/src/entry.js", "import('./lazy');", &[1]),
+            (
+                "/p/src/lazy.js",
+                "export const a = 1;\nexport const b = 2;",
+                &[],
+            ),
+        ]);
+        let mut opt = Optimizer::new();
+        opt.optimize(&[0], &modules, &graph).unwrap();
+        assert!(
+            opt.export_opaque().contains(&1),
+            "dynamic-import target must be opaque to name-level pruning"
+        );
+    }
 }

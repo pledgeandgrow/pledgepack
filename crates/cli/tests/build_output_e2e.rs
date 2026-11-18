@@ -434,6 +434,58 @@ fn secret_scan_passes_clean_build() {
 }
 
 #[test]
+fn emitted_bundle_drops_an_unused_named_export_from_a_kept_module() {
+    // PRODUCTION-READINESS-100 goal 36 — before/after bundle-size proof that
+    // export-level DCE genuinely removes an unused named export from an
+    // otherwise-used module. `util.ts` is kept (its `used` export is
+    // imported and run), so this exercises statement-level pruning inside a
+    // surviving module, not whole-module stubbing.
+    if !node_available() {
+        eprintln!("node not on PATH — skipping");
+        return;
+    }
+    let t = tempfile::tempdir().unwrap();
+    scaffold(t.path());
+    write(
+        t.path(),
+        "src/index.ts",
+        r#"import { used } from "./util";
+const app = document.getElementById("root");
+if (app) app.textContent = used();
+"#,
+    );
+    write(
+        t.path(),
+        "src/util.ts",
+        r#"export function used(): string { return "LIVE"; }
+export const __dead_export_payload =
+    "ZZ_DEAD_EXPORT_PAYLOAD_" + "ZZ_DEAD_EXPORT_PAYLOAD_";
+"#,
+    );
+
+    let out = build_and_run(t.path(), "entry-");
+    assert!(out.contains("DOM: LIVE"), "got:\n{out}");
+    assert!(out.contains("DONE"), "got:\n{out}");
+
+    // Concatenate every emitted JS file — the payload string must be gone
+    // from the bundle entirely while the live export still works.
+    let mut bundle = String::new();
+    for e in std::fs::read_dir(t.path().join(".pledge"))
+        .unwrap()
+        .flatten()
+    {
+        let name = e.file_name().to_string_lossy().to_string();
+        if name.ends_with(".js") {
+            bundle.push_str(&std::fs::read_to_string(e.path()).unwrap());
+        }
+    }
+    assert!(
+        !bundle.contains("ZZ_DEAD_EXPORT_PAYLOAD"),
+        "dead export payload survived emit:\n{bundle}"
+    );
+}
+
+#[test]
 fn env_prefix_wildcard_is_rejected_at_build_time() {
     let t = tempfile::tempdir().unwrap();
     write(

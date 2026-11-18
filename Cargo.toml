@@ -186,6 +186,9 @@ ed25519-dalek = { version = "2", features = ["rand_core"] }
 # Constant-time comparison of key/hash material (already in the lockfile as an
 # ed25519-dalek dependency).
 subtle = "2"
+# Zeroes secret material on drop (SECURITY-100 goal 16) — signing seeds and
+# derived keys shouldn't linger in heap memory past use.
+zeroize = "1"
 
 # Internal crates
 pledgepack-core = { path = "crates/core" }

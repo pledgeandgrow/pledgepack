@@ -183,6 +183,7 @@ pub fn analyze_build(engine: &BuildEngine) -> Result<BundleAnalysis> {
             .get(&crate::engine::module_cache_key(
                 module.content_hash,
                 &module.path,
+                engine.env_fingerprint(),
             ))
             .map(|c| c.code.len())
             .unwrap_or(0);
@@ -190,6 +191,7 @@ pub fn analyze_build(engine: &BuildEngine) -> Result<BundleAnalysis> {
         let cached = function_cache.get(&crate::engine::module_cache_key(
             module.content_hash,
             &module.path,
+            engine.env_fingerprint(),
         ));
 
         let kind_str = match module.kind {

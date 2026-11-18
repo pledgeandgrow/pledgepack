@@ -267,9 +267,23 @@ impl WasmPlugin {
         let mut linker: wasmtime::component::Linker<PluginState> =
             wasmtime::component::Linker::new(engine);
         // wasmtime-wasi 48 splits WASI into p0/p1/p2 namespaces; preview2
-        // (what wit-bindgen components import) lives under `p2`.
-        wasmtime_wasi::p2::add_to_linker_sync(&mut linker)
-            .map_err(|e| anyhow::anyhow!("Failed to add WASI to linker: {}", e))?;
+        // (what wit-bindgen components import) lives under `p2`. Only the two
+        // interfaces the plugin world actually imports are linked —
+        // `cli/environment` and `cli/exit`. Filesystem, sockets, clocks, I/O
+        // streams and the rest are NOT linked, so a component can't even
+        // resolve them at instantiation time (defense-in-depth on top of the
+        // empty `WasiCtx` which already denies every capability).
+        use wasmtime_wasi::cli::{WasiCli, WasiCliView};
+        wasmtime_wasi::p2::bindings::cli::environment::add_to_linker::<PluginState, WasiCli>(
+            &mut linker,
+            PluginState::cli,
+        )
+        .map_err(|e| anyhow::anyhow!("Failed to add wasi:cli/environment: {}", e))?;
+        wasmtime_wasi::p2::bindings::cli::exit::add_to_linker::<PluginState, WasiCli>(
+            &mut linker,
+            PluginState::cli,
+        )
+        .map_err(|e| anyhow::anyhow!("Failed to add wasi:cli/exit: {}", e))?;
 
         // Item 6: Wire host imports (get-config, emit-file, resolve-import)
         // This allows plugins to call back into the host for config access,

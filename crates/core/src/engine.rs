@@ -178,6 +178,36 @@ pub struct EmitChunk {
     /// Modules eliminated by tree shaking — emitted as empty `__pp.def`
     /// stubs so `__pp.req` still resolves at their (unused) import sites.
     pub stubbed: Vec<ModuleId>,
+    /// Export-demand analysis from the optimizer, driving statement-level
+    /// export pruning during lowering. `None` disables pruning entirely —
+    /// the safe default for every path that didn't run the optimizer.
+    pub export_demand: Option<ExportDemand>,
+}
+
+/// Which export names each module must still provide, and which modules
+/// are *opaque* — reached through an edge whose name-level demand could
+/// not be tracked (namespace imports, `export *`, dynamic `import()`,
+/// aliases, unmatched specifiers, entries). Produced by the optimizer and
+/// mirrored here to avoid a cyclic dependency.
+#[derive(Debug, Clone, Default)]
+pub struct ExportDemand {
+    /// Export names provably demanded of each module. Absent ⇒ no names
+    /// demanded (every export prunable). Ignored for `opaque` modules.
+    pub used: HashMap<ModuleId, HashSet<String>>,
+    /// Modules whose full export surface must be preserved.
+    pub opaque: HashSet<ModuleId>,
+}
+
+impl ExportDemand {
+    /// The export names `module` must keep, or `None` when pruning is
+    /// unsafe for it (opaque / no demand data).
+    pub fn keep_set(&self, module: ModuleId) -> Option<HashSet<String>> {
+        if self.opaque.contains(&module) {
+            None
+        } else {
+            Some(self.used.get(&module).cloned().unwrap_or_default())
+        }
+    }
 }
 
 /// The rendered body of one chunk: lowered JS content, extracted CSS, and
@@ -234,6 +264,10 @@ pub struct BuildEngine {
     /// `None` when `PLEDGE_LEGACY_ENGINE` is set — the legacy
     /// function_cache/persistent/remote path is used instead.
     task_engine: Option<Arc<crate::task_transform::TaskTransformEngine>>,
+    /// Fingerprint of the resolved environment variables for this build.
+    /// Mixed into every transform-cache key so rotating a secret or editing
+    /// `.env` invalidates stale transformed output.
+    env_fingerprint: u64,
     /// Modules referenced by `new Worker(new URL("./x"))` /
     /// `new SharedWorker(new URL("./x"))` — emitted as standalone bundles at
     /// their URL path in addition to their normal chunk registration.
@@ -377,6 +411,14 @@ impl BuildEngine {
                 namespace: config.cache.remote.namespace.clone(),
                 timeout_secs: 30,
                 enabled: true,
+                // Secrets come from the environment (PLEDGE_CACHE_AUTH_TOKEN /
+                // PLEDGE_CACHE_SIGN_KEY) inside RemoteCache::new — keeping them
+                // out of the committed config file.
+                auth_token: None,
+                signing_seed: None,
+                trusted_keys: config.cache.remote.trusted_keys.clone(),
+                allow_insecure_http: config.cache.remote.allow_insecure_http,
+                allow_unsigned: config.cache.remote.allow_unsigned,
             };
             let rc = pledgepack_cache::remote::RemoteCache::new(remote_config);
             if rc.is_enabled() { Some(rc) } else { None }
@@ -432,6 +474,23 @@ impl BuildEngine {
         // native code (which uses stack protection) runs.
         pledgepack_native_sys::init_stack_canary();
 
+        // Fingerprint the resolved env values: transformed output embeds
+        // them verbatim, so a `.env` edit or secret rotation must invalidate
+        // every transform-cache entry (memory, disk and remote).
+        let env_fingerprint = {
+            let env = crate::env::EnvVars::load(&config.root, config.mode, &config.env_prefix);
+            let mut pairs: Vec<(&String, &String)> = env.all().iter().collect();
+            pairs.sort();
+            let mut h = blake3::Hasher::new();
+            for (k, v) in pairs {
+                h.update(k.as_bytes());
+                h.update(&[0]);
+                h.update(v.as_bytes());
+                h.update(&[0xff]);
+            }
+            u64::from_le_bytes(h.finalize().as_bytes()[0..8].try_into().unwrap())
+        };
+
         let resolver = module_resolver(&config);
 
         Self {
@@ -452,6 +511,7 @@ impl BuildEngine {
             entry_module_ids: Vec::new(),
             worker_modules: HashSet::new(),
             i18n_catalog: crate::i18n::TranslationCatalog::default(),
+            env_fingerprint,
             task_engine,
             resolver,
         }
@@ -491,6 +551,10 @@ impl BuildEngine {
         let runner = hooks.map(HookRunner::new);
         let runner = runner.as_ref();
         let start = std::time::Instant::now();
+
+        // SECURITY-100 goal 98: strict preset refuses the remote cache's
+        // insecure escape hatches (unsigned entries, http endpoints).
+        self.config.validate_strict_remote_policy()?;
 
         // envPrefix floor: `""` and `"*"` match EVERY environment variable —
         // `.env` secrets, CI tokens, OS vars — and `starts_with("")` is always
@@ -744,7 +808,8 @@ document.addEventListener("click", function(e) {
                     module.content_hash,
                 );
 
-                let cache_key = module_cache_key(module.content_hash, &module.path);
+                let cache_key =
+                    module_cache_key(module.content_hash, &module.path, self.env_fingerprint);
 
                 // Check function-level cache (memory first, then disk, then remote)
                 if let Some(cached) = self
@@ -787,7 +852,11 @@ document.addEventListener("click", function(e) {
                     if let Some(ref rc) = self.remote_cache {
                         // Try remote cache before transforming
                         let rkey = pledgepack_cache::remote::remote_cache_key(
-                            module.content_hash,
+                            module_cache_key(
+                                module.content_hash,
+                                &module.path,
+                                self.env_fingerprint,
+                            ),
                             "transform",
                             module.path.to_string_lossy().as_ref(),
                         );
@@ -964,7 +1033,8 @@ document.addEventListener("click", function(e) {
                     );
                     continue;
                 };
-                let cache_key = module_cache_key(module.content_hash, &module.path);
+                let cache_key =
+                    module_cache_key(module.content_hash, &module.path, self.env_fingerprint);
 
                 if !task_driven && let Some(ref pc) = self.persistent_cache {
                     let pkey = pledgepack_cache::make_key(
@@ -989,7 +1059,7 @@ document.addEventListener("click", function(e) {
 
                 if !task_driven && let Some(ref rc) = self.remote_cache {
                     let rkey = pledgepack_cache::remote::remote_cache_key(
-                        module.content_hash,
+                        module_cache_key(module.content_hash, &module.path, self.env_fingerprint),
                         "transform",
                         module.path.to_string_lossy().as_ref(),
                     );
@@ -1015,10 +1085,11 @@ document.addEventListener("click", function(e) {
 
         // Phase 3d: Wire up dependency graph for all modules (cached + transformed)
         for (&module_id, module) in &self.modules {
-            if let Some(cached) = self
-                .function_cache
-                .get(&module_cache_key(module.content_hash, &module.path))
-            {
+            if let Some(cached) = self.function_cache.get(&module_cache_key(
+                module.content_hash,
+                &module.path,
+                self.env_fingerprint,
+            )) {
                 // Dynamic-import specifiers resolve to ids first so the graph
                 // can record them as dynamic edges instead of static ones.
                 let mut dynamic_dep_ids = HashSet::new();
@@ -1130,9 +1201,9 @@ document.addEventListener("click", function(e) {
 
     /// Try to load a cached module output (memory, then persistent cache).
     fn load_cached_module(&self, content_hash: u64, path: &Path) -> Option<CachedOutput> {
-        if let Some(cached) = self
-            .function_cache
-            .get(&module_cache_key(content_hash, path))
+        if let Some(cached) =
+            self.function_cache
+                .get(&module_cache_key(content_hash, path, self.env_fingerprint))
         {
             return Some(cached.clone());
         }
@@ -1163,8 +1234,10 @@ document.addEventListener("click", function(e) {
     fn preload_cached(&self, content_hash: u64, path: &Path) -> bool {
         match self.load_cached_module(content_hash, path) {
             Some(cached) => {
-                self.function_cache
-                    .insert(module_cache_key(content_hash, path), cached);
+                self.function_cache.insert(
+                    module_cache_key(content_hash, path, self.env_fingerprint),
+                    cached,
+                );
                 true
             }
             None => false,
@@ -1272,8 +1345,11 @@ document.addEventListener("click", function(e) {
         &self,
         module: &ResolvedModule,
     ) -> Option<dashmap::mapref::one::Ref<'_, u64, CachedOutput>> {
-        self.function_cache
-            .get(&module_cache_key(module.content_hash, &module.path))
+        self.function_cache.get(&module_cache_key(
+            module.content_hash,
+            &module.path,
+            self.env_fingerprint,
+        ))
     }
 
     /// Resolve a module path and add it to the graph.
@@ -1316,7 +1392,7 @@ document.addEventListener("click", function(e) {
                 if r.external {
                     return Ok(Resolution::External);
                 }
-                return Ok(Resolution::File(self.plugin_id_to_path(&r.id)));
+                return Ok(Resolution::File(self.plugin_id_to_path(&r.id)?));
             }
         }
         // Node builtins (`node:path`, `fs`, …) can't be bundled — keep the
@@ -1346,15 +1422,40 @@ document.addEventListener("click", function(e) {
     }
 
     /// Map an id returned by a plugin to a module path: an absolute path is
-    /// taken as-is, a project-relative path is joined onto the root when the
-    /// file exists, anything else is a virtual id kept verbatim.
-    fn plugin_id_to_path(&self, id: &str) -> PathBuf {
+    /// accepted only when it canonicalizes inside the project root, a
+    /// project-relative path is joined onto the root when the file exists,
+    /// anything else is a virtual id kept verbatim.
+    ///
+    /// A plugin-returned id is plugin-controlled input — without the root
+    /// check, `resolveId` is a file-read primitive that could smuggle
+    /// `~/.aws/credentials` or `../secret.txt` into the bundle.
+    fn plugin_id_to_path(&self, id: &str) -> Result<PathBuf> {
         let p = PathBuf::from(id);
-        if p.is_absolute() {
-            return p;
+        let candidate = if p.is_absolute() {
+            p.clone()
+        } else {
+            let joined = self.config.root.join(id);
+            if joined.is_file() {
+                joined
+            } else {
+                // Virtual id (e.g. `\0plugin:x`) — never a filesystem read.
+                return Ok(p);
+            }
+        };
+        let Ok(root) = std::fs::canonicalize(&self.config.root) else {
+            return Ok(candidate);
+        };
+        if let Ok(c) = std::fs::canonicalize(&candidate) {
+            if c.starts_with(&root) {
+                return Ok(c);
+            }
+            bail!(
+                "plugin resolveId returned '{}' which resolves outside the project root — \
+                 refusing to read it",
+                id
+            );
         }
-        let joined = self.config.root.join(id);
-        if joined.is_file() { joined } else { p }
+        Ok(candidate)
     }
 
     /// Run the plugin `load` hook for `path`. `Ok(None)` means "read the
@@ -1904,6 +2005,7 @@ document.addEventListener("click", function(e) {
             is_entry: true,
             is_async: false,
             stubbed: Vec::new(),
+            export_demand: None,
         };
         let module_keys: HashMap<ModuleId, String> = self
             .modules
@@ -1934,6 +2036,11 @@ document.addEventListener("click", function(e) {
     /// Get the function-level cache (transformed outputs)
     pub fn function_cache(&self) -> &DashMap<u64, CachedOutput> {
         &self.function_cache
+    }
+
+    /// The env-value fingerprint mixed into every transform-cache key.
+    pub fn env_fingerprint(&self) -> u64 {
+        self.env_fingerprint
     }
 
     /// Get the extracted i18n translation catalog (#13)
@@ -2039,8 +2146,20 @@ document.addEventListener("click", function(e) {
                         .is_none_or(|i| !chunks[*i].is_async),
                     _ => true,
                 };
-                let lowered =
-                    crate::bundle::lower_module(code, &mut resolve, &mut is_static_target);
+                // Statement-level export DCE: when the optimizer supplied
+                // demand data, drop provably-unused exports. Opaque modules
+                // (star imports, dynamic targets, unmatched edges) and every
+                // non-optimizer path get `None` — keep all exports.
+                let keep = chunk
+                    .export_demand
+                    .as_ref()
+                    .and_then(|d| d.keep_set(module_id));
+                let lowered = crate::bundle::lower_module(
+                    code,
+                    &mut resolve,
+                    &mut is_static_target,
+                    keep.as_ref(),
+                );
                 let wrapped = crate::bundle::wrap_module(
                     &module_key,
                     &lowered.body,
@@ -2120,6 +2239,7 @@ document.addEventListener("click", function(e) {
                     is_entry: true,
                     is_async: false,
                     stubbed: Vec::new(),
+                    export_demand: None,
                 }],
                 hooks,
             );
@@ -2347,6 +2467,7 @@ document.addEventListener("click", function(e) {
                 is_entry: false,
                 is_async: false,
                 stubbed: Vec::new(),
+                export_demand: None,
             };
             // Worker members aren't in `chunks`, so `is_static_target`
             // resolves their imports to `__pp.req` — satisfied by the
@@ -2632,6 +2753,7 @@ document.addEventListener("click", function(e) {
                 is_entry: true,
                 is_async: false,
                 stubbed: Vec::new(),
+                export_demand: None,
             }],
             hooks,
         );
@@ -3275,35 +3397,76 @@ document.addEventListener("click", function(e) {
     /// outside `env_prefix` are hard failures (the build refuses to ship a
     /// known credential); high-entropy string literals only warn, since
     /// minified payloads and inline data can trip the heuristic.
-    fn scan_emitted_for_secrets(&self, out_dir: &std::path::Path) -> Result<()> {
+    /// Scan emitted client output for embedded secrets. `pub` so the CLI can
+    /// re-run it after post-build steps that write files *after* `emit` —
+    /// `sw.js`, SRI-rewritten `index.html`, the CSP `_headers` file — all of
+    /// which previously shipped unverified.
+    pub fn scan_emitted_for_secrets(&self, out_dir: &std::path::Path) -> Result<()> {
         // Non-prefixed .env values must never appear in client output —
         // collecting them here catches leaks even when some other code path
         // (a plugin, a define, a manual string) smuggled them past
         // `inject_into_code`'s prefix filter.
         let env =
             crate::env::EnvVars::load(&self.config.root, self.config.mode, &self.config.env_prefix);
-        let leaked_env: Vec<(String, String)> = env
+        let is_public = |k: &str| {
+            self.config
+                .env_prefix
+                .iter()
+                .any(|p| k.starts_with(p.as_str()))
+        };
+        let mut leaked_env: Vec<(String, String)> = env
             .all()
             .iter()
-            .filter(|(k, _)| {
-                !self
-                    .config
-                    .env_prefix
-                    .iter()
-                    .any(|p| k.starts_with(p.as_str()))
-            })
+            .filter(|(k, _)| !is_public(k))
             .map(|(k, v)| (k.clone(), v.clone()))
             .collect();
+        // `${VAR}` expansion exfiltration: a prefixed (public) var that
+        // expanded from a NON-prefixed variable carries a secret into the
+        // bundle under a public name — treat its value as leaked too.
+        for (key, sources) in &env.expanded_from {
+            if is_public(key)
+                && sources.iter().any(|s| !is_public(s))
+                && let Some(value) = env.get(key)
+            {
+                leaked_env.push((
+                    format!("{key} (expanded from private env)"),
+                    value.to_string(),
+                ));
+            }
+        }
 
         fn walk(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
             if let Ok(rd) = std::fs::read_dir(dir) {
                 for e in rd.flatten() {
                     let p = e.path();
-                    if p.is_dir() {
+                    // `is_dir`/`is_file` follow symlinks; a symlinked dir
+                    // pointing outside out_dir would make the scan read
+                    // arbitrary files. Skip symlinks entirely.
+                    let Ok(ft) = e.file_type() else { continue };
+                    if ft.is_symlink() {
+                        continue;
+                    }
+                    if ft.is_dir() {
                         walk(&p, out);
-                    } else if p.extension().is_some_and(|x| {
-                        matches!(x.to_str(), Some("js" | "mjs" | "css" | "html" | "json"))
-                    }) {
+                    } else if ft.is_file()
+                        && p.extension().is_some_and(|x| {
+                            matches!(
+                                x.to_str(),
+                                Some(
+                                    "js" | "mjs"
+                                        | "cjs"
+                                        | "css"
+                                        | "html"
+                                        | "htm"
+                                        | "json"
+                                        | "map"
+                                        | "svg"
+                                        | "txt"
+                                        | "xml"
+                                )
+                            )
+                        })
+                    {
                         out.push(p);
                     }
                 }
@@ -3311,6 +3474,25 @@ document.addEventListener("click", function(e) {
         }
         let mut files = Vec::new();
         walk(out_dir, &mut files);
+
+        // Org-specific credential shapes (security.secretPatterns,
+        // SECURITY-100 goal 18). Compile once, invalid patterns warn and are
+        // skipped — a typo'd regex must not crash the build.
+        let extra_patterns: Vec<regex::Regex> = self
+            .config
+            .security
+            .as_ref()
+            .map(|s| s.secret_patterns.as_slice())
+            .unwrap_or_default()
+            .iter()
+            .filter_map(|p| match regex::Regex::new(p) {
+                Ok(re) => Some(re),
+                Err(e) => {
+                    tracing::warn!("invalid security.secretPatterns entry '{p}': {e}");
+                    None
+                }
+            })
+            .collect();
 
         let mut findings = Vec::new();
         for f in &files {
@@ -3321,10 +3503,11 @@ document.addEventListener("click", function(e) {
                 .strip_prefix(out_dir)
                 .map(crate::normalize_path)
                 .unwrap_or_else(|_| f.to_string_lossy().to_string());
-            findings.extend(crate::security::scan_code_for_secrets(
+            findings.extend(crate::security::scan_code_for_secrets_full(
                 &content,
                 &name,
                 &leaked_env,
+                &extra_patterns,
             ));
         }
 
@@ -3343,6 +3526,18 @@ document.addEventListener("click", function(e) {
                 "Build refused: {} secret(s) detected in client output. Remove the credential, \
                  keep it out of `env_prefix`, or set `security.secretScan: false` to override.",
                 hard
+            );
+        }
+        let strict = self.config.is_security_strict();
+        if strict {
+            // Under the strict preset the entropy tier also fails — a
+            // security-marketed preset that warns on "possible secrets" is
+            // not a control.
+            bail!(
+                "Build refused (security preset 'strict'): {} possible secret(s) detected \
+                 in client output:\n{}",
+                findings.len(),
+                report
             );
         }
         tracing::warn!(
@@ -3540,6 +3735,7 @@ document.addEventListener("click", function(e) {
                 is_entry: true,
                 is_async: false,
                 stubbed: Vec::new(),
+                export_demand: None,
             }],
             hooks,
         );
@@ -3716,15 +3912,21 @@ document.addEventListener("click", function(e) {
 
             // Remove from function cache
             if let Some(module) = self.modules.get(&id) {
-                self.function_cache
-                    .remove(&module_cache_key(module.content_hash, &module.path));
+                self.function_cache.remove(&module_cache_key(
+                    module.content_hash,
+                    &module.path,
+                    self.env_fingerprint,
+                ));
             }
 
             // Also invalidate dependents
             for dep_id in &dependents {
                 if let Some(module) = self.modules.get(dep_id) {
-                    self.function_cache
-                        .remove(&module_cache_key(module.content_hash, &module.path));
+                    self.function_cache.remove(&module_cache_key(
+                        module.content_hash,
+                        &module.path,
+                        self.env_fingerprint,
+                    ));
                 }
             }
 
@@ -3751,9 +3953,10 @@ enum Resolution {
 /// into the content hash: keyed by content alone, two files with identical
 /// text at different paths (or `x.ts` vs `x.tsx`, which compile differently)
 /// shared one entry — and therefore one output.
-pub fn module_cache_key(content_hash: u64, path: &Path) -> u64 {
+pub fn module_cache_key(content_hash: u64, path: &Path, env_fingerprint: u64) -> u64 {
     let mut h = blake3::Hasher::new();
     h.update(&content_hash.to_le_bytes());
+    h.update(&env_fingerprint.to_le_bytes());
     h.update(crate::normalize_path(path).as_bytes());
     h.update(&[0]);
     h.update(format!("{:?}", ModuleKind::from_path(path)).as_bytes());
@@ -4310,8 +4513,10 @@ mod tests {
                 .add_module_with_source(path.clone(), code.as_bytes().to_vec(), None)
                 .unwrap();
             let hash = eng.modules[&id].content_hash;
-            eng.function_cache
-                .insert(module_cache_key(hash, path), cached(code));
+            eng.function_cache.insert(
+                module_cache_key(hash, path, eng.env_fingerprint),
+                cached(code),
+            );
         }
         eng
     }
@@ -4493,6 +4698,7 @@ mod tests {
             is_entry: true,
             is_async: false,
             stubbed: Vec::new(),
+            export_demand: None,
         }]
     }
 
@@ -4863,8 +5069,10 @@ mod tests {
                 .add_module_with_source(path.clone(), same.as_bytes().to_vec(), None)
                 .unwrap();
             let hash = eng.modules[&id].content_hash;
-            eng.function_cache
-                .insert(module_cache_key(hash, path), cached(out));
+            eng.function_cache.insert(
+                module_cache_key(hash, path, eng.env_fingerprint),
+                cached(out),
+            );
         }
         let ma = eng.modules.values().find(|m| m.path == a).unwrap();
         let mb = eng.modules.values().find(|m| m.path == b).unwrap();
@@ -4939,6 +5147,7 @@ mod tests {
             is_entry: true,
             is_async: false,
             stubbed: Vec::new(),
+            export_demand: None,
         }])
         .unwrap();
         assert!(!root.join("escape").exists());
@@ -4970,7 +5179,7 @@ mod tests {
         );
         let key = {
             let m = &eng.modules[&1];
-            module_cache_key(m.content_hash, &m.path)
+            module_cache_key(m.content_hash, &m.path, eng.env_fingerprint)
         };
         eng.function_cache.remove(&key);
         let chunk = |modules: Vec<ModuleId>| EmitChunk {
@@ -4979,6 +5188,7 @@ mod tests {
             is_entry: true,
             is_async: false,
             stubbed: Vec::new(),
+            export_demand: None,
         };
         let err = eng
             .emit_with_chunks(&[chunk(vec![0, 1])])
@@ -5014,8 +5224,10 @@ mod tests {
             let m = eng.modules[&id].clone();
             let mut c = cached(code);
             c.source_map = Some(map(src));
-            eng.function_cache
-                .insert(module_cache_key(m.content_hash, &m.path), c);
+            eng.function_cache.insert(
+                module_cache_key(m.content_hash, &m.path, eng.env_fingerprint),
+                c,
+            );
         }
         eng.emit_with_chunks(&[EmitChunk {
             id: "entry-0".into(),
@@ -5023,6 +5235,7 @@ mod tests {
             is_entry: true,
             is_async: false,
             stubbed: Vec::new(),
+            export_demand: None,
         }])
         .unwrap();
         let entries: Vec<_> = std::fs::read_dir(&out).unwrap().flatten().collect();
