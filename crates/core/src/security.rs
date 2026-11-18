@@ -1341,8 +1341,7 @@ pub fn scan_code_for_secrets_full(
         // forms too, not just the raw + JSON-escaped text.
         let b64 = base64_encode(value.as_bytes());
         let hex_form = hex::encode(value.as_bytes());
-        let candidates: [&str; 4] =
-            [value.as_str(), json_inner, b64.as_str(), hex_form.as_str()];
+        let candidates: [&str; 4] = [value.as_str(), json_inner, b64.as_str(), hex_form.as_str()];
         if let Some((pos, _)) = candidates
             .iter()
             .filter(|c| !c.is_empty())
@@ -1441,9 +1440,7 @@ fn write_canonical(v: &serde_json::Value, out: &mut Vec<u8>) {
                 if i > 0 {
                     out.push(b',');
                 }
-                out.extend_from_slice(
-                    serde_json::to_string(k).unwrap_or_default().as_bytes(),
-                );
+                out.extend_from_slice(serde_json::to_string(k).unwrap_or_default().as_bytes());
                 out.push(b':');
                 write_canonical(&map[*k], out);
             }
@@ -2001,6 +1998,51 @@ mod tests {
         assert!(!format_secret_findings(&findings).contains("sup3r-s3cret"));
     }
 
+    /// SECURITY-100 goal 17: a leaked env value encoded as base64 or hex
+    /// (a bundler/plugin emitting `atob("…")` or `\x` escapes) is still a
+    /// leak — the scanner must match every encoded rendering.
+    #[test]
+    fn scan_detects_base64_and_hex_env_value_forms() {
+        let secret = "sup3r-s3cret-p4ssw0rd";
+        let leaked = vec![("DB_PASSWORD".to_string(), secret.to_string())];
+        for code in [
+            format!("const p = atob(\"{}\");", base64_encode(secret.as_bytes())),
+            format!("const p = \"{}\";", hex::encode(secret.as_bytes())),
+        ] {
+            let findings = scan_code_for_secrets(&code, "chunk.js", &leaked);
+            assert!(
+                findings
+                    .iter()
+                    .any(|f| f.hard && f.kind.contains("DB_PASSWORD")),
+                "encoded form missed in {code}: {findings:?}"
+            );
+        }
+    }
+
+    /// SECURITY-100 goal 18: `security.secretPatterns` regexes are merged
+    /// into the hard-finding tier — org-specific credential shapes get the
+    /// same build-failing treatment as the built-ins.
+    #[test]
+    fn scan_merges_custom_secret_patterns_as_hard_findings() {
+        let code = r#"const tok = "ACME-PROD-9f8e7d6c5b4a";"#;
+        let extra = vec![regex::Regex::new(r"ACME-(?:PROD|STAGE)-[0-9a-f]{12}").unwrap()];
+        let findings = scan_code_for_secrets_full(code, "c.js", &[], &extra);
+        assert!(
+            findings
+                .iter()
+                .any(|f| f.hard && f.kind == "custom secret pattern"),
+            "{findings:?}"
+        );
+        // Without the custom pattern the org token is not a known shape.
+        let baseline = scan_code_for_secrets(code, "c.js", &[]);
+        assert!(
+            baseline
+                .iter()
+                .all(|f| f.kind != "custom secret pattern" && !f.hard),
+            "{baseline:?}"
+        );
+    }
+
     #[test]
     fn scan_ignores_clean_code_and_short_env_values() {
         let code = "export function add(a, b) { return a + b; }";
@@ -2092,5 +2134,4 @@ mod tests {
             "tampered payload must not verify"
         );
     }
-
 }

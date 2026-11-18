@@ -188,9 +188,7 @@ impl EnvVars {
     pub fn get_with_prefixes(&self, prefixes: &[String]) -> HashMap<String, String> {
         self.vars
             .iter()
-            .filter(|(k, _)| {
-                !is_internal_env(k) && prefixes.iter().any(|p| k.starts_with(p))
-            })
+            .filter(|(k, _)| !is_internal_env(k) && prefixes.iter().any(|p| k.starts_with(p)))
             .map(|(k, v)| (k.clone(), v.clone()))
             .collect()
     }
@@ -422,5 +420,4 @@ mod tests {
         assert!(out.contains("import.meta.env.PLEDGE_DIST_SIGN_KEY"));
         assert!(out.contains("\"https://api\""));
     }
-
 }

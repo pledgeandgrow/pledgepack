@@ -1406,8 +1406,8 @@ impl PledgeConfig {
             .security
             .as_ref()
             .is_some_and(|s| s.preset.eq_ignore_ascii_case("strict"));
-        let env_strict = std::env::var("PLEDGE_SECURITY_PRESET")
-            .is_ok_and(|v| v.eq_ignore_ascii_case("strict"));
+        let env_strict =
+            std::env::var("PLEDGE_SECURITY_PRESET").is_ok_and(|v| v.eq_ignore_ascii_case("strict"));
         file_strict || env_strict
     }
 

@@ -5070,6 +5070,75 @@ mod security_100_c_tests {
         let _ = tx.send(true);
     }
 
+    // ── Goal 19: token rotation invalidates the old credential ────────
+    #[tokio::test]
+    async fn token_rotation_replaces_the_accepted_credential() {
+        use tower::ServiceExt;
+        let root = std::env::temp_dir().join("pledge-devapp-rotate");
+        std::fs::create_dir_all(&root).unwrap();
+        let config = PledgeConfig {
+            root,
+            dev_server: pledgepack_core::config::DevServerConfig {
+                access_token: Some("old-token".to_string()),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let app = create_app(config);
+
+        // Rotation without the current token is refused — the endpoint
+        // sits behind the same gate, so an unauthenticated caller can't
+        // DoS the credential.
+        let resp = app
+            .clone()
+            .oneshot(
+                axum::http::Request::post("/__pledge_token_rotate")
+                    .body(axum::body::Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+
+        // The token holder rotates to a new credential.
+        let resp = app
+            .clone()
+            .oneshot(
+                axum::http::Request::post("/__pledge_token_rotate")
+                    .header("x-pledge-token", "old-token")
+                    .body(axum::body::Body::from("rotated-token"))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+
+        // The leaked credential is dead.
+        let resp = app
+            .clone()
+            .oneshot(
+                axum::http::Request::get("/")
+                    .header("x-pledge-token", "old-token")
+                    .body(axum::body::Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+
+        // The replacement passes the same gate.
+        let resp = app
+            .oneshot(
+                axum::http::Request::get("/")
+                    .header("x-pledge-token", "rotated-token")
+                    .body(axum::body::Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_ne!(resp.status(), StatusCode::UNAUTHORIZED);
+    }
+
     // ── Goal 22: unix socket owner-only + peer uid check ───────────────
     #[cfg(unix)]
     #[tokio::test]

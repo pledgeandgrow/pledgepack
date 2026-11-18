@@ -67,38 +67,61 @@ Legend: `[ ]` open · `[~]` partial · `[x]` done.
 
 ## B. Secrets & environment data
 
-11. [ ] **`pledgepack env audit`.** Report which env vars will be inlined,
-    prove prefix correctness, flag `${VAR}` expansions from non-public
-    sources *before* the build runs.
-12. [ ] **Git-aware secret scanning.** `pledgepack hooks install` installs a
-    pre-commit hook scanning staged diffs with the same secret rules as the
-    post-emit scan.
-13. [ ] **`.env` hygiene checks.** Warn when `.env*` is world-readable
-    (unix perms) or tracked by git; offer to append `.env*` to `.gitignore`.
-14. [ ] **`.env.example` generator.** `pledgepack env example` emits the
-    schema with values stripped — safe to commit.
-15. [ ] **Log/telemetry redaction.** Pass `warn!`/`error!`/OTLP attributes
-    through a redactor holding the env value set — a secret must not leak via
-    logs or telemetry.
+11. [x] **`pledgepack env audit`.** `env_cmds::env_audit` lists every var
+    that will be inlined under `env_prefix` and fails the command when a
+    public var's value expands (`${VAR}`) from a non-public source —
+    checked against `EnvVars::expanded_from` before the build runs.
+    Test: `env_audit_flags_public_expansion_from_nonpublic`.
+12. [x] **Git-aware secret scanning.** `pledgepack hooks install` writes
+    `.git/hooks/pre-commit` (appends to an existing hook, 0755) running
+    `hooks run`, which scans each *staged blob* (`git show :file`, not the
+    worktree) with `scan_code_for_secrets_full` — same rule set as the
+    post-emit scan plus `security.secretPatterns` and non-public env
+    values — and blocks the commit on findings.
+    Test: `hooks_run_blocks_staged_secret`.
+13. [x] **`.env` hygiene checks.** `env_hygiene` (inside `env audit`)
+    warns on world-readable `.env*` (unix mode bits), git-tracked `.env`
+    files (`git ls-files`), and a `.env` with no `.gitignore` coverage
+    (`git check-ignore` — unprovable-ignore counts as an issue).
+    Test: `env_hygiene_flags_ungitignored_env`.
+14. [x] **`.env.example` generator.** `pledgepack env example` emits
+    `.env.example` with keys from every present `.env*` file and all
+    values stripped. Test: `env_example_strips_values_keeps_keys`.
+15. [x] **Log/telemetry redaction.** `cli/redact.rs`:
+    `RedactingMakeWriter` wraps the tracing fmt writer — the value set is
+    env vars whose *names* match SECRET/TOKEN/PASSWORD/API_KEY/etc. (≥8
+    chars, name-matched not entropy-matched), buffered across `write()`
+    calls so a secret split over writes is still caught; error chains go
+    through `redact_known_secrets`. Span attributes are scrubbed by goal
+    20's `scrub_telemetry_value`. Test: `redact_using_masks_all_secret_occurrences`.
 16. [x] **Key material zeroization.** `zeroize` dep added; remote-cache
     signing seed is scrubbed after keypair derivation (never retained in
     `RemoteCache`), `PLEDGE_LOCAL_CACHE_KEY` seed + on-disk key-file bytes
     are `Zeroizing`-wrapped, and `PLEDGE_DIST_SIGN_KEY` is zeroed after
     manifest signing. Dev access token is intentionally retained (it must
     persist for the process lifetime to gate requests).
-17. [ ] **Secret scan: encoded forms.** Also match base64/hex-encoded
-    renderings of env values (attackers exfiltrate encoded; currently only
-    raw + JSON-escaped forms are checked).
-18. [ ] **Custom secret patterns.** `security.secret_patterns` — org-specific
-    credential regexes merged into the scanner.
-19. [ ] **Dev-token rotation & file handoff.** `--token-file` option so the
-    token doesn't live in shell history/bookmarks; rotation endpoint when
-    leakage is suspected. *Partially landed:* the `PLEDGEPACK_DEV_TOKEN`
-    env channel (PledgeStack `pledge dev` → this binary) is consumed and
-    removed in `apply_dev_token_env` — but it is not rotatable at runtime.
-20. [ ] **Telemetry path scrubbing.** Audit all OTLP span attributes — no
-    absolute paths, env names, or file contents leave the process (telemetry
-    is a network exfil channel).
+17. [x] **Secret scan: encoded forms.** `scan_code_for_secrets` checks
+    each non-public env value in four renderings — raw, JSON-escaped,
+    base64, and hex — so an `atob("…")` or hex-escaped exfil is still a
+    hard finding. Test: `scan_detects_base64_and_hex_env_value_forms`.
+18. [x] **Custom secret patterns.** `security.secretPatterns` config —
+    org regexes compiled at emit time (invalid entries warn, don't crash)
+    and merged into `scan_code_for_secrets_full`'s hard-finding tier for
+    both build output and `hooks run`.
+    Test: `scan_merges_custom_secret_patterns_as_hard_findings`.
+19. [x] **Dev-token rotation & file handoff.** `pledge dev --token-file`
+    reads the token from an owner-only file (`PLEDGE_DEV_TOKEN_FILE`
+    records the path) instead of shell history; the gate holds the token
+    behind a shared `RwLock` read per request, and
+    `POST /__pledge_token_rotate` — itself behind the gate — swaps in a
+    new token and rewrites the token file (0600). Rotation invalidates a
+    leaked credential with no restart.
+    Test: `token_rotation_replaces_the_accepted_credential`.
+20. [x] **Telemetry path scrubbing.** `OtlpExporter::add_span` runs every
+    span name and attribute key/value through `scrub_telemetry_value`:
+    POSIX/Windows-drive/UNC/`~` absolute paths collapse to
+    `<path>/<basename>`, and all values truncate at 256 chars so file
+    contents can't ride out. Test: `otlp_spans_scrub_absolute_paths`.
 
 ## C. Dev server & preview hardening
 

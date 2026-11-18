@@ -668,7 +668,9 @@ fn scrub_telemetry_value(v: &str) -> String {
         v.starts_with('/')
             || v.starts_with('\\')
             || v.starts_with("~/")
-            || (b.len() > 2 && b[0].is_ascii_alphabetic() && b[1] == b':'
+            || (b.len() > 2
+                && b[0].is_ascii_alphabetic()
+                && b[1] == b':'
                 && (b[2] == b'\\' || b[2] == b'/'))
     };
     let out = if looks_absolute {
@@ -706,7 +708,8 @@ impl OtlpExporter {
     /// Paths are replaced by `<path>/<basename>`.
     pub fn add_span(&mut self, mut span: TaskSpan) {
         span.task_name = scrub_telemetry_value(&span.task_name);
-        for (_, v) in span.attributes.iter_mut() {
+        for (k, v) in span.attributes.iter_mut() {
+            *k = scrub_telemetry_value(k);
             *v = scrub_telemetry_value(v);
         }
         self.spans.push(span);
@@ -805,5 +808,31 @@ mod g12_26_tests {
         let config = OtlpExportConfig::default(); // disabled
         let exporter = OtlpExporter::new(config);
         assert!(exporter.export().is_ok());
+    }
+
+    /// SECURITY-100 goal 20: absolute paths (POSIX, Windows drive, UNC,
+    /// `~`) must never leave the process in a span — collapse to
+    /// `<path>/<basename>` at ingest, on task names AND attribute
+    /// keys/values.
+    #[test]
+    fn otlp_spans_scrub_absolute_paths() {
+        let mut exporter = OtlpExporter::new(OtlpExportConfig::grpc("http://localhost:4317"));
+        let span = TaskSpan::new("t", r"C:\Users\alice\proj\src\main.tsx", "id")
+            .with_attribute("file", "/home/bob/repo/src/a.ts")
+            .with_attribute(r"\\server\share\k", "relative/value.js");
+        exporter.add_span(span);
+        let s = &exporter.spans()[0];
+        assert_eq!(s.task_name, "<path>/main.tsx");
+        assert_eq!(s.attributes[0].1, "<path>/a.ts");
+        assert!(
+            s.attributes[1].0.starts_with("<path>/"),
+            "{}",
+            s.attributes[1].0
+        );
+        assert_eq!(s.attributes[1].1, "relative/value.js");
+        let all = format!("{s:?}");
+        for leaked in ["alice", "bob", r"\\server"] {
+            assert!(!all.contains(leaked), "span leaked {leaked}: {all}");
+        }
     }
 }

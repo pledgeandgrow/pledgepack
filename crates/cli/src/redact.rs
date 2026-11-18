@@ -68,18 +68,24 @@ pub struct RedactingWriter {
     pending: Vec<u8>,
 }
 
+/// Replace every occurrence of `secrets` in `text` (the pure core shared
+/// by the tracing writer and [`redact_known_secrets`]).
+fn redact_using(text: &str, secrets: &[String]) -> String {
+    let mut s = text.to_string();
+    for secret in secrets {
+        if s.contains(secret.as_str()) {
+            s = s.replace(secret.as_str(), REDACTED);
+        }
+    }
+    s
+}
+
 impl RedactingWriter {
     fn redact(&self, bytes: &[u8]) -> Vec<u8> {
         if self.secrets.is_empty() {
             return bytes.to_vec();
         }
-        let mut s = String::from_utf8_lossy(bytes).into_owned();
-        for secret in self.secrets.iter() {
-            if s.contains(secret.as_str()) {
-                s = s.replace(secret.as_str(), REDACTED);
-            }
-        }
-        s.into_bytes()
+        redact_using(&String::from_utf8_lossy(bytes), &self.secrets).into_bytes()
     }
 }
 
@@ -106,11 +112,24 @@ impl Write for RedactingWriter {
 /// Standalone helper for non-tracing output (`println!`/`eprintln!` paths
 /// that might carry a secret — e.g. error messages embedding env values).
 pub fn redact_known_secrets(text: &str) -> String {
-    let mut s = text.to_string();
-    for secret in SECRET_VALUES.iter() {
-        if s.contains(secret.as_str()) {
-            s = s.replace(secret.as_str(), REDACTED);
-        }
+    redact_using(text, &SECRET_VALUES)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Goal 15: a credential value embedded in log output is masked —
+    /// every occurrence, on the same line — while unrelated text passes
+    /// through untouched.
+    #[test]
+    fn redact_using_masks_all_secret_occurrences() {
+        let secrets = vec!["s3cr3t-v4lue".to_string()];
+        let out = redact_using("token=s3cr3t-v4lue; retry s3cr3t-v4lue done", &secrets);
+        assert!(!out.contains("s3cr3t-v4lue"));
+        assert_eq!(out.matches(REDACTED).count(), 2);
+        assert!(out.contains("token=") && out.contains("done"));
+        // Empty secret set is a no-op passthrough.
+        assert_eq!(redact_using("plain", &[]), "plain");
     }
-    s
 }

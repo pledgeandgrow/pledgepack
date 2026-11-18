@@ -74,8 +74,9 @@ pub fn env_audit(config: &PledgeConfig) -> Result<()> {
 }
 
 /// `.env` hygiene (goal 13): world-readable files, git-tracked files,
-/// `.gitignore` coverage.
-fn env_hygiene(root: &Path) {
+/// `.gitignore` coverage. Returns the issue count (printing is a side
+/// effect — the count is what callers/tests assert on).
+fn env_hygiene(root: &Path) -> usize {
     println!("\n  \x1b[36m.env hygiene\x1b[0m");
     let mut issues = 0usize;
 
@@ -112,6 +113,7 @@ fn env_hygiene(root: &Path) {
     if issues == 0 {
         println!("  \x1b[32m✓\x1b[0m no hygiene issues");
     }
+    issues
 }
 
 fn git_tracked(root: &Path, name: &str) -> bool {
@@ -294,4 +296,94 @@ fn find_git_dir(root: &Path) -> Result<PathBuf> {
     let dir = String::from_utf8_lossy(&out.stdout).trim().to_string();
     let p = PathBuf::from(&dir);
     Ok(if p.is_absolute() { p } else { root.join(p) })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::process::Command;
+
+    fn test_config(root: &Path) -> PledgeConfig {
+        PledgeConfig {
+            root: root.to_path_buf(),
+            ..Default::default()
+        }
+    }
+
+    fn git(root: &Path, args: &[&str]) {
+        let st = Command::new("git")
+            .args(args)
+            .current_dir(root)
+            .output()
+            .expect("git spawn");
+        assert!(st.status.success(), "git {args:?} failed");
+    }
+
+    /// Goal 14: `.env.example` keeps every key across the `.env*` files
+    /// but never a value — it must be safe to commit.
+    #[test]
+    fn env_example_strips_values_keeps_keys() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join(".env"),
+            "# comment\nPLEDGE_URL=https://internal.example\nDB_PASS=hunter2\n",
+        )
+        .unwrap();
+        std::fs::write(dir.path().join(".env.local"), "EXTRA=zzz\n").unwrap();
+        env_example(&test_config(dir.path())).unwrap();
+        let out = std::fs::read_to_string(dir.path().join(".env.example")).unwrap();
+        for key in ["PLEDGE_URL=", "DB_PASS=", "EXTRA="] {
+            assert!(out.contains(key), "missing {key}: {out}");
+        }
+        for leaked in ["hunter2", "https://internal.example", "zzz"] {
+            assert!(!out.contains(leaked), "value leaked: {out}");
+        }
+    }
+
+    /// Goal 11: a public var whose value expands from a non-public var
+    /// smuggles a secret into the bundle — the audit must fail.
+    #[test]
+    fn env_audit_flags_public_expansion_from_nonpublic() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join(".env"),
+            "DB_PASS=hunter2\nPLEDGE_API=${DB_PASS}\n",
+        )
+        .unwrap();
+        assert!(env_audit(&test_config(dir.path())).is_err());
+    }
+
+    /// Goal 13: a `.env` with no `.gitignore` coverage is flagged (in a
+    /// non-repo the git check can't prove it's ignored → flagged).
+    #[test]
+    fn env_hygiene_flags_ungitignored_env() {
+        let dir = tempfile::tempdir().unwrap();
+        assert_eq!(env_hygiene(dir.path()), 0);
+        std::fs::write(dir.path().join(".env"), "X=1\n").unwrap();
+        assert!(env_hygiene(dir.path()) > 0);
+    }
+
+    /// Goal 12: the pre-commit scan must reject a staged file containing
+    /// a credential and pass a clean one.
+    #[test]
+    fn hooks_run_blocks_staged_secret() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        git(root, &["init", "-q"]);
+        git(root, &["config", "user.email", "t@t"]);
+        git(root, &["config", "user.name", "t"]);
+
+        std::fs::write(root.join("clean.js"), "export const a = 1;\n").unwrap();
+        git(root, &["add", "clean.js"]);
+        assert!(hooks_run(root, &test_config(root)).is_ok());
+
+        std::fs::write(
+            root.join("leak.js"),
+            "const k = \"ghp_abcdefghijklmnopqrstuvwxyz0123456789AB\";\n",
+        )
+        .unwrap();
+        git(root, &["add", "leak.js"]);
+        let err = hooks_run(root, &test_config(root)).unwrap_err().to_string();
+        assert!(err.contains("secret"), "{err}");
+    }
 }
