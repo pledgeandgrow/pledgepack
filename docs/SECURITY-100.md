@@ -177,35 +177,65 @@ Legend: `[ ]` open · `[~]` partial · `[x]` done.
 
 ## D. JS plugin runtime isolation
 
-31. [ ] **Per-plugin QuickJS realm.** Each plugin gets its own `Context` —
-    today all plugins share one global, so plugin B can redefine plugin A's
-    hooks or the host's shim functions.
-32. [ ] **Freeze bridge objects.** `Object.freeze` on host-provided globals
-    and intrinsics after init so plugins can't mutate the harness.
-33. [ ] **All plugin-returned paths validated.** `resolveId` and
-    `handleHotUpdate` are done; audit `load()`/`transform` `id` params and
-    `configureServer` route paths through the same canonicalization+root
-    check.
-34. [ ] **Capability→surface mapping.** Formal: a plugin declaring no
-    `network` cap gets no fetch-like shim; `env` cap gates any env access.
-    The QuickJS host exposes almost nothing today — codify it in the WIT-like
-    contract so it can't regress.
-35. [ ] **Plugin output size caps.** Bound `load`/`transform` return sizes
-    (memory-DoS via a hostile or buggy plugin).
-36. [ ] **Signature format versioning.** `.sig.json` carries a format
-    version + algorithm field; verifier rejects unknown/weak algorithms
-    rather than silently accepting a different interpretation.
-37. [ ] **`plugin sign` key management.** `pledgepack plugin keygen`,
-    keyring under `~/.pledge/keys`, rotation + revocation list; optional
-    sigstore keyless signing for plugins published from CI.
-38. [ ] **Unsigned-plugin loud mode.** When `require_signed = false`, warn on
-    every run (done — keep), and surface it in `doctor` output + build
-    manifest so it can't be forgotten in production.
-39. [ ] **Plugin provenance in manifest.** Record each loaded plugin's
-    signer identity + source hash in the output manifest (goal 10) — makes
-    builds reproducible-attributable.
-40. [ ] **Typosquat guard.** `plugin install <name>` warns when the name is
-    within edit distance 2 of a known/official plugin but isn't it.
+31. [x] **Per-plugin QuickJS realm.** `JsPluginHost.contexts` is a
+    `Vec<Context>` index-aligned with `plugins` — each plugin evaluates in a
+    private realm (`init_realm`) and every hook call runs via
+    `with_guarded_in(plugin_idx, …)` inside the owning realm. Tests:
+    `hooks_run_in_private_realms_with_no_shared_globals` and
+    `a_plugin_cannot_redefine_another_plugins_hooks` in js-plugin-host.
+32. [x] **Freeze bridge objects.** `freeze_realm` runs `Object.freeze` on
+    `console` + intrinsic prototypes after each plugin evaluates and makes
+    the host globals non-writable/non-configurable. Test:
+    `bridge_objects_and_intrinsics_are_frozen`.
+33. [x] **All plugin-returned paths validated.** `resolveId` →
+    `plugin_id_to_path` (canonicalize + inside-root, virtual ids never read)
+    and `handleHotUpdate` targets → `fs_guard::resolve_servable` were done;
+    audit found `load`/`transform` `id` params are host→plugin inputs only
+    (never dereferenced — dev-server reads `path`, not plugin ids) and
+    `configureServer` middleware is collected-but-never-executed (no route
+    surface). Named test:
+    `plugin_resolved_ids_cannot_escape_the_project_root` in engine.rs.
+34. [x] **Capability→surface mapping.** The realm surface is codified and
+    regression-locked: a plugin sees only ECMAScript intrinsics + injected
+    `console` + its own `__pledge_plugin` binding — there is no `fetch`,
+    `require`, `process`, `std`, `os`, timers, or network primitive to
+    grant regardless of declared capabilities. Test:
+    `realm_surface_is_intrinsics_plus_console_only` asserts the global
+    allowlist verbatim.
+35. [x] **Plugin output size caps.** `cap_hook_json` bounds every hook
+    result to `MAX_PLUGIN_OUTPUT_BYTES` (64 MiB) — oversized dev-hook
+    returns are dropped with a warning, build-hook returns error. Test:
+    `oversized_hook_result_is_dropped`.
+36. [x] **Signature format versioning.** `PluginTrustSidecar` carries
+    `format_version` + `algorithm`; `check_format()` rejects anything but
+    `1`/`ed25519-blake3` and both hosts call it before trusting fields.
+    Legacy bare sidecars parse as v1. Tests:
+    `unknown_sidecar_format_version_is_refused`,
+    `unknown_sidecar_algorithm_is_refused`, `versioned_sidecar_accepted`.
+37. [x] **`plugin sign` key management.** Keyring under `~/.pledge/keys`
+    (`plugin-<name>.key`, 0600): `keygen --save <name>` stores keys,
+    `plugin sign --key <name>`/single-key fallback resolves them,
+    `plugin revoke --public-key` appends to `~/.pledge/keys/revoked`, and
+    `PluginSecurityConfig::policy` loads the list into every verifier —
+    revocation beats trust. Sigstore keyless signing remains future work.
+    Tests: `keyring_save_load_default_and_revoke_lifecycle`,
+    `revoked_key_fails_verification_even_when_trusted`,
+    `load_revocations_parses_list_and_skips_junk`.
+38. [x] **Unsigned-plugin loud mode.** `require_signed = false` now warns
+    in `doctor` output ("Plugin signatures disabled") plus empty
+    `trusted_keys` under verification warns too; the manifest's
+    `pluginSecurity` block records the posture (goal 39). Test:
+    `doctor_warns_when_plugin_signing_is_off_or_keyless`.
+39. [x] **Plugin provenance in manifest.** Manifest v2 records
+    `PluginProvenance` (name, version, blake3 source hash, signer identity
+    + public key) per loaded plugin plus a `pluginSecurity` posture block —
+    all inside the signed payload (v1 payloads unchanged for back-compat).
+    Tests: `manifest_v2_binds_plugin_provenance_into_signature`,
+    `plugin_provenance_records_signer_and_source_hash`.
+40. [x] **Typosquat guard.** `typosquat_warning` computes Levenshtein
+    distance ≤2 against `OFFICIAL_PLUGIN_NAMES` and `plugin install` warns
+    loudly before invoking the package manager. Tests:
+    `typosquat_guard_flags_lookalike_names`, `edit_distance_*`.
 
 ## E. WASM plugin capabilities
 

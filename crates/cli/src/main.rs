@@ -695,9 +695,14 @@ enum PluginAction {
         identity: String,
 
         /// Ed25519 secret key (64 hex chars). Defaults to the
-        /// PLEDGEPACK_PLUGIN_SIGNING_KEY environment variable.
+        /// PLEDGEPACK_PLUGIN_SIGNING_KEY environment variable, then the
+        /// signing keyring (~/.pledge/keys) when exactly one key is saved.
         #[arg(long)]
         secret_key: Option<String>,
+
+        /// Signing keyring key name to use (from `keygen --save <name>`)
+        #[arg(long)]
+        key: Option<String>,
 
         /// Capability to declare in the sidecar (repeatable), e.g.
         /// --capability fs:read --capability network
@@ -706,7 +711,22 @@ enum PluginAction {
     },
 
     /// Generate a fresh Ed25519 keypair for plugin signing
-    Keygen,
+    Keygen {
+        /// Save the secret key into the signing keyring
+        /// (~/.pledge/keys/plugin-<name>.key, mode 0600) so later
+        /// `plugin sign` runs can use it without --secret-key
+        #[arg(long)]
+        save: Option<String>,
+    },
+
+    /// Revoke a signer public key: appends it to the keyring revocation
+    /// list (~/.pledge/keys/revoked). Verifiers reject the key from then on,
+    /// even if it is still listed in plugin_security.trusted_keys.
+    Revoke {
+        /// Ed25519 public key to revoke (64 hex chars)
+        #[arg(long)]
+        public_key: String,
+    },
 }
 
 #[derive(Subcommand)]
@@ -1710,7 +1730,15 @@ async fn run() -> Result<()> {
             // PLEDGE_DIST_SIGN_KEY set it's Ed25519-signed for `verify-dist`.
             {
                 let out_dir_full = config.root.join(&config.out_dir);
-                match pledgepack_core::security::write_dist_manifest(&out_dir_full, &config) {
+                let provenance: &[pledgepack_core::security::PluginProvenance] = plugin_host
+                    .as_ref()
+                    .map(|h| h.plugin_provenance())
+                    .unwrap_or(&[]);
+                match pledgepack_core::security::write_dist_manifest(
+                    &out_dir_full,
+                    &config,
+                    provenance,
+                ) {
                     Ok(true) => println!(
                         "  \x1b[32m✓ manifest\x1b[0m .pledge-manifest.json written + signed"
                     ),
@@ -4291,14 +4319,25 @@ export default defineConfig({
                 file,
                 identity,
                 secret_key,
+                key,
                 capabilities,
             } => {
-                let key =
-                    secret_key.or_else(|| std::env::var("PLEDGEPACK_PLUGIN_SIGNING_KEY").ok());
+                // Key resolution order (goal 37): explicit --key name →
+                // --secret-key → env var → the keyring's single entry.
+                let key = if let Some(n) = key {
+                    Some(pledgepack_core::plugin_registry::load_keyring_key(&n)?)
+                } else if let Some(k) =
+                    secret_key.or_else(|| std::env::var("PLEDGEPACK_PLUGIN_SIGNING_KEY").ok())
+                {
+                    Some(k)
+                } else {
+                    pledgepack_core::plugin_registry::default_keyring_key()?
+                };
                 let Some(key) = key else {
                     anyhow::bail!(
-                        "No signing key — pass --secret-key or set PLEDGEPACK_PLUGIN_SIGNING_KEY \
-                         (generate one with `pledgepack plugin keygen`)"
+                        "No signing key — pass --secret-key, --key <name>, set \
+                         PLEDGEPACK_PLUGIN_SIGNING_KEY, or save one with \
+                         `pledgepack plugin keygen --save <name>`"
                     );
                 };
                 let caps: Vec<pledgepack_core::plugin_system::PluginCapability> = capabilities
@@ -4322,15 +4361,34 @@ export default defineConfig({
                     }
                 }
             }
-            PluginAction::Keygen => {
+            PluginAction::Keygen { save } => {
                 let (secret, public) = pledgepack_core::plugin_registry::generate_signing_key();
                 println!("\n  \x1b[36mPlugin signing keypair\x1b[0m (keep the secret private)\n");
-                println!("  secret key:  {secret}");
                 println!("  public key:  {public}\n");
-                println!(
-                    "  \x1b[90m→\x1b[0m Sign with `pledgepack plugin sign <file> --identity <id>`"
-                );
+                if let Some(name) = save {
+                    let path = pledgepack_core::plugin_registry::save_keyring_key(&name, &secret)?;
+                    println!(
+                        "  \x1b[32m✓\x1b[0m secret key saved to {} (mode 0600)",
+                        pledgepack_core::display_path(&path)
+                    );
+                    println!(
+                        "  \x1b[90m→\x1b[0m Sign with `pledgepack plugin sign <file> --identity <id> --key {name}`"
+                    );
+                } else {
+                    println!("  secret key:  {secret}");
+                    println!(
+                        "  \x1b[90m→\x1b[0m Save it: `pledgepack plugin keygen --save <name>`, then sign with --key <name>"
+                    );
+                }
                 println!("  \x1b[90m→\x1b[0m Consumers trust via plugin_security.trusted_keys\n");
+            }
+            PluginAction::Revoke { public_key } => {
+                let path = pledgepack_core::plugin_registry::revoke_public_key(&public_key)?;
+                println!(
+                    "  \x1b[32m✓\x1b[0m Revoked {} → {}\n  \x1b[90m→\x1b[0m Verifiers reject this key from now on, even if still in trusted_keys\n",
+                    &public_key[..public_key.len().min(16)],
+                    pledgepack_core::display_path(&path)
+                );
             }
         },
 

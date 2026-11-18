@@ -859,6 +859,15 @@ impl WasmPluginHost {
                 path.display()
             )
         })?;
+        // Goal 36: reject unknown format/algorithm before trusting any field.
+        if let Err(e) = sidecar.check_format() {
+            anyhow::bail!(
+                "Refusing plugin {}: {} ({})",
+                path.display(),
+                e,
+                sidecar_path.display()
+            );
+        }
 
         let mut verified_bytes = None;
         if let Some(ref verifier) = self.signing_verifier {

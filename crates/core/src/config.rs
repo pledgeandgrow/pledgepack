@@ -2012,6 +2012,18 @@ impl PluginSecurityConfig {
         for (identity, key) in &self.trusted_keys {
             verifier.trust_key(identity, key);
         }
+        // SECURITY-100 goal 37: the keyring revocation list is consulted on
+        // every verify — a revoked key fails even if still in trusted_keys.
+        if let Some(path) = crate::plugin_registry::revocation_list_path()
+            && path.is_file()
+            && let Ok(n) = verifier.load_revocations(&path)
+            && n > 0
+        {
+            tracing::info!(
+                "plugin security: {n} revoked signer key(s) loaded from {}",
+                path.display()
+            );
+        }
         let mut auditor = crate::plugin_system::CapabilityAuditor::new();
         for cap in &self.allow_capabilities {
             auditor.approve(crate::plugin_system::PluginCapability::parse(cap));

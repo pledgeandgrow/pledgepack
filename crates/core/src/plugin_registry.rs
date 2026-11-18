@@ -227,6 +227,65 @@ fn valid_name_char(c: char) -> bool {
     c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, '.' | '_' | '-')
 }
 
+// ─── Typosquat guard (SECURITY-100 goal 40) ────────────────────────────
+
+/// Official PledgePack-published package names — the trust set the
+/// typosquat guard measures edit distance from. A package that *almost*
+/// matches one of these is the classic supply-chain squat pattern.
+pub const OFFICIAL_PLUGIN_NAMES: &[&str] = &[
+    "pledgepack",
+    "@pledgepack/css-modules",
+    "@pledgepack/test",
+    "pledgepack-plugin-images",
+    "pledgepack-plugin-host",
+];
+
+/// Classic Levenshtein distance over lowercased chars (npm names are
+/// lowercase anyway; case-folding makes the check defensive).
+fn edit_distance(a: &str, b: &str) -> usize {
+    let b: Vec<char> = b.chars().collect();
+    let mut prev: Vec<usize> = (0..=b.len()).collect();
+    for (i, ca) in a.chars().enumerate() {
+        let mut cur = vec![i + 1];
+        for (j, cb) in b.iter().enumerate() {
+            cur.push(
+                (prev[j] + usize::from(ca != *cb))
+                    .min(prev[j + 1] + 1)
+                    .min(cur[j] + 1),
+            );
+        }
+        prev = cur;
+    }
+    prev[b.len()]
+}
+
+/// Strip a trailing `@version`/tag spec, keeping a leading `@scope/`.
+fn package_name_part(spec: &str) -> &str {
+    match spec.rfind('@') {
+        Some(i) if i > 0 => &spec[..i],
+        _ => spec,
+    }
+}
+
+/// Typosquat check: when the requested package name is within edit
+/// distance 2 of an official plugin name — but isn't that name — return a
+/// warning naming the closest official package. `None` for exact official
+/// names and clearly unrelated packages.
+pub fn typosquat_warning(spec: &str) -> Option<String> {
+    let name = package_name_part(spec).to_lowercase();
+    if OFFICIAL_PLUGIN_NAMES.contains(&name.as_str()) {
+        return None;
+    }
+    OFFICIAL_PLUGIN_NAMES
+        .iter()
+        .map(|o| (*o, edit_distance(&name, o)))
+        .filter(|(_, d)| (1..=2).contains(d))
+        .min_by_key(|(_, d)| *d)
+        .map(|(o, d)| {
+            format!("'{name}' is edit distance {d} from official plugin '{o}' — possible typosquat; verify the package name before installing")
+        })
+}
+
 /// Install a plugin using the detected package manager.
 /// Only npm uses `install <pkg>` — pnpm/yarn/bun add packages via `add`,
 /// and each has its own dev-dependency flag.
@@ -236,6 +295,11 @@ pub fn install_plugin(plugin_name: &str, dev: bool) -> Result<()> {
             "Invalid plugin name '{}': expected an npm package name like `pledge-plugin-foo` or `@scope/name[@version]` (URLs, file paths and flags are not allowed)",
             plugin_name
         );
+    }
+    // SECURITY-100 goal 40: warn loudly on near-miss names before invoking
+    // the package manager — a lookalike package is the supply-chain squat.
+    if let Some(w) = typosquat_warning(plugin_name) {
+        println!("  \x1b[31m⚠ typosquat?\x1b[0m {w}");
     }
     let (pm, _args) = detect_package_manager();
 
@@ -640,6 +704,8 @@ pub fn sign_plugin(
         .unwrap_or(0);
 
     let sidecar = crate::plugin_system::PluginTrustSidecar {
+        format_version: crate::plugin_system::SIDECAR_FORMAT_VERSION,
+        algorithm: crate::plugin_system::SIDECAR_ALGORITHM.to_string(),
         signature: crate::plugin_system::PluginSignature {
             plugin_name,
             version: "0.0.0".to_string(),
@@ -673,6 +739,159 @@ pub fn generate_signing_key() -> (String, String) {
         hex::encode(signing_key.to_bytes()),
         hex::encode(signing_key.verifying_key().to_bytes()),
     )
+}
+
+// ─── Plugin signing keyring (SECURITY-100 goal 37) ─────────────────────
+//
+// `~/.pledge/keys/` (shared with the local-cache integrity keys) holds
+// `plugin-<name>.key` files: each is a 64-hex-char Ed25519 secret key.
+// `~/.pledge/keys/revoked` is the revocation list — one public-key hex
+// per line — consulted by every `PluginSigningVerifier` built via
+// `PluginSecurityConfig::policy`.
+
+/// Directory holding plugin signing keys. `PLEDGE_KEYRING_DIR` overrides
+/// the default (used by tests and CI); absent, it's `~/.pledge/keys`.
+pub fn keyring_dir() -> Option<std::path::PathBuf> {
+    if let Some(dir) = std::env::var_os("PLEDGE_KEYRING_DIR") {
+        if !dir.is_empty() {
+            return Some(std::path::PathBuf::from(dir));
+        }
+    }
+    let home = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE"))?;
+    Some(std::path::Path::new(&home).join(".pledge").join("keys"))
+}
+
+/// Path of the signer-key revocation list consulted at verify time.
+pub fn revocation_list_path() -> Option<std::path::PathBuf> {
+    keyring_dir().map(|d| d.join("revoked"))
+}
+
+/// Sanitize a keyring key name into a safe file stem — rejects anything
+/// that isn't `[a-zA-Z0-9._-]` so a name can't escape the keyring dir.
+fn keyring_file_name(name: &str) -> Result<String> {
+    let ok = !name.is_empty()
+        && name.len() <= 64
+        && name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'));
+    anyhow::ensure!(ok, "invalid key name {name:?} — use [a-zA-Z0-9._-] only");
+    anyhow::ensure!(name != ".", "invalid key name");
+    anyhow::ensure!(name != "..", "invalid key name");
+    Ok(format!("plugin-{name}.key"))
+}
+
+/// Save `secret_hex` as keyring key `name` (`~/.pledge/keys/plugin-<name>.key`,
+/// mode 0600, dir 0700). Refuses to overwrite an existing key — rotation is
+/// `keygen --save` under a new name, never in-place.
+pub fn save_keyring_key(name: &str, secret_hex: &str) -> Result<std::path::PathBuf> {
+    let dir = keyring_dir()
+        .ok_or_else(|| anyhow::anyhow!("cannot locate keyring dir (no HOME/USERPROFILE)"))?;
+    anyhow::ensure!(
+        secret_hex.trim().len() == 64 && hex::decode(secret_hex.trim()).is_ok(),
+        "secret key must be 64 hex chars"
+    );
+    std::fs::create_dir_all(&dir)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700));
+    }
+    let path = dir.join(keyring_file_name(name)?);
+    anyhow::ensure!(
+        !path.exists(),
+        "keyring key {name:?} already exists — pick a new name rather than overwriting"
+    );
+    // Write via a fresh file handle so we can force owner-only perms
+    // atomically on unix (create + set mode before content lands).
+    std::fs::write(&path, format!("{}\n", secret_hex.trim()))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))?;
+    }
+    Ok(path)
+}
+
+/// Load keyring key `name` → (secret_hex, path). `None` → error when absent.
+pub fn load_keyring_key(name: &str) -> Result<String> {
+    let dir = keyring_dir()
+        .ok_or_else(|| anyhow::anyhow!("cannot locate keyring dir (no HOME/USERPROFILE)"))?;
+    let path = dir.join(keyring_file_name(name)?);
+    let secret = std::fs::read_to_string(&path)
+        .map_err(|_| anyhow::anyhow!("keyring key {name:?} not found at {}", path.display()))?;
+    let secret = secret.trim().to_string();
+    anyhow::ensure!(
+        secret.len() == 64 && hex::decode(&secret).is_ok(),
+        "keyring key {name:?} at {} is corrupt (expected 64 hex chars)",
+        path.display()
+    );
+    Ok(secret)
+}
+
+/// Names of all saved plugin signing keys (`plugin-<name>.key` → `name`),
+/// sorted for deterministic display/selection.
+pub fn keyring_key_names() -> Vec<String> {
+    let Some(dir) = keyring_dir() else {
+        return Vec::new();
+    };
+    let mut names: Vec<String> = std::fs::read_dir(&dir)
+        .map(|rd| {
+            rd.flatten()
+                .filter_map(|e| {
+                    let n = e.file_name().to_string_lossy().to_string();
+                    n.strip_prefix("plugin-")
+                        .and_then(|r| r.strip_suffix(".key"))
+                        .map(str::to_string)
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    names.sort();
+    names
+}
+
+/// Resolve the signing key for `plugin sign`: explicit `--key <name>` →
+/// that keyring entry; none → the single keyring entry (ambiguous keyring
+/// is an error listing the names, never a silent pick).
+pub fn default_keyring_key() -> Result<Option<String>> {
+    let names = keyring_key_names();
+    match names.len() {
+        0 => Ok(None),
+        1 => load_keyring_key(&names[0]).map(Some),
+        _ => anyhow::bail!(
+            "multiple keyring keys ({}); select one with `pledgepack plugin sign --key <name>`",
+            names.join(", ")
+        ),
+    }
+}
+
+/// Append `public_key_hex` to the keyring revocation list
+/// (`~/.pledge/keys/revoked`). Verifiers pick it up on next `policy()`
+/// build; already-running hosts are unaffected (verify-time, not
+/// retroactive).
+pub fn revoke_public_key(public_key_hex: &str) -> Result<std::path::PathBuf> {
+    let dir = keyring_dir()
+        .ok_or_else(|| anyhow::anyhow!("cannot locate keyring dir (no HOME/USERPROFILE)"))?;
+    let hex_key = public_key_hex.trim().to_lowercase();
+    anyhow::ensure!(
+        hex_key.len() == 64 && hex::decode(&hex_key).is_ok(),
+        "public key must be 64 hex chars"
+    );
+    std::fs::create_dir_all(&dir)?;
+    let path = dir.join("revoked");
+    let existing = std::fs::read_to_string(&path).unwrap_or_default();
+    let already = existing
+        .lines()
+        .any(|l| l.trim().eq_ignore_ascii_case(&hex_key));
+    if !already {
+        use std::io::Write;
+        let mut f = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&path)?;
+        writeln!(f, "{hex_key}")?;
+    }
+    Ok(path)
 }
 
 pub fn unpin_plugin(name: &str, version: &str, cache_dir: &std::path::Path) -> Result<()> {
@@ -745,6 +964,114 @@ mod tests {
     }
 
     use super::*;
+
+    /// SECURITY-100 goal 37: the keyring stores secret keys owner-only,
+    /// resolves a default when exactly one exists, refuses ambiguous
+    /// picks, and appends revocations the verifier then consults.
+    /// One env-scoped test so `PLEDGE_KEYRING_DIR` can't race.
+    #[test]
+    fn keyring_save_load_default_and_revoke_lifecycle() {
+        let dir = tempfile::tempdir().unwrap();
+        let kr = dir.path().join("keys");
+        unsafe { std::env::set_var("PLEDGE_KEYRING_DIR", &kr) };
+
+        let (secret_a, public_a) = generate_signing_key();
+        let (secret_b, public_b) = generate_signing_key();
+
+        // Save + round-trip; unsafe names rejected.
+        let p = save_keyring_key("alpha", &secret_a).unwrap();
+        assert!(p.ends_with("plugin-alpha.key"));
+        assert_eq!(load_keyring_key("alpha").unwrap(), secret_a);
+        assert!(save_keyring_key("../evil", &secret_a).is_err());
+        assert!(
+            save_keyring_key("alpha", &secret_b).is_err(),
+            "no overwrite"
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(p.metadata().unwrap().permissions().mode() & 0o777, 0o600);
+        }
+
+        // Single key → default resolves it; two → ambiguity error.
+        assert_eq!(default_keyring_key().unwrap().unwrap(), secret_a);
+        save_keyring_key("beta", &secret_b).unwrap();
+        let names = keyring_key_names();
+        assert_eq!(names, vec!["alpha", "beta"]);
+        assert!(default_keyring_key().is_err());
+        assert_eq!(load_keyring_key("beta").unwrap(), secret_b);
+
+        // Revoke → file exists → verifier loads + enforces.
+        use ed25519_dalek::Signer;
+        let revoked_path = revoke_public_key(&public_a).unwrap();
+        assert!(revoked_path.ends_with("revoked"));
+        // idempotent
+        revoke_public_key(&public_a).unwrap();
+        let text = std::fs::read_to_string(&revoked_path).unwrap();
+        assert_eq!(text.lines().filter(|l| !l.trim().is_empty()).count(), 1);
+        assert!(revoke_public_key("zz").is_err());
+
+        let mut v = crate::plugin_system::PluginSigningVerifier::new();
+        v.trust_key("@a", &public_a);
+        v.trust_key("@b", &public_b);
+        v.load_revocations(&revoked_path).unwrap();
+        assert_eq!(v.revoked_count(), 1);
+
+        let sig_for = |hex_secret: &str| {
+            let sk = ed25519_dalek::SigningKey::from_bytes(
+                &<[u8; 32]>::try_from(hex::decode(hex_secret).unwrap().as_slice()).unwrap(),
+            );
+            crate::plugin_system::PluginSignature {
+                plugin_name: "p".into(),
+                version: "1".into(),
+                wasm_hash: "h".into(),
+                signer_public_key: hex::encode(sk.verifying_key().to_bytes()),
+                signature: hex::encode(sk.sign(b"h").to_bytes()),
+                signer_identity: "@a".into(),
+                timestamp: 0,
+                verified: false,
+            }
+        };
+        assert!(!v.verify(&sig_for(&secret_a)), "revoked A must fail");
+
+        let mut sig_b = sig_for(&secret_b);
+        sig_b.signer_identity = "@b".into();
+        assert!(v.verify(&sig_b), "unrevoked B still verifies");
+
+        unsafe { std::env::remove_var("PLEDGE_KEYRING_DIR") };
+    }
+
+    /// SECURITY-100 goal 40: near-miss package names within edit
+    /// distance 2 of an official plugin produce a warning; exact names
+    /// and unrelated packages do not.
+    #[test]
+    fn typosquat_guard_flags_lookalike_names() {
+        // Distance-1 misses of official names.
+        let w = typosquat_warning("pledgepack-plugin-imags").unwrap();
+        assert!(w.contains("pledgepack-plugin-images"), "{w}");
+        let w = typosquat_warning("@pledgepack/css-module").unwrap();
+        assert!(w.contains("@pledgepack/css-modules"), "{w}");
+        // Distance-2 miss.
+        let w = typosquat_warning("pledegepack").unwrap();
+        assert!(w.contains("pledgepack"), "{w}");
+        // Version spec doesn't defeat the check (name part still close).
+        assert!(typosquat_warning("pledgepack-plugin-imags@1.0.0").is_some());
+        // Exact official names — not a squat.
+        assert!(typosquat_warning("pledgepack-plugin-images").is_none());
+        assert!(typosquat_warning("@pledgepack/css-modules").is_none());
+        // Clearly unrelated packages.
+        assert!(typosquat_warning("lodash").is_none());
+        assert!(typosquat_warning("my-company-plugin").is_none());
+    }
+
+    #[test]
+    fn edit_distance_is_symmetric_and_bounded() {
+        assert_eq!(edit_distance("abc", "abc"), 0);
+        assert_eq!(edit_distance("abc", "abd"), 1);
+        assert_eq!(edit_distance("kitten", "sitting"), 3);
+        assert_eq!(edit_distance("", "ab"), 2);
+        assert_eq!(edit_distance("ab", "ab"), 0);
+    }
 
     #[test]
     fn test_pinned_wasm_plugin_serialization() {

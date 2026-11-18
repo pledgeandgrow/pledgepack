@@ -1090,6 +1090,10 @@ fn decode_public_key(hex_key: &str) -> Option<[u8; 32]> {
 pub struct PluginSigningVerifier {
     /// Known trusted public keys: (identity, public_key).
     trusted_keys: Vec<(String, String)>,
+    /// Revoked public keys (raw bytes). SECURITY-100 goal 37: a revoked
+    /// key fails verification even when it is still listed in
+    /// `trusted_keys` — revocation beats trust.
+    revoked_keys: std::collections::HashSet<[u8; 32]>,
 }
 
 impl PluginSigningVerifier {
@@ -1097,6 +1101,7 @@ impl PluginSigningVerifier {
     pub fn new() -> Self {
         Self {
             trusted_keys: Vec::new(),
+            revoked_keys: std::collections::HashSet::new(),
         }
     }
 
@@ -1104,6 +1109,39 @@ impl PluginSigningVerifier {
     pub fn trust_key(&mut self, identity: &str, public_key: &str) {
         self.trusted_keys
             .push((identity.to_string(), public_key.to_string()));
+    }
+
+    /// Revoke a hex-encoded Ed25519 public key. Subsequent `verify` calls
+    /// return `false` for any signature claiming it.
+    pub fn revoke_key(&mut self, public_key: &str) {
+        if let Some(k) = decode_public_key(public_key) {
+            self.revoked_keys.insert(k);
+        }
+    }
+
+    /// Load a revocation list: one public-key hex per line, `#` comments
+    /// and blank lines ignored. Returns how many keys were added;
+    /// malformed lines are skipped (they revoke nothing, but a bad line
+    /// must never crash or silently widen trust).
+    pub fn load_revocations(&mut self, path: &std::path::Path) -> Result<usize, std::io::Error> {
+        let text = std::fs::read_to_string(path)?;
+        let mut n = 0;
+        for line in text.lines() {
+            let line = line.trim();
+            if line.is_empty() || line.starts_with('#') {
+                continue;
+            }
+            if let Some(k) = decode_public_key(line) {
+                self.revoked_keys.insert(k);
+                n += 1;
+            }
+        }
+        Ok(n)
+    }
+
+    /// Number of revoked keys loaded (diagnostics/tests).
+    pub fn revoked_count(&self) -> usize {
+        self.revoked_keys.len()
     }
 
     /// Verify a plugin signature.
@@ -1123,6 +1161,12 @@ impl PluginSigningVerifier {
         let Some(claimed_key) = decode_public_key(&sig.signer_public_key) else {
             return false;
         };
+
+        // Revocation beats trust: a key on the revocation list fails even
+        // when it still appears in `trusted_keys` (goal 37).
+        if self.revoked_keys.contains(&claimed_key) {
+            return false;
+        }
 
         // Constant-time trust check: every trusted entry is compared and the
         // results are accumulated, so timing reveals neither which entry
@@ -1252,6 +1296,17 @@ impl PluginCapability {
 /// `PluginSignature`) still parses, with `capabilities` defaulting to empty.
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct PluginTrustSidecar {
+    /// Sidecar format version. SECURITY-100 goal 36: absent means the
+    /// legacy v1 format (still accepted); any other value is an unknown
+    /// format the verifier must reject rather than guess at.
+    #[serde(default = "default_sidecar_format_version")]
+    pub format_version: u32,
+    /// Signature algorithm the sidecar was produced with. Absent means the
+    /// legacy `ed25519-blake3` scheme; any other value is rejected — a
+    /// verifier must never silently interpret bytes signed under a scheme
+    /// it does not implement.
+    #[serde(default = "default_sidecar_algorithm")]
+    pub algorithm: String,
     /// The Ed25519 signature + signer metadata.
     #[serde(flatten)]
     pub signature: PluginSignature,
@@ -1259,6 +1314,41 @@ pub struct PluginTrustSidecar {
     /// when a `CapabilityAuditor` is configured.
     #[serde(default)]
     pub capabilities: Vec<PluginCapability>,
+}
+
+/// The only sidecar format this build understands.
+pub const SIDECAR_FORMAT_VERSION: u32 = 1;
+/// The only signature algorithm this build accepts: Ed25519 over the
+/// plugin's lowercase-hex blake3 content hash.
+pub const SIDECAR_ALGORITHM: &str = "ed25519-blake3";
+
+fn default_sidecar_format_version() -> u32 {
+    SIDECAR_FORMAT_VERSION
+}
+
+fn default_sidecar_algorithm() -> String {
+    SIDECAR_ALGORITHM.to_string()
+}
+
+impl PluginTrustSidecar {
+    /// Reject sidecars whose declared format or algorithm is not the one
+    /// this verifier implements. Called by both plugin hosts immediately
+    /// after parsing, before any signature field is trusted.
+    pub fn check_format(&self) -> Result<(), String> {
+        if self.format_version != SIDECAR_FORMAT_VERSION {
+            return Err(format!(
+                "unsupported signature sidecar format_version {} (this verifier only understands {SIDECAR_FORMAT_VERSION})",
+                self.format_version
+            ));
+        }
+        if self.algorithm != SIDECAR_ALGORITHM {
+            return Err(format!(
+                "unsupported signature algorithm {:?} (this verifier only accepts {SIDECAR_ALGORITHM:?})",
+                self.algorithm
+            ));
+        }
+        Ok(())
+    }
 }
 
 /// A capability audit for a plugin.
@@ -1502,6 +1592,66 @@ mod g12_tests {
             signer_public_key: hex::encode(identity_point),
             signature: hex::encode(forged),
             signer_identity: "@weak".into(),
+            timestamp: 0,
+            verified: false,
+        };
+        assert!(!verifier.verify(&sig));
+    }
+
+    /// SECURITY-100 goal 37: a key on the revocation list fails
+    /// verification even while it remains in `trusted_keys`.
+    #[test]
+    fn revoked_key_fails_verification_even_when_trusted() {
+        use ed25519_dalek::Signer;
+        let key = ed25519_dalek::SigningKey::from_bytes(&[7u8; 32]);
+        let pub_hex = hex::encode(key.verifying_key().to_bytes());
+        let sig = PluginSignature {
+            plugin_name: "p".into(),
+            version: "1.0.0".into(),
+            wasm_hash: "abc".into(),
+            signer_public_key: pub_hex.clone(),
+            signature: hex::encode(key.sign(b"abc").to_bytes()),
+            signer_identity: "@me".into(),
+            timestamp: 0,
+            verified: false,
+        };
+
+        let mut verifier = PluginSigningVerifier::new();
+        verifier.trust_key("@me", &pub_hex);
+        assert!(verifier.verify(&sig), "trusted key must verify");
+
+        verifier.revoke_key(&pub_hex);
+        assert_eq!(verifier.revoked_count(), 1);
+        assert!(!verifier.verify(&sig), "revoked key must fail");
+    }
+
+    /// Goal 37: revocation lists load from file — comments/blanks ignored,
+    /// malformed lines skipped, duplicates deduped.
+    #[test]
+    fn load_revocations_parses_list_and_skips_junk() {
+        use ed25519_dalek::Signer;
+        let key = ed25519_dalek::SigningKey::from_bytes(&[8u8; 32]);
+        let pub_hex = hex::encode(key.verifying_key().to_bytes());
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("revoked");
+        std::fs::write(
+            &path,
+            format!("# compromised keys\n\n{pub_hex}\nnot-hex\n{pub_hex}\n"),
+        )
+        .unwrap();
+        let mut verifier = PluginSigningVerifier::new();
+        let n = verifier.load_revocations(&path).unwrap();
+        assert_eq!(n, 2, "two lines parse (dup counts as loaded)");
+        assert_eq!(verifier.revoked_count(), 1, "dup dedupes");
+
+        verifier.trust_key("@me", &pub_hex);
+        let sig = PluginSignature {
+            plugin_name: "p".into(),
+            version: "1".into(),
+            wasm_hash: "h".into(),
+            signer_public_key: pub_hex,
+            signature: hex::encode(key.sign(b"h").to_bytes()),
+            signer_identity: "@me".into(),
             timestamp: 0,
             verified: false,
         };

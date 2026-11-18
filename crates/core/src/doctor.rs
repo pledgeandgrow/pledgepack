@@ -82,7 +82,7 @@ pub fn run_diagnostics(root: &Path, config: &crate::config::PledgeConfig) -> Dia
     checks.extend(check_project_structure(root, config));
 
     // Security checks
-    checks.extend(check_security(root));
+    checks.extend(check_security(root, config));
 
     // Toolchain checks (Windows linker shadowing, etc.)
     checks.extend(check_toolchain());
@@ -769,8 +769,40 @@ fn check_toolchain() -> Vec<DiagnosticCheck> {
     Vec::new()
 }
 
-fn check_security(root: &Path) -> Vec<DiagnosticCheck> {
+fn check_security(root: &Path, config: &crate::config::PledgeConfig) -> Vec<DiagnosticCheck> {
     let mut checks = Vec::new();
+
+    // SECURITY-100 goal 38: opting out of plugin signature verification is
+    // a loud-mode decision — surface it in doctor so it can't be forgotten
+    // in production (the load-time warning is easy to scroll past).
+    if !config.plugin_security.require_signed {
+        checks.push(DiagnosticCheck {
+            category: DiagnosticCategory::Security,
+            status: DiagnosticStatus::Warn,
+            name: "Plugin signatures disabled".to_string(),
+            message: "plugin_security.require_signed = false — plugins load WITHOUT \
+                      signature or trusted-key verification"
+                .to_string(),
+            suggestion: Some(
+                "Set plugin_security.require_signed = true and add signer keys to \
+                 trusted_keys before shipping or CI"
+                    .to_string(),
+            ),
+        });
+    }
+    if config.plugin_security.require_signed && config.plugin_security.trusted_keys.is_empty() {
+        checks.push(DiagnosticCheck {
+            category: DiagnosticCategory::Security,
+            status: DiagnosticStatus::Warn,
+            name: "No trusted plugin signers".to_string(),
+            message: "require_signed is on but plugin_security.trusted_keys is empty — \
+                      every signed plugin will still be refused"
+                .to_string(),
+            suggestion: Some(
+                "Add signer identities + public keys to plugin_security.trusted_keys".to_string(),
+            ),
+        });
+    }
 
     // Check if .env is gitignored
     let gitignore = std::fs::read_to_string(root.join(".gitignore")).unwrap_or_default();
@@ -929,4 +961,55 @@ fn check_security(root: &Path) -> Vec<DiagnosticCheck> {
     }
 
     checks
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// SECURITY-100 goal 38: opting out of plugin signature verification
+    /// shows up in doctor as a warning — it can't be forgotten in
+    /// production. Empty trusted_keys with verification on also warns.
+    #[test]
+    fn doctor_warns_when_plugin_signing_is_off_or_keyless() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = crate::config::PledgeConfig::default();
+        config.root = dir.path().to_path_buf();
+
+        // require_signed = false → warning.
+        config.plugin_security.require_signed = false;
+        let report = run_diagnostics(dir.path(), &config);
+        let c = report
+            .checks
+            .iter()
+            .find(|c| c.name == "Plugin signatures disabled")
+            .expect("missing unsigned-plugin warning");
+        assert_eq!(c.status, DiagnosticStatus::Warn);
+
+        // require_signed = true but no trusted keys → warning.
+        config.plugin_security.require_signed = true;
+        config.plugin_security.trusted_keys.clear();
+        let report = run_diagnostics(dir.path(), &config);
+        let c = report
+            .checks
+            .iter()
+            .find(|c| c.name == "No trusted plugin signers")
+            .expect("missing empty-trusted-keys warning");
+        assert_eq!(c.status, DiagnosticStatus::Warn);
+
+        // require_signed = true with a key → neither warning fires.
+        config
+            .plugin_security
+            .trusted_keys
+            .insert("@me".into(), "ab".repeat(32));
+        let report = run_diagnostics(dir.path(), &config);
+        assert!(
+            !report
+                .checks
+                .iter()
+                .any(|c| c.name.starts_with("Plugin signatures")
+                    || c.name == "No trusted plugin signers"),
+            "no plugin-signing warnings when configured correctly"
+        );
+    }
 }

@@ -826,10 +826,12 @@ impl PledgeStackAdapter {
     pub fn write_manifest(&self, out_path: &Path) -> Result<()> {
         let manifest = self.manifest();
         let mut value = serde_json::to_value(&manifest)?;
-        if let Some((signature, public_key)) = pledgepack_core::security::sign_document_with_env_key(
-            &value,
-            pledgepack_core::security::DIST_SIGN_KEY_ENV,
-        )? {
+        if let Some((signature, public_key)) =
+            pledgepack_core::security::sign_document_with_env_key(
+                &value,
+                pledgepack_core::security::DIST_SIGN_KEY_ENV,
+            )?
+        {
             let obj = value
                 .as_object_mut()
                 .expect("route manifest serializes to an object");
@@ -1270,7 +1272,10 @@ mod tests {
         assert!(unsigned.get("public_key").is_none());
 
         unsafe {
-            std::env::set_var(pledgepack_core::security::DIST_SIGN_KEY_ENV, "test-seed-pp10")
+            std::env::set_var(
+                pledgepack_core::security::DIST_SIGN_KEY_ENV,
+                "test-seed-pp10",
+            )
         };
         adapter.write_manifest(&manifest_path).unwrap();
         unsafe { std::env::remove_var(pledgepack_core::security::DIST_SIGN_KEY_ENV) };

@@ -1505,16 +1505,59 @@ pub const DIST_SIGN_KEY_ENV: &str = "PLEDGE_DIST_SIGN_KEY";
 /// Comma-separated hex Ed25519 verifying keys accepted by `verify-dist`.
 pub const DIST_TRUSTED_KEYS_ENV: &str = "PLEDGE_DIST_TRUSTED_KEYS";
 
+/// SECURITY-100 goal 39: per-plugin provenance recorded in the output
+/// manifest — who signed what actually ran, keyed by content hash. A
+/// plugin's *source* hash (not the path) makes builds
+/// reproducible-attributable: the same plugin under a different path
+/// records identically.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PluginProvenance {
+    /// Plugin's declared `name` field.
+    pub name: String,
+    /// Declared version from the signature sidecar, when signed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub version: Option<String>,
+    /// Lowercase-hex blake3 of the exact plugin source evaluated.
+    pub source_hash: String,
+    /// Signer identity from the `.sig.json` sidecar; `None` = unsigned.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub signer_identity: Option<String>,
+    /// Signer's Ed25519 public key (hex) when signed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub signer_public_key: Option<String>,
+}
+
+/// The plugin-security posture a build ran under — recorded so a manifest
+/// produced with verification disabled is visibly distinguishable from a
+/// hardened build. Count only: trusted keys themselves are never recorded.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ManifestPluginSecurity {
+    /// Whether `plugin_security.require_signed` was on for the build.
+    pub require_signed: bool,
+    /// How many signer identities were trusted during the build.
+    pub trusted_signer_count: usize,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DistManifest {
     /// Manifest format version — verifiers must refuse unknown versions.
+    /// v2 adds `plugins`/`pluginSecurity` provenance (SECURITY-100 goal 39);
+    /// v1 manifests (no provenance fields) still verify.
     pub version: u32,
     pub tool: String,
     /// Hash of the build configuration — binds files to the build inputs.
     pub config_hash: String,
     /// Relative path → lowercase hex sha256, sorted for canonical output.
     pub files: std::collections::BTreeMap<String, String>,
+    /// Provenance of every plugin that ran during the build (v2+).
+    #[serde(default)]
+    pub plugins: Vec<PluginProvenance>,
+    /// Plugin-security posture of the build (v2+).
+    #[serde(default)]
+    pub plugin_security: ManifestPluginSecurity,
     /// Hex Ed25519 signature over [`manifest_payload`], if signed.
     pub signature: Option<String>,
     /// Hex verifying key of the signer. Transport only — trust comes from
@@ -1523,33 +1566,61 @@ pub struct DistManifest {
 }
 
 /// Canonical bytes covered by the signature: JSON of the unsigned fields
-/// (BTreeMap ordering makes this deterministic).
+/// (BTreeMap ordering makes this deterministic). v1 signs only the four
+/// original fields so old manifests still verify; v2 additionally binds
+/// plugin provenance + security posture into the signed payload — a
+/// manifest whose plugins or verification state was altered will not
+/// verify.
 fn manifest_payload(m: &DistManifest) -> anyhow::Result<Vec<u8>> {
     #[derive(Serialize)]
     #[serde(rename_all = "camelCase")]
-    struct Payload<'a> {
+    struct PayloadV1<'a> {
         version: u32,
         tool: &'a str,
         config_hash: &'a str,
         files: &'a std::collections::BTreeMap<String, String>,
     }
-    serde_json::to_vec(&Payload {
-        version: m.version,
-        tool: &m.tool,
-        config_hash: &m.config_hash,
-        files: &m.files,
-    })
-    .map_err(Into::into)
+    #[derive(Serialize)]
+    #[serde(rename_all = "camelCase")]
+    struct PayloadV2<'a> {
+        version: u32,
+        tool: &'a str,
+        config_hash: &'a str,
+        files: &'a std::collections::BTreeMap<String, String>,
+        plugins: &'a [PluginProvenance],
+        plugin_security: &'a ManifestPluginSecurity,
+    }
+    let bytes = if m.version <= 1 {
+        serde_json::to_vec(&PayloadV1 {
+            version: m.version,
+            tool: &m.tool,
+            config_hash: &m.config_hash,
+            files: &m.files,
+        })?
+    } else {
+        serde_json::to_vec(&PayloadV2 {
+            version: m.version,
+            tool: &m.tool,
+            config_hash: &m.config_hash,
+            files: &m.files,
+            plugins: &m.plugins,
+            plugin_security: &m.plugin_security,
+        })?
+    };
+    Ok(bytes)
 }
 
 /// Hash every file under `out_dir` and write `.pledge-manifest.json`,
 /// signing it when `PLEDGE_DIST_SIGN_KEY` is present. The manifest binds
 /// files to a hash of the resolved [`PledgeConfig`] so a manifest produced
-/// under different build settings cannot match. Returns whether the
+/// under different build settings cannot match. `plugins` is the
+/// provenance of every plugin that ran (SECURITY-100 goal 39); the
+/// plugin-security posture is derived from `config`. Returns whether the
 /// manifest was signed.
 pub fn write_dist_manifest(
     out_dir: &Path,
     config: &crate::config::PledgeConfig,
+    plugins: &[PluginProvenance],
 ) -> anyhow::Result<bool> {
     let config_json =
         serde_json::to_vec(config).unwrap_or_else(|_| format!("{:?}", config).into_bytes());
@@ -1559,7 +1630,16 @@ pub fn write_dist_manifest(
     let seed = std::env::var(DIST_SIGN_KEY_ENV)
         .ok()
         .map(zeroize::Zeroizing::new);
-    write_dist_manifest_with_seed(out_dir, &config_hash, seed.as_deref().map(|s| s.as_str()))
+    write_dist_manifest_with_seed(
+        out_dir,
+        &config_hash,
+        seed.as_deref().map(|s| s.as_str()),
+        plugins,
+        &ManifestPluginSecurity {
+            require_signed: config.plugin_security.require_signed,
+            trusted_signer_count: config.plugin_security.trusted_keys.len(),
+        },
+    )
 }
 
 /// Recursive file listing without an extra dep; `seen_dirs` holds
@@ -1587,12 +1667,15 @@ fn collect_files(
     }
 }
 
-/// Lower-level variant taking a precomputed `config_hash` and an explicit
-/// signing seed (`None` = unsigned). Tests use this to avoid env races.
+/// Lower-level variant taking a precomputed `config_hash`, an explicit
+/// signing seed (`None` = unsigned), and the manifest v2 provenance.
+/// Tests use this to avoid env races.
 pub fn write_dist_manifest_with_seed(
     out_dir: &Path,
     config_hash: &str,
     signing_seed: Option<&str>,
+    plugins: &[PluginProvenance],
+    plugin_security: &ManifestPluginSecurity,
 ) -> anyhow::Result<bool> {
     let mut files = std::collections::BTreeMap::new();
     let mut paths = Vec::new();
@@ -1608,10 +1691,12 @@ pub fn write_dist_manifest_with_seed(
     }
 
     let mut manifest = DistManifest {
-        version: 1,
+        version: 2,
         tool: format!("pledgepack {}", env!("CARGO_PKG_VERSION")),
         config_hash: config_hash.to_string(),
         files,
+        plugins: plugins.to_vec(),
+        plugin_security: plugin_security.clone(),
         signature: None,
         public_key: None,
     };
@@ -1667,7 +1752,7 @@ pub fn verify_dist_manifest(dir: &Path) -> anyhow::Result<DistVerifyReport> {
         }
     };
     let manifest: DistManifest = serde_json::from_str(&raw)?;
-    if manifest.version != 1 {
+    if manifest.version != 1 && manifest.version != 2 {
         report
             .errors
             .push(format!("unknown manifest version {}", manifest.version));
@@ -1850,7 +1935,14 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join("index.html"), b"<html/>").unwrap();
         std::fs::write(dir.path().join("app.js"), b"1+1").unwrap();
-        write_dist_manifest_with_seed(dir.path(), "deadbeef", None).unwrap();
+        write_dist_manifest_with_seed(
+            dir.path(),
+            "deadbeef",
+            None,
+            &[],
+            &ManifestPluginSecurity::default(),
+        )
+        .unwrap();
         assert!(dir.path().join(DIST_MANIFEST_NAME).exists());
 
         let report = verify_dist_manifest(dir.path()).unwrap();
@@ -1880,7 +1972,14 @@ mod tests {
         // goal 10: signed manifests verify against the embedded key pool.
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join("app.js"), b"bundle").unwrap();
-        let signed = write_dist_manifest_with_seed(dir.path(), "c", Some("test-seed")).unwrap();
+        let signed = write_dist_manifest_with_seed(
+            dir.path(),
+            "c",
+            Some("test-seed"),
+            &[],
+            &ManifestPluginSecurity::default(),
+        )
+        .unwrap();
         assert!(signed);
         let report = verify_dist_manifest(dir.path()).unwrap();
         assert_eq!(report.signature_valid, Some(true));
@@ -1889,6 +1988,60 @@ mod tests {
             "expected self-signed warning: {:?}",
             report.errors
         );
+    }
+
+    /// SECURITY-100 goal 39: manifest v2 binds plugin provenance + the
+    /// plugin-security posture into the signed payload — editing either
+    /// invalidates the signature.
+    #[test]
+    fn manifest_v2_binds_plugin_provenance_into_signature() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("app.js"), b"bundle").unwrap();
+        let plugins = vec![PluginProvenance {
+            name: "my-plugin".into(),
+            version: Some("1.2.3".into()),
+            source_hash: "deadbeef".into(),
+            signer_identity: Some("@me".into()),
+            signer_public_key: Some("ab".repeat(32)),
+        }];
+        let sec = ManifestPluginSecurity {
+            require_signed: true,
+            trusted_signer_count: 1,
+        };
+        write_dist_manifest_with_seed(dir.path(), "c", Some("test-seed"), &plugins, &sec).unwrap();
+
+        let raw = std::fs::read_to_string(dir.path().join(DIST_MANIFEST_NAME)).unwrap();
+        let manifest: DistManifest = serde_json::from_str(&raw).unwrap();
+        assert_eq!(manifest.version, 2);
+        assert_eq!(manifest.plugins.len(), 1);
+        assert_eq!(manifest.plugins[0].signer_identity.as_deref(), Some("@me"));
+        assert!(manifest.plugin_security.require_signed);
+        assert_eq!(manifest.plugin_security.trusted_signer_count, 1);
+
+        let report = verify_dist_manifest(dir.path()).unwrap();
+        assert_eq!(report.signature_valid, Some(true), "{:?}", report.errors);
+
+        // Tamper with recorded provenance → signature must no longer verify.
+        let mut m = manifest.clone();
+        m.plugins[0].signer_identity = Some("@attacker".into());
+        std::fs::write(
+            dir.path().join(DIST_MANIFEST_NAME),
+            serde_json::to_string_pretty(&m).unwrap(),
+        )
+        .unwrap();
+        let report = verify_dist_manifest(dir.path()).unwrap();
+        assert_eq!(report.signature_valid, Some(false));
+
+        // Tamper with the security posture → also fails.
+        let mut m = manifest;
+        m.plugin_security.require_signed = false;
+        std::fs::write(
+            dir.path().join(DIST_MANIFEST_NAME),
+            serde_json::to_string_pretty(&m).unwrap(),
+        )
+        .unwrap();
+        let report = verify_dist_manifest(dir.path()).unwrap();
+        assert_eq!(report.signature_valid, Some(false));
     }
 
     #[test]

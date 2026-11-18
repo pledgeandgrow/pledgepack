@@ -88,7 +88,8 @@ pub fn local_integrity_key(cache_dir: &Path) -> [u8; 32] {
         // Zeroizing so the seed's heap copy is scrubbed on drop rather than
         // surviving in freed memory (SECURITY-100 goal 16).
         let seed = zeroize::Zeroizing::new(seed);
-        return *blake3::hash(format!("pledge-local-cache\0{}", seed.as_str()).as_bytes()).as_bytes();
+        return *blake3::hash(format!("pledge-local-cache\0{}", seed.as_str()).as_bytes())
+            .as_bytes();
     }
     let canonical = std::fs::canonicalize(cache_dir).unwrap_or_else(|_| cache_dir.to_path_buf());
     let keyid = blake3::hash(canonical.to_string_lossy().as_bytes())

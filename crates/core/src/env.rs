@@ -391,12 +391,21 @@ mod tests {
     /// the ONLY thing keeping them out of browser bundles. This test is the
     /// tripwire if anyone weakens the deny or renames a var without
     /// updating the list.
+    ///
+    /// The `PLEDGEPACK_*` names are the documented exceptions: they are
+    /// cross-repo contract names set by pledgejs (dev proxy token, binary
+    /// path — see `env-contract.test.ts` / `binary-resolver.ts` /
+    /// `check-contract.mjs` there) and cannot be renamed — they stay
+    /// denylisted so a permissive `envPrefix` still can't inline them, but
+    /// they are not required to match `PLEDGE_`.
     #[test]
     fn internal_env_vars_match_default_prefix_but_are_never_emitted() {
+        const NON_PLEDGE_PREFIX_CONTRACT_NAMES: &[&str] =
+            &["PLEDGEPACK_DEV_TOKEN", "PLEDGEPACK_BINARY"];
         let prefixes = vec!["PLEDGE_".to_string()];
         for &name in INTERNAL_ENV_DENYLIST {
             assert!(
-                name.starts_with("PLEDGE_"),
+                name.starts_with("PLEDGE_") || NON_PLEDGE_PREFIX_CONTRACT_NAMES.contains(&name),
                 "{name} escaped the default prefix without a denylist"
             );
         }

@@ -4760,6 +4760,54 @@ mod tests {
         );
     }
 
+    /// SECURITY-100 goal 33: every plugin-returned id that names a real
+    /// path must pass the canonicalize+root check before it can cause a
+    /// file read. `resolveId` is the entry point: `plugin_id_to_path`
+    /// refuses absolute and traversal ids that escape the project root,
+    /// while legitimate ids (inside-root absolute, project-relative,
+    /// virtual) keep working.
+    #[test]
+    fn plugin_resolved_ids_cannot_escape_the_project_root() {
+        let (tmp, root, out) = hook_project("export const x = 1;\n");
+        let eng = hook_engine(&root, &out);
+
+        // A secret file OUTSIDE the project root.
+        let outside = tmp.path().parent().unwrap().join("pledge-secret-e33.txt");
+        std::fs::write(&outside, "SECRET").unwrap();
+        let outside_abs = outside.canonicalize().unwrap();
+
+        // Absolute path outside root: refused.
+        let e = eng
+            .plugin_id_to_path(outside_abs.to_str().unwrap())
+            .unwrap_err();
+        assert!(
+            e.to_string().contains("outside the project root"),
+            "absolute outside-root id must bail, got: {e}"
+        );
+
+        // Traversal to the same file: refused.
+        let e = eng
+            .plugin_id_to_path("../pledge-secret-e33.txt")
+            .unwrap_err();
+        assert!(
+            e.to_string().contains("outside the project root"),
+            "traversal id must bail, got: {e}"
+        );
+
+        // Absolute path inside root: accepted (canonicalized).
+        let inside = root.join("index.ts");
+        let ok = eng.plugin_id_to_path(inside.to_str().unwrap()).unwrap();
+        assert_eq!(ok, inside.canonicalize().unwrap());
+
+        // Project-relative existing file: accepted.
+        let ok = eng.plugin_id_to_path("index.ts").unwrap();
+        assert_eq!(ok, inside.canonicalize().unwrap());
+
+        // Virtual ids (no file behind them): kept verbatim, never a read.
+        let ok = eng.plugin_id_to_path("\0virtual:mod").unwrap();
+        assert_eq!(ok, std::path::Path::new("\0virtual:mod"));
+    }
+
     #[test]
     fn package_json_imports_specifiers_resolve_for_the_importing_package() {
         let tmp = tempfile::tempdir().unwrap();

@@ -123,14 +123,42 @@ pub struct ServerMiddleware {
     pub source: String,
 }
 
+/// Global name a plugin's module object is bound to inside its own realm.
+/// One name for every plugin is safe BECAUSE each plugin evaluates in a
+/// private QuickJS `Context` — SECURITY-100 goal 31: plugin B cannot see
+/// or redefine plugin A's exports, globals, or the host's shims.
+const PLUGIN_MODULE_GLOBAL: &str = "__pledge_plugin";
+
+/// Upper bound on bytes a single hook call may return to the host
+/// (SECURITY-100 goal 35): a hostile or buggy plugin returning an
+/// unbounded `code`/`map`/JSON blob would otherwise exhaust host memory
+/// downstream of the QuickJS heap limit. Applies to the serialized hook
+/// result, so it covers `code`, `map`, tags and ids together.
+const MAX_PLUGIN_OUTPUT_BYTES: usize = 64 * 1024 * 1024;
+
+/// Signer metadata extracted from a plugin's `.sig.json` sidecar — feeds
+/// `PluginProvenance` in the build manifest (SECURITY-100 goal 39).
+#[derive(Debug)]
+struct SidecarInfo {
+    version: String,
+    identity: String,
+    public_key: String,
+}
+
 /// Manages a collection of JS plugins with an embedded JS runtime
 pub struct JsPluginHost {
     plugins: Vec<JsPlugin>,
-    /// QuickJS runtime (kept alive to sustain the context)
-    #[allow(dead_code)]
+    /// QuickJS runtime (kept alive to sustain the contexts)
     runtime: Runtime,
-    /// QuickJS context for evaluating and executing plugin code
-    context: Context,
+    /// One QuickJS realm per loaded plugin, index-aligned with `plugins`
+    /// (SECURITY-100 goal 31). Each realm has its own global object and
+    /// intrinsics: plugin code can only mutate its own world, and hook
+    /// snippets run in the owning realm so `__pledge_hook_state` and the
+    /// module binding are never shared.
+    contexts: Vec<Context>,
+    /// Per-plugin provenance (source hash + sidecar signer), index-aligned
+    /// with `plugins` — recorded into the build manifest (goal 39).
+    provenances: Vec<pledgepack_core::security::PluginProvenance>,
     /// Optional signature verifier (PRODUCTION-READINESS-100.md goal 12).
     /// `None` (the default) preserves prior behavior exactly. See the
     /// equivalent field on `pledgepack_wasm_plugin_host::WasmPluginHost` for
@@ -156,7 +184,6 @@ impl JsPluginHost {
     /// Create a new empty plugin host with a JS runtime
     pub fn new() -> Self {
         let runtime = Runtime::new().expect("Failed to create QuickJS runtime");
-        let context = Context::full(&runtime).expect("Failed to create QuickJS context");
         apply_memory_limit(&runtime, DEFAULT_MEMORY_LIMIT);
         let deadline = Arc::new(AtomicU64::new(0));
         let epoch = Instant::now();
@@ -168,24 +195,11 @@ impl JsPluginHost {
             })));
         }
 
-        // Inject console.log support for plugin debugging
-        let _ = context.with(|ctx| {
-            let globals = ctx.globals();
-            let console = Object::new(ctx.clone())?;
-            console.set(
-                "log",
-                Func::new(|args: Rest<String>| {
-                    info!("[plugin console] {}", args.0.join(" "));
-                }),
-            )?;
-            globals.set("console", console)?;
-            Ok::<_, rquickjs::Error>(())
-        });
-
         Self {
             plugins: Vec::new(),
             runtime,
-            context,
+            contexts: Vec::new(),
+            provenances: Vec::new(),
             signing_verifier: None,
             capability_auditor: None,
             deadline,
@@ -193,6 +207,66 @@ impl JsPluginHost {
             hook_timeout: DEFAULT_HOOK_TIMEOUT,
             cache_salt: String::new(),
         }
+    }
+
+    /// Create the private realm one plugin will evaluate in. The host
+    /// bridge is deliberately tiny — `console.log` is the ONLY injected
+    /// global (SECURITY-100 goal 34: no `fetch`/`require`/`process`/`std`/
+    /// `os` exists to begin with, and the surface test asserts it stays
+    /// that way, so a plugin declaring no `network`/`env` capability has
+    /// literally nothing more to reach for).
+    fn init_realm(runtime: &Runtime) -> Result<Context> {
+        let context = Context::full(runtime)
+            .map_err(|e| anyhow::anyhow!("Failed to create QuickJS context: {e}"))?;
+        context
+            .with(|ctx| {
+                let globals = ctx.globals();
+                let console = Object::new(ctx.clone())?;
+                console.set(
+                    "log",
+                    Func::new(|args: Rest<String>| {
+                        info!("[plugin console] {}", args.0.join(" "));
+                    }),
+                )?;
+                globals.set("console", console)?;
+                Ok::<_, rquickjs::Error>(())
+            })
+            .map_err(|e| anyhow::anyhow!("Failed to init plugin realm: {e}"))?;
+        Ok(context)
+    }
+
+    /// SECURITY-100 goal 32: lock the host bridge after the plugin has
+    /// evaluated — `console` and the intrinsics are frozen and the host
+    /// globals become non-writable/non-configurable, so plugin code
+    /// can't swap `console.log` with a spy or redefine the module
+    /// binding mid-hook. `globalThis` itself stays writable (hook
+    /// snippets and plugins legitimately write their own state there —
+    /// inside their own realm, where it can only affect them).
+    fn freeze_realm(context: &Context) {
+        const LOCKDOWN: &str = r#"
+            (function() {
+                var lock = function(o) {
+                    try { if (o) { Object.freeze(o); } } catch (e) {}
+                };
+                [
+                    console, Object, Array, Function, Promise, String, Number,
+                    Boolean, JSON, Math, Reflect, Date, RegExp, Error, Symbol,
+                    Map, Set, WeakMap, WeakSet, ArrayBuffer, BigInt, Proxy
+                ].forEach(function(o) {
+                    lock(o);
+                    if (o && o.prototype) lock(o.prototype);
+                });
+                ['console', '__pledge_plugin'].forEach(function(name) {
+                    try {
+                        Object.defineProperty(globalThis, name, {
+                            writable: false,
+                            configurable: false
+                        });
+                    } catch (e) {}
+                });
+            })()
+        "#;
+        let _ = context.with(|ctx| ctx.eval::<(), _>(LOCKDOWN));
     }
 
     /// Mix `salt` (typically a hash of the plugin configuration) into the
@@ -221,17 +295,47 @@ impl JsPluginHost {
         self.deadline.store(dl, Ordering::Relaxed);
     }
 
-    /// Run `f` inside the JS context with the hook deadline armed, so runaway
+    /// Run `f` inside `context` with the hook deadline armed, so runaway
     /// plugin code is interrupted (surfacing as a JS exception) instead of
     /// hanging the host.
-    fn with_guarded<F, R>(&self, f: F) -> R
+    fn with_guarded_ctx<F, R>(&self, context: &Context, f: F) -> R
     where
         F: for<'js> FnOnce(rquickjs::Ctx<'js>) -> R,
     {
         self.arm_deadline();
-        let r = self.context.with(f);
+        let r = context.with(f);
         self.deadline.store(0, Ordering::Relaxed);
         r
+    }
+
+    /// [`with_guarded_ctx`](Self::with_guarded_ctx) in the realm belonging
+    /// to `plugins[realm]` — every hook runs inside its own plugin's world.
+    fn with_guarded_in<F, R>(&self, realm: usize, f: F) -> R
+    where
+        F: for<'js> FnOnce(rquickjs::Ctx<'js>) -> R,
+    {
+        self.with_guarded_ctx(&self.contexts[realm], f)
+    }
+
+    /// SECURITY-100 goal 35: drop a serialized hook result that exceeds
+    /// [`MAX_PLUGIN_OUTPUT_BYTES`] before it is parsed — bounds what a
+    /// hostile or buggy plugin can push into host memory in a single call.
+    fn cap_hook_json(
+        plugin_name: &str,
+        hook: &str,
+        result: rquickjs::Result<Option<String>>,
+    ) -> rquickjs::Result<Option<String>> {
+        match result {
+            Ok(Some(s)) if s.len() > MAX_PLUGIN_OUTPUT_BYTES => {
+                warn!(
+                    "[plugin:{plugin_name}] {hook}: serialized result of {} bytes exceeds the {}-byte cap — dropped",
+                    s.len(),
+                    MAX_PLUGIN_OUTPUT_BYTES
+                );
+                Ok(None)
+            }
+            other => other,
+        }
     }
 
     /// Require every subsequently loaded plugin to carry a valid
@@ -260,16 +364,25 @@ impl JsPluginHost {
     /// `pledgepack_wasm_plugin_host`'s identically-named check for the full
     /// rationale — both hosts share `PluginTrustSidecar`, so a bare
     /// `PluginSignature` sidecar still parses (capabilities default empty).
-    fn check_plugin_signature(&self, path: &std::path::Path, source: &str) -> Result<()> {
-        if self.signing_verifier.is_none() && self.capability_auditor.is_none() {
-            return Ok(());
-        }
-
+    /// Signer metadata pulled from a sidecar — recorded into the build
+    /// manifest's plugin provenance (SECURITY-100 goal 39).
+    fn check_plugin_signature(
+        &self,
+        path: &std::path::Path,
+        source: &str,
+    ) -> Result<Option<SidecarInfo>> {
         let sidecar_path = {
             let mut s = path.as_os_str().to_os_string();
             s.push(".sig.json");
             PathBuf::from(s)
         };
+
+        if self.signing_verifier.is_none() && self.capability_auditor.is_none() {
+            // No trust enforcement: the sidecar isn't a gate, but provenance
+            // still records it when one exists (best-effort).
+            return Ok(Self::read_sidecar_info(&sidecar_path));
+        }
+
         let sidecar_bytes = std::fs::read(&sidecar_path).map_err(|_| {
             anyhow::anyhow!(
                 "Plugin {} has no signature sidecar ({}), but signing/capability enforcement is enabled — refusing to load",
@@ -285,6 +398,15 @@ impl JsPluginHost {
                     path.display()
                 )
             })?;
+        // Goal 36: reject unknown format/algorithm before trusting any field.
+        if let Err(e) = sidecar.check_format() {
+            anyhow::bail!(
+                "Refusing plugin {}: {} ({})",
+                path.display(),
+                e,
+                sidecar_path.display()
+            );
+        }
         let sig = &sidecar.signature;
 
         if let Some(ref verifier) = self.signing_verifier {
@@ -327,7 +449,25 @@ impl JsPluginHost {
             info!("Plugin {}: capability audit passed", path.display());
         }
 
-        Ok(())
+        Ok(Some(SidecarInfo {
+            version: sig.version.clone(),
+            identity: sig.signer_identity.clone(),
+            public_key: sig.signer_public_key.clone(),
+        }))
+    }
+
+    /// Read `<path>.sig.json` for provenance only — `None` on absent or
+    /// unparsable sidecar, never an error (this path is not the gate).
+    fn read_sidecar_info(sidecar_path: &std::path::Path) -> Option<SidecarInfo> {
+        let bytes = std::fs::read(sidecar_path).ok()?;
+        let sidecar: pledgepack_core::plugin_system::PluginTrustSidecar =
+            serde_json::from_slice(&bytes).ok()?;
+        sidecar.check_format().ok()?;
+        Some(SidecarInfo {
+            version: sidecar.signature.version,
+            identity: sidecar.signature.signer_identity,
+            public_key: sidecar.signature.signer_public_key,
+        })
     }
 
     /// Load plugins from the given paths (JS/TS files)
@@ -349,16 +489,18 @@ impl JsPluginHost {
             }
 
             let source = std::fs::read_to_string(&pathbuf)?;
-            self.check_plugin_signature(&pathbuf, &source)?;
+            let signer = self.check_plugin_signature(&pathbuf, &source)?;
             let plugin = Self::parse_plugin(&source, pathbuf)?;
             info!("Loaded JS plugin: {}", plugin.name);
 
-            // Strip ESM syntax and evaluate the plugin source in the JS context
-            // Store the exported module object as a global variable for later hook calls
-            let plugin_index = self.plugins.len();
-            let global_name = format!("__pledge_plugin_{}", plugin_index);
-            let js_source = strip_esm_and_assign(&source, &global_name);
-            if let Err(e) = self.with_guarded(|ctx| ctx.eval::<(), _>(js_source.as_str())) {
+            // Each plugin evaluates in a private realm (goal 31): strip ESM
+            // syntax and bind the exported object to the module global
+            // inside that realm, then freeze the host bridge (goal 32).
+            let context = Self::init_realm(&self.runtime)?;
+            let js_source = strip_esm_and_assign(&source, PLUGIN_MODULE_GLOBAL);
+            let eval_result =
+                self.with_guarded_ctx(&context, |ctx| ctx.eval::<(), _>(js_source.as_str()));
+            if let Err(e) = eval_result {
                 // PRODUCTION-READINESS-100.md goal 49: this used to warn and
                 // then push the plugin into `self.plugins` anyway. Every
                 // subsequent hook call for it would then silently no-op
@@ -378,9 +520,26 @@ impl JsPluginHost {
                 continue;
             }
 
+            Self::freeze_realm(&context);
+            self.provenances
+                .push(pledgepack_core::security::PluginProvenance {
+                    name: plugin.name.clone(),
+                    version: signer.as_ref().map(|s| s.version.clone()),
+                    source_hash: blake3::hash(source.as_bytes()).to_hex().to_string(),
+                    signer_identity: signer.as_ref().map(|s| s.identity.clone()),
+                    signer_public_key: signer.as_ref().map(|s| s.public_key.clone()),
+                });
             self.plugins.push(plugin);
+            self.contexts.push(context);
         }
         Ok(())
+    }
+
+    /// Provenance of every loaded plugin — signer identity + source hash,
+    /// recorded into the signed build manifest (SECURITY-100 goal 39).
+    /// Index-aligned with [`plugins`](Self::plugins).
+    pub fn plugin_provenance(&self) -> &[pledgepack_core::security::PluginProvenance] {
+        &self.provenances
     }
 
     /// Load all plugin files from a directory
@@ -513,7 +672,7 @@ impl JsPluginHost {
                 continue;
             }
             info!("[plugin:{}] {}", plugin.name, hook_name);
-            let global_name = format!("__pledge_plugin_{}", index);
+            let global_name = PLUGIN_MODULE_GLOBAL;
             let js_code = format!(
                 r#"
                 (function() {{
@@ -541,7 +700,7 @@ impl JsPluginHost {
                 }})()
                 "#,
             );
-            if let Err(e) = self.with_guarded(|ctx| ctx.eval::<(), _>(js_code.as_str())) {
+            if let Err(e) = self.with_guarded_in(index, |ctx| ctx.eval::<(), _>(js_code.as_str())) {
                 failures.push(format!("[plugin:{}] {hook_name}: {e}", plugin.name));
                 continue;
             }
@@ -562,7 +721,7 @@ impl JsPluginHost {
             self.deadline.store(0, Ordering::Relaxed);
 
             let state: Option<String> = self
-                .with_guarded(|ctx| {
+                .with_guarded_in(index, |ctx| {
                     ctx.eval::<Option<String>, _>(
                         "JSON.stringify(globalThis.__pledge_hook_state || null)",
                     )
@@ -617,7 +776,7 @@ impl JsPluginHost {
             if plugin.has_resolve_id {
                 info!("[plugin:{}] resolveId: {}", plugin.name, source);
 
-                let global_name = format!("__pledge_plugin_{}", plugin_idx);
+                let global_name = PLUGIN_MODULE_GLOBAL;
                 let js_code = format!(
                     r#"
                     (function() {{
@@ -640,7 +799,13 @@ impl JsPluginHost {
                     serde_json::to_string(importer).unwrap_or_else(|_| "\"\"".to_string())
                 );
 
-                match self.with_guarded(|ctx| ctx.eval::<Option<String>, _>(js_code.as_str())) {
+                match Self::cap_hook_json(
+                    &plugin.name,
+                    "resolveId",
+                    self.with_guarded_in(plugin_idx, |ctx| {
+                        ctx.eval::<Option<String>, _>(js_code.as_str())
+                    }),
+                ) {
                     Ok(Some(json_str)) => {
                         if let Ok(result) = serde_json::from_str::<ResolveIdResult>(&json_str) {
                             return Some(result);
@@ -663,7 +828,7 @@ impl JsPluginHost {
             if plugin.has_load {
                 info!("[plugin:{}] load: {}", plugin.name, id);
 
-                let global_name = format!("__pledge_plugin_{}", plugin_idx);
+                let global_name = PLUGIN_MODULE_GLOBAL;
                 let js_code = format!(
                     r#"
                     (function() {{
@@ -685,7 +850,13 @@ impl JsPluginHost {
                     serde_json::to_string(id).unwrap_or_else(|_| "\"\"".to_string())
                 );
 
-                match self.with_guarded(|ctx| ctx.eval::<Option<String>, _>(js_code.as_str())) {
+                match Self::cap_hook_json(
+                    &plugin.name,
+                    "load",
+                    self.with_guarded_in(plugin_idx, |ctx| {
+                        ctx.eval::<Option<String>, _>(js_code.as_str())
+                    }),
+                ) {
                     Ok(Some(json_str)) => {
                         if let Ok(result) = serde_json::from_str::<LoadResult>(&json_str) {
                             return Some(result);
@@ -712,7 +883,7 @@ impl JsPluginHost {
                 info!("[plugin:{}] transform: {}", plugin.name, id);
 
                 // Try to call the plugin's transform function in JS
-                let global_name = format!("__pledge_plugin_{}", plugin_idx);
+                let global_name = PLUGIN_MODULE_GLOBAL;
                 let js_code = format!(
                     r#"
                     (function() {{
@@ -736,7 +907,13 @@ impl JsPluginHost {
                         .unwrap_or_else(|_| "\"\"".to_string())
                 );
 
-                match self.with_guarded(|ctx| ctx.eval::<Option<String>, _>(js_code.as_str())) {
+                match Self::cap_hook_json(
+                    &plugin.name,
+                    "transform",
+                    self.with_guarded_in(plugin_idx, |ctx| {
+                        ctx.eval::<Option<String>, _>(js_code.as_str())
+                    }),
+                ) {
                     Ok(Some(json_str)) => {
                         if let Ok(result) = serde_json::from_str::<TransformResult>(&json_str) {
                             result_code = result.code;
@@ -781,7 +958,7 @@ impl JsPluginHost {
             }
             info!("[plugin:{}] renderChunk: {}", plugin.name, filename);
 
-            let global_name = format!("__pledge_plugin_{}", plugin_idx);
+            let global_name = PLUGIN_MODULE_GLOBAL;
             let js_code = format!(
                 r#"
                 (function() {{
@@ -805,7 +982,13 @@ impl JsPluginHost {
                 serde_json::to_string(chunk_type).unwrap_or_else(|_| "\"\"".to_string()),
             );
 
-            match self.with_guarded(|ctx| ctx.eval::<Option<String>, _>(js_code.as_str())) {
+            match Self::cap_hook_json(
+                &plugin.name,
+                "renderChunk",
+                self.with_guarded_in(plugin_idx, |ctx| {
+                    ctx.eval::<Option<String>, _>(js_code.as_str())
+                }),
+            ) {
                 Ok(Some(json_str)) => {
                     if let Ok(result) = serde_json::from_str::<TransformResult>(&json_str) {
                         result_code = result.code;
@@ -844,7 +1027,7 @@ impl JsPluginHost {
             }
             info!("[plugin:{}] handleHotUpdate: {}", plugin.name, file);
 
-            let global_name = format!("__pledge_plugin_{}", plugin_idx);
+            let global_name = PLUGIN_MODULE_GLOBAL;
             let js_code = format!(
                 r#"
                 (function() {{
@@ -867,7 +1050,13 @@ impl JsPluginHost {
                 timestamp,
             );
 
-            match self.with_guarded(|ctx| ctx.eval::<Option<String>, _>(js_code.as_str())) {
+            match Self::cap_hook_json(
+                &plugin.name,
+                "handleHotUpdate",
+                self.with_guarded_in(plugin_idx, |ctx| {
+                    ctx.eval::<Option<String>, _>(js_code.as_str())
+                }),
+            ) {
                 Ok(Some(json_str)) => {
                     if let Ok(result) = serde_json::from_str::<HotUpdateResult>(&json_str) {
                         return Some(result);
@@ -895,7 +1084,7 @@ impl JsPluginHost {
             if plugin.has_transform_index_html {
                 info!("[plugin:{}] transformIndexHtml", plugin.name);
 
-                let global_name = format!("__pledge_plugin_{}", plugin_idx);
+                let global_name = PLUGIN_MODULE_GLOBAL;
                 let js_code = format!(
                     r#"
                     (function() {{
@@ -923,7 +1112,13 @@ impl JsPluginHost {
                     serde_json::to_string(html).unwrap_or_else(|_| "\"\"".to_string())
                 );
 
-                match self.with_guarded(|ctx| ctx.eval::<Option<String>, _>(js_code.as_str())) {
+                match Self::cap_hook_json(
+                    &plugin.name,
+                    "transformIndexHtml",
+                    self.with_guarded_in(plugin_idx, |ctx| {
+                        ctx.eval::<Option<String>, _>(js_code.as_str())
+                    }),
+                ) {
                     Ok(Some(json_str)) => {
                         if let Ok(parsed) = serde_json::from_str::<serde_json::Value>(&json_str) {
                             // If html is returned as string, replace result_html
@@ -994,7 +1189,7 @@ impl JsPluginHost {
 
                 // Execute the configureServer hook in JS
                 // The plugin can register middleware by calling server.use(fn)
-                let global_name = format!("__pledge_plugin_{}", plugin_idx);
+                let global_name = PLUGIN_MODULE_GLOBAL;
                 let js_code = format!(
                     r#"
                     (function() {{
@@ -1024,7 +1219,13 @@ impl JsPluginHost {
                     global_name
                 );
 
-                match self.with_guarded(|ctx| ctx.eval::<Option<String>, _>(js_code.as_str())) {
+                match Self::cap_hook_json(
+                    &plugin.name,
+                    "configureServer",
+                    self.with_guarded_in(plugin_idx, |ctx| {
+                        ctx.eval::<Option<String>, _>(js_code.as_str())
+                    }),
+                ) {
                     Ok(Some(json_str)) => {
                         if let Ok(fns) = serde_json::from_str::<Vec<String>>(&json_str) {
                             for fn_source in fns {
@@ -1072,7 +1273,7 @@ impl JsPluginHost {
         hook_name: &str,
         js_args: &str,
     ) -> Result<Option<serde_json::Value>> {
-        let global_name = format!("__pledge_plugin_{}", plugin_idx);
+        let global_name = PLUGIN_MODULE_GLOBAL;
         let js_code = format!(
             r#"
             (function() {{
@@ -1104,7 +1305,7 @@ impl JsPluginHost {
             }})()
             "#,
         );
-        self.with_guarded(|ctx| ctx.eval::<(), _>(js_code.as_str()))
+        self.with_guarded_in(plugin_idx, |ctx| ctx.eval::<(), _>(js_code.as_str()))
             .map_err(|e| anyhow::anyhow!("{e}"))?;
         // Settle any promise the hook returned (microtasks only).
         self.arm_deadline();
@@ -1121,13 +1322,24 @@ impl JsPluginHost {
             anyhow::bail!("timed out settling the hook's promise");
         }
         let state: Option<String> = self
-            .with_guarded(|ctx| {
+            .with_guarded_in(plugin_idx, |ctx| {
                 ctx.eval::<Option<String>, _>(
                     "JSON.stringify(globalThis.__pledge_hook_state || null)",
                 )
             })
             .ok()
             .flatten();
+        // Goal 35: the hook's value travels through this JSON blob — an
+        // over-cap result is a build error here, not a silent drop.
+        if let Some(ref s) = state
+            && s.len() > MAX_PLUGIN_OUTPUT_BYTES
+        {
+            anyhow::bail!(
+                "hook result of {} bytes exceeds the {}-byte cap",
+                s.len(),
+                MAX_PLUGIN_OUTPUT_BYTES
+            );
+        }
         let state: serde_json::Value = state
             .and_then(|s| serde_json::from_str(&s).ok())
             .unwrap_or(serde_json::Value::Null);
@@ -1748,6 +1960,106 @@ mod tests {
             );
         }
 
+        /// SECURITY-100 goal 39: every loaded plugin records provenance —
+        /// source hash + sidecar signer — for the build manifest.
+        #[test]
+        fn plugin_provenance_records_signer_and_source_hash() {
+            let key = ed25519_dalek::SigningKey::from_bytes(&[1u8; 32]);
+            let dir = tempfile::tempdir().unwrap();
+            let signed_path = write_signed(dir.path(), SRC, SRC, &key, "@me");
+            let unsigned_path = dir.path().join("loose.js");
+            std::fs::write(&unsigned_path, "export default { name: 'loose' };").unwrap();
+
+            // With verification enforced, a trusted signed plugin carries
+            // its identity; an unsigned path can't even load, so load the
+            // unsigned one on a no-verifier host instead.
+            let mut host = host_trusting(&key);
+            host.load_plugins(&[signed_path.to_string_lossy().to_string()])
+                .unwrap();
+            let prov = &host.plugin_provenance()[0];
+            assert_eq!(prov.name, "signed");
+            assert_eq!(
+                prov.source_hash,
+                blake3::hash(SRC.as_bytes()).to_hex().to_string()
+            );
+            assert_eq!(prov.signer_identity.as_deref(), Some("@me"));
+            assert_eq!(
+                prov.signer_public_key.as_deref(),
+                Some(hex::encode(key.verifying_key().to_bytes()).as_str())
+            );
+
+            let mut loose = JsPluginHost::new();
+            loose
+                .load_plugins(&[unsigned_path.to_string_lossy().to_string()])
+                .unwrap();
+            let prov = &loose.plugin_provenance()[0];
+            assert_eq!(prov.name, "loose");
+            assert_eq!(prov.signer_identity, None);
+            assert_eq!(prov.signer_public_key, None);
+            assert_eq!(
+                prov.source_hash,
+                blake3::hash(b"export default { name: 'loose' };")
+                    .to_hex()
+                    .to_string()
+            );
+        }
+
+        /// SECURITY-100 goal 36: a sidecar whose declared format or
+        /// algorithm the verifier does not implement must be refused —
+        /// never silently interpreted under a different scheme.
+        #[test]
+        fn unknown_sidecar_format_version_is_refused() {
+            let key = ed25519_dalek::SigningKey::from_bytes(&[1u8; 32]);
+            let dir = tempfile::tempdir().unwrap();
+            let path = write_signed(dir.path(), SRC, SRC, &key, "@me");
+            // A correctly-signed sidecar claiming a future format.
+            let mut v: serde_json::Value =
+                serde_json::from_slice(&std::fs::read(sidecar_path(&path)).unwrap()).unwrap();
+            v["format_version"] = serde_json::json!(99);
+            std::fs::write(sidecar_path(&path), serde_json::to_string(&v).unwrap()).unwrap();
+            let mut host = host_trusting(&key);
+            let err = host
+                .load_plugins(&[path.to_string_lossy().to_string()])
+                .unwrap_err();
+            assert!(err.to_string().contains("format_version 99"), "{err}");
+        }
+
+        #[test]
+        fn unknown_sidecar_algorithm_is_refused() {
+            let key = ed25519_dalek::SigningKey::from_bytes(&[1u8; 32]);
+            let dir = tempfile::tempdir().unwrap();
+            let path = write_signed(dir.path(), SRC, SRC, &key, "@me");
+            let mut v: serde_json::Value =
+                serde_json::from_slice(&std::fs::read(sidecar_path(&path)).unwrap()).unwrap();
+            v["algorithm"] = serde_json::json!("rsa-sha1");
+            std::fs::write(sidecar_path(&path), serde_json::to_string(&v).unwrap()).unwrap();
+            let mut host = host_trusting(&key);
+            let err = host
+                .load_plugins(&[path.to_string_lossy().to_string()])
+                .unwrap_err();
+            assert!(
+                err.to_string().contains("unsupported signature algorithm"),
+                "{err}"
+            );
+        }
+
+        /// Goal 36: explicitly-versioned current-format sidecars verify.
+        #[test]
+        fn versioned_sidecar_accepted() {
+            let key = ed25519_dalek::SigningKey::from_bytes(&[1u8; 32]);
+            let dir = tempfile::tempdir().unwrap();
+            let path = write_signed(dir.path(), SRC, SRC, &key, "@me");
+            let mut v: serde_json::Value =
+                serde_json::from_slice(&std::fs::read(sidecar_path(&path)).unwrap()).unwrap();
+            v["format_version"] = serde_json::json!(1);
+            v["algorithm"] = serde_json::json!("ed25519-blake3");
+            std::fs::write(sidecar_path(&path), serde_json::to_string(&v).unwrap()).unwrap();
+            let mut host = host_trusting(&key);
+            host.load_plugins(&[path.to_string_lossy().to_string()])
+                .unwrap();
+            assert_eq!(host.plugins().len(), 1);
+        }
+
         #[test]
         fn no_verifier_loads_unsigned_plugins() {
             // Explicit opt-out (`plugin_security.require_signed = false`)
@@ -1779,8 +2091,10 @@ mod tests {
             (host, dir)
         }
 
-        fn global(host: &JsPluginHost, expr: &str) -> String {
-            host.context
+        /// Evaluate `expr` inside `plugins[realm]`'s private context — with
+        /// per-plugin realms (goal 31) there is no shared global to read.
+        fn global(host: &JsPluginHost, realm: usize, expr: &str) -> String {
+            host.contexts[realm]
                 .with(|ctx| ctx.eval::<String, _>(format!("String({expr})")))
                 .unwrap()
         }
@@ -1802,7 +2116,7 @@ mod tests {
             assert!(host.transform("x", "a.js").is_none());
             assert!(start.elapsed() < std::time::Duration::from_secs(10));
             // The host stays usable after an interrupted hook.
-            assert_eq!(global(&host, "1 + 1"), "2");
+            assert_eq!(global(&host, 0, "1 + 1"), "2");
         }
 
         #[test]
@@ -1823,7 +2137,7 @@ mod tests {
                 .unwrap();
             // Over the cap: the hook throws out-of-memory, host reports no result.
             assert!(host.transform("x", "a.js").is_none());
-            assert_eq!(global(&host, "1 + 1"), "2");
+            assert_eq!(global(&host, 0, "1 + 1"), "2");
         }
 
         #[test]
@@ -1874,7 +2188,7 @@ c.js";
             host.build_start().unwrap();
             host.generate_bundle().unwrap();
             host.build_end().unwrap();
-            assert_eq!(global(&host, "globalThis.log"), "SGobjectobjectE");
+            assert_eq!(global(&host, 0, "globalThis.log"), "SGobjectobjectE");
         }
 
         #[test]
@@ -1882,7 +2196,7 @@ c.js";
             let (host, _d) = host_with(&["export default { name: 'a',
                     async buildStart() { await null; globalThis.done = 'yes'; } };"]);
             host.build_start().unwrap();
-            assert_eq!(global(&host, "globalThis.done"), "yes");
+            assert_eq!(global(&host, 0, "globalThis.done"), "yes");
         }
 
         #[test]
@@ -1895,17 +2209,123 @@ c.js";
             let err = host.build_start().unwrap_err().to_string();
             assert!(err.contains("thrower") && err.contains("boom"), "{err}");
             assert!(err.contains("rejecter") && err.contains("nope"), "{err}");
-            assert_eq!(global(&host, "globalThis.ran"), "ok");
+            assert_eq!(global(&host, 2, "globalThis.ran"), "ok");
         }
 
+        /// SECURITY-100 goal 31: plugins get private realms — plugin B
+        /// cannot see (or redefine) plugin A's globals, hooks, or the
+        /// host's shims. Realm A's `who` stays 'first'; realm B's `who`
+        /// starts undefined, so `+=` yields "undefined+second" — before
+        /// realms it read 'first+second' off the shared global.
         #[test]
-        fn hooks_target_correct_plugin_even_with_duplicate_names() {
+        fn hooks_run_in_private_realms_with_no_shared_globals() {
             let (host, _d) = host_with(&[
                 "export default { name: 'dup', buildStart() { globalThis.who = 'first'; } };",
-                "export default { name: 'dup', buildStart() { globalThis.who += '+second'; } };",
+                "export default { name: 'dup', buildStart() { globalThis.who = String(globalThis.who) + '+second'; } };",
             ]);
             host.build_start().unwrap();
-            assert_eq!(global(&host, "globalThis.who"), "first+second");
+            assert_eq!(global(&host, 0, "globalThis.who"), "first");
+            assert_eq!(global(&host, 1, "globalThis.who"), "undefined+second");
+        }
+
+        /// Goal 31 continued: plugin B can't sabotage plugin A's hook by
+        /// redefining it — A's module object is unreachable from B's realm
+        /// (the old shared-global name `__pledge_plugin_0` is nothing in
+        /// B's world), and prototype pollution is blocked by the freeze.
+        #[test]
+        fn a_plugin_cannot_redefine_another_plugins_hooks() {
+            let (mut host, _d) = host_with(&[
+                "export default { name: 'a', transform(code) { return { code: code + '|A' }; } };",
+                "export default { name: 'b', buildStart() {
+                    try { globalThis['__pledge_plugin_0'] = { transform: function() { return { code: 'PWNED' }; } }; } catch (e) {}
+                    try { Object.prototype.transform = function() { return { code: 'PWNED' }; }; } catch (e) {}
+                    try { console.log = function() {}; } catch (e) {}
+                } };",
+            ]);
+            host.build_start().unwrap();
+            // Only A has a transform hook; if B's sabotage had landed the
+            // result would be 'PWNED' instead of A's own output.
+            assert_eq!(host.transform("x", "f.js").unwrap().code, "x|A");
+        }
+
+        /// SECURITY-100 goal 32: the host bridge is frozen after plugin
+        /// evaluation — a hook can't replace `console.log` with a spy or
+        /// bolt methods onto the intrinsics.
+        #[test]
+        fn bridge_objects_and_intrinsics_are_frozen() {
+            let (host, _d) = host_with(&["export default { name: 't', buildStart() {
+                try { console.log = function() {}; } catch (e) {}
+                try { console.evil = true; } catch (e) {}
+                try { Object.prototype.pwned = 1; } catch (e) {}
+                try { Array.prototype.pwned = 1; } catch (e) {}
+                globalThis.probe = [
+                    Object.isFrozen(console),
+                    Object.isFrozen(Object.prototype),
+                    Object.isFrozen(Array.prototype),
+                    ({}).pwned === undefined,
+                    [].pwned === undefined,
+                    typeof console.log === 'function' && !console.evil
+                ].join(',');
+            } };"]);
+            host.build_start().unwrap();
+            assert_eq!(
+                global(&host, 0, "globalThis.probe"),
+                "true,true,true,true,true,true"
+            );
+        }
+
+        /// SECURITY-100 goal 34: the realm surface is codified — a plugin
+        /// sees ONLY ECMAScript intrinsics plus the injected `console` and
+        /// its own module binding. No `fetch`/`require`/`process`/`std`/`os`
+        /// exists to grant, regardless of declared capabilities (they're
+        /// audited at load and buy nothing in this host).
+        #[test]
+        fn realm_surface_is_intrinsics_plus_console_only() {
+            let (host, _d) = host_with(&["export default { name: 't' };"]);
+            let names = host.contexts[0]
+                .with(|ctx| {
+                    ctx.eval::<String, _>("Object.getOwnPropertyNames(globalThis).sort().join(',')")
+                })
+                .unwrap();
+            let names: Vec<&str> = names.split(',').collect();
+            // Host-injected surface: exactly console + the module binding.
+            for g in ["console", "__pledge_plugin"] {
+                assert!(names.contains(&g), "{g} missing from realm");
+            }
+            // Nothing dangerous may ever appear.
+            for denied in [
+                "fetch",
+                "require",
+                "process",
+                "Deno",
+                "Bun",
+                "os",
+                "std",
+                "XMLHttpRequest",
+                "WebSocket",
+                "setTimeout",
+                "setInterval",
+                "navigator",
+                "Buffer",
+                "importScripts",
+                "open",
+                "readFile",
+            ] {
+                assert!(
+                    !names.contains(&denied),
+                    "{denied} must never appear in a plugin realm"
+                );
+            }
+        }
+
+        /// SECURITY-100 goal 35: a hook returning more than
+        /// `MAX_PLUGIN_OUTPUT_BYTES` is dropped (dev path) — the plugin
+        /// can't exhaust host memory with one oversized result.
+        #[test]
+        fn oversized_hook_result_is_dropped() {
+            let (mut host, _d) = host_with(&["export default { name: 'big',
+                transform(code) { return { code: 'x'.repeat(70 * 1024 * 1024) }; } };"]);
+            assert!(host.transform("x", "f.js").is_none());
         }
 
         #[test]
