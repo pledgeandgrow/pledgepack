@@ -15,7 +15,6 @@ mod css;
 mod data;
 mod env;
 mod js;
-mod sfc;
 mod utils;
 
 use crate::config::PledgeConfig;
@@ -66,28 +65,24 @@ pub fn transform(
         ModuleKind::TypeScript | ModuleKind::Tsx | ModuleKind::Jsx | ModuleKind::JavaScript => {
             js::transform_js(source, kind, file_path, is_production, config)
         }
-        ModuleKind::Psx => {
-            js::transform_js(source, ModuleKind::Tsx, file_path, is_production, config)
-        }
-        ModuleKind::Ps => Ok(TransformOutput {
-            code: source.to_string(),
-            source_map: None,
-            css_modules: None,
-            is_css: false,
-            extracted_css: None,
-            is_worker: false,
-            dynamic_imports: Vec::new(),
-            content_hash: None,
-        }),
         ModuleKind::Css => css::transform_css(source, file_path, is_production, config),
         ModuleKind::Json => assets::transform_json(source),
         ModuleKind::Asset => {
             assets::transform_asset(file_path, source.as_bytes(), is_production, config)
         }
         ModuleKind::Wasm => assets::transform_wasm(file_path, config),
-        ModuleKind::Vue => sfc::transform_vue(source, file_path, is_production),
-        ModuleKind::Svelte => sfc::transform_svelte(source, file_path, is_production),
-        ModuleKind::Astro => sfc::transform_astro(source, file_path, is_production),
+        // ROADMAP goal 24: PledgeStack is React-only; the partial Vue,
+        // Svelte and Astro compilers were removed in 0.5.0.
+        ModuleKind::Vue | ModuleKind::Svelte | ModuleKind::Astro => anyhow::bail!(
+            "{}: {} single-file components are not supported — PledgePack is the \
+             React-only build engine of PledgeStack",
+            file_path,
+            match kind {
+                ModuleKind::Vue => "Vue",
+                ModuleKind::Svelte => "Svelte",
+                _ => "Astro",
+            }
+        ),
         ModuleKind::Worker => js::transform_js(source, kind, file_path, is_production, config),
         ModuleKind::SharedWorker => {
             js::transform_js(source, kind, file_path, is_production, config)

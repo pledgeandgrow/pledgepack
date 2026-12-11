@@ -26,30 +26,6 @@ pub fn builtin_presets() -> Vec<PluginPreset> {
             config_defaults: serde_json::json!({"css": {"tailwind": true}}),
             description: "Tailwind CSS preset — Tailwind v4 with @apply".to_string(),
         },
-        PluginPreset {
-            name: "solid".to_string(),
-            plugins: vec![],
-            config_defaults: serde_json::json!({"framework": "solid", "jsx": "automatic"}),
-            description: "SolidJS preset — Solid.js with automatic JSX runtime".to_string(),
-        },
-        PluginPreset {
-            name: "vue".to_string(),
-            plugins: vec![],
-            config_defaults: serde_json::json!({"framework": "vue"}),
-            description: "Vue preset — Vue 3 SFC compilation".to_string(),
-        },
-        PluginPreset {
-            name: "svelte".to_string(),
-            plugins: vec![],
-            config_defaults: serde_json::json!({"framework": "svelte"}),
-            description: "Svelte preset — Svelte 5 SFC compilation".to_string(),
-        },
-        PluginPreset {
-            name: "astro".to_string(),
-            plugins: vec![],
-            config_defaults: serde_json::json!({"framework": "auto"}),
-            description: "Astro preset — Astro island architecture".to_string(),
-        },
     ]
 }
 
@@ -564,10 +540,10 @@ mod tests {
     fn test_builtin_presets() {
         assert!(resolve_preset("react").is_some());
         assert!(resolve_preset("tailwind").is_some());
-        assert!(resolve_preset("solid").is_some());
-        assert!(resolve_preset("vue").is_some());
-        assert!(resolve_preset("svelte").is_some());
-        assert!(resolve_preset("astro").is_some());
+        // ROADMAP goals 21-24: React-only.
+        for gone in ["solid", "vue", "svelte", "astro"] {
+            assert!(resolve_preset(gone).is_none(), "{gone}");
+        }
         assert!(resolve_preset("nonexistent").is_none());
     }
 

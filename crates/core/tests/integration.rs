@@ -87,29 +87,10 @@ export function greet(user: User): string {
 }
 
 #[test]
-fn test_oxc_transform_psx_as_tsx() {
-    let config = PledgeConfig {
-        framework: Framework::Pledge,
-        ..Default::default()
-    };
-
-    // PSX files are transformed as TSX (Rust already extracted by PledgeJS)
-    let psx_tsx_content = r#"
-import React from "react";
-export function MyComponent() {
-  return <div>Hello from PSX</div>;
-}
-"#;
-
-    let result =
-        pledge_transform::transform(psx_tsx_content, ModuleKind::Psx, "test.psx", false, &config);
-
-    assert!(result.is_ok(), "PSX (as TSX) transform should succeed");
-    let output = result.unwrap();
-    assert!(
-        !output.code.contains("<div"),
-        "PSX JSX should be compiled to function calls"
-    );
+fn psx_is_not_a_module_kind() {
+    // CONTRACT §8 / ROADMAP goal 77: `.psx`/`.ps` were removed.
+    assert_eq!(ModuleKind::from_extension(".psx"), ModuleKind::Unknown);
+    assert_eq!(ModuleKind::from_extension(".ps"), ModuleKind::Unknown);
 }
 
 // ── Goal 106: Verify BuildEngine fails fast on missing entry ──
