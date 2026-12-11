@@ -13,6 +13,9 @@ pub struct HookFlags {
     pub build_end: bool,
     pub generate_bundle: bool,
     pub configure_server: bool,
+    pub render_chunk: bool,
+    /// Added in v0.1.3.
+    pub handle_hot_update: bool,
 }
 impl ::core::fmt::Debug for HookFlags {
     fn fmt(&self, f: &mut ::core::fmt::Formatter<'_>) -> ::core::fmt::Result {
@@ -25,6 +28,8 @@ impl ::core::fmt::Debug for HookFlags {
             .field("build-end", &self.build_end)
             .field("generate-bundle", &self.generate_bundle)
             .field("configure-server", &self.configure_server)
+            .field("render-chunk", &self.render_chunk)
+            .field("handle-hot-update", &self.handle_hot_update)
             .finish()
     }
 }
@@ -91,6 +96,10 @@ pub struct ResolveIdOutput {
     /// Cache key: hash of all inputs that affect this result
     /// The host uses this to cache the resolve result as a task graph node
     pub cache_key: _rt::String,
+    /// G7.6: Output schema version — incremented when the output format changes.
+    /// The host validates this against its supported versions and rejects mismatches.
+    /// Current: 1
+    pub schema_version: Option<u32>,
 }
 impl ::core::fmt::Debug for ResolveIdOutput {
     fn fmt(&self, f: &mut ::core::fmt::Formatter<'_>) -> ::core::fmt::Result {
@@ -98,6 +107,7 @@ impl ::core::fmt::Debug for ResolveIdOutput {
             .field("id", &self.id)
             .field("external", &self.external)
             .field("cache-key", &self.cache_key)
+            .field("schema-version", &self.schema_version)
             .finish()
     }
 }
@@ -124,6 +134,8 @@ pub struct LoadOutput {
     pub source_map: Option<_rt::String>,
     /// Cache key: hash of all inputs that affect this result
     pub cache_key: _rt::String,
+    /// G7.6: Output schema version (current: 1)
+    pub schema_version: Option<u32>,
 }
 impl ::core::fmt::Debug for LoadOutput {
     fn fmt(&self, f: &mut ::core::fmt::Formatter<'_>) -> ::core::fmt::Result {
@@ -131,6 +143,7 @@ impl ::core::fmt::Debug for LoadOutput {
             .field("code", &self.code)
             .field("source-map", &self.source_map)
             .field("cache-key", &self.cache_key)
+            .field("schema-version", &self.schema_version)
             .finish()
     }
 }
@@ -171,6 +184,8 @@ pub struct TransformOutput {
     /// Cache key: hash of all inputs that affect this result
     /// The host uses this to cache the transform result as a task graph node
     pub cache_key: _rt::String,
+    /// G7.6: Output schema version (current: 1)
+    pub schema_version: Option<u32>,
 }
 impl ::core::fmt::Debug for TransformOutput {
     fn fmt(&self, f: &mut ::core::fmt::Formatter<'_>) -> ::core::fmt::Result {
@@ -178,6 +193,7 @@ impl ::core::fmt::Debug for TransformOutput {
             .field("code", &self.code)
             .field("source-map", &self.source_map)
             .field("cache-key", &self.cache_key)
+            .field("schema-version", &self.schema_version)
             .finish()
     }
 }
@@ -230,6 +246,8 @@ pub struct HtmlOutput {
     pub tags: _rt::Vec<HtmlTag>,
     /// Cache key
     pub cache_key: _rt::String,
+    /// G7.6: Output schema version (current: 1)
+    pub schema_version: Option<u32>,
 }
 impl ::core::fmt::Debug for HtmlOutput {
     fn fmt(&self, f: &mut ::core::fmt::Formatter<'_>) -> ::core::fmt::Result {
@@ -237,6 +255,7 @@ impl ::core::fmt::Debug for HtmlOutput {
             .field("html", &self.html)
             .field("tags", &self.tags)
             .field("cache-key", &self.cache_key)
+            .field("schema-version", &self.schema_version)
             .finish()
     }
 }
@@ -258,6 +277,88 @@ impl ::core::fmt::Debug for ServerMiddleware {
             .field("plugin-name", &self.plugin_name)
             .field("source", &self.source)
             .finish()
+    }
+}
+/// ─── renderChunk hook ────────────────────────────────────────────
+///
+/// Called after code splitting, before final emit.
+/// Sequential chain: each plugin sees the output of the previous plugin.
+/// Mirrors Rollup `renderChunk(code, chunk, outputOptions)`.
+/// Added in v0.1.2 (additive, backward-compatible).
+#[derive(Clone)]
+pub struct RenderChunkInput {
+    /// The chunk code to render
+    pub code: _rt::String,
+    /// The chunk filename (e.g., "assets/chunk-a1b2c3d4.js")
+    pub filename: _rt::String,
+    /// Chunk type: "entry", "dynamic", or "shared"
+    pub chunk_type: _rt::String,
+}
+impl ::core::fmt::Debug for RenderChunkInput {
+    fn fmt(&self, f: &mut ::core::fmt::Formatter<'_>) -> ::core::fmt::Result {
+        f.debug_struct("RenderChunkInput")
+            .field("code", &self.code)
+            .field("filename", &self.filename)
+            .field("chunk-type", &self.chunk_type)
+            .finish()
+    }
+}
+#[derive(Clone)]
+pub struct RenderChunkOutput {
+    /// The rendered chunk code
+    pub code: _rt::String,
+    /// Optional source map (JSON string)
+    pub source_map: Option<_rt::String>,
+    /// Cache key: hash of all inputs that affect this result
+    pub cache_key: _rt::String,
+    /// G7.6: Output schema version (current: 1)
+    pub schema_version: Option<u32>,
+}
+impl ::core::fmt::Debug for RenderChunkOutput {
+    fn fmt(&self, f: &mut ::core::fmt::Formatter<'_>) -> ::core::fmt::Result {
+        f.debug_struct("RenderChunkOutput")
+            .field("code", &self.code)
+            .field("source-map", &self.source_map)
+            .field("cache-key", &self.cache_key)
+            .field("schema-version", &self.schema_version)
+            .finish()
+    }
+}
+/// ─── handleHotUpdate hook (dev mode only) ─────────────────────────
+///
+/// Called when a watched file changes, before the host applies its
+/// default HMR handling. Lets a plugin customize or suppress HMR for
+/// files it owns (e.g. a non-JS asset type with its own hot-reload
+/// protocol). Mirrors Vite `handleHotUpdate({ file, modules, server })`.
+/// Added in v0.1.3 (additive, backward-compatible).
+#[derive(Clone)]
+pub struct HotUpdateInput {
+    /// Absolute path of the file that changed.
+    pub file: _rt::String,
+    /// Unix timestamp (milliseconds) of the change.
+    pub timestamp: u64,
+}
+impl ::core::fmt::Debug for HotUpdateInput {
+    fn fmt(&self, f: &mut ::core::fmt::Formatter<'_>) -> ::core::fmt::Result {
+        f.debug_struct("HotUpdateInput")
+            .field("file", &self.file)
+            .field("timestamp", &self.timestamp)
+            .finish()
+    }
+}
+#[derive(Clone)]
+pub struct HotUpdateOutput {
+    /// Module IDs to HMR-update instead of the host's default resolution.
+    /// An empty list means "suppress HMR for this change entirely" (the
+    /// plugin handled it some other way, e.g. by pushing a custom WS
+    /// message) rather than "fall through to the default" — a plugin that
+    /// wants the default behavior should return `none` from the hook
+    /// entirely instead of `some` with an empty list.
+    pub module_ids: _rt::Vec<_rt::String>,
+}
+impl ::core::fmt::Debug for HotUpdateOutput {
+    fn fmt(&self, f: &mut ::core::fmt::Formatter<'_>) -> ::core::fmt::Result {
+        f.debug_struct("HotUpdateOutput").field("module-ids", &self.module_ids).finish()
     }
 }
 #[allow(unused_unsafe, clippy::all)]
@@ -426,6 +527,8 @@ pub unsafe fn _export_plugin_metadata_cabi<T: Guest>() -> *mut u8 {
         build_end: build_end5,
         generate_bundle: generate_bundle5,
         configure_server: configure_server5,
+        render_chunk: render_chunk5,
+        handle_hot_update: handle_hot_update5,
     } = hooks2;
     *ptr1.add(4 * ::core::mem::size_of::<*const u8>()).cast::<u8>() = (match resolve_id5 {
         true => 1,
@@ -459,37 +562,45 @@ pub unsafe fn _export_plugin_metadata_cabi<T: Guest>() -> *mut u8 {
         true => 1,
         false => 0,
     }) as u8;
+    *ptr1.add(8 + 4 * ::core::mem::size_of::<*const u8>()).cast::<u8>() = (match render_chunk5 {
+        true => 1,
+        false => 0,
+    }) as u8;
+    *ptr1.add(9 + 4 * ::core::mem::size_of::<*const u8>()).cast::<u8>() = (match handle_hot_update5 {
+        true => 1,
+        false => 0,
+    }) as u8;
     match apply2 {
         Some(e) => {
-            *ptr1.add(8 + 4 * ::core::mem::size_of::<*const u8>()).cast::<u8>() = (1i32)
+            *ptr1.add(8 + 5 * ::core::mem::size_of::<*const u8>()).cast::<u8>() = (1i32)
                 as u8;
             let vec6 = (e.into_bytes()).into_boxed_slice();
             let ptr6 = vec6.as_ptr().cast::<u8>();
             let len6 = vec6.len();
             ::core::mem::forget(vec6);
-            *ptr1.add(8 + 6 * ::core::mem::size_of::<*const u8>()).cast::<usize>() = len6;
-            *ptr1.add(8 + 5 * ::core::mem::size_of::<*const u8>()).cast::<*mut u8>() = ptr6
+            *ptr1.add(8 + 7 * ::core::mem::size_of::<*const u8>()).cast::<usize>() = len6;
+            *ptr1.add(8 + 6 * ::core::mem::size_of::<*const u8>()).cast::<*mut u8>() = ptr6
                 .cast_mut();
         }
         None => {
-            *ptr1.add(8 + 4 * ::core::mem::size_of::<*const u8>()).cast::<u8>() = (0i32)
+            *ptr1.add(8 + 5 * ::core::mem::size_of::<*const u8>()).cast::<u8>() = (0i32)
                 as u8;
         }
     };
     match enforce2 {
         Some(e) => {
-            *ptr1.add(8 + 7 * ::core::mem::size_of::<*const u8>()).cast::<u8>() = (1i32)
+            *ptr1.add(8 + 8 * ::core::mem::size_of::<*const u8>()).cast::<u8>() = (1i32)
                 as u8;
             let vec7 = (e.into_bytes()).into_boxed_slice();
             let ptr7 = vec7.as_ptr().cast::<u8>();
             let len7 = vec7.len();
             ::core::mem::forget(vec7);
-            *ptr1.add(8 + 9 * ::core::mem::size_of::<*const u8>()).cast::<usize>() = len7;
-            *ptr1.add(8 + 8 * ::core::mem::size_of::<*const u8>()).cast::<*mut u8>() = ptr7
+            *ptr1.add(8 + 10 * ::core::mem::size_of::<*const u8>()).cast::<usize>() = len7;
+            *ptr1.add(8 + 9 * ::core::mem::size_of::<*const u8>()).cast::<*mut u8>() = ptr7
                 .cast_mut();
         }
         None => {
-            *ptr1.add(8 + 7 * ::core::mem::size_of::<*const u8>()).cast::<u8>() = (0i32)
+            *ptr1.add(8 + 8 * ::core::mem::size_of::<*const u8>()).cast::<u8>() = (0i32)
                 as u8;
         }
     };
@@ -505,31 +616,31 @@ pub unsafe fn __post_return_plugin_metadata<T: Guest>(arg0: *mut u8) {
     let l3 = *arg0.add(3 * ::core::mem::size_of::<*const u8>()).cast::<usize>();
     _rt::cabi_dealloc(l2, l3, 1);
     let l4 = i32::from(
-        *arg0.add(8 + 4 * ::core::mem::size_of::<*const u8>()).cast::<u8>(),
+        *arg0.add(8 + 5 * ::core::mem::size_of::<*const u8>()).cast::<u8>(),
     );
     match l4 {
         0 => {}
         _ => {
             let l5 = *arg0
-                .add(8 + 5 * ::core::mem::size_of::<*const u8>())
+                .add(8 + 6 * ::core::mem::size_of::<*const u8>())
                 .cast::<*mut u8>();
             let l6 = *arg0
-                .add(8 + 6 * ::core::mem::size_of::<*const u8>())
+                .add(8 + 7 * ::core::mem::size_of::<*const u8>())
                 .cast::<usize>();
             _rt::cabi_dealloc(l5, l6, 1);
         }
     }
     let l7 = i32::from(
-        *arg0.add(8 + 7 * ::core::mem::size_of::<*const u8>()).cast::<u8>(),
+        *arg0.add(8 + 8 * ::core::mem::size_of::<*const u8>()).cast::<u8>(),
     );
     match l7 {
         0 => {}
         _ => {
             let l8 = *arg0
-                .add(8 + 8 * ::core::mem::size_of::<*const u8>())
+                .add(8 + 9 * ::core::mem::size_of::<*const u8>())
                 .cast::<*mut u8>();
             let l9 = *arg0
-                .add(8 + 9 * ::core::mem::size_of::<*const u8>())
+                .add(8 + 10 * ::core::mem::size_of::<*const u8>())
                 .cast::<usize>();
             _rt::cabi_dealloc(l8, l9, 1);
         }
@@ -587,6 +698,7 @@ pub unsafe fn _export_resolve_id_cabi<T: Guest>(
                 id: id5,
                 external: external5,
                 cache_key: cache_key5,
+                schema_version: schema_version5,
             } = e;
             let vec6 = (id5.into_bytes()).into_boxed_slice();
             let ptr6 = vec6.as_ptr().cast::<u8>();
@@ -606,6 +718,19 @@ pub unsafe fn _export_resolve_id_cabi<T: Guest>(
             *ptr4.add(5 * ::core::mem::size_of::<*const u8>()).cast::<usize>() = len7;
             *ptr4.add(4 * ::core::mem::size_of::<*const u8>()).cast::<*mut u8>() = ptr7
                 .cast_mut();
+            match schema_version5 {
+                Some(e) => {
+                    *ptr4.add(6 * ::core::mem::size_of::<*const u8>()).cast::<u8>() = (1i32)
+                        as u8;
+                    *ptr4
+                        .add(4 + 6 * ::core::mem::size_of::<*const u8>())
+                        .cast::<i32>() = _rt::as_i32(e);
+                }
+                None => {
+                    *ptr4.add(6 * ::core::mem::size_of::<*const u8>()).cast::<u8>() = (0i32)
+                        as u8;
+                }
+            };
         }
         None => {
             *ptr4.add(0).cast::<u8>() = (0i32) as u8;
@@ -648,6 +773,7 @@ pub unsafe fn _export_load_cabi<T: Guest>(arg0: *mut u8, arg1: usize) -> *mut u8
                 code: code3,
                 source_map: source_map3,
                 cache_key: cache_key3,
+                schema_version: schema_version3,
             } = e;
             let vec4 = (code3.into_bytes()).into_boxed_slice();
             let ptr4 = vec4.as_ptr().cast::<u8>();
@@ -681,6 +807,19 @@ pub unsafe fn _export_load_cabi<T: Guest>(arg0: *mut u8, arg1: usize) -> *mut u8
             *ptr2.add(7 * ::core::mem::size_of::<*const u8>()).cast::<usize>() = len6;
             *ptr2.add(6 * ::core::mem::size_of::<*const u8>()).cast::<*mut u8>() = ptr6
                 .cast_mut();
+            match schema_version3 {
+                Some(e) => {
+                    *ptr2.add(8 * ::core::mem::size_of::<*const u8>()).cast::<u8>() = (1i32)
+                        as u8;
+                    *ptr2
+                        .add(4 + 8 * ::core::mem::size_of::<*const u8>())
+                        .cast::<i32>() = _rt::as_i32(e);
+                }
+                None => {
+                    *ptr2.add(8 * ::core::mem::size_of::<*const u8>()).cast::<u8>() = (0i32)
+                        as u8;
+                }
+            };
         }
         None => {
             *ptr2.add(0).cast::<u8>() = (0i32) as u8;
@@ -761,6 +900,7 @@ pub unsafe fn _export_transform_cabi<T: Guest>(
                 code: code5,
                 source_map: source_map5,
                 cache_key: cache_key5,
+                schema_version: schema_version5,
             } = e;
             let vec6 = (code5.into_bytes()).into_boxed_slice();
             let ptr6 = vec6.as_ptr().cast::<u8>();
@@ -794,6 +934,19 @@ pub unsafe fn _export_transform_cabi<T: Guest>(
             *ptr4.add(7 * ::core::mem::size_of::<*const u8>()).cast::<usize>() = len8;
             *ptr4.add(6 * ::core::mem::size_of::<*const u8>()).cast::<*mut u8>() = ptr8
                 .cast_mut();
+            match schema_version5 {
+                Some(e) => {
+                    *ptr4.add(8 * ::core::mem::size_of::<*const u8>()).cast::<u8>() = (1i32)
+                        as u8;
+                    *ptr4
+                        .add(4 + 8 * ::core::mem::size_of::<*const u8>())
+                        .cast::<i32>() = _rt::as_i32(e);
+                }
+                None => {
+                    *ptr4.add(8 * ::core::mem::size_of::<*const u8>()).cast::<u8>() = (0i32)
+                        as u8;
+                }
+            };
         }
         None => {
             *ptr4.add(0).cast::<u8>() = (0i32) as u8;
@@ -855,7 +1008,12 @@ pub unsafe fn _export_transform_index_html_cabi<T: Guest>(
     match result2 {
         Some(e) => {
             *ptr3.add(0).cast::<u8>() = (1i32) as u8;
-            let HtmlOutput { html: html4, tags: tags4, cache_key: cache_key4 } = e;
+            let HtmlOutput {
+                html: html4,
+                tags: tags4,
+                cache_key: cache_key4,
+                schema_version: schema_version4,
+            } = e;
             let vec5 = (html4.into_bytes()).into_boxed_slice();
             let ptr5 = vec5.as_ptr().cast::<u8>();
             let len5 = vec5.len();
@@ -992,6 +1150,19 @@ pub unsafe fn _export_transform_index_html_cabi<T: Guest>(
             *ptr3.add(6 * ::core::mem::size_of::<*const u8>()).cast::<usize>() = len15;
             *ptr3.add(5 * ::core::mem::size_of::<*const u8>()).cast::<*mut u8>() = ptr15
                 .cast_mut();
+            match schema_version4 {
+                Some(e) => {
+                    *ptr3.add(7 * ::core::mem::size_of::<*const u8>()).cast::<u8>() = (1i32)
+                        as u8;
+                    *ptr3
+                        .add(4 + 7 * ::core::mem::size_of::<*const u8>())
+                        .cast::<i32>() = _rt::as_i32(e);
+                }
+                None => {
+                    *ptr3.add(7 * ::core::mem::size_of::<*const u8>()).cast::<u8>() = (0i32)
+                        as u8;
+                }
+            };
         }
         None => {
             *ptr3.add(0).cast::<u8>() = (0i32) as u8;
@@ -1101,6 +1272,206 @@ pub unsafe fn __post_return_transform_index_html<T: Guest>(arg0: *mut u8) {
 }
 #[doc(hidden)]
 #[allow(non_snake_case)]
+pub unsafe fn _export_render_chunk_cabi<T: Guest>(
+    arg0: *mut u8,
+    arg1: usize,
+    arg2: *mut u8,
+    arg3: usize,
+    arg4: *mut u8,
+    arg5: usize,
+) -> *mut u8 {
+    #[cfg(target_arch = "wasm32")] _rt::run_ctors_once();
+    let len0 = arg1;
+    let bytes0 = _rt::Vec::from_raw_parts(arg0.cast(), len0, len0);
+    let len1 = arg3;
+    let bytes1 = _rt::Vec::from_raw_parts(arg2.cast(), len1, len1);
+    let len2 = arg5;
+    let bytes2 = _rt::Vec::from_raw_parts(arg4.cast(), len2, len2);
+    let result3 = T::render_chunk(RenderChunkInput {
+        code: _rt::string_lift(bytes0),
+        filename: _rt::string_lift(bytes1),
+        chunk_type: _rt::string_lift(bytes2),
+    });
+    let ptr4 = (&raw mut _RET_AREA.0).cast::<u8>();
+    match result3 {
+        Some(e) => {
+            *ptr4.add(0).cast::<u8>() = (1i32) as u8;
+            let RenderChunkOutput {
+                code: code5,
+                source_map: source_map5,
+                cache_key: cache_key5,
+                schema_version: schema_version5,
+            } = e;
+            let vec6 = (code5.into_bytes()).into_boxed_slice();
+            let ptr6 = vec6.as_ptr().cast::<u8>();
+            let len6 = vec6.len();
+            ::core::mem::forget(vec6);
+            *ptr4.add(2 * ::core::mem::size_of::<*const u8>()).cast::<usize>() = len6;
+            *ptr4.add(::core::mem::size_of::<*const u8>()).cast::<*mut u8>() = ptr6
+                .cast_mut();
+            match source_map5 {
+                Some(e) => {
+                    *ptr4.add(3 * ::core::mem::size_of::<*const u8>()).cast::<u8>() = (1i32)
+                        as u8;
+                    let vec7 = (e.into_bytes()).into_boxed_slice();
+                    let ptr7 = vec7.as_ptr().cast::<u8>();
+                    let len7 = vec7.len();
+                    ::core::mem::forget(vec7);
+                    *ptr4.add(5 * ::core::mem::size_of::<*const u8>()).cast::<usize>() = len7;
+                    *ptr4
+                        .add(4 * ::core::mem::size_of::<*const u8>())
+                        .cast::<*mut u8>() = ptr7.cast_mut();
+                }
+                None => {
+                    *ptr4.add(3 * ::core::mem::size_of::<*const u8>()).cast::<u8>() = (0i32)
+                        as u8;
+                }
+            };
+            let vec8 = (cache_key5.into_bytes()).into_boxed_slice();
+            let ptr8 = vec8.as_ptr().cast::<u8>();
+            let len8 = vec8.len();
+            ::core::mem::forget(vec8);
+            *ptr4.add(7 * ::core::mem::size_of::<*const u8>()).cast::<usize>() = len8;
+            *ptr4.add(6 * ::core::mem::size_of::<*const u8>()).cast::<*mut u8>() = ptr8
+                .cast_mut();
+            match schema_version5 {
+                Some(e) => {
+                    *ptr4.add(8 * ::core::mem::size_of::<*const u8>()).cast::<u8>() = (1i32)
+                        as u8;
+                    *ptr4
+                        .add(4 + 8 * ::core::mem::size_of::<*const u8>())
+                        .cast::<i32>() = _rt::as_i32(e);
+                }
+                None => {
+                    *ptr4.add(8 * ::core::mem::size_of::<*const u8>()).cast::<u8>() = (0i32)
+                        as u8;
+                }
+            };
+        }
+        None => {
+            *ptr4.add(0).cast::<u8>() = (0i32) as u8;
+        }
+    };
+    ptr4
+}
+#[doc(hidden)]
+#[allow(non_snake_case)]
+pub unsafe fn __post_return_render_chunk<T: Guest>(arg0: *mut u8) {
+    let l0 = i32::from(*arg0.add(0).cast::<u8>());
+    match l0 {
+        0 => {}
+        _ => {
+            let l1 = *arg0.add(::core::mem::size_of::<*const u8>()).cast::<*mut u8>();
+            let l2 = *arg0.add(2 * ::core::mem::size_of::<*const u8>()).cast::<usize>();
+            _rt::cabi_dealloc(l1, l2, 1);
+            let l3 = i32::from(
+                *arg0.add(3 * ::core::mem::size_of::<*const u8>()).cast::<u8>(),
+            );
+            match l3 {
+                0 => {}
+                _ => {
+                    let l4 = *arg0
+                        .add(4 * ::core::mem::size_of::<*const u8>())
+                        .cast::<*mut u8>();
+                    let l5 = *arg0
+                        .add(5 * ::core::mem::size_of::<*const u8>())
+                        .cast::<usize>();
+                    _rt::cabi_dealloc(l4, l5, 1);
+                }
+            }
+            let l6 = *arg0
+                .add(6 * ::core::mem::size_of::<*const u8>())
+                .cast::<*mut u8>();
+            let l7 = *arg0.add(7 * ::core::mem::size_of::<*const u8>()).cast::<usize>();
+            _rt::cabi_dealloc(l6, l7, 1);
+        }
+    }
+}
+#[doc(hidden)]
+#[allow(non_snake_case)]
+pub unsafe fn _export_handle_hot_update_cabi<T: Guest>(
+    arg0: *mut u8,
+    arg1: usize,
+    arg2: i64,
+) -> *mut u8 {
+    #[cfg(target_arch = "wasm32")] _rt::run_ctors_once();
+    let len0 = arg1;
+    let bytes0 = _rt::Vec::from_raw_parts(arg0.cast(), len0, len0);
+    let result1 = T::handle_hot_update(HotUpdateInput {
+        file: _rt::string_lift(bytes0),
+        timestamp: arg2 as u64,
+    });
+    let ptr2 = (&raw mut _RET_AREA.0).cast::<u8>();
+    match result1 {
+        Some(e) => {
+            *ptr2.add(0).cast::<u8>() = (1i32) as u8;
+            let HotUpdateOutput { module_ids: module_ids3 } = e;
+            let vec5 = module_ids3;
+            let len5 = vec5.len();
+            let layout5 = _rt::alloc::Layout::from_size_align_unchecked(
+                vec5.len() * (2 * ::core::mem::size_of::<*const u8>()),
+                ::core::mem::size_of::<*const u8>(),
+            );
+            let result5 = if layout5.size() != 0 {
+                let ptr = _rt::alloc::alloc(layout5).cast::<u8>();
+                if ptr.is_null() {
+                    _rt::alloc::handle_alloc_error(layout5);
+                }
+                ptr
+            } else {
+                ::core::ptr::null_mut()
+            };
+            for (i, e) in vec5.into_iter().enumerate() {
+                let base = result5.add(i * (2 * ::core::mem::size_of::<*const u8>()));
+                {
+                    let vec4 = (e.into_bytes()).into_boxed_slice();
+                    let ptr4 = vec4.as_ptr().cast::<u8>();
+                    let len4 = vec4.len();
+                    ::core::mem::forget(vec4);
+                    *base.add(::core::mem::size_of::<*const u8>()).cast::<usize>() = len4;
+                    *base.add(0).cast::<*mut u8>() = ptr4.cast_mut();
+                }
+            }
+            *ptr2.add(2 * ::core::mem::size_of::<*const u8>()).cast::<usize>() = len5;
+            *ptr2.add(::core::mem::size_of::<*const u8>()).cast::<*mut u8>() = result5;
+        }
+        None => {
+            *ptr2.add(0).cast::<u8>() = (0i32) as u8;
+        }
+    };
+    ptr2
+}
+#[doc(hidden)]
+#[allow(non_snake_case)]
+pub unsafe fn __post_return_handle_hot_update<T: Guest>(arg0: *mut u8) {
+    let l0 = i32::from(*arg0.add(0).cast::<u8>());
+    match l0 {
+        0 => {}
+        _ => {
+            let l1 = *arg0.add(::core::mem::size_of::<*const u8>()).cast::<*mut u8>();
+            let l2 = *arg0.add(2 * ::core::mem::size_of::<*const u8>()).cast::<usize>();
+            let base5 = l1;
+            let len5 = l2;
+            for i in 0..len5 {
+                let base = base5.add(i * (2 * ::core::mem::size_of::<*const u8>()));
+                {
+                    let l3 = *base.add(0).cast::<*mut u8>();
+                    let l4 = *base
+                        .add(::core::mem::size_of::<*const u8>())
+                        .cast::<usize>();
+                    _rt::cabi_dealloc(l3, l4, 1);
+                }
+            }
+            _rt::cabi_dealloc(
+                base5,
+                len5 * (2 * ::core::mem::size_of::<*const u8>()),
+                ::core::mem::size_of::<*const u8>(),
+            );
+        }
+    }
+}
+#[doc(hidden)]
+#[allow(non_snake_case)]
 pub unsafe fn _export_build_start_cabi<T: Guest>() {
     #[cfg(target_arch = "wasm32")] _rt::run_ctors_once();
     T::build_start();
@@ -1176,6 +1547,18 @@ pub trait Guest {
     fn transform(input: TransformInput) -> Option<TransformOutput>;
     /// HTML transform hook (sequential)
     fn transform_index_html(input: HtmlInput) -> Option<HtmlOutput>;
+    /// Render chunk hook (sequential chain)
+    /// Called after code splitting, before final emit.
+    /// Mirrors Rollup `renderChunk(code, chunk, outputOptions)`.
+    /// Added in v0.1.2 (additive, backward-compatible).
+    fn render_chunk(input: RenderChunkInput) -> Option<RenderChunkOutput>;
+    /// Hot update hook (dev mode only, sequential — first plugin to return
+    /// `some` wins and its module-ids list is used; a plugin returning `none`
+    /// defers to the next plugin, or to the host's default HMR handling if no
+    /// plugin handles it).
+    /// Mirrors Vite `handleHotUpdate(ctx)`.
+    /// Added in v0.1.3 (additive, backward-compatible).
+    fn handle_hot_update(input: HotUpdateInput) -> Option<HotUpdateOutput>;
     /// Lifecycle hooks (parallel — all plugins called, order not guaranteed)
     fn build_start() -> ();
     fn build_end() -> ();
@@ -1216,8 +1599,21 @@ macro_rules! __export_world_pledgepack_plugin_cabi {
         arg3) } } #[unsafe (export_name = "cabi_post_transform-index-html")] unsafe
         extern "C" fn _post_return_transform_index_html(arg0 : * mut u8,) { unsafe {
         $($path_to_types)*:: __post_return_transform_index_html::<$ty > (arg0) } }
-        #[unsafe (export_name = "build-start")] unsafe extern "C" fn export_build_start()
-        { unsafe { $($path_to_types)*:: _export_build_start_cabi::<$ty > () } } #[unsafe
+        #[unsafe (export_name = "render-chunk")] unsafe extern "C" fn
+        export_render_chunk(arg0 : * mut u8, arg1 : usize, arg2 : * mut u8, arg3 : usize,
+        arg4 : * mut u8, arg5 : usize,) -> * mut u8 { unsafe { $($path_to_types)*::
+        _export_render_chunk_cabi::<$ty > (arg0, arg1, arg2, arg3, arg4, arg5) } }
+        #[unsafe (export_name = "cabi_post_render-chunk")] unsafe extern "C" fn
+        _post_return_render_chunk(arg0 : * mut u8,) { unsafe { $($path_to_types)*::
+        __post_return_render_chunk::<$ty > (arg0) } } #[unsafe (export_name =
+        "handle-hot-update")] unsafe extern "C" fn export_handle_hot_update(arg0 : * mut
+        u8, arg1 : usize, arg2 : i64,) -> * mut u8 { unsafe { $($path_to_types)*::
+        _export_handle_hot_update_cabi::<$ty > (arg0, arg1, arg2) } } #[unsafe
+        (export_name = "cabi_post_handle-hot-update")] unsafe extern "C" fn
+        _post_return_handle_hot_update(arg0 : * mut u8,) { unsafe { $($path_to_types)*::
+        __post_return_handle_hot_update::<$ty > (arg0) } } #[unsafe (export_name =
+        "build-start")] unsafe extern "C" fn export_build_start() { unsafe {
+        $($path_to_types)*:: _export_build_start_cabi::<$ty > () } } #[unsafe
         (export_name = "build-end")] unsafe extern "C" fn export_build_end() { unsafe {
         $($path_to_types)*:: _export_build_end_cabi::<$ty > () } } #[unsafe (export_name
         = "generate-bundle")] unsafe extern "C" fn export_generate_bundle() { unsafe {
@@ -1235,10 +1631,10 @@ pub(crate) use __export_world_pledgepack_plugin_cabi;
 #[cfg_attr(target_pointer_width = "64", repr(align(8)))]
 #[cfg_attr(target_pointer_width = "32", repr(align(4)))]
 struct _RetArea(
-    [::core::mem::MaybeUninit<u8>; 8 + 10 * ::core::mem::size_of::<*const u8>()],
+    [::core::mem::MaybeUninit<u8>; 8 + 11 * ::core::mem::size_of::<*const u8>()],
 );
 static mut _RET_AREA: _RetArea = _RetArea(
-    [::core::mem::MaybeUninit::uninit(); 8 + 10 * ::core::mem::size_of::<*const u8>()],
+    [::core::mem::MaybeUninit::uninit(); 8 + 11 * ::core::mem::size_of::<*const u8>()],
 );
 #[rustfmt::skip]
 mod _rt {
@@ -1281,6 +1677,65 @@ mod _rt {
         let layout = alloc::Layout::from_size_align_unchecked(size, align);
         alloc::dealloc(ptr, layout);
     }
+    pub fn as_i32<T: AsI32>(t: T) -> i32 {
+        t.as_i32()
+    }
+    pub trait AsI32 {
+        fn as_i32(self) -> i32;
+    }
+    impl<'a, T: Copy + AsI32> AsI32 for &'a T {
+        fn as_i32(self) -> i32 {
+            (*self).as_i32()
+        }
+    }
+    impl AsI32 for i32 {
+        #[inline]
+        fn as_i32(self) -> i32 {
+            self as i32
+        }
+    }
+    impl AsI32 for u32 {
+        #[inline]
+        fn as_i32(self) -> i32 {
+            self as i32
+        }
+    }
+    impl AsI32 for i16 {
+        #[inline]
+        fn as_i32(self) -> i32 {
+            self as i32
+        }
+    }
+    impl AsI32 for u16 {
+        #[inline]
+        fn as_i32(self) -> i32 {
+            self as i32
+        }
+    }
+    impl AsI32 for i8 {
+        #[inline]
+        fn as_i32(self) -> i32 {
+            self as i32
+        }
+    }
+    impl AsI32 for u8 {
+        #[inline]
+        fn as_i32(self) -> i32 {
+            self as i32
+        }
+    }
+    impl AsI32 for char {
+        #[inline]
+        fn as_i32(self) -> i32 {
+            self as i32
+        }
+    }
+    impl AsI32 for usize {
+        #[inline]
+        fn as_i32(self) -> i32 {
+            self as i32
+        }
+    }
     pub use alloc_crate::alloc;
     extern crate alloc as alloc_crate;
 }
@@ -1315,36 +1770,43 @@ macro_rules! __export_pledgepack_plugin_impl {
 pub(crate) use __export_pledgepack_plugin_impl as export;
 #[cfg(target_arch = "wasm32")]
 #[unsafe(
-    link_section = "component-type:wit-bindgen:0.41.0:pledgepack:plugin@0.1.1:pledgepack-plugin:encoded world"
+    link_section = "component-type:wit-bindgen:0.41.0:pledgepack:plugin@0.1.3:pledgepack-plugin:encoded world"
 )]
 #[doc(hidden)]
 #[allow(clippy::octal_escapes)]
-pub static __WIT_BINDGEN_COMPONENT_TYPE: [u8; 1175] = *b"\
-\0asm\x0d\0\x01\0\0\x19\x16wit-component-encoding\x04\0\x07\x8f\x08\x01A\x02\x01\
-A7\x01r\x08\x0aresolve-id\x7f\x04load\x7f\x09transform\x7f\x14transform-index-ht\
+pub static __WIT_BINDGEN_COMPONENT_TYPE: [u8; 1555] = *b"\
+\0asm\x0d\0\x01\0\0\x19\x16wit-component-encoding\x04\0\x07\x8b\x0b\x01A\x02\x01\
+AG\x01r\x0a\x0aresolve-id\x7f\x04load\x7f\x09transform\x7f\x14transform-index-ht\
 ml\x7f\x0bbuild-start\x7f\x09build-end\x7f\x0fgenerate-bundle\x7f\x10configure-s\
-erver\x7f\x03\0\x0ahook-flags\x03\0\0\x01ks\x01r\x05\x04names\x07versions\x05hoo\
-ks\x01\x05apply\x02\x07enforce\x02\x03\0\x0fplugin-metadata\x03\0\x03\x01r\x04\x06\
-sources\x08importer\x02\x08is-entry\x7f\x04kind\x02\x03\0\x10resolve-id-input\x03\
-\0\x05\x01r\x03\x02ids\x08external\x7f\x09cache-keys\x03\0\x11resolve-id-output\x03\
-\0\x07\x01r\x01\x02ids\x03\0\x0aload-input\x03\0\x09\x01r\x03\x04codes\x0asource\
--map\x02\x09cache-keys\x03\0\x0bload-output\x03\0\x0b\x01r\x03\x04codes\x02ids\x08\
-ast-json\x02\x03\0\x0ftransform-input\x03\0\x0d\x01r\x03\x04codes\x0asource-map\x02\
-\x09cache-keys\x03\0\x10transform-output\x03\0\x0f\x01r\x02\x04htmls\x04paths\x03\
-\0\x0ahtml-input\x03\0\x11\x01o\x02ss\x01p\x13\x01r\x04\x03tags\x05attrs\x14\x08\
-children\x02\x09inject-to\x02\x03\0\x08html-tag\x03\0\x15\x01p\x16\x01r\x03\x04h\
-tmls\x04tags\x17\x09cache-keys\x03\0\x0bhtml-output\x03\0\x18\x01r\x02\x0bplugin\
--names\x06sources\x03\0\x11server-middleware\x03\0\x1a\x01@\0\0s\x03\0\x0aget-co\
-nfig\x01\x1c\x01@\x02\x04names\x07contents\0\x7f\x03\0\x09emit-file\x01\x1d\x01@\
-\x02\x09specifiers\x08importers\0\x02\x03\0\x0eresolve-import\x01\x1e\x01@\0\0\x04\
-\x04\0\x0fplugin-metadata\x01\x1f\x01k\x08\x01@\x01\x05input\x06\0\x20\x04\0\x0a\
-resolve-id\x01!\x01k\x0c\x01@\x01\x05input\x0a\0\"\x04\0\x04load\x01#\x01k\x10\x01\
-@\x01\x05input\x0e\0$\x04\0\x09transform\x01%\x01k\x19\x01@\x01\x05input\x12\0&\x04\
-\0\x14transform-index-html\x01'\x01@\0\x01\0\x04\0\x0bbuild-start\x01(\x04\0\x09\
-build-end\x01(\x04\0\x0fgenerate-bundle\x01(\x01k\x1b\x01@\0\0)\x04\0\x10configu\
-re-server\x01*\x04\0)pledgepack:plugin/pledgepack-plugin@0.1.1\x04\0\x0b\x17\x01\
-\0\x11pledgepack-plugin\x03\0\0\0G\x09producers\x01\x0cprocessed-by\x02\x0dwit-c\
-omponent\x070.227.1\x10wit-bindgen-rust\x060.41.0";
+erver\x7f\x0crender-chunk\x7f\x11handle-hot-update\x7f\x03\0\x0ahook-flags\x03\0\
+\0\x01ks\x01r\x05\x04names\x07versions\x05hooks\x01\x05apply\x02\x07enforce\x02\x03\
+\0\x0fplugin-metadata\x03\0\x03\x01r\x04\x06sources\x08importer\x02\x08is-entry\x7f\
+\x04kind\x02\x03\0\x10resolve-id-input\x03\0\x05\x01ky\x01r\x04\x02ids\x08extern\
+al\x7f\x09cache-keys\x0eschema-version\x07\x03\0\x11resolve-id-output\x03\0\x08\x01\
+r\x01\x02ids\x03\0\x0aload-input\x03\0\x0a\x01r\x04\x04codes\x0asource-map\x02\x09\
+cache-keys\x0eschema-version\x07\x03\0\x0bload-output\x03\0\x0c\x01r\x03\x04code\
+s\x02ids\x08ast-json\x02\x03\0\x0ftransform-input\x03\0\x0e\x01r\x04\x04codes\x0a\
+source-map\x02\x09cache-keys\x0eschema-version\x07\x03\0\x10transform-output\x03\
+\0\x10\x01r\x02\x04htmls\x04paths\x03\0\x0ahtml-input\x03\0\x12\x01o\x02ss\x01p\x14\
+\x01r\x04\x03tags\x05attrs\x15\x08children\x02\x09inject-to\x02\x03\0\x08html-ta\
+g\x03\0\x16\x01p\x17\x01r\x04\x04htmls\x04tags\x18\x09cache-keys\x0eschema-versi\
+on\x07\x03\0\x0bhtml-output\x03\0\x19\x01r\x02\x0bplugin-names\x06sources\x03\0\x11\
+server-middleware\x03\0\x1b\x01r\x03\x04codes\x08filenames\x0achunk-types\x03\0\x12\
+render-chunk-input\x03\0\x1d\x01r\x04\x04codes\x0asource-map\x02\x09cache-keys\x0e\
+schema-version\x07\x03\0\x13render-chunk-output\x03\0\x1f\x01r\x02\x04files\x09t\
+imestampw\x03\0\x10hot-update-input\x03\0!\x01ps\x01r\x01\x0amodule-ids#\x03\0\x11\
+hot-update-output\x03\0$\x01@\0\0s\x03\0\x0aget-config\x01&\x01@\x02\x04names\x07\
+contents\0\x7f\x03\0\x09emit-file\x01'\x01@\x02\x09specifiers\x08importers\0\x02\
+\x03\0\x0eresolve-import\x01(\x01@\0\0\x04\x04\0\x0fplugin-metadata\x01)\x01k\x09\
+\x01@\x01\x05input\x06\0*\x04\0\x0aresolve-id\x01+\x01k\x0d\x01@\x01\x05input\x0b\
+\0,\x04\0\x04load\x01-\x01k\x11\x01@\x01\x05input\x0f\0.\x04\0\x09transform\x01/\
+\x01k\x1a\x01@\x01\x05input\x13\00\x04\0\x14transform-index-html\x011\x01k\x20\x01\
+@\x01\x05input\x1e\02\x04\0\x0crender-chunk\x013\x01k%\x01@\x01\x05input\"\04\x04\
+\0\x11handle-hot-update\x015\x01@\0\x01\0\x04\0\x0bbuild-start\x016\x04\0\x09bui\
+ld-end\x016\x04\0\x0fgenerate-bundle\x016\x01k\x1c\x01@\0\07\x04\0\x10configure-\
+server\x018\x04\0)pledgepack:plugin/pledgepack-plugin@0.1.3\x04\0\x0b\x17\x01\0\x11\
+pledgepack-plugin\x03\0\0\0G\x09producers\x01\x0cprocessed-by\x02\x0dwit-compone\
+nt\x070.227.1\x10wit-bindgen-rust\x060.41.0";
 #[inline(never)]
 #[doc(hidden)]
 pub fn __link_custom_section_describing_imports() {

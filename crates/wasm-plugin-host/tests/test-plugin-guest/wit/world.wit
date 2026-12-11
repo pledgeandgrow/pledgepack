@@ -9,7 +9,7 @@
 //   - v0.1.2: added `render-chunk` hook + `render-chunk-input`/`render-chunk-output` records
 //   - v0.1.3: added `handle-hot-update` hook + `hot-update-input`/`hot-update-output`
 //     records, and `handle-hot-update: bool` to `hook-flags`. Previously absent
-//     from both hosts entirely (PRODUCTION-READINESS-100.md goal 43) despite being
+//     from both hosts entirely (PR-100 goal 43) despite being
 //     a commonly-used Vite hook (custom HMR update handling).
 //   - Breaking changes require a new world (pledgepack-plugin-v1)
 //   - Additive changes (new hooks, new optional fields) are allowed

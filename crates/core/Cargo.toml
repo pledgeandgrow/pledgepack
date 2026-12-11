@@ -21,13 +21,13 @@ hmac = { workspace = true }
 hex = { workspace = true }
 # Real Ed25519 signature verification for plugin signing (G12.35) — was
 # previously a non-empty-string check with the real check commented out.
-# See PRODUCTION-READINESS-100.md goal 11.
+# See PR-100 goal 11.
 ed25519-dalek = { workspace = true }
 # Constant-time comparison of public keys / hashes in plugin signing.
 subtle = { workspace = true }
 zeroize = { workspace = true }
 # CSPRNG for a genuinely unguessable build-time obfuscation key (was derived
-# from SystemTime::now(), see PRODUCTION-READINESS-100.md goal 15). Pinned to
+# from SystemTime::now(), see PR-100 goal 15). Pinned to
 # "0.8" to match crates/cache's existing pin rather than adding a 4th locked
 # `rand` version (see deny.toml's rand skip-entries).
 rand = "0.8"

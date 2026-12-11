@@ -17,6 +17,7 @@ tracing = { workspace = true }
 blake3 = { workspace = true }
 wasmtime = { workspace = true }
 wasmtime-wasi = { workspace = true }
+wasmtime-wasi-io = { workspace = true }
 pledgepack-core = { workspace = true }
 parking_lot = { workspace = true }
 

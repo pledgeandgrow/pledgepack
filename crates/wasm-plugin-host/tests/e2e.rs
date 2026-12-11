@@ -8,6 +8,10 @@
 //! - load: loads "\0virtual:test-plugin" → "export const hello = 'from test-plugin';"
 //! - transform: appends "// transformed by test-plugin" to .js/.ts/.jsx files
 
+// The host types returned on success (`WasmPluginHost`, instances) are not
+// `Debug`, so `expect_err` is not available for them.
+#![allow(clippy::err_expect)]
+
 use pledgepack_wasm_plugin_host::*;
 use std::path::PathBuf;
 
@@ -55,6 +59,10 @@ macro_rules! require_test_plugin {
 }
 
 #[test]
+#[cfg_attr(
+    not(guest_wasip2),
+    ignore = "needs the guest component: cd crates/wasm-plugin-host/tests/test-plugin-guest && cargo build --release --target wasm32-wasip2"
+)]
 fn test_plugin_loads() {
     require_test_plugin!();
     let path = test_plugin_path();
@@ -75,6 +83,10 @@ fn test_plugin_loads() {
 }
 
 #[test]
+#[cfg_attr(
+    not(guest_wasip2),
+    ignore = "needs the guest component: cd crates/wasm-plugin-host/tests/test-plugin-guest && cargo build --release --target wasm32-wasip2"
+)]
 fn test_plugin_resolve_id_virtual() {
     require_test_plugin!();
     let path = test_plugin_path();
@@ -92,6 +104,10 @@ fn test_plugin_resolve_id_virtual() {
 }
 
 #[test]
+#[cfg_attr(
+    not(guest_wasip2),
+    ignore = "needs the guest component: cd crates/wasm-plugin-host/tests/test-plugin-guest && cargo build --release --target wasm32-wasip2"
+)]
 fn test_plugin_resolve_id_passthrough() {
     require_test_plugin!();
     let path = test_plugin_path();
@@ -103,6 +119,10 @@ fn test_plugin_resolve_id_passthrough() {
 }
 
 #[test]
+#[cfg_attr(
+    not(guest_wasip2),
+    ignore = "needs the guest component: cd crates/wasm-plugin-host/tests/test-plugin-guest && cargo build --release --target wasm32-wasip2"
+)]
 fn test_plugin_load_virtual() {
     require_test_plugin!();
     let path = test_plugin_path();
@@ -118,6 +138,10 @@ fn test_plugin_load_virtual() {
 }
 
 #[test]
+#[cfg_attr(
+    not(guest_wasip2),
+    ignore = "needs the guest component: cd crates/wasm-plugin-host/tests/test-plugin-guest && cargo build --release --target wasm32-wasip2"
+)]
 fn test_plugin_load_passthrough() {
     require_test_plugin!();
     let path = test_plugin_path();
@@ -129,6 +153,10 @@ fn test_plugin_load_passthrough() {
 }
 
 #[test]
+#[cfg_attr(
+    not(guest_wasip2),
+    ignore = "needs the guest component: cd crates/wasm-plugin-host/tests/test-plugin-guest && cargo build --release --target wasm32-wasip2"
+)]
 fn test_plugin_transform_js() {
     require_test_plugin!();
     let path = test_plugin_path();
@@ -144,6 +172,10 @@ fn test_plugin_transform_js() {
 }
 
 #[test]
+#[cfg_attr(
+    not(guest_wasip2),
+    ignore = "needs the guest component: cd crates/wasm-plugin-host/tests/test-plugin-guest && cargo build --release --target wasm32-wasip2"
+)]
 fn test_plugin_transform_ts() {
     require_test_plugin!();
     let path = test_plugin_path();
@@ -162,6 +194,10 @@ fn test_plugin_transform_ts() {
 }
 
 #[test]
+#[cfg_attr(
+    not(guest_wasip2),
+    ignore = "needs the guest component: cd crates/wasm-plugin-host/tests/test-plugin-guest && cargo build --release --target wasm32-wasip2"
+)]
 fn test_plugin_transform_css_passthrough() {
     require_test_plugin!();
     let path = test_plugin_path();
@@ -175,6 +211,10 @@ fn test_plugin_transform_css_passthrough() {
 }
 
 #[test]
+#[cfg_attr(
+    not(guest_wasip2),
+    ignore = "needs the guest component: cd crates/wasm-plugin-host/tests/test-plugin-guest && cargo build --release --target wasm32-wasip2"
+)]
 fn test_plugin_transform_index_html_passthrough() {
     require_test_plugin!();
     let path = test_plugin_path();
@@ -190,6 +230,10 @@ fn test_plugin_transform_index_html_passthrough() {
 // ─── Host-level tests (multiple plugins) ──────────────────────────────
 
 #[test]
+#[cfg_attr(
+    not(guest_wasip2),
+    ignore = "needs the guest component: cd crates/wasm-plugin-host/tests/test-plugin-guest && cargo build --release --target wasm32-wasip2"
+)]
 fn host_loads_test_plugin() {
     require_test_plugin!();
     let path = test_plugin_path();
@@ -203,6 +247,10 @@ fn host_loads_test_plugin() {
 }
 
 #[test]
+#[cfg_attr(
+    not(guest_wasip2),
+    ignore = "needs the guest component: cd crates/wasm-plugin-host/tests/test-plugin-guest && cargo build --release --target wasm32-wasip2"
+)]
 fn host_resolve_id_through_plugin() {
     require_test_plugin!();
     let path = test_plugin_path();
@@ -217,6 +265,10 @@ fn host_resolve_id_through_plugin() {
 }
 
 #[test]
+#[cfg_attr(
+    not(guest_wasip2),
+    ignore = "needs the guest component: cd crates/wasm-plugin-host/tests/test-plugin-guest && cargo build --release --target wasm32-wasip2"
+)]
 fn host_transform_through_plugin() {
     require_test_plugin!();
     let path = test_plugin_path();
@@ -231,6 +283,10 @@ fn host_transform_through_plugin() {
 // ─── Bridge tests with real plugin ────────────────────────────────────
 
 #[test]
+#[cfg_attr(
+    not(guest_wasip2),
+    ignore = "needs the guest component: cd crates/wasm-plugin-host/tests/test-plugin-guest && cargo build --release --target wasm32-wasip2"
+)]
 fn bridge_transform_closure_with_real_plugin() {
     require_test_plugin!();
     let path = test_plugin_path();
@@ -247,6 +303,10 @@ fn bridge_transform_closure_with_real_plugin() {
 }
 
 #[test]
+#[cfg_attr(
+    not(guest_wasip2),
+    ignore = "needs the guest component: cd crates/wasm-plugin-host/tests/test-plugin-guest && cargo build --release --target wasm32-wasip2"
+)]
 fn bridge_transform_closure_passthrough_for_css() {
     require_test_plugin!();
     let path = test_plugin_path();
@@ -263,6 +323,10 @@ fn bridge_transform_closure_passthrough_for_css() {
 // ─── Item 3: Plugin ordering for WASM plugins ───────────────────────
 
 #[test]
+#[cfg_attr(
+    not(guest_wasip2),
+    ignore = "needs the guest component: cd crates/wasm-plugin-host/tests/test-plugin-guest && cargo build --release --target wasm32-wasip2"
+)]
 fn test_wasm_plugin_is_post_by_default() {
     require_test_plugin!();
     let path = test_plugin_path();
@@ -273,6 +337,10 @@ fn test_wasm_plugin_is_post_by_default() {
 }
 
 #[test]
+#[cfg_attr(
+    not(guest_wasip2),
+    ignore = "needs the guest component: cd crates/wasm-plugin-host/tests/test-plugin-guest && cargo build --release --target wasm32-wasip2"
+)]
 fn test_wasm_host_has_pre_post_detection() {
     require_test_plugin!();
     let path = test_plugin_path();
@@ -285,6 +353,10 @@ fn test_wasm_host_has_pre_post_detection() {
 }
 
 #[test]
+#[cfg_attr(
+    not(guest_wasip2),
+    ignore = "needs the guest component: cd crates/wasm-plugin-host/tests/test-plugin-guest && cargo build --release --target wasm32-wasip2"
+)]
 fn test_wasm_bridge_has_pre_post_detection() {
     require_test_plugin!();
     let path = test_plugin_path();
@@ -297,6 +369,10 @@ fn test_wasm_bridge_has_pre_post_detection() {
 }
 
 #[test]
+#[cfg_attr(
+    not(guest_wasip2),
+    ignore = "needs the guest component: cd crates/wasm-plugin-host/tests/test-plugin-guest && cargo build --release --target wasm32-wasip2"
+)]
 fn test_wasm_bridge_pre_transform_closure_returns_none_when_no_pre() {
     require_test_plugin!();
     let path = test_plugin_path();
@@ -313,6 +389,10 @@ fn test_wasm_bridge_pre_transform_closure_returns_none_when_no_pre() {
 // ─── Item 2: Host imports in WASM host ──────────────────────────────
 
 #[test]
+#[cfg_attr(
+    not(guest_wasip2),
+    ignore = "needs the guest component: cd crates/wasm-plugin-host/tests/test-plugin-guest && cargo build --release --target wasm32-wasip2"
+)]
 fn test_wasm_plugin_state_host_config() {
     // PluginState::new is private — we test host_config via the public API
     // by loading a plugin and checking that set_host_config doesn't panic.
@@ -325,6 +405,10 @@ fn test_wasm_plugin_state_host_config() {
 }
 
 #[test]
+#[cfg_attr(
+    not(guest_wasip2),
+    ignore = "needs the guest component: cd crates/wasm-plugin-host/tests/test-plugin-guest && cargo build --release --target wasm32-wasip2"
+)]
 fn test_wasm_plugin_state_emitted_files() {
     // PluginState::new is private — we test emitted_files via the public API
     // by loading a plugin and checking that it doesn't emit files by default.
@@ -336,6 +420,10 @@ fn test_wasm_plugin_state_emitted_files() {
 }
 
 #[test]
+#[cfg_attr(
+    not(guest_wasip2),
+    ignore = "needs the guest component: cd crates/wasm-plugin-host/tests/test-plugin-guest && cargo build --release --target wasm32-wasip2"
+)]
 fn test_lifetime_fuel_cap_is_configurable() {
     require_test_plugin!();
     let path = test_plugin_path();
@@ -365,4 +453,409 @@ fn test_lifetime_fuel_cap_is_configurable() {
     assert!(plugin.lifetime_fuel_used() > 0);
     plugin.reset_lifetime_fuel();
     assert_eq!(plugin.lifetime_fuel_used(), 0);
+}
+
+// ─── SECURITY-100 Section E — WASM plugin capabilities ─────────────────
+//
+// These tests prove the .wasm trust path is identical to the JS plugin
+// path (goal 45) and that the sandbox honors signed sidecar policy:
+// capability-declared WASI linking (41), per-plugin limits (42),
+// confined preopens (43), and hard failure on undeclared imports (50).
+
+use pledgepack_core::plugin_registry::{generate_signing_key, sign_plugin};
+use pledgepack_core::plugin_system::{
+    CapabilityAuditor, PluginCapability, PluginSigningVerifier, WasmSidecarPolicy,
+};
+use std::fs;
+use std::path::Path;
+
+/// Copy the (wasip2) test plugin into `dir` so a sidecar can sit next to it
+/// without touching the shared fixture.
+fn plugin_copy(dir: &Path) -> PathBuf {
+    let dst = dir.join("test_plugin_guest.wasm");
+    fs::copy(test_plugin_path(), &dst).unwrap();
+    dst
+}
+
+/// Path to the wasm32-wasip1 build of the guest: produced by
+/// `cargo component build --target wasm32-wasip1`, it is a component whose
+/// WASI adapter imports `wasi:filesystem/*` — exactly the undeclared-import
+/// case goal 50 requires.
+fn wasip1_plugin_path() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("tests")
+        .join("test-plugin-guest")
+        .join("target")
+        .join("wasm32-wasip1")
+        .join("release")
+        .join("test_plugin_guest.wasm")
+}
+
+macro_rules! require_wasip1_plugin {
+    () => {
+        if !wasip1_plugin_path().exists() {
+            panic!(
+                "wasip1 test plugin not built. Run \
+                 'cargo component build --target wasm32-wasip1' in \
+                 crates/wasm-plugin-host/tests/test-plugin-guest first."
+            );
+        }
+    };
+}
+
+// ── Goal 45: signature parity — .wasm uses the same .sig.json path ────
+
+#[test]
+#[cfg_attr(
+    not(guest_wasip2),
+    ignore = "needs the guest component: cd crates/wasm-plugin-host/tests/test-plugin-guest && cargo build --release --target wasm32-wasip2"
+)]
+fn signed_wasm_plugin_loads_through_sig_sidecar() {
+    require_test_plugin!();
+    let dir = tempfile::tempdir().unwrap();
+    let wasm = plugin_copy(dir.path());
+
+    let (secret, public) = generate_signing_key();
+    let policy = WasmSidecarPolicy::default();
+    sign_plugin(&wasm, "@testorg", &secret, &[], &policy).unwrap();
+    assert!(
+        wasm.with_file_name("test_plugin_guest.wasm.sig.json")
+            .exists()
+            || dir.path().join("test_plugin_guest.wasm.sig.json").exists()
+    );
+
+    let mut verifier = PluginSigningVerifier::new();
+    verifier.trust_key("@testorg", &public);
+    let mut host = WasmPluginHost::new()
+        .unwrap()
+        .with_signing_verifier(verifier);
+    let name = host.load_plugin(&wasm).expect("signed plugin must load");
+    assert_eq!(name, "test-plugin");
+}
+
+#[test]
+#[cfg_attr(
+    not(guest_wasip2),
+    ignore = "needs the guest component: cd crates/wasm-plugin-host/tests/test-plugin-guest && cargo build --release --target wasm32-wasip2"
+)]
+fn tampered_wasm_plugin_bytes_fail_hash_check() {
+    require_test_plugin!();
+    let dir = tempfile::tempdir().unwrap();
+    let wasm = plugin_copy(dir.path());
+
+    let (secret, public) = generate_signing_key();
+    sign_plugin(
+        &wasm,
+        "@testorg",
+        &secret,
+        &[],
+        &WasmSidecarPolicy::default(),
+    )
+    .unwrap();
+    // Tamper: flip a byte after signing.
+    let mut bytes = fs::read(&wasm).unwrap();
+    let n = bytes.len() - 1;
+    bytes[n] ^= 0xFF;
+    fs::write(&wasm, &bytes).unwrap();
+
+    let mut verifier = PluginSigningVerifier::new();
+    verifier.trust_key("@testorg", &public);
+    let mut host = WasmPluginHost::new()
+        .unwrap()
+        .with_signing_verifier(verifier);
+    let err = host
+        .load_plugin(&wasm)
+        .err()
+        .expect("tampered plugin must refuse");
+    assert!(err.to_string().contains("hash"), "{err}");
+}
+
+#[test]
+#[cfg_attr(
+    not(guest_wasip2),
+    ignore = "needs the guest component: cd crates/wasm-plugin-host/tests/test-plugin-guest && cargo build --release --target wasm32-wasip2"
+)]
+fn missing_sig_sidecar_refused_under_signing_policy() {
+    require_test_plugin!();
+    let dir = tempfile::tempdir().unwrap();
+    let wasm = plugin_copy(dir.path());
+
+    let mut verifier = PluginSigningVerifier::new();
+    let (secret, public) = generate_signing_key();
+    let _ = secret;
+    verifier.trust_key("@testorg", &public);
+    let mut host = WasmPluginHost::new()
+        .unwrap()
+        .with_signing_verifier(verifier);
+    let err = host
+        .load_plugin(&wasm)
+        .err()
+        .expect("unsigned plugin must refuse");
+    assert!(err.to_string().contains("sidecar"), "{err}");
+}
+
+#[test]
+#[cfg_attr(
+    not(guest_wasip2),
+    ignore = "needs the guest component: cd crates/wasm-plugin-host/tests/test-plugin-guest && cargo build --release --target wasm32-wasip2"
+)]
+fn revoked_signing_key_refused_for_wasm_plugin() {
+    require_test_plugin!();
+    let dir = tempfile::tempdir().unwrap();
+    let wasm = plugin_copy(dir.path());
+
+    let (secret, public) = generate_signing_key();
+    sign_plugin(
+        &wasm,
+        "@testorg",
+        &secret,
+        &[],
+        &WasmSidecarPolicy::default(),
+    )
+    .unwrap();
+
+    let mut verifier = PluginSigningVerifier::new();
+    verifier.trust_key("@testorg", &public);
+    verifier.revoke_key(&public); // revocation beats trust
+    let mut host = WasmPluginHost::new()
+        .unwrap()
+        .with_signing_verifier(verifier);
+    assert!(
+        host.load_plugin(&wasm).is_err(),
+        "a revoked signing key must refuse the .wasm plugin"
+    );
+}
+
+// ── Goal 50: undeclared WASI imports fail at instantiation ────────────
+
+#[test]
+#[cfg_attr(
+    not(guest_wasip1),
+    ignore = "needs the wasip1 guest: cd crates/wasm-plugin-host/tests/test-plugin-guest && cargo component build --release --target wasm32-wasip1"
+)]
+fn undeclared_filesystem_import_fails_instantiation() {
+    require_wasip1_plugin!();
+    // The wasip1 component imports wasi:filesystem/types + preopens (and
+    // io/clocks/cli at 0.2.3). With no fs capability declared, the linker
+    // never binds wasi:filesystem, so instantiation must fail on the
+    // unresolvable import — the guest cannot even start.
+    let path = wasip1_plugin_path();
+    let err = WasmPlugin::load_from_file(&path)
+        .err()
+        .expect("component importing undeclared wasi:filesystem must fail");
+    let msg = err.to_string();
+    assert!(
+        msg.contains("wasi:") || msg.contains("instantiate"),
+        "expected an unresolvable-import error, got: {msg}"
+    );
+}
+
+// ── Goals 41+43: declared fs capability links WASI fs over confined dirs ─
+
+#[test]
+#[cfg_attr(
+    not(guest_wasip1),
+    ignore = "needs the wasip1 guest: cd crates/wasm-plugin-host/tests/test-plugin-guest && cargo component build --release --target wasm32-wasip1"
+)]
+fn declared_fs_capability_links_filesystem_with_confined_preopens() {
+    require_wasip1_plugin!();
+    let dir = tempfile::tempdir().unwrap();
+    let wasm = wasip1_plugin_path();
+    // Stage the plugin + an approved data dir inside one root.
+    let plugin_dir = dir.path().join("plugin");
+    fs::create_dir_all(plugin_dir.join("assets")).unwrap();
+    let wasm = plugin_dir.join(wasm.file_name().unwrap());
+    fs::copy(wasip1_plugin_path(), &wasm).unwrap();
+    fs::write(plugin_dir.join("assets").join("data.txt"), b"hi").unwrap();
+
+    // Sign a sidecar declaring fs:read + a confined preopen.
+    let (secret, public) = generate_signing_key();
+    let policy = WasmSidecarPolicy {
+        preopens: vec!["assets".to_string()],
+        ..WasmSidecarPolicy::default()
+    };
+    sign_plugin(
+        &wasm,
+        "@testorg",
+        &secret,
+        &[PluginCapability::FileSystemRead],
+        &policy,
+    )
+    .unwrap();
+
+    let mut verifier = PluginSigningVerifier::new();
+    verifier.trust_key("@testorg", &public);
+    let auditor = CapabilityAuditor::new(); // default approves fs:read
+    let mut host = WasmPluginHost::new()
+        .unwrap()
+        .with_signing_verifier(verifier)
+        .with_capability_auditor(auditor)
+        .with_preopen_root(plugin_dir.clone());
+    let name = host
+        .load_plugin(&wasm)
+        .expect("fs-capable signed plugin must instantiate");
+    assert_eq!(name, "test-plugin");
+}
+
+#[test]
+#[cfg_attr(
+    not(guest_wasip1),
+    ignore = "needs the wasip1 guest: cd crates/wasm-plugin-host/tests/test-plugin-guest && cargo component build --release --target wasm32-wasip1"
+)]
+fn denied_fs_capability_refuses_despite_preopens() {
+    require_wasip1_plugin!();
+    let dir = tempfile::tempdir().unwrap();
+    let plugin_dir = dir.path().join("plugin");
+    fs::create_dir_all(plugin_dir.join("assets")).unwrap();
+    let wasm = plugin_dir.join("p.wasm");
+    fs::copy(wasip1_plugin_path(), &wasm).unwrap();
+
+    let (secret, public) = generate_signing_key();
+    sign_plugin(
+        &wasm,
+        "@testorg",
+        &secret,
+        &[PluginCapability::FileSystemRead],
+        &WasmSidecarPolicy {
+            preopens: vec!["assets".to_string()],
+            ..WasmSidecarPolicy::default()
+        },
+    )
+    .unwrap();
+
+    let mut verifier = PluginSigningVerifier::new();
+    verifier.trust_key("@testorg", &public);
+    // Auditor that does NOT approve fs:read.
+    let mut auditor = CapabilityAuditor::new();
+    auditor.deny(PluginCapability::FileSystemRead);
+    let mut host = WasmPluginHost::new()
+        .unwrap()
+        .with_signing_verifier(verifier)
+        .with_capability_auditor(auditor);
+    let err = host
+        .load_plugin(&wasm)
+        .err()
+        .expect("denied capability must refuse");
+    assert!(err.to_string().contains("capabilities"), "{err}");
+}
+
+// ── Goal 42: per-plugin limits via sidecar ─────────────────────────────
+
+#[test]
+#[cfg_attr(
+    not(guest_wasip2),
+    ignore = "needs the guest component: cd crates/wasm-plugin-host/tests/test-plugin-guest && cargo build --release --target wasm32-wasip2"
+)]
+fn sidecar_fuel_limit_traps_exhausted_hook() {
+    require_test_plugin!();
+    let dir = tempfile::tempdir().unwrap();
+    let wasm = plugin_copy(dir.path());
+
+    let (secret, public) = generate_signing_key();
+    let policy = WasmSidecarPolicy {
+        limits: pledgepack_core::plugin_system::WasmLimitOverrides {
+            fuel_per_call: Some(1),
+            ..Default::default()
+        },
+        ..WasmSidecarPolicy::default()
+    };
+    sign_plugin(&wasm, "@testorg", &secret, &[], &policy).unwrap();
+
+    let mut verifier = PluginSigningVerifier::new();
+    verifier.trust_key("@testorg", &public);
+    let mut host = WasmPluginHost::new()
+        .unwrap()
+        .with_signing_verifier(verifier);
+    // Loads (the metadata call fits in 1 fuel in practice? No — the
+    // metadata call burns fuel too, so loading itself may fail; either
+    // way the plugin must not get an unbounded budget).
+    match host.load_plugin(&wasm) {
+        Ok(_) => {
+            let err = host
+                .transform("const x = 1;", "a.js", None)
+                .err()
+                .expect("1 fuel must exhaust the transform hook");
+            assert!(
+                err.to_string().contains("fuel") || err.to_string().contains("transform"),
+                "{err}"
+            );
+        }
+        Err(e) => {
+            assert!(
+                e.to_string().contains("fuel") || e.to_string().contains("instantiate"),
+                "unexpected: {e}"
+            );
+        }
+    }
+}
+
+#[test]
+#[cfg_attr(
+    not(guest_wasip2),
+    ignore = "needs the guest component: cd crates/wasm-plugin-host/tests/test-plugin-guest && cargo build --release --target wasm32-wasip2"
+)]
+fn sidecar_limits_cannot_exceed_host_ceiling() {
+    require_test_plugin!();
+    let dir = tempfile::tempdir().unwrap();
+    let wasm = plugin_copy(dir.path());
+
+    let (secret, public) = generate_signing_key();
+    let policy = WasmSidecarPolicy {
+        limits: pledgepack_core::plugin_system::WasmLimitOverrides {
+            fuel_per_call: Some(999_999_999),
+            ..Default::default()
+        },
+        ..WasmSidecarPolicy::default()
+    };
+    sign_plugin(&wasm, "@testorg", &secret, &[], &policy).unwrap();
+
+    let mut verifier = PluginSigningVerifier::new();
+    verifier.trust_key("@testorg", &public);
+    let mut host = WasmPluginHost::new()
+        .unwrap()
+        .with_signing_verifier(verifier)
+        .with_limits(WasmLimits {
+            fuel_per_call: 8_000_000,
+            ..WasmLimits::default()
+        });
+    host.load_plugin(&wasm).unwrap();
+    assert_eq!(
+        host.plugins()[0].limits().fuel_per_call,
+        8_000_000,
+        "a signed plugin must not grant itself a bigger fuel budget than the host ceiling"
+    );
+}
+
+// ── Goal 48: trap sanitization end-to-end ─────────────────────────────
+
+#[test]
+#[cfg_attr(
+    not(guest_wasip2),
+    ignore = "needs the guest component: cd crates/wasm-plugin-host/tests/test-plugin-guest && cargo build --release --target wasm32-wasip2"
+)]
+fn trap_error_does_not_leak_host_paths_or_backtrace() {
+    require_test_plugin!();
+    let path = test_plugin_path();
+    let mut plugin = WasmPlugin::load_from_file(&path).unwrap();
+    // Force a trap: a lifetime cap of 1 makes the next call run out of fuel.
+    plugin.set_limits(WasmLimits {
+        lifetime_fuel: Some(1),
+        ..WasmLimits::default()
+    });
+    let err = plugin
+        .resolve_id("virtual:test-plugin", None, false, None)
+        .err()
+        .expect("exhausted plugin must trap");
+    let text = err.to_string();
+    // Sanitized errors are first-line-only and host-path-free.
+    assert!(!text.contains('\n'), "sanitized error is one line: {text}");
+    assert!(
+        !text.contains(path.parent().unwrap().to_str().unwrap()),
+        "error must not leak the plugin's host path: {text}"
+    );
+    assert!(
+        text.len() < 4096,
+        "error text bounded: {} chars",
+        text.len()
+    );
 }

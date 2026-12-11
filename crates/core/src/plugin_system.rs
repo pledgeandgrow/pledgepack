@@ -27,7 +27,7 @@ use subtle::{Choice, ConstantTimeEq};
 // discover "does this host actually run this hook" instead of it silently
 // no-op'ing — which is exactly what happened to `buildStart`/`buildEnd`/
 // `generateBundle` in the JS host before that was fixed (see
-// PRODUCTION-READINESS-100.md goals 42, 45-46). This list must be kept in
+// PR-100 goals 42, 45-46). This list must be kept in
 // sync with `wit/world.wit`'s hook exports by hand — there's no automated
 // generation from the WIT file today.
 pub const PLUGIN_HOOK_NAMES: &[&str] = &[
@@ -1314,6 +1314,52 @@ pub struct PluginTrustSidecar {
     /// when a `CapabilityAuditor` is configured.
     #[serde(default)]
     pub capabilities: Vec<PluginCapability>,
+    /// SECURITY-100 goals 41–43: WASM-only sandbox policy declared by the
+    /// signer — WASI preopen directories and per-plugin resource limits.
+    /// The JS host ignores this field entirely; a sidecar that predates it
+    /// parses with the empty default.
+    #[serde(default)]
+    pub wasm: WasmSidecarPolicy,
+}
+
+/// WASM sandbox policy inside a `.sig.json` sidecar (SECURITY-100 goals
+/// 41–43). Everything here is *declared* by the signer and *enforced* by
+/// the WASM host: preopens are canonicalized and confined to the approved
+/// root, and they are only mounted when `capabilities` also grants
+/// `fs:read`/`fs:write`.
+#[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
+pub struct WasmSidecarPolicy {
+    /// Directories the guest may see as WASI preopens, written relative to
+    /// the host's configured preopen root (the plugin file's directory by
+    /// default). Mounted read-only unless `fs:write` is also declared.
+    /// Ignored — and the load refused — when no filesystem capability is
+    /// declared.
+    #[serde(default)]
+    pub preopens: Vec<String>,
+    /// Per-plugin resource limit overrides (goal 42). Any field left unset
+    /// keeps the host default; overrides can only ever *tighten* what a
+    /// plugin receives — a plugin that wants more must be granted it by a
+    /// higher host-level limit.
+    #[serde(default)]
+    pub limits: WasmLimitOverrides,
+}
+
+/// Optional per-field overrides for [`wasmtime::StoreLimits`]-style plugin
+/// resource budgets, declared in a sidecar's `wasm.limits` block.
+#[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
+pub struct WasmLimitOverrides {
+    /// Fuel granted per hook call (overrides the host default).
+    #[serde(default)]
+    pub fuel_per_call: Option<u64>,
+    /// Total lifetime fuel cap (`0` disables the cap entirely).
+    #[serde(default)]
+    pub lifetime_fuel: Option<u64>,
+    /// Maximum linear-memory bytes.
+    #[serde(default)]
+    pub memory_bytes: Option<u64>,
+    /// Maximum elements in any one table.
+    #[serde(default)]
+    pub table_elements: Option<u64>,
 }
 
 /// The only sidecar format this build understands.
@@ -1685,7 +1731,7 @@ mod g12_tests {
 
     #[test]
     fn g12_35_plugin_signing_rejects_forged_signature_from_trusted_identity() {
-        // Regression test for the original bug (PRODUCTION-READINESS-100.md
+        // Regression test for the original bug (PR-100
         // goal 11): `verify()` used to accept ANY non-empty signature string
         // as long as the identity+pubkey pair was trusted, without checking
         // the signature bytes cryptographically at all. A malicious or

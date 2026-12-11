@@ -289,6 +289,67 @@ pub fn typosquat_warning(spec: &str) -> Option<String> {
 /// Install a plugin using the detected package manager.
 /// Only npm uses `install <pkg>` — pnpm/yarn/bun add packages via `add`,
 /// and each has its own dev-dependency flag.
+/// Package-manager arguments for `plugin install` (ROADMAP goal 85,
+/// SECURITY-100 #87): the version is always pinned exactly
+/// (`--save-exact` / `--exact`), so a later install cannot silently pick
+/// up a new, possibly compromised, release of a plugin.
+pub fn plugin_install_args(pm: &str, plugin_name: &str, dev: bool) -> Vec<String> {
+    let mut args: Vec<String> = match pm {
+        "pnpm" | "yarn" | "bun" => vec!["add".to_string()],
+        _ => vec!["install".to_string()],
+    };
+    args.push(
+        match pm {
+            "pnpm" => "--save-exact",
+            "yarn" | "bun" => "--exact",
+            _ => "--save-exact",
+        }
+        .to_string(),
+    );
+    if dev {
+        // npm, pnpm and yarn accept -D; bun uses -d.
+        args.push(if pm == "bun" { "-d" } else { "-D" }.to_string());
+    }
+    args.push(plugin_name.to_string());
+    args
+}
+
+fn lockfile_for(pm: &str) -> &'static str {
+    match pm {
+        "pnpm" => "pnpm-lock.yaml",
+        "yarn" => "yarn.lock",
+        "bun" => "bun.lock",
+        _ => "package-lock.json",
+    }
+}
+
+/// Lines added to / removed from a lockfile (multiset difference, order
+/// ignored), for the post-install summary.
+pub fn lockfile_diff(before: &str, after: &str) -> (Vec<String>, Vec<String>) {
+    use std::collections::HashMap;
+    let count = |t: &str| {
+        let mut m: HashMap<String, i64> = HashMap::new();
+        for l in t.lines().map(str::trim).filter(|l| !l.is_empty()) {
+            *m.entry(l.to_string()).or_default() += 1;
+        }
+        m
+    };
+    let (b, a) = (count(before), count(after));
+    let mut added: Vec<String> = a
+        .iter()
+        .filter(|(k, n)| **n > b.get(*k).copied().unwrap_or(0))
+        .map(|(k, _)| k.clone())
+        .collect();
+    let mut removed: Vec<String> = b
+        .iter()
+        .filter(|(k, n)| **n > a.get(*k).copied().unwrap_or(0))
+        .map(|(k, _)| k.clone())
+        .collect();
+    added.sort();
+    removed.sort();
+    (added, removed)
+}
+
 pub fn install_plugin(plugin_name: &str, dev: bool) -> Result<()> {
     if !is_valid_plugin_spec(plugin_name) {
         anyhow::bail!(
@@ -302,22 +363,9 @@ pub fn install_plugin(plugin_name: &str, dev: bool) -> Result<()> {
         println!("  \x1b[31m⚠ typosquat?\x1b[0m {w}");
     }
     let (pm, _args) = detect_package_manager();
-
-    let mut cmd_args: Vec<String> = match pm.as_str() {
-        "pnpm" | "yarn" | "bun" => vec!["add".to_string()],
-        _ => vec!["install".to_string()],
-    };
-    if dev {
-        cmd_args.push(
-            match pm.as_str() {
-                "bun" => "-d",
-                // npm, pnpm and yarn all accept -D
-                _ => "-D",
-            }
-            .to_string(),
-        );
-    }
-    cmd_args.push(plugin_name.to_string());
+    let cmd_args = plugin_install_args(&pm, plugin_name, dev);
+    let lockfile = lockfile_for(&pm);
+    let lock_before = std::fs::read_to_string(lockfile).unwrap_or_default();
 
     println!(
         "  \x1b[36m→\x1b[0m Installing {} via {}...",
@@ -339,6 +387,16 @@ pub fn install_plugin(plugin_name: &str, dev: bool) -> Result<()> {
     }
 
     println!("  \x1b[32m✓\x1b[0m Installed {}", plugin_name);
+    let lock_after = std::fs::read_to_string(lockfile).unwrap_or_default();
+    let (added, removed) = lockfile_diff(&lock_before, &lock_after);
+    println!(
+        "  \x1b[90mlockfile {lockfile}: +{} / -{} lines (review with `git diff {lockfile}`)\x1b[0m",
+        added.len(),
+        removed.len()
+    );
+    for line in added.iter().take(20) {
+        println!("  \x1b[32m+ {line}\x1b[0m");
+    }
 
     // Suggest adding to pledge.config.ts
     println!("\n  \x1b[90m→\x1b[0m Add to pledge.config.ts:");
@@ -677,8 +735,27 @@ pub fn sign_plugin(
     identity: &str,
     secret_key_hex: &str,
     capabilities: &[crate::plugin_system::PluginCapability],
+    wasm_policy: &crate::plugin_system::WasmSidecarPolicy,
 ) -> Result<std::path::PathBuf> {
+    use crate::plugin_system::PluginCapability;
     use ed25519_dalek::{Signer, SigningKey};
+
+    // A sidecar that grants preopens without a filesystem capability is a
+    // contradiction — the WASM host refuses it at load time, so refuse to
+    // sign it too rather than emit an unloadable artifact.
+    if !wasm_policy.preopens.is_empty()
+        && !capabilities.iter().any(|c| {
+            matches!(
+                c,
+                PluginCapability::FileSystemRead | PluginCapability::FileSystemWrite
+            )
+        })
+    {
+        anyhow::bail!(
+            "WASI preopens require a filesystem capability — sign again with \
+             --capability fs:read (or fs:write), or drop --wasi-preopen"
+        );
+    }
 
     let bytes = std::fs::read(path)
         .map_err(|e| anyhow::anyhow!("Failed to read plugin {}: {e}", path.display()))?;
@@ -717,6 +794,7 @@ pub fn sign_plugin(
             verified: false,
         },
         capabilities: capabilities.to_vec(),
+        wasm: wasm_policy.clone(),
     };
 
     let sidecar_path = {
@@ -752,10 +830,10 @@ pub fn generate_signing_key() -> (String, String) {
 /// Directory holding plugin signing keys. `PLEDGE_KEYRING_DIR` overrides
 /// the default (used by tests and CI); absent, it's `~/.pledge/keys`.
 pub fn keyring_dir() -> Option<std::path::PathBuf> {
-    if let Some(dir) = std::env::var_os("PLEDGE_KEYRING_DIR") {
-        if !dir.is_empty() {
-            return Some(std::path::PathBuf::from(dir));
-        }
+    if let Some(dir) = std::env::var_os("PLEDGE_KEYRING_DIR")
+        && !dir.is_empty()
+    {
+        return Some(std::path::PathBuf::from(dir));
     }
     let home = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE"))?;
     Some(std::path::Path::new(&home).join(".pledge").join("keys"))
@@ -1277,5 +1355,22 @@ mod tests {
         ] {
             assert!(!is_valid_plugin_spec(bad), "{bad} should be invalid");
         }
+    }
+
+    /// ROADMAP goal 85 / SECURITY-100 #87: installs pin exact versions for
+    /// every package manager, and the lockfile summary sees the change.
+    #[test]
+    fn plugin_install_pins_exact_versions_and_summarizes_lockfile() {
+        for pm in ["npm", "pnpm", "yarn", "bun"] {
+            let args = plugin_install_args(pm, "pledge-plugin-x", true);
+            assert!(
+                args.iter().any(|a| a == "--save-exact" || a == "--exact"),
+                "{pm}: {args:?}"
+            );
+            assert_eq!(args.last().unwrap(), "pledge-plugin-x");
+        }
+        let (added, removed) = lockfile_diff("a: 1\nb: 2\n", "a: 1\nc: 3\n");
+        assert_eq!(added, ["c: 3"]);
+        assert_eq!(removed, ["b: 2"]);
     }
 }

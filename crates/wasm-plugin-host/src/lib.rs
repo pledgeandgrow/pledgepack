@@ -33,7 +33,7 @@
 //! The second-class tier (JS shim, opaque cache) is in `pledgepack-js-plugin-host`.
 
 use anyhow::Result;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use tracing::{debug, info};
 
 // Generate Rust bindings from the WIT contract.
@@ -45,16 +45,20 @@ wasmtime::component::bindgen!({
 
 // ─── WASI Integration ─────────────────────────────────────────────────
 //
-// Plugins built with `cargo component` and `wit-bindgen` may import
-// `wasi:cli/environment` and `wasi:cli/exit` (from the wit-bindgen runtime).
-// We provide a restricted WASI context:
-// - No filesystem access
-// - No network access
+// SECURITY-100 goal 41: the linker binds a deliberately small WASI surface.
+// The *base set* is the harmless runtime interfaces a Rust/wit-bindgen guest
+// needs merely to initialise — `wasi:io/*` (resource plumbing), `wasi:clocks/*`,
+// and `wasi:cli/*` (environment, exit, stdin/stdout/stderr, terminal-*) — all
+// inert under the restricted `WasiCtx`:
+// - No filesystem access (unless the signed sidecar declares fs:read/fs:write,
+//   and then only over approved preopened directories — goal 43)
+// - No network access (sockets are never linked — goal 50)
 // - Environment variables: empty (plugins can't read host env)
 // - Args: empty
-// - Stdin/stdout/stderr: discarded
+// - Stdin/stdout/stderr: empty/discarded
 //
-// This maintains the sandbox while allowing wit-bindgen-based plugins to load.
+// Everything else (`wasi:sockets`, `wasi:random`, `wasi:http`, …) is never
+// bound, so a component importing it fails at instantiation.
 
 use wasmtime_wasi::{WasiCtx, WasiCtxBuilder, WasiCtxView, WasiView};
 
@@ -65,9 +69,10 @@ use wasmtime_wasi::{WasiCtx, WasiCtxBuilder, WasiCtxView, WasiView};
 /// Each plugin has its own `Store` (instance state) and a handle to the
 /// instantiated component. The host calls hooks via the handle.
 ///
-/// The plugin is sandboxed: no filesystem, no network. The only WASI
-/// imports provided are `wasi:cli/environment` and `wasi:cli/exit`
-/// (required by wit-bindgen runtime), with empty environment and args.
+/// The plugin is sandboxed: no filesystem or network unless the signed
+/// sidecar grants a filesystem capability (SECURITY-100 goals 41–43).
+/// The linked WASI surface is the harmless runtime base set only, with
+/// empty environment/args and discarded stdio.
 pub struct WasmPlugin {
     /// The plugin metadata (from `plugin-metadata` hook)
     metadata: PluginMetadata,
@@ -88,6 +93,33 @@ pub struct WasmPlugin {
 /// `(specifier, importer) -> resolved id`. Supplied by the embedder (e.g. a
 /// closure over the build engine's resolver).
 pub type ImportResolver = std::sync::Arc<dyn Fn(&str, &str) -> Option<String> + Send + Sync>;
+
+/// SECURITY-100 goal 43: one approved WASI preopen — a host directory,
+/// canonicalized and proven inside the configured preopen root, that the
+/// guest sees mounted at `guest_path`.
+#[derive(Clone, Debug)]
+pub struct WasmPreopen {
+    /// Canonicalized host directory (already verified inside the root).
+    pub host_path: PathBuf,
+    /// Mount name the guest sees (e.g. `"assets"` → `assets/...`).
+    pub guest_path: String,
+    /// Mounted read-write (`fs:write` declared) or read-only (`fs:read`).
+    pub writable: bool,
+}
+
+/// SECURITY-100 goals 41–43: the per-plugin sandbox policy the host derives
+/// from the signed sidecar — which WASI surfaces the linker binds and which
+/// resource limits the store enforces.
+#[derive(Clone, Debug, Default)]
+pub struct WasmSandboxPolicy {
+    /// Link `wasi:filesystem/types` + `wasi:filesystem/preopens`. Set only
+    /// when the sidecar declares `fs:read` or `fs:write`.
+    pub filesystem: bool,
+    /// Approved preopen directories (goal 43).
+    pub preopens: Vec<WasmPreopen>,
+    /// Per-plugin resource limits (goal 42). `None` = host defaults.
+    pub limits: Option<WasmLimits>,
+}
 
 /// State stored in the wasmtime Store for each plugin instance.
 pub struct PluginState {
@@ -116,16 +148,16 @@ pub struct PluginState {
 }
 
 impl PluginState {
-    fn new(name: String) -> Self {
+    fn new(name: String, wasi: WasiCtx, limits: &WasmLimits) -> Self {
         Self {
             import_resolver: None,
             name,
             initialized: false,
-            wasi: restricted_wasi_ctx(),
+            wasi,
             table: wasmtime::component::ResourceTable::new(),
             host_config: String::from("{}"),
             emitted_files: Vec::new(),
-            limits: WasmLimits::default().store_limits(),
+            limits: limits.store_limits(),
         }
     }
 
@@ -174,7 +206,18 @@ impl PledgepackPluginImports for PluginState {
     }
 
     fn emit_file(&mut self, name: String, content: String) -> bool {
-        // Store the emitted file — the host can retrieve it later
+        // SECURITY-100 goal 47: the emitted name is plugin-controlled data
+        // that a downstream consumer may treat as an output path — reject
+        // anything that isn't a plain relative filename *here*, at the host
+        // boundary, rather than trusting every consumer to validate it.
+        if !is_safe_emitted_name(&name) {
+            tracing::warn!(
+                "[plugin:{}] emit-file refused unsafe output name {:?}",
+                self.name,
+                name
+            );
+            return false;
+        }
         self.emitted_files.push((name, content));
         true
     }
@@ -191,14 +234,154 @@ impl PledgepackPluginImports for PluginState {
     }
 }
 
-/// Create a restricted WASI context — no filesystem, no network,
-/// empty environment, empty args, discarded stdio.
-fn restricted_wasi_ctx() -> WasiCtx {
+/// Create a restricted WASI context — no filesystem (beyond the approved
+/// preopens), no network, empty environment, empty args, discarded stdio.
+fn restricted_wasi_ctx(preopens: &[WasmPreopen]) -> Result<WasiCtx> {
     // Do NOT inherit stdio — plugins should not write to stdout/stderr.
     // This matches the sandbox documentation above, which states that
     // stdin/stdout/stderr are discarded. Inheriting stdio would let a
     // plugin pollute the host process's output streams.
-    WasiCtxBuilder::new().build()
+    let mut builder = WasiCtxBuilder::new();
+    // SECURITY-100 goal 43: each preopen was already canonicalized and
+    // proven inside the approved root by `load_plugin`; mount read-only
+    // unless the sidecar also declared `fs:write`.
+    for preopen in preopens {
+        let perms = if preopen.writable {
+            wasmtime_wasi::FsPerms::ReadWrite
+        } else {
+            wasmtime_wasi::FsPerms::ReadOnly
+        };
+        builder
+            .preopened_dir(&preopen.host_path, &preopen.guest_path, perms)
+            .map_err(|e| {
+                anyhow::anyhow!(
+                    "Failed to preopen {} for the guest: {e}",
+                    preopen.guest_path
+                )
+            })?;
+    }
+    Ok(builder.build())
+}
+
+/// SECURITY-100 goal 47: an emitted filename must be a plain relative path —
+/// no separators walking out, no drive/anchor prefixes, no virtual-module
+/// markers. Consumers write these under their own output directory, so the
+/// check is on the *shape* of the name, not on host paths.
+fn is_safe_emitted_name(name: &str) -> bool {
+    if name.is_empty() || name.len() > 255 || name.contains('\0') {
+        return false;
+    }
+    if name.starts_with('/') || name.starts_with('\\') || name.starts_with('~') {
+        return false;
+    }
+    // Windows drive prefix ("C:foo") or UNC-ish ("C:\\foo").
+    if name.len() >= 2 && name.as_bytes()[1] == b':' && name.as_bytes()[0].is_ascii_alphabetic() {
+        return false;
+    }
+    !std::path::Path::new(name).components().any(|c| {
+        matches!(
+            c,
+            std::path::Component::ParentDir | std::path::Component::RootDir
+        )
+    })
+}
+
+/// SECURITY-100 goal 43: a sidecar preopen's mount name must be a plain
+/// relative path — no anchors, drive letters, `..`, or NULs. The host-side
+/// confinement check happens against the canonicalized path separately.
+fn is_safe_guest_preopen_name(name: &str) -> bool {
+    is_safe_emitted_name(name) && !name.contains('\\')
+}
+
+/// SECURITY-100 goal 47: `C:\…`/`C:/…`-style drive prefixes that
+/// `Path::is_absolute` doesn't catch uniformly across platforms.
+fn has_windows_drive_prefix(id: &str) -> bool {
+    let b = id.as_bytes();
+    b.len() >= 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && (b[2] == b'\\' || b[2] == b'/')
+}
+
+/// SECURITY-100 goal 47: validate a plugin-returned module id the same way
+/// the JS pipeline's path guard does — `\0`-prefixed virtual ids and bare
+/// specifiers pass; anything path-shaped must stay inside `project_root`
+/// (absolute) and never walk `..` (relative). With no root configured,
+/// absolute-path-shaped ids are refused outright.
+fn validate_output_id(project_root: Option<&Path>, id: &str) -> bool {
+    if id.is_empty() || (id.contains('\0') && !id.starts_with('\0')) {
+        return false;
+    }
+    if id.starts_with('\0') {
+        return true; // virtual module convention (mirrors Rollup/Vite)
+    }
+    let p = Path::new(id);
+    // Treat every anchor form as "rooted" on every platform —
+    // `Path::is_absolute` is false for `/x` and `\x` on Windows, which
+    // would otherwise smuggle absolute POSIX paths past the root check.
+    let rooted = p.is_absolute()
+        || id.starts_with('/')
+        || id.starts_with('\\')
+        || has_windows_drive_prefix(id);
+    if rooted {
+        // `..` components defeat a lexical starts_with check.
+        if p.components()
+            .any(|c| matches!(c, std::path::Component::ParentDir))
+        {
+            return false;
+        }
+        let Some(root) = project_root else {
+            return false;
+        };
+        return p.starts_with(root);
+    }
+    !p.components()
+        .any(|c| matches!(c, std::path::Component::ParentDir))
+}
+
+/// SECURITY-100 goal 48: cap and scrub the text a wasmtime error hands back
+/// to a caller. Trap messages can embed wasm backtraces (unbounded length)
+/// and WASI host errors can embed absolute host paths — neither belongs in
+/// an error propagated to users or logs.
+fn sanitize_wasm_error(e: &wasmtime::Error) -> String {
+    const MAX_LEN: usize = 2048;
+    let msg = e.to_string();
+    // Keep only the first line: everything after is backtrace/context noise
+    // that may name guest internals or host paths.
+    let first_line = msg.lines().next().unwrap_or("wasm error");
+    // Scrub anything that looks like an absolute host path. WASI host errors
+    // and file I/O errors are the realistic leak vectors; module ids and
+    // hook names are relative and unaffected.
+    let scrubbed = scrub_absolute_paths(first_line);
+    if scrubbed.chars().count() > MAX_LEN {
+        format!(
+            "{}…[truncated]",
+            scrubbed.chars().take(MAX_LEN).collect::<String>()
+        )
+    } else {
+        scrubbed
+    }
+}
+
+/// Replace absolute-path-looking tokens with `<path>`. Applied to the inner
+/// error text only — the plugin path a caller itself supplied stays in the
+/// outer message.
+fn scrub_absolute_paths(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for token in text.split(' ') {
+        let cleaned = token.trim_matches(|c: char| c == '"' || c == '\'');
+        let looks_absolute = cleaned.starts_with('/')
+            || cleaned.starts_with("\\\\")
+            || (cleaned.len() > 2
+                && cleaned.as_bytes()[1] == b':'
+                && cleaned.as_bytes()[0].is_ascii_alphabetic()
+                && (cleaned.as_bytes()[2] == b'\\' || cleaned.as_bytes()[2] == b'/'));
+        if looks_absolute && cleaned.len() > 1 {
+            out.push_str("<path>");
+        } else {
+            out.push_str(token);
+        }
+        out.push(' ');
+    }
+    out.pop();
+    out
 }
 
 impl WasmPlugin {
@@ -240,7 +423,33 @@ impl WasmPlugin {
     /// `path` is only used for diagnostics. Signature-checked loads pass the
     /// exact bytes that were hashed, so the file cannot be swapped between
     /// verification and instantiation.
+    ///
+    /// Loads under the default (fully restricted) sandbox policy — see
+    /// [`load_from_bytes_with_policy`](Self::load_from_bytes_with_policy) for
+    /// the sidecar-driven variant.
     pub fn load_from_bytes(path: &Path, bytes: &[u8], engine: &wasmtime::Engine) -> Result<Self> {
+        Self::load_from_bytes_with_policy(path, bytes, engine, &WasmSandboxPolicy::default())
+    }
+
+    /// Load and instantiate under an explicit sandbox policy (SECURITY-100
+    /// goals 41–43). `policy` controls which WASI interfaces the linker
+    /// binds (`filesystem`), which directories the context preopens, and
+    /// which resource limits the store enforces from the very first guest
+    /// call — including the `plugin-metadata` invocation.
+    pub fn load_from_bytes_with_policy(
+        path: &Path,
+        bytes: &[u8],
+        engine: &wasmtime::Engine,
+        policy: &WasmSandboxPolicy,
+    ) -> Result<Self> {
+        if !policy.preopens.is_empty() && !policy.filesystem {
+            anyhow::bail!(
+                "Sandbox policy for {} grants preopens without filesystem linkage — refusing",
+                path.display()
+            );
+        }
+        let limits = policy.limits.clone().unwrap_or_default();
+
         // Compile the component (validates against the WIT contract)
         let component = wasmtime::component::Component::new(engine, bytes).map_err(|e| {
             anyhow::anyhow!("Failed to compile WASM component {}: {}", path.display(), e)
@@ -248,42 +457,39 @@ impl WasmPlugin {
 
         // Create the store with plugin state
         // The store owns the plugin's memory — this is the sandbox boundary
-        let mut store = wasmtime::Store::new(engine, PluginState::new("unknown".to_string()));
+        let wasi = restricted_wasi_ctx(&policy.preopens).map_err(|e| {
+            anyhow::anyhow!("Failed to build WASI context for {}: {}", path.display(), e)
+        })?;
+        let mut store = wasmtime::Store::new(
+            engine,
+            PluginState::new("unknown".to_string(), wasi, &limits),
+        );
 
         // G7.3: Enforce CPU and memory limits on the store
-        // Fuel: prevents infinite loops (DEFAULT_FUEL instructions per invocation)
-        // Memory: caps linear memory growth to DEFAULT_MEMORY_MAX_BYTES (the
-        // limiter's closure borrows the `StoreLimits` already built into
-        // `PluginState::new` — `Store::limiter` requires a reference into
-        // existing state, not a value constructed fresh inside the closure).
+        // Fuel: prevents infinite loops (limits.fuel_per_call instructions
+        // per invocation). Memory: caps linear memory growth to
+        // limits.memory_bytes (the limiter's closure borrows the
+        // `StoreLimits` built into `PluginState` — `Store::limiter` requires
+        // a reference into existing state, not a value constructed fresh
+        // inside the closure).
         store
-            .set_fuel(DEFAULT_FUEL)
+            .set_fuel(limits.fuel_per_call)
             .map_err(|e| anyhow::anyhow!("Failed to set fuel limit: {}", e))?;
         store.limiter(|state| &mut state.limits);
 
-        // Create a linker with restricted WASI imports.
-        // The plugin gets `wasi:cli/environment` and `wasi:cli/exit` (required
-        // by wit-bindgen runtime) but NO filesystem or network access.
+        // SECURITY-100 goal 41: the linker binds exactly what the policy
+        // declares — the harmless runtime base set every guest needs, plus
+        // `wasi:filesystem` only when the signed sidecar granted it. A
+        // component importing anything else (sockets, http, …) fails at
+        // instantiation because the import simply cannot resolve.
         let mut linker: wasmtime::component::Linker<PluginState> =
             wasmtime::component::Linker::new(engine);
-        // wasmtime-wasi 48 splits WASI into p0/p1/p2 namespaces; preview2
-        // (what wit-bindgen components import) lives under `p2`. Only the two
-        // interfaces the plugin world actually imports are linked —
-        // `cli/environment` and `cli/exit`. Filesystem, sockets, clocks, I/O
-        // streams and the rest are NOT linked, so a component can't even
-        // resolve them at instantiation time (defense-in-depth on top of the
-        // empty `WasiCtx` which already denies every capability).
-        use wasmtime_wasi::cli::{WasiCli, WasiCliView};
-        wasmtime_wasi::p2::bindings::cli::environment::add_to_linker::<PluginState, WasiCli>(
-            &mut linker,
-            PluginState::cli,
-        )
-        .map_err(|e| anyhow::anyhow!("Failed to add wasi:cli/environment: {}", e))?;
-        wasmtime_wasi::p2::bindings::cli::exit::add_to_linker::<PluginState, WasiCli>(
-            &mut linker,
-            PluginState::cli,
-        )
-        .map_err(|e| anyhow::anyhow!("Failed to add wasi:cli/exit: {}", e))?;
+        link_base_wasi(&mut linker)
+            .map_err(|e| anyhow::anyhow!("Failed to link base WASI interfaces: {}", e))?;
+        if policy.filesystem {
+            link_filesystem_wasi(&mut linker)
+                .map_err(|e| anyhow::anyhow!("Failed to link wasi:filesystem: {}", e))?;
+        }
 
         // Item 6: Wire host imports (get-config, emit-file, resolve-import)
         // This allows plugins to call back into the host for config access,
@@ -308,9 +514,12 @@ impl WasmPlugin {
             })?;
 
         // Call the plugin-metadata hook to get the plugin's name and capabilities
-        let metadata = instance
-            .call_plugin_metadata(&mut store)
-            .map_err(|e| anyhow::anyhow!("Failed to call plugin-metadata hook: {}", e))?;
+        let metadata = instance.call_plugin_metadata(&mut store).map_err(|e| {
+            anyhow::anyhow!(
+                "Failed to call plugin-metadata hook: {}",
+                sanitize_wasm_error(&e)
+            )
+        })?;
 
         let name = metadata.name.clone();
         store.data_mut().name = name.clone();
@@ -326,7 +535,7 @@ impl WasmPlugin {
             store,
             instance,
             cumulative_fuel: 0,
-            limits: WasmLimits::default(),
+            limits,
         })
     }
 
@@ -419,7 +628,7 @@ impl WasmPlugin {
     }
 
     /// Whether this plugin implements the `handle-hot-update` hook (added
-    /// in WIT v0.1.3 — PRODUCTION-READINESS-100.md goal 43).
+    /// in WIT v0.1.3 — SECURITY-100.md goal 43).
     pub fn has_handle_hot_update(&self) -> bool {
         self.metadata.hooks.handle_hot_update
     }
@@ -464,7 +673,7 @@ impl WasmPlugin {
         let result = self
             .instance
             .call_resolve_id(&mut self.store, &input)
-            .map_err(|e| anyhow::anyhow!("resolve-id hook failed: {}", e))?;
+            .map_err(|e| anyhow::anyhow!("resolve-id hook failed: {}", sanitize_wasm_error(&e)))?;
 
         if let Some(ref output) = result {
             debug!(
@@ -493,7 +702,7 @@ impl WasmPlugin {
         let result = self
             .instance
             .call_load(&mut self.store, &input)
-            .map_err(|e| anyhow::anyhow!("load hook failed: {}", e))?;
+            .map_err(|e| anyhow::anyhow!("load hook failed: {}", sanitize_wasm_error(&e)))?;
 
         if let Some(ref output) = result {
             debug!(
@@ -531,7 +740,7 @@ impl WasmPlugin {
         let result = self
             .instance
             .call_transform(&mut self.store, &input)
-            .map_err(|e| anyhow::anyhow!("transform hook failed: {}", e))?;
+            .map_err(|e| anyhow::anyhow!("transform hook failed: {}", sanitize_wasm_error(&e)))?;
 
         if let Some(ref output) = result {
             debug!(
@@ -561,7 +770,12 @@ impl WasmPlugin {
         let result = self
             .instance
             .call_transform_index_html(&mut self.store, &input)
-            .map_err(|e| anyhow::anyhow!("transform-index-html hook failed: {}", e))?;
+            .map_err(|e| {
+                anyhow::anyhow!(
+                    "transform-index-html hook failed: {}",
+                    sanitize_wasm_error(&e)
+                )
+            })?;
 
         Ok(result)
     }
@@ -591,7 +805,9 @@ impl WasmPlugin {
         let result = self
             .instance
             .call_render_chunk(&mut self.store, &input)
-            .map_err(|e| anyhow::anyhow!("render-chunk hook failed: {}", e))?;
+            .map_err(|e| {
+                anyhow::anyhow!("render-chunk hook failed: {}", sanitize_wasm_error(&e))
+            })?;
 
         if let Some(ref output) = result {
             debug!(
@@ -611,7 +827,7 @@ impl WasmPlugin {
     /// Returns `None` if the plugin doesn't implement the hook or declines
     /// to handle this particular change (letting the caller fall through to
     /// default HMR resolution, or to the next plugin). See
-    /// PRODUCTION-READINESS-100.md goal 43.
+    /// SECURITY-100.md goal 43.
     pub fn handle_hot_update(
         &mut self,
         file: &str,
@@ -630,7 +846,9 @@ impl WasmPlugin {
         let result = self
             .instance
             .call_handle_hot_update(&mut self.store, &input)
-            .map_err(|e| anyhow::anyhow!("handle-hot-update hook failed: {}", e))?;
+            .map_err(|e| {
+                anyhow::anyhow!("handle-hot-update hook failed: {}", sanitize_wasm_error(&e))
+            })?;
 
         if let Some(ref output) = result {
             debug!(
@@ -651,7 +869,9 @@ impl WasmPlugin {
         }
         self.refill_fuel();
         debug!("[plugin:{}] build-start", self.name());
-        self.instance.call_build_start(&mut self.store)?;
+        self.instance
+            .call_build_start(&mut self.store)
+            .map_err(|e| anyhow::anyhow!("build-start hook failed: {}", sanitize_wasm_error(&e)))?;
         Ok(())
     }
 
@@ -662,7 +882,9 @@ impl WasmPlugin {
         }
         self.refill_fuel();
         debug!("[plugin:{}] build-end", self.name());
-        self.instance.call_build_end(&mut self.store)?;
+        self.instance
+            .call_build_end(&mut self.store)
+            .map_err(|e| anyhow::anyhow!("build-end hook failed: {}", sanitize_wasm_error(&e)))?;
         Ok(())
     }
 
@@ -673,7 +895,11 @@ impl WasmPlugin {
         }
         self.refill_fuel();
         debug!("[plugin:{}] generate-bundle", self.name());
-        self.instance.call_generate_bundle(&mut self.store)?;
+        self.instance
+            .call_generate_bundle(&mut self.store)
+            .map_err(|e| {
+                anyhow::anyhow!("generate-bundle hook failed: {}", sanitize_wasm_error(&e))
+            })?;
         Ok(())
     }
 
@@ -686,7 +912,9 @@ impl WasmPlugin {
         let result = self
             .instance
             .call_configure_server(&mut self.store)
-            .map_err(|e| anyhow::anyhow!("configure-server hook failed: {}", e))?;
+            .map_err(|e| {
+                anyhow::anyhow!("configure-server hook failed: {}", sanitize_wasm_error(&e))
+            })?;
         Ok(result)
     }
 }
@@ -720,7 +948,7 @@ pub struct WasmPluginHost {
     /// Shared engine (kept alive for plugin stores; compilation cache reuse)
     #[allow(dead_code)]
     engine: wasmtime::Engine,
-    /// Optional signature verifier (PRODUCTION-READINESS-100.md goal 12).
+    /// Optional signature verifier (SECURITY-100.md goal 12).
     /// `None` (the default) preserves prior behavior exactly: no signature
     /// lookup, every plugin loads unconditionally. Set via
     /// [`WasmPluginHost::with_signing_verifier`] to require every loaded
@@ -731,8 +959,17 @@ pub struct WasmPluginHost {
     capability_auditor: Option<pledgepack_core::plugin_system::CapabilityAuditor>,
     /// Resolver handed to every loaded plugin for its `resolve-import` host call.
     import_resolver: Option<ImportResolver>,
-    /// Resource limits applied to every plugin loaded through this host.
+    /// Resource limits applied to every plugin loaded through this host
+    /// (the ceiling sidecar `wasm.limits` overrides can only tighten).
     limits: WasmLimits,
+    /// SECURITY-100 goal 43: root that sidecar `wasm.preopens` entries are
+    /// resolved against and must canonicalize inside. `None` falls back to
+    /// the plugin file's parent directory.
+    preopen_root: Option<PathBuf>,
+    /// SECURITY-100 goal 47: root used to validate plugin-returned module
+    /// ids that look like filesystem paths (resolve-id, handle-hot-update).
+    /// When unset, absolute-path-shaped outputs are refused outright.
+    project_root: Option<PathBuf>,
 }
 
 // A plugin's signature plus (optionally) its declared capabilities, read
@@ -751,6 +988,8 @@ impl WasmPluginHost {
             capability_auditor: None,
             import_resolver: None,
             limits: WasmLimits::default(),
+            preopen_root: None,
+            project_root: None,
         })
     }
 
@@ -802,6 +1041,22 @@ impl WasmPluginHost {
         self
     }
 
+    /// SECURITY-100 goal 43: directory that sidecar `wasm.preopens` entries
+    /// resolve against and must canonicalize inside. Defaults to each plugin
+    /// file's own parent directory.
+    pub fn with_preopen_root(mut self, root: impl Into<PathBuf>) -> Self {
+        self.preopen_root = Some(root.into());
+        self
+    }
+
+    /// SECURITY-100 goal 47: project root used to validate plugin-returned
+    /// module ids that look like filesystem paths. Without it, absolute-path
+    /// outputs are refused outright.
+    pub fn with_project_root(mut self, root: impl Into<PathBuf>) -> Self {
+        self.project_root = Some(root.into());
+        self
+    }
+
     /// Load a WASM plugin from a `.wasm` file.
     ///
     /// If a signing verifier is configured (via
@@ -814,31 +1069,219 @@ impl WasmPluginHost {
     /// checked against the auditor's policy, refusing to load if any are
     /// denied. With no verifier/auditor configured (the default), behavior
     /// is unchanged from before this existed: every plugin loads
-    /// unconditionally. See PRODUCTION-READINESS-100.md goals 12-13.
+    /// unconditionally. See SECURITY-100.md goals 12-13.
     pub fn load_plugin(&mut self, path: &Path) -> Result<&str> {
-        let verified_bytes = if self.signing_verifier.is_some() || self.capability_auditor.is_some()
-        {
+        // `trust` carries (verified plugin bytes, parsed sidecar) when
+        // enforcement is configured; the sidecar drives the sandbox policy
+        // the instance loads under (SECURITY-100 goals 41–43).
+        let trust = if self.signing_verifier.is_some() || self.capability_auditor.is_some() {
             self.check_plugin_trust(path)?
         } else {
             None
         };
-        let mut plugin = match verified_bytes {
-            Some(bytes) => WasmPlugin::load_from_bytes(path, &bytes, &default_engine()?)?,
-            None => WasmPlugin::load_from_file(path)?,
+        let policy = self.policy_from_sidecar(path, trust.as_ref().map(|(_, s)| s))?;
+        let mut plugin = match trust {
+            Some((bytes, _)) => {
+                WasmPlugin::load_from_bytes_with_policy(path, &bytes, &default_engine()?, &policy)?
+            }
+            None => {
+                let bytes = std::fs::read(path).map_err(|e| {
+                    anyhow::anyhow!("Failed to read plugin file {}: {}", path.display(), e)
+                })?;
+                WasmPlugin::load_from_bytes_with_policy(path, &bytes, &default_engine()?, &policy)?
+            }
         };
         if let Some(ref resolver) = self.import_resolver {
             plugin.set_import_resolver(Some(resolver.clone()));
         }
-        plugin.set_limits(self.limits.clone());
         let index = self.plugins.len();
         self.plugins.push(plugin);
         Ok(self.plugins[index].name())
     }
 
+    /// SECURITY-100 goals 41–43: derive the sandbox policy a plugin loads
+    /// under from its verified sidecar. With no sidecar (trust enforcement
+    /// off, or none present) the fully restricted default applies — a
+    /// plugin can never *expand* its own sandbox, only the signed +
+    /// audited sidecar can grant it more surface.
+    fn policy_from_sidecar(
+        &self,
+        path: &Path,
+        sidecar: Option<&PluginTrustSidecar>,
+    ) -> Result<WasmSandboxPolicy> {
+        use pledgepack_core::plugin_system::PluginCapability;
+        let Some(sidecar) = sidecar else {
+            // No sidecar: fully restricted WASI, but the host-level limits
+            // (previously applied via `set_limits` after load) still apply —
+            // and now bound even the initial `plugin-metadata` call.
+            return Ok(WasmSandboxPolicy {
+                limits: Some(self.limits.clone()),
+                ..WasmSandboxPolicy::default()
+            });
+        };
+
+        // Goal 41: map declared capabilities to the WASI interfaces the
+        // linker binds. Capabilities the WASM sandbox cannot implement are
+        // refused outright — a plugin must not load believing it has
+        // network or process access it will silently never get.
+        for cap in &sidecar.capabilities {
+            match cap {
+                PluginCapability::FileSystemRead
+                | PluginCapability::FileSystemWrite
+                | PluginCapability::Environment
+                | PluginCapability::CacheAccess
+                | PluginCapability::StdinRead
+                | PluginCapability::StdoutWrite => {}
+                other => anyhow::bail!(
+                    "Plugin {} declares capability {:?} which the WASM sandbox \
+                     cannot provide — refusing to load",
+                    path.display(),
+                    other.as_str()
+                ),
+            }
+        }
+
+        let writable = sidecar
+            .capabilities
+            .contains(&PluginCapability::FileSystemWrite);
+        let filesystem = writable
+            || sidecar
+                .capabilities
+                .contains(&PluginCapability::FileSystemRead);
+
+        // Goal 43: preopens are declared relative to `preopen_root` (the
+        // plugin's own directory by default), must canonicalize inside it,
+        // and mount read-only unless `fs:write` was also declared.
+        let mut preopens = Vec::new();
+        if !sidecar.wasm.preopens.is_empty() {
+            if !filesystem {
+                anyhow::bail!(
+                    "Plugin {} declares wasm.preopens without a filesystem \
+                     capability — refusing to load",
+                    path.display()
+                );
+            }
+            let root = match self.preopen_root.clone() {
+                Some(r) => r,
+                None => path
+                    .parent()
+                    .map(|p| p.to_path_buf())
+                    .unwrap_or_else(|| PathBuf::from(".")),
+            };
+            let root = root
+                .canonicalize()
+                .map_err(|e| anyhow::anyhow!("WASI preopen root {}: {}", root.display(), e))?;
+            for declared in &sidecar.wasm.preopens {
+                // The mount name is what the guest sees — keep it a plain
+                // relative path so it can't smuggle anchors or `..`.
+                if !is_safe_guest_preopen_name(declared) {
+                    anyhow::bail!(
+                        "Plugin {} declares unsafe WASI preopen name {:?} — refusing to load",
+                        path.display(),
+                        declared
+                    );
+                }
+                let candidate = root.join(declared);
+                let canonical = candidate.canonicalize().map_err(|e| {
+                    anyhow::anyhow!(
+                        "WASI preopen {:?} for plugin {} does not resolve: {}",
+                        declared,
+                        path.display(),
+                        e
+                    )
+                })?;
+                if !canonical.starts_with(&root) {
+                    anyhow::bail!(
+                        "WASI preopen {:?} for plugin {} escapes the approved root — refusing to load",
+                        declared,
+                        path.display()
+                    );
+                }
+                if !canonical.is_dir() {
+                    anyhow::bail!(
+                        "WASI preopen {:?} for plugin {} is not a directory — refusing to load",
+                        declared,
+                        path.display()
+                    );
+                }
+                preopens.push(WasmPreopen {
+                    host_path: canonical,
+                    guest_path: declared.clone(),
+                    writable,
+                });
+            }
+        }
+
+        // Goal 42: per-plugin limits from the sidecar, clamped so they can
+        // only *tighten* the host ceiling — a signed plugin cannot grant
+        // itself a bigger budget than the operator configured.
+        let mut limits = self.limits.clone();
+        let ov = &sidecar.wasm.limits;
+        if let Some(v) = ov.fuel_per_call {
+            limits.fuel_per_call = limits.fuel_per_call.min(v.max(1));
+        }
+        if let Some(v) = ov.lifetime_fuel {
+            limits.lifetime_fuel = Some(limits.lifetime_fuel.map_or(v, |m| m.min(v)));
+        }
+        if let Some(v) = ov.memory_bytes {
+            limits.memory_bytes = limits.memory_bytes.min(v as usize);
+        }
+        if let Some(v) = ov.table_elements {
+            limits.table_elements = limits.table_elements.min(v as usize);
+        }
+
+        Ok(WasmSandboxPolicy {
+            filesystem,
+            preopens,
+            limits: Some(limits),
+        })
+    }
+
+    /// SECURITY-100 goal 47: drop a `resolve-id` output whose `id` fails
+    /// `validate_output_id`, warning so the plugin author sees why.
+    fn checked_resolve_output(
+        project_root: Option<&Path>,
+        plugin_name: &str,
+        out: ResolveIdOutput,
+    ) -> Option<ResolveIdOutput> {
+        if validate_output_id(project_root, &out.id) {
+            Some(out)
+        } else {
+            tracing::warn!(
+                "[plugin:{}] resolve-id returned id outside the project root — dropped: {:?}",
+                plugin_name,
+                out.id
+            );
+            None
+        }
+    }
+
+    /// SECURITY-100 goal 47: drop hot-update module ids that fail
+    /// `validate_output_id` (survivors are still returned — one bad id must
+    /// not silently veto the good ones, it gets dropped and logged).
+    fn checked_hot_update_output(
+        project_root: Option<&Path>,
+        plugin_name: &str,
+        mut out: HotUpdateOutput,
+    ) -> Option<HotUpdateOutput> {
+        let before = out.module_ids.len();
+        out.module_ids
+            .retain(|id| validate_output_id(project_root, id));
+        if out.module_ids.len() != before {
+            tracing::warn!(
+                "[plugin:{}] handle-hot-update dropped {} module id(s) outside the project root",
+                plugin_name,
+                before - out.module_ids.len()
+            );
+        }
+        Some(out)
+    }
+
     /// Signature/capability enforcement for [`load_plugin`](Self::load_plugin).
     /// Split out so the happy path (no verifier configured) above stays a
-    /// one-line no-op check.
-    fn check_plugin_trust(&self, path: &Path) -> Result<Option<Vec<u8>>> {
+    /// one-line no-op check. Returns `(plugin bytes, parsed sidecar)` — the
+    /// sidecar then drives `policy_from_sidecar` (SECURITY-100 goals 41–43).
+    fn check_plugin_trust(&self, path: &Path) -> Result<Option<(Vec<u8>, PluginTrustSidecar)>> {
         let sidecar_path = {
             let mut s = path.as_os_str().to_os_string();
             s.push(".sig.json");
@@ -869,11 +1312,9 @@ impl WasmPluginHost {
             );
         }
 
-        let mut verified_bytes = None;
+        let wasm_bytes = std::fs::read(path)
+            .map_err(|e| anyhow::anyhow!("Failed to read plugin file {}: {}", path.display(), e))?;
         if let Some(ref verifier) = self.signing_verifier {
-            let wasm_bytes = std::fs::read(path).map_err(|e| {
-                anyhow::anyhow!("Failed to read plugin file {}: {}", path.display(), e)
-            })?;
             let actual_hash = blake3::hash(&wasm_bytes).to_hex().to_string();
             if !ct_eq(
                 actual_hash.as_bytes(),
@@ -897,7 +1338,6 @@ impl WasmPluginHost {
                 path.display(),
                 sidecar.signature.signer_identity
             );
-            verified_bytes = Some(wasm_bytes);
         }
 
         if let Some(ref auditor) = self.capability_auditor
@@ -918,7 +1358,7 @@ impl WasmPluginHost {
             info!("Plugin {}: capability audit passed", path.display());
         }
 
-        Ok(verified_bytes)
+        Ok(Some((wasm_bytes, sidecar)))
     }
 
     /// Load multiple plugins from a list of paths.
@@ -968,9 +1408,17 @@ impl WasmPluginHost {
         is_entry: bool,
         kind: Option<&str>,
     ) -> Result<Option<ResolveIdOutput>> {
+        let project_root = self.project_root.clone();
         for plugin in &mut self.plugins {
             if let Some(result) = plugin.resolve_id(source, importer, is_entry, kind)? {
-                return Ok(Some(result));
+                // SECURITY-100 goal 47: the id is plugin-controlled — it
+                // must pass the same path discipline as JS plugin returns.
+                let name = plugin.name().to_string();
+                if let Some(checked) =
+                    Self::checked_resolve_output(project_root.as_deref(), &name, result)
+                {
+                    return Ok(Some(checked));
+                }
             }
         }
         Ok(None)
@@ -1091,15 +1539,23 @@ impl WasmPluginHost {
     /// Run `handle-hot-update` across all plugins (first `Some` wins,
     /// matching `resolve_id`/`load` above — not a chain like
     /// `transform`/`render_chunk`, per the WIT contract's ordering note).
-    /// See PRODUCTION-READINESS-100.md goal 43.
+    /// See SECURITY-100.md goal 43.
     pub fn handle_hot_update(
         &mut self,
         file: &str,
         timestamp: u64,
     ) -> Result<Option<HotUpdateOutput>> {
+        let project_root = self.project_root.clone();
         for plugin in &mut self.plugins {
             if let Some(result) = plugin.handle_hot_update(file, timestamp)? {
-                return Ok(Some(result));
+                // SECURITY-100 goal 47: module ids are plugin-controlled —
+                // keep only ids inside the project root / virtual space.
+                let name = plugin.name().to_string();
+                return Ok(Self::checked_hot_update_output(
+                    project_root.as_deref(),
+                    &name,
+                    result,
+                ));
             }
         }
         Ok(None)
@@ -1148,7 +1604,7 @@ impl WasmPluginHost {
 // which is a startup-time panic call sites had no way to see coming from
 // the type signature. `WasmPluginHost::new() -> Result<Self>` (above) is a
 // Result-based path callers must already go through explicitly, so nothing
-// forwards to a `Default` impl — see PRODUCTION-READINESS-100.md goal 50.
+// forwards to a `Default` impl — see SECURITY-100.md goal 50.
 
 // ─── Engine Configuration ─────────────────────────────────────────────
 
@@ -1217,6 +1673,90 @@ impl WasmLimits {
     }
 }
 
+// ─── WASI linking (SECURITY-100 goal 41) ──────────────────────────────
+//
+// The linker is the sandbox's outer wall: a component cannot call a WASI
+// interface that was never bound, because instantiation fails on the
+// unresolved import. Two tiers:
+//
+// - **Base set** (`link_base_wasi`): the harmless *runtime* interfaces a
+//   Rust/wit-bindgen guest needs merely to start — io plumbing (error,
+//   poll, streams), clocks, and the cli stdio/terminal/environment/exit
+//   surface. None of these can reach a host resource: the `WasiCtx` gives
+//   empty env/args, empty stdin, and discarded stdout/stderr, and io only
+//   ever sees resources the guest itself created or we handed it.
+// - **Declared set** (`link_filesystem_wasi`): `wasi:filesystem`, bound
+//   only when the signed sidecar declares `fs:read`/`fs:write` (goal 41)
+//   and mounted only on approved preopened directories (goal 43).
+//
+// Sockets, http, and random are deliberately NOT part of either tier — a
+// component importing them fails to instantiate (goal 50).
+
+/// `HasData` projection for the `wasi:io` family: those interfaces only
+/// need the resource table, not the whole `WasiCtx` (mirrors wasmtime-wasi's
+/// own `add_sync_wasi_io` helper).
+struct HasIo;
+
+impl wasmtime::component::HasData for HasIo {
+    type Data<'a> = &'a mut wasmtime::component::ResourceTable;
+}
+
+/// Bind the always-available harmless WASI runtime interfaces.
+fn link_base_wasi(linker: &mut wasmtime::component::Linker<PluginState>) -> Result<()> {
+    use wasmtime_wasi::cli::{WasiCli, WasiCliView as _};
+    use wasmtime_wasi::clocks::{WasiClocks, WasiClocksView as _};
+    use wasmtime_wasi::p2::bindings::{cli, clocks, sync};
+
+    // wasi:io — resource-table plumbing only (stream/poll/error handles).
+    wasmtime_wasi_io::bindings::wasi::io::error::add_to_linker::<PluginState, HasIo>(
+        linker,
+        |t: &mut PluginState| t.ctx().table,
+    )?;
+    sync::io::poll::add_to_linker::<PluginState, HasIo>(linker, |t: &mut PluginState| {
+        t.ctx().table
+    })?;
+    sync::io::streams::add_to_linker::<PluginState, HasIo>(linker, |t: &mut PluginState| {
+        t.ctx().table
+    })?;
+
+    // wasi:clocks — wall + monotonic. Reading the time is not a capability;
+    // it is required for Rust's `Instant`/timer plumbing to initialise.
+    clocks::wall_clock::add_to_linker::<PluginState, WasiClocks>(linker, PluginState::clocks)?;
+    clocks::monotonic_clock::add_to_linker::<PluginState, WasiClocks>(linker, PluginState::clocks)?;
+
+    // wasi:cli — every member is inert under the restricted ctx: empty
+    // environment/args, empty stdin, discarded stdout/stderr, no terminal.
+    cli::exit::add_to_linker::<PluginState, WasiCli>(linker, PluginState::cli)?;
+    cli::environment::add_to_linker::<PluginState, WasiCli>(linker, PluginState::cli)?;
+    cli::stdin::add_to_linker::<PluginState, WasiCli>(linker, PluginState::cli)?;
+    cli::stdout::add_to_linker::<PluginState, WasiCli>(linker, PluginState::cli)?;
+    cli::stderr::add_to_linker::<PluginState, WasiCli>(linker, PluginState::cli)?;
+    cli::terminal_input::add_to_linker::<PluginState, WasiCli>(linker, PluginState::cli)?;
+    cli::terminal_output::add_to_linker::<PluginState, WasiCli>(linker, PluginState::cli)?;
+    cli::terminal_stdin::add_to_linker::<PluginState, WasiCli>(linker, PluginState::cli)?;
+    cli::terminal_stdout::add_to_linker::<PluginState, WasiCli>(linker, PluginState::cli)?;
+    cli::terminal_stderr::add_to_linker::<PluginState, WasiCli>(linker, PluginState::cli)?;
+    Ok(())
+}
+
+/// Bind `wasi:filesystem` — called only when the signed sidecar declares a
+/// filesystem capability (goal 41). The ctx still gates what the guest can
+/// actually open: only the approved preopened directories exist.
+fn link_filesystem_wasi(linker: &mut wasmtime::component::Linker<PluginState>) -> Result<()> {
+    use wasmtime_wasi::filesystem::{WasiFilesystem, WasiFilesystemView as _};
+    use wasmtime_wasi::p2::bindings::{filesystem, sync};
+
+    sync::filesystem::types::add_to_linker::<PluginState, WasiFilesystem>(
+        linker,
+        PluginState::filesystem,
+    )?;
+    filesystem::preopens::add_to_linker::<PluginState, WasiFilesystem>(
+        linker,
+        PluginState::filesystem,
+    )?;
+    Ok(())
+}
+
 /// Create a default wasmtime engine configured for sandboxed plugin execution.
 ///
 /// Configuration:
@@ -1234,6 +1774,28 @@ fn default_engine() -> Result<wasmtime::Engine> {
     config.wasm_multi_value(true); // multi-value is safe, needed for component model
     // G7.3: Enable fuel consumption for CPU limiting
     config.consume_fuel(true);
+
+    // SECURITY-100 goal 49: pin the unsafe-feature surface off instead of
+    // trusting wasmtime defaults, which can change between releases.
+    // - threads + shared memory: a guest could otherwise keep state outside
+    //   its store and dodge the per-store sandbox (and hit shared-memory
+    //   UB on partial traps).
+    config.wasm_threads(false);
+    config.shared_memory(false);
+    // - relaxed SIMD: non-deterministic results across hosts (different
+    //   CPUs produce different outputs) — breaks build determinism.
+    config.wasm_relaxed_simd(false);
+    // - GC/function-references/tail-call/extended-const: nothing in the
+    //   plugin world needs them; every extra feature is compile+runtime
+    //   surface a malicious module can exercise.
+    config.wasm_gc(false);
+    config.wasm_function_references(false);
+    config.wasm_tail_call(false);
+    config.wasm_extended_const(false);
+    // - memory64 + custom page sizes: a 64-bit or custom-paged memory
+    //   would sidestep the 32-bit StoreLimits accounting.
+    config.wasm_memory64(false);
+    config.wasm_custom_page_sizes(false);
 
     wasmtime::Engine::new(&config)
         .map_err(|e| anyhow::anyhow!("Failed to create wasmtime engine: {}", e))
@@ -1469,7 +2031,7 @@ impl WasmPluginHostBridge {
     }
 
     /// Run `handle-hot-update` on all plugins (thread-safe, first `Some`
-    /// wins). See PRODUCTION-READINESS-100.md goal 43.
+    /// wins). See SECURITY-100.md goal 43.
     pub fn handle_hot_update(&self, file: &str, timestamp: u64) -> Result<Option<HotUpdateOutput>> {
         self.host.lock().handle_hot_update(file, timestamp)
     }
@@ -1581,6 +2143,12 @@ pub struct PluginInstancePool {
     max_size: usize,
     /// Number of instances currently checked out (acquired but not released).
     active: std::sync::atomic::AtomicUsize,
+    /// SECURITY-100 goal 44: the plugin name this pool is pinned to. A pool
+    /// is only safe to share between instances of *the same plugin* —
+    /// handing a caller plugin B's warmed state (heap, env-derived globals)
+    /// when it asked for plugin A would be a cross-plugin state leak. The
+    /// first instance released pins the name; later mismatches are dropped.
+    identity: parking_lot::Mutex<Option<String>>,
 }
 
 /// Statistics about the instance pool.
@@ -1634,19 +2202,64 @@ impl<'a> PoolSlot<'a> {
     }
 
     /// Attach a freshly-instantiated plugin to this slot so it is returned to
-    /// the pool when the slot is dropped.
+    /// the pool when the slot is dropped. An instance whose name doesn't
+    /// match the pool's pinned identity is dropped instead (goal 44).
     pub fn attach(&mut self, instance: WasmPlugin) {
+        if !self.pool.accepts(&instance) {
+            return;
+        }
         self.instance = Some(instance);
     }
 }
 
 impl PluginInstancePool {
     /// Create a new pool with the given (maximum) size.
+    ///
+    /// # Pool hygiene (SECURITY-100 goal 44)
+    ///
+    /// The pool pins itself to the name of the first instance released into
+    /// it and silently drops instances of any *other* plugin — a slot must
+    /// never hand a caller the warmed state of a different plugin.
+    ///
+    /// Reuse semantics within one plugin: a released instance keeps its
+    /// guest state (heap, globals) — pooling is warm reuse, *not* a reset,
+    /// which is what makes it useful in dev-server loops. Callers that need
+    /// a clean instance (e.g. a new build) must not pool; per-plugin
+    /// isolation is guaranteed by construction because each `WasmPlugin`
+    /// owns its own `Store`.
     pub fn new(pool_size: usize) -> Self {
         Self {
             available: parking_lot::Mutex::new(Vec::with_capacity(pool_size)),
             max_size: pool_size,
             active: std::sync::atomic::AtomicUsize::new(0),
+            identity: parking_lot::Mutex::new(None),
+        }
+    }
+
+    /// Whether `instance` may enter this pool (goal 44): pins the pool to
+    /// the first plugin name seen, then admits only matching names.
+    fn accepts(&self, instance: &WasmPlugin) -> bool {
+        self.accepts_name(instance.name())
+    }
+
+    /// The name-level core of [`accepts`](Self::accepts), split out for
+    /// tests — the pin/refuse decision depends only on the plugin identity,
+    /// not on a live instance.
+    fn accepts_name(&self, plugin_name: &str) -> bool {
+        let mut identity = self.identity.lock();
+        match identity.as_deref() {
+            None => {
+                *identity = Some(plugin_name.to_string());
+                true
+            }
+            Some(name) if name == plugin_name => true,
+            Some(name) => {
+                tracing::warn!(
+                    "plugin instance pool pinned to {name:?} refused instance of {plugin_name:?} — \
+                     use a separate pool per plugin (cross-plugin reuse would leak state)"
+                );
+                false
+            }
         }
     }
 
@@ -1671,8 +2284,12 @@ impl PluginInstancePool {
     /// The pool cannot create `WasmPlugin` instances itself (it has no
     /// `.wasm` path or engine), so callers must instantiate plugins and hand
     /// them to the pool via this method (or `release`). If the cache is
-    /// already full, the instance is dropped.
+    /// already full, the instance is dropped. Instances of a different
+    /// plugin than the pool's pinned identity are refused (goal 44).
     pub fn populate(&self, instance: WasmPlugin) {
+        if !self.accepts(&instance) {
+            return;
+        }
         let mut avail = self.available.lock();
         if avail.len() < self.max_size {
             avail.push(instance);
@@ -1697,8 +2314,13 @@ impl PluginInstancePool {
     }
 
     /// Release an instance back to the pool's cache (without going through a
-    /// `PoolSlot`). If the cache is already full, the instance is dropped.
+    /// `PoolSlot`). If the cache is already full, or the instance belongs to
+    /// a different plugin than the pool's pinned identity, it is dropped
+    /// (goal 44).
     pub fn release(&self, instance: WasmPlugin) {
+        if !self.accepts(&instance) {
+            return;
+        }
         let mut avail = self.available.lock();
         if avail.len() < self.max_size {
             avail.push(instance);
@@ -2057,7 +2679,7 @@ pub struct ProfileResult {
 /// whether a *plugin* can declare the hook. See
 /// `pledgepack_core::plugin_system::PLUGIN_HOOK_NAMES` for the canonical
 /// hook-name list this should be checked against, and
-/// PRODUCTION-READINESS-100.md goals 45-46. `wasm-plugin-host` has genuine,
+/// SECURITY-100.md goals 45-46. `wasm-plugin-host` has genuine,
 /// hand-verified support for every hook in the WIT contract as of v0.1.3.
 pub fn host_supports_hook(hook_name: &str) -> bool {
     pledgepack_core::plugin_system::PLUGIN_HOOK_NAMES.contains(&hook_name)
@@ -2182,7 +2804,7 @@ mod tests {
         assert!(result.is_err());
     }
 
-    /// Regression tests for goals 12-13 (PRODUCTION-READINESS-100.md): with
+    /// Regression tests for goals 12-13 (SECURITY-100.md): with
     /// no verifier/auditor configured, `check_plugin_trust` must never be
     /// invoked at all — covered implicitly by every other test in this file
     /// still passing unmodified. These specifically cover the *enabled*
@@ -2473,17 +3095,20 @@ mod tests {
     #[test]
     fn instance_pool_acquire_or_load_propagates_loader_errors_and_restores_counter() {
         let pool = PluginInstancePool::new(2);
-        let err = pool
-            .acquire_or_load(|| Err(anyhow::anyhow!("loader failed")))
-            .err()
-            .expect("loader error must propagate");
+        let Err(err) = pool.acquire_or_load(|| Err(anyhow::anyhow!("loader failed"))) else {
+            panic!("loader error must propagate");
+        };
         assert!(err.to_string().contains("loader failed"));
         assert_eq!(pool.stats().active, 0);
     }
 
     #[test]
     fn resolve_import_delegates_to_embedder_resolver() {
-        let mut state = PluginState::new("t".to_string());
+        let mut state = PluginState::new(
+            "t".to_string(),
+            restricted_wasi_ctx(&[]).unwrap(),
+            &WasmLimits::default(),
+        );
         // No resolver installed: unresolved.
         assert_eq!(
             PledgepackPluginImports::resolve_import(&mut state, "x".into(), "/a.js".into()),
@@ -2703,5 +3328,327 @@ mod ct_eq_tests {
         assert!(!ct_eq(b"abc", b"abd"));
         assert!(!ct_eq(b"abc", b"ab"));
         assert!(!ct_eq(b"\x00", b"\x01"));
+    }
+}
+
+// ─── SECURITY-100 Section E regression tests ──────────────────────────
+
+#[cfg(test)]
+mod security_100_section_e {
+    use super::*;
+    use pledgepack_core::plugin_system::{
+        PluginCapability, PluginSignature, PluginTrustSidecar, WasmSidecarPolicy,
+    };
+
+    /// Build a syntactically valid sidecar (signature fields are dummies —
+    /// the tests that use this either skip signature verification or test
+    /// policy logic, which doesn't read them).
+    fn test_sidecar() -> PluginTrustSidecar {
+        PluginTrustSidecar {
+            format_version: 1,
+            algorithm: "ed25519-blake3".to_string(),
+            signature: PluginSignature {
+                plugin_name: "p".to_string(),
+                version: "0.0.0".to_string(),
+                wasm_hash: "00".repeat(32),
+                signer_public_key: "00".repeat(32),
+                signature: "00".repeat(64),
+                signer_identity: "test".to_string(),
+                timestamp: 0,
+                verified: false,
+            },
+            capabilities: Vec::new(),
+            wasm: WasmSidecarPolicy::default(),
+        }
+    }
+
+    // ── Goal 49: unsafe WASM features pinned off ──────────────────
+
+    #[test]
+    fn engine_rejects_shared_memory_modules() {
+        // A shared memory requires the threads proposal — it must fail at
+        // compile time against the hardened engine.
+        let engine = default_engine().unwrap();
+        let wat = r#"(module (memory 1 1 shared))"#;
+        let err =
+            wasmtime::Module::new(&engine, wat).expect_err("shared-memory module must not compile");
+        // The top context is generic ("failed to parse"); the feature name
+        // lives in the source chain — check the full `{:?}` rendering.
+        let full = format!("{err:?}");
+        assert!(
+            full.contains("threads") || full.contains("shared"),
+            "unexpected error: {full}"
+        );
+    }
+
+    #[test]
+    fn engine_rejects_relaxed_simd() {
+        let engine = default_engine().unwrap();
+        let wat = r#"(module
+            (func (result v128)
+                (i8x16.relaxed_swizzle
+                    (v128.const i8x16 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0)
+                    (v128.const i8x16 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0))))"#;
+        assert!(
+            wasmtime::Module::new(&engine, wat).is_err(),
+            "relaxed-SIMD module must not compile against the hardened engine"
+        );
+    }
+
+    #[test]
+    fn engine_rejects_memory64() {
+        let engine = default_engine().unwrap();
+        let wat = r#"(module (memory i64 1))"#;
+        assert!(
+            wasmtime::Module::new(&engine, wat).is_err(),
+            "memory64 module must not compile against the hardened engine"
+        );
+    }
+
+    // ── Goal 46: WIT world minimization — regression lock ─────────
+
+    #[test]
+    fn wit_world_declares_only_three_host_imports() {
+        // The host-side import surface is exactly get-config, emit-file and
+        // resolve-import. Every additional `import` in the world widens what
+        // plugins can ask the host to do; this test fails if one is added
+        // without an explicit security review updating the count.
+        let wit = include_str!("../../../wit/world.wit");
+        let imports: Vec<&str> = wit
+            .lines()
+            .map(str::trim)
+            .filter(|l| l.starts_with("import "))
+            .collect();
+        assert_eq!(
+            imports.len(),
+            3,
+            "world.wit must declare exactly three host imports; found: {imports:?}"
+        );
+        for name in ["get-config", "emit-file", "resolve-import"] {
+            assert!(
+                imports
+                    .iter()
+                    .any(|l| l.starts_with(&format!("import {name}"))),
+                "expected host import {name} in world.wit"
+            );
+        }
+    }
+
+    // ── Goal 47: host-side result validation ──────────────────────
+
+    #[test]
+    fn emit_file_refuses_traversal_names() {
+        let mut state = PluginState::new(
+            "t".to_string(),
+            restricted_wasi_ctx(&[]).unwrap(),
+            &WasmLimits::default(),
+        );
+        for bad in [
+            "../evil.js",
+            "..\\evil.js",
+            "/abs/evil.js",
+            "C:\\evil.js",
+            "a/../../evil.js",
+            "",
+            "a\0b.js",
+        ] {
+            assert!(
+                !PledgepackPluginImports::emit_file(&mut state, bad.into(), "x".into()),
+                "emit-file must refuse {bad:?}"
+            );
+        }
+        assert!(PledgepackPluginImports::emit_file(
+            &mut state,
+            "assets/out.css".into(),
+            "x".into()
+        ));
+        assert_eq!(state.emitted_files().len(), 1);
+        assert_eq!(state.emitted_files()[0].0, "assets/out.css");
+    }
+
+    #[test]
+    fn output_id_validation_matches_js_path_guard() {
+        let root = Path::new("/proj");
+        let some_root = Some(root);
+        // Virtual ids and bare specifiers pass.
+        assert!(validate_output_id(some_root, "\0virtual:x"));
+        assert!(validate_output_id(some_root, "react"));
+        assert!(validate_output_id(some_root, "@scope/pkg"));
+        assert!(validate_output_id(some_root, "src/main.js"));
+        // Escapes and wrong roots fail.
+        assert!(!validate_output_id(some_root, "../outside.js"));
+        assert!(!validate_output_id(some_root, "src/../../outside.js"));
+        assert!(!validate_output_id(some_root, "/etc/passwd"));
+        assert!(!validate_output_id(some_root, "/proj/../etc/passwd"));
+        // Absolute ids inside the root pass; without a root they are refused.
+        assert!(validate_output_id(some_root, "/proj/src/a.js"));
+        assert!(!validate_output_id(None, "/proj/src/a.js"));
+        assert!(!validate_output_id(None, ""));
+        // Windows drive prefixes are refused without a matching root.
+        assert!(!validate_output_id(some_root, "C:\\Windows\\x.js"));
+    }
+
+    // ── Goal 48: trap sanitization ────────────────────────────────
+
+    #[test]
+    fn wasm_error_is_first_line_only_and_path_free() {
+        let e = wasmtime::Error::msg(
+            "wasm `unreachable` in C:\\Users\\dev\\secret\\plugin.wasm\n\
+             wasm backtrace:\n    0: 0x1234 - <module>!f\n    1: 0x5678 - <module>!g",
+        );
+        let s = sanitize_wasm_error(&e);
+        assert!(!s.contains("backtrace"), "backtrace elided: {s}");
+        assert!(!s.contains("C:\\"), "host path scrubbed: {s}");
+        assert!(!s.contains("secret"), "host path scrubbed: {s}");
+        assert!(s.contains("<path>"), "path replaced: {s}");
+        assert!(!s.contains('\n'), "single line: {s}");
+    }
+
+    #[test]
+    fn wasm_error_is_length_bounded() {
+        let long = "x".repeat(10_000);
+        let e = wasmtime::Error::msg(long);
+        let s = sanitize_wasm_error(&e);
+        assert!(
+            s.len() <= 2100,
+            "error text must be bounded, got {} chars",
+            s.len()
+        );
+        assert!(s.ends_with("[truncated]"), "truncation marker: {s}");
+    }
+
+    // ── Goal 44: instance-pool identity pinning ───────────────────
+
+    #[test]
+    fn instance_pool_pins_to_first_plugin_identity() {
+        let pool = PluginInstancePool::new(2);
+        assert!(pool.accepts_name("plugin-a"));
+        assert!(pool.accepts_name("plugin-a"));
+        assert!(
+            !pool.accepts_name("plugin-b"),
+            "a different plugin must never be admitted to a pinned pool"
+        );
+        // And the pinned pool still admits A afterwards.
+        assert!(pool.accepts_name("plugin-a"));
+    }
+
+    // ── Goal 41: manifest-driven capability → WASI mapping ───────
+
+    #[test]
+    fn sidecar_capability_maps_to_filesystem_linkage() {
+        let host = WasmPluginHost::new().unwrap();
+        let mut sc = test_sidecar();
+        let plugin = Path::new("/tmp/p.wasm");
+
+        // No fs capability → restricted policy.
+        let policy = host.policy_from_sidecar(plugin, Some(&sc)).unwrap();
+        assert!(!policy.filesystem && policy.preopens.is_empty());
+
+        // fs:read → filesystem linkage, read-only intent.
+        sc.capabilities = vec![PluginCapability::FileSystemRead];
+        let policy = host.policy_from_sidecar(plugin, Some(&sc)).unwrap();
+        assert!(policy.filesystem);
+    }
+
+    #[test]
+    fn unimplementable_capability_refuses_load() {
+        // `network` is a real capability the JS host could honor but the
+        // WASM sandbox can never link — load must refuse, not silently run
+        // a plugin that believes it has sockets.
+        let host = WasmPluginHost::new().unwrap();
+        let mut sc = test_sidecar();
+        sc.capabilities = vec![PluginCapability::Network];
+        let err = host
+            .policy_from_sidecar(Path::new("/tmp/p.wasm"), Some(&sc))
+            .expect_err("network capability must refuse");
+        assert!(err.to_string().contains("cannot provide"), "{err}");
+    }
+
+    // ── Goal 42: per-plugin resource limits ───────────────────────
+
+    #[test]
+    fn sidecar_limits_can_only_tighten() {
+        let host = WasmPluginHost::new().unwrap().with_limits(WasmLimits {
+            fuel_per_call: 1_000,
+            lifetime_fuel: Some(10_000),
+            memory_bytes: 64 * 1024 * 1024,
+            table_elements: 1_000,
+        });
+        let mut sc = test_sidecar();
+        sc.wasm.limits.fuel_per_call = Some(9_999_999);
+        sc.wasm.limits.memory_bytes = Some(1024);
+        sc.wasm.limits.table_elements = Some(8);
+        sc.wasm.limits.lifetime_fuel = Some(50_000_000);
+
+        let policy = host
+            .policy_from_sidecar(Path::new("/tmp/p.wasm"), Some(&sc))
+            .unwrap();
+        let limits = policy.limits.unwrap();
+        assert_eq!(limits.fuel_per_call, 1_000, "cannot loosen fuel");
+        assert_eq!(limits.memory_bytes, 1024, "can tighten memory");
+        assert_eq!(limits.table_elements, 8, "can tighten tables");
+        assert_eq!(limits.lifetime_fuel, Some(10_000), "cannot loosen lifetime");
+    }
+
+    // ── Goal 43: preopen confinement ──────────────────────────────
+
+    #[test]
+    fn preopens_are_confined_to_root() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("plugin-dir");
+        std::fs::create_dir_all(root.join("assets")).unwrap();
+        let plugin_path = root.join("p.wasm");
+        std::fs::write(&plugin_path, b"\0").unwrap();
+        // An outside dir that must never be reached.
+        let outside = dir.path().join("outside");
+        std::fs::create_dir_all(&outside).unwrap();
+
+        let host = WasmPluginHost::new()
+            .unwrap()
+            .with_preopen_root(root.clone());
+        let mut sc = test_sidecar();
+        sc.capabilities = vec![PluginCapability::FileSystemRead];
+
+        // In-root preopen resolves and mounts read-only.
+        sc.wasm.preopens = vec!["assets".to_string()];
+        let policy = host.policy_from_sidecar(&plugin_path, Some(&sc)).unwrap();
+        assert_eq!(policy.preopens.len(), 1);
+        assert!(
+            policy.preopens[0]
+                .host_path
+                .starts_with(root.canonicalize().unwrap())
+        );
+        assert!(!policy.preopens[0].writable);
+        assert_eq!(policy.preopens[0].guest_path, "assets");
+
+        // Escape via `..` is refused.
+        sc.wasm.preopens = vec!["../outside".to_string()];
+        assert!(host.policy_from_sidecar(&plugin_path, Some(&sc)).is_err());
+
+        // Unsafe mount names are refused.
+        for bad in ["../x", "/abs", "C:\\x", "a\0b"] {
+            sc.wasm.preopens = vec![bad.to_string()];
+            assert!(
+                host.policy_from_sidecar(&plugin_path, Some(&sc)).is_err(),
+                "unsafe preopen name {bad:?} must refuse"
+            );
+        }
+
+        // fs:write mounts writable.
+        sc.capabilities = vec![PluginCapability::FileSystemWrite];
+        sc.wasm.preopens = vec!["assets".to_string()];
+        let policy = host.policy_from_sidecar(&plugin_path, Some(&sc)).unwrap();
+        assert!(policy.preopens[0].writable);
+    }
+
+    #[test]
+    fn preopens_without_fs_capability_refused() {
+        let host = WasmPluginHost::new().unwrap();
+        let mut sc = test_sidecar();
+        sc.wasm.preopens = vec!["assets".to_string()];
+        let err = host
+            .policy_from_sidecar(Path::new("/tmp/p.wasm"), Some(&sc))
+            .expect_err("preopens without fs capability must refuse");
+        assert!(err.to_string().contains("filesystem"), "{err}");
     }
 }

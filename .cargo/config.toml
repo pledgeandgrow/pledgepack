@@ -1,0 +1,8 @@
+# ROADMAP goal 8: `cargo test --workspace` links ~50 test binaries, each
+# carrying Oxc, wasmtime, QuickJS and Lightning CSS. Unbounded parallel
+# rustc/link jobs exhausted a 16 GB machine (Windows os error 1455). Four
+# jobs keep peak memory under ~8 GB; together with the slimmer dev debug
+# info in Cargo.toml ([profile.dev]) the full suite runs without flags.
+# Override per run with `cargo test -j N` or CARGO_BUILD_JOBS.
+[build]
+jobs = 4
