@@ -2,7 +2,7 @@
 //! mutating only the import specifier. Module resolution runs on every
 //! import statement in every file a user bundles, including specifiers that
 //! ultimately come from third-party/transitive dependencies the resolver's
-//! caller doesn't control — see PRODUCTION-READINESS-100.md goal 29.
+//! caller doesn't control — see PR-100 goal 29.
 //!
 //! Run with `cargo +nightly fuzz run resolve_specifier` from `fuzz/`
 //! (requires `cargo install cargo-fuzz` on a nightly toolchain).

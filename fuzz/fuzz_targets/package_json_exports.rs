@@ -6,7 +6,7 @@
 //! writing fuzzed content into a real package.json on disk, which is closer
 //! to the real code path anyway (also exercises the surrounding
 //! `serde_json` parsing and file I/O, not just the exports-walking logic in
-//! isolation). See PRODUCTION-READINESS-100.md goal 29.
+//! isolation). See PR-100 goal 29.
 //!
 //! Run with `cargo +nightly fuzz run package_json_exports` from `fuzz/`.
 #![no_main]

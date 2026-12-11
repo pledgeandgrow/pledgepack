@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# PRODUCTION-READINESS-100.md goal 92: fails CI if any crate's test count
+# PR-100 goal 92: fails CI if any crate's test count
 # drops below its recorded floor. This is a ratchet, not an absolute quality
 # bar — floors below are simply each crate's test count at the time this
 # script was written (2026-09-15), so the check exists to catch tests being

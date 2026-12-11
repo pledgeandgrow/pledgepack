@@ -1,0 +1,31 @@
+# ROADMAP goal 88 / SECURITY-100 #90: OpenSSF Scorecard.
+# Runs the published Scorecard container (no third-party action to pin)
+# and uploads the JSON result as an artifact. Publishing to the Scorecard
+# API and the README badge need a public repository: see SECURITY.md.
+name: Scorecard
+
+on:
+  schedule:
+    - cron: "17 4 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  scorecard:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Run OpenSSF Scorecard
+        env:
+          GITHUB_AUTH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          docker run --rm -e GITHUB_AUTH_TOKEN \
+            gcr.io/openssf/scorecard:stable \
+            --repo="github.com/${GITHUB_REPOSITORY}" --format=json > scorecard.json
+          jq '.score, [.checks[] | {name, score}]' scorecard.json
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: openssf-scorecard
+          path: scorecard.json
+          retention-days: 90

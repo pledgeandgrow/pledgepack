@@ -19,7 +19,7 @@ const PKG_VERSION = pkgJson.version;
 // release.yml's build matrix and scripts/check-platform-lists.js) instead of
 // being hand-maintained here, so this list can no longer silently drift out
 // of sync with what release.yml actually publishes — see
-// PRODUCTION-READINESS-100.md goals 8-9. This previously omitted
+// PR-100 goals 8-9. This previously omitted
 // win32-arm64 even though release.yml built and published it.
 const platformsJson = JSON.parse(readFileSync(join(__dirname, '..', 'platforms.json'), 'utf8'));
 const PLATFORM_MAP = Object.fromEntries(
@@ -172,7 +172,7 @@ const archivePath = join(destDir, packageName);
 // Hard-fails by default if no checksum could be fetched at all — previously
 // this only warned and installed the unverified binary anyway, which made
 // the checksum check a no-op for anyone whose network dropped the sidecar
-// request (see PRODUCTION-READINESS-100.md goal 26). Set
+// request (see PR-100 goal 26). Set
 // PLEDGE_SKIP_CHECKSUM=1 to explicitly opt out (e.g. an internal mirror that
 // doesn't publish .sha256 sidecars) instead of silently degrading.
 async function verifyChecksum(buffer, expectedChecksum) {
@@ -208,7 +208,7 @@ async function verifyChecksum(buffer, expectedChecksum) {
 // worse outcome than "cosign not installed". If it's absent, this warns and
 // proceeds (the checksum above still protects against corruption/tampering
 // in transit; it just doesn't prove provenance the way cosign does). See
-// PRODUCTION-READINESS-100.md goal 25 — the cosign signing step in
+// PR-100 goal 25 — the cosign signing step in
 // release.yml previously had no consumer at all.
 // PLEDGE_REQUIRE_SIGNATURE=1 turns "cosign missing" / "no published
 // signature" into a hard failure — for locked-down environments that
@@ -403,7 +403,7 @@ function tryBuildFromSource() {
   // as a raw `panic!("Failed to run 'zig build': ...")` deep inside
   // native-sys/build.rs mid-`cargo build` — confusing for anyone hitting
   // this source-build fallback on a platform with no prebuilt binary. See
-  // PRODUCTION-READINESS-100.md goal 27.
+  // PR-100 goal 27.
   const zigCheck = spawnSync('zig', ['version'], { stdio: 'pipe' });
   if (zigCheck.status !== 0) {
     console.warn('  \x1b[31mpledge\x1b[0m: Zig is not installed (required to build the native library).');

@@ -3,7 +3,7 @@
 # platforms.json's "version", the version of every workspace crate recorded in
 # Cargo.lock, and (when run against a git tag) the tag itself all agree. Previously only
 # tag-vs-package.json was checked (in release.yml), so package.json and
-# Cargo.toml could silently drift — see PRODUCTION-READINESS-100.md goal 7.
+# Cargo.toml could silently drift — see PR-100 goal 7.
 #
 # Usage:
 #   scripts/check-versions.sh            # checks package.json == Cargo.toml

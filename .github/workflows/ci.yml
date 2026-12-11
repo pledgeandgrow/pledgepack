@@ -64,17 +64,23 @@ jobs:
       - name: Cache cargo
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
 
-      - name: Build WASM plugin test fixture
-        # crates/wasm-plugin-host/tests/e2e.rs requires this artifact and PANICS
-        # (by design, not a skip) if it's missing. It is a standalone crate
-        # (not a workspace member — see its Cargo.toml) so it's built with its
-        # own `cargo build`, not folded into the workspace build below.
-        # See PRODUCTION-READINESS-100.md goals 1-2.
-        # Built for wasm32-wasip2 — the target emits a real component
-        # binary; a wasm32-wasip1 build is only a core module and cannot be
-        # instantiated by wasmtime::component::Component.
+      - name: Build WASM plugin test fixtures
+        # ROADMAP goal 6: crates/wasm-plugin-host/build.rs detects these two
+        # artifacts; without them the e2e tests are #[ignore]d (so a clean
+        # local checkout stays green). CI always builds both, so every WASM
+        # e2e test runs in the default `cargo test` below. The guest is a
+        # standalone crate (not a workspace member), built with its own cargo.
+        # - wasm32-wasip2: a real component (plain `cargo build`).
+        # - wasm32-wasip1 via cargo-component: a component whose WASI adapter
+        #   imports wasi:filesystem — the undeclared-capability case
+        #   (SECURITY-100 #50).
         working-directory: crates/wasm-plugin-host/tests/test-plugin-guest
-        run: cargo build --release --target wasm32-wasip2
+        shell: bash
+        run: |
+          rustup target add wasm32-wasip1 wasm32-wasip2
+          cargo build --release --target wasm32-wasip2
+          cargo install cargo-component --locked --version 0.21.1
+          cargo component build --release --target wasm32-wasip1
 
       - name: Check formatting
         run: cargo fmt --all -- --check
@@ -89,7 +95,7 @@ jobs:
         run: cargo test --locked --workspace --all-targets
 
       - name: Binary size budget (release build, Linux only)
-        # Goal 61: LIMITATIONS.md's "Binary Size" entry claims a resolved
+        # Goal 61 (PR-100): the former LIMITATIONS.md "Binary Size" entry claimed a resolved
         # status (strip/lto/opt-level tuning) with no enforcement anywhere —
         # this is that enforcement. One platform is enough to catch a
         # regression; per-platform size varies but a bloat regression
@@ -111,6 +117,8 @@ jobs:
             echo "ERROR: binary size ${SIZE_MB}MB exceeds the ${BUDGET_MB}MB budget"
             exit 1
           fi
+          # ROADMAP goal 87: PIE, full RELRO, BIND_NOW, non-exec stack.
+          bash scripts/check-hardening.sh target/release/pledge
 
       - name: npm pack + install artifact smoke (Linux only)
         # Exercises what npm consumers actually receive: tarball contents,
@@ -129,6 +137,104 @@ jobs:
           "$SMOKE_DIR/package/bin/$PLATFORM_KEY/pledge" --version
           node "$SMOKE_DIR/package/bin/pledge.js" --version
           echo "Artifact smoke passed: packed tarball launches a real binary"
+
+  # ── Reproducible builds (ROADMAP goal 38, CONTRACT §7) ────────────────
+  # Build the same fixture twice on each of two OSes, then compare all four
+  # trees with `pledge verify-dist --against` (exit 1 lists any difference).
+  reproducible:
+    name: Reproducible build (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+      - run: rustup override unset || true
+      - name: Install Zig
+        uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2
+        with:
+          version: 0.16.0
+      - name: Cache cargo
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+      - name: Build pledge
+        run: cargo build --release -p pledgepack-cli
+      - name: Build fixture twice
+        shell: bash
+        run: |
+          BIN=target/release/pledge
+          [ -f "$BIN.exe" ] && BIN="$BIN.exe"
+          bash scripts/repro-build.sh "$PWD/$BIN" "$PWD/repro/run1"
+          bash scripts/repro-build.sh "$PWD/$BIN" "$PWD/repro/run2"
+          "$BIN" verify-dist repro/run1 --against repro/run2
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: repro-${{ matrix.os }}
+          path: repro/run1
+          retention-days: 7
+
+  reproducible-compare:
+    name: Reproducible build (cross-OS compare)
+    needs: reproducible
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+      - run: rustup override unset || true
+      - uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2
+        with:
+          version: 0.16.0
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+      - uses: actions/download-artifact@634f93cb2916e3fdff6788551b99b062d0335ce0 # v5
+        with:
+          path: repro
+      - name: Compare Linux and Windows output
+        run: |
+          cargo build --release -p pledgepack-cli
+          target/release/pledge verify-dist repro/repro-ubuntu-latest --against repro/repro-windows-latest
+
+  # ── Cross-repo contract check with pledgejs (ROADMAP goal 98) ─────────
+  # pledgejs consumes the golden files in tests/fixtures/contract/ and the
+  # manifest/diagnostics a real build writes. This job builds the
+  # reproducibility fixture with --policy and validates both outputs
+  # against the contract's JSON shapes; the pledgejs side runs the same
+  # files through its own consumer when the sibling repo is checked out.
+  contract:
+    name: Contract v2 smoke
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+      - run: rustup override unset || true
+      - uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2
+        with:
+          version: 0.16.0
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+      - name: Contract tests
+        run: cargo test -p pledgepack-cli --test contract_e2e
+      - name: Golden files parse with the Rust types
+        run: |
+          cargo test -p pledgepack-core contract_golden
+          cargo test -p pledgepack-adapter-pledgestack contract_golden
+      - name: Check out pledgejs (optional)
+        id: pledgejs
+        continue-on-error: true
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          repository: ${{ github.repository_owner }}/pledgejs
+          path: pledgejs
+      - name: pledgejs consumer against this build
+        if: steps.pledgejs.outcome == 'success'
+        run: |
+          cargo build --release -p pledgepack-cli
+          bash scripts/repro-build.sh "$PWD/target/release/pledge" "$PWD/repro/out"
+          if [ -f pledgejs/scripts/check-pledgepack-contract.mjs ]; then
+            node pledgejs/scripts/check-pledgepack-contract.mjs repro/out
+          else
+            echo "pledgejs has no contract checker yet; golden files only"
+          fi
 
   # ── Security audit ────────────────────────────────────────────────────
   audit:
@@ -149,6 +255,12 @@ jobs:
 
       - name: Check per-crate test counts haven't regressed
         run: bash scripts/check-min-test-counts.sh
+
+      - name: Minimum release age for new crate versions (ROADMAP goal 84)
+        if: github.event_name == 'pull_request'
+        run: |
+          git fetch --no-tags --depth=1 origin "${{ github.base_ref }}"
+          bash scripts/check-dependency-age.sh "origin/${{ github.base_ref }}" 7
 
       - name: Install cargo-audit
         # Prebuilt signed binary — `cargo install` compiles ~200 crates
@@ -334,7 +446,7 @@ jobs:
   # unbounded — every target under fuzz/ so they can't silently bitrot, and
   # then runs each for a short fixed budget as a smoke test. A failure here
   # fails CI. Actually fuzzing for longer is a manual / scheduled activity —
-  # see fuzz/README.md and PRODUCTION-READINESS-100.md goal 29.
+  # see fuzz/README.md and PR-100 goal 29.
   fuzz-smoke:
     name: Fuzz targets build + smoke run
     runs-on: ubuntu-latest

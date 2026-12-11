@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# PRODUCTION-READINESS-100.md goal 97: fails the release if docs/CHANGELOG.md
+# PR-100 goal 97: fails the release if docs/CHANGELOG.md
 # has no entry for the version being released — a release tag can't be cut
 # without a corresponding changelog entry. Run from release.yml's
 # security-gate job, which already gates the whole release pipeline.

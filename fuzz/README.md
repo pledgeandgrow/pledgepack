@@ -3,7 +3,7 @@
 Fuzz targets for code that parses input PledgePack doesn't control — import
 specifiers and `package.json` content from whatever the user (or a
 transitive dependency) has installed. See
-[`../docs/PRODUCTION-READINESS-100.md`](../docs/PRODUCTION-READINESS-100.md)
+[`../docs/PR-100`](../docs/PR-100)
 goal 29.
 
 ## Setup (one-time)

@@ -1,10 +1,10 @@
 #!/usr/bin/env bash
-# PRODUCTION-READINESS-100.md goal 100: regenerates a production-readiness
+# PR-100 goal 100: regenerates a production-readiness
 # scorecard from the actual per-goal status recorded in that document, rather
 # than hand-maintained prose. Run locally (prints to stdout) or in CI
 # (`--out <path>` writes it to a file to upload as a build artifact).
 #
-# Scope note, stated honestly: this reads PRODUCTION-READINESS-100.md's own
+# Scope note, stated honestly: this reads PR-100's own
 # ✅/🟡/🔴 markers, which that document's own governing rule requires to be
 # backed by a passing, CI-enforced regression test before a goal may be
 # marked ✅ — so this is one level of indirection from raw CI job results,
@@ -16,7 +16,7 @@ set -euo pipefail
 
 cd "$(dirname "$0")/.."
 
-DOC="docs/PRODUCTION-READINESS-100.md"
+DOC="docs/PR-100"
 OUT=""
 
 while [ $# -gt 0 ]; do

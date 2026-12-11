@@ -439,7 +439,7 @@ fn pure_decl(decl: &Declaration) -> bool {
 ///
 /// `keep_exports` — `None` keeps every export (the default, used by all
 /// non-optimizer paths). `Some(set)` enables statement-level export
-/// pruning (PRODUCTION-READINESS-100 goal 33): export getters whose names
+/// pruning (PR-100 goal 33): export getters whose names
 /// are absent from `set` are dropped, and an `export <decl>` whose
 /// exported names are all unused is removed entirely when the declaration
 /// is side-effect-free and its local bindings are referenced nowhere else
@@ -1284,7 +1284,7 @@ mod tests {
         assert!(lowered.has_top_level_await);
     }
 
-    // Statement-level export DCE (PRODUCTION-READINESS-100 goals 33/36):
+    // Statement-level export DCE (PR-100 goals 33/36):
     // `keep_exports` drops provably-dead export declarations and getters.
 
     #[test]

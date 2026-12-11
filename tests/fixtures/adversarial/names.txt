@@ -1,0 +1,32 @@
+# ROADMAP goal 94 / SECURITY-100 #94: hostile names, one per line, used by
+# every escaping test (crates/core/tests/adversarial_corpus.rs). Lines
+# starting with "# " are comments. \n, \r, \t, \u2028 and \0 are written
+# escaped and decoded by the test.
+[a";evil()//]
+x</script>.ts
+x</SCRIPT ><img src=x onerror=alert(1)>
+<!--<script>
+`${alert(1)}`
+'+alert(1)+'
+"+alert(1)+"
+\";alert(1);//
+line\nbreak
+carriage\rreturn
+tab\tname
+sep\u2028arator
+nul\0byte
+..\..\etc\passwd
+../../etc/passwd
+C:\Windows\System32
+\\?\C:\verbatim
+file.ts:Zone.Identifier
+CON
+aux.tsx
+__proto__
+constructor
+[...slug]
+[[...optional]]
+(group)
+@modal
+%2e%2e%2f
+ünïcödé-ルート

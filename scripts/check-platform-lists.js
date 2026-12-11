@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // Verifies that release.yml's build matrix builds exactly the platforms
 // listed in platforms.json (the single source of truth — see that file's
-// $comment, and PRODUCTION-READINESS-100.md goals 8-9).
+// $comment, and PR-100 goals 8-9).
 //
 // bin/postinstall.js derives its PLATFORM_MAP directly from platforms.json at
 // runtime, so it can no longer drift on its own; this script's remaining job

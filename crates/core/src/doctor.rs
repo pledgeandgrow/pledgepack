@@ -818,6 +818,10 @@ fn check_security(root: &Path, config: &crate::config::PledgeConfig) -> Vec<Diag
         });
     }
 
+    // ROADMAP goal 91 / SECURITY-100 #91: the rest of the security
+    // section — readable secrets, plain-HTTP remote cache, broad grants.
+    checks.extend(check_security_posture(root, config));
+
     // Check for .env.local in git
     if root.join(".env.local").exists() && !gitignore.contains(".env.local") {
         checks.push(DiagnosticCheck {
@@ -963,9 +967,153 @@ fn check_security(root: &Path, config: &crate::config::PledgeConfig) -> Vec<Diag
     checks
 }
 
+/// Security posture checks for `pledge doctor` (ROADMAP goal 91).
+fn check_security_posture(
+    root: &Path,
+    config: &crate::config::PledgeConfig,
+) -> Vec<DiagnosticCheck> {
+    let mut checks = Vec::new();
+    let warn = |name: &str, message: String, suggestion: &str| DiagnosticCheck {
+        category: DiagnosticCategory::Security,
+        status: DiagnosticStatus::Warn,
+        name: name.to_string(),
+        message,
+        suggestion: Some(suggestion.to_string()),
+    };
+
+    // .env files readable by other users (Unix permissions).
+    #[cfg(unix)]
+    for name in [".env", ".env.local", ".env.production"] {
+        use std::os::unix::fs::PermissionsExt;
+        if let Ok(meta) = std::fs::metadata(root.join(name))
+            && meta.permissions().mode() & 0o004 != 0
+        {
+            checks.push(warn(
+                "World-readable env file",
+                format!("{name} is readable by every user on this machine"),
+                "chmod 600 the file",
+            ));
+        }
+    }
+
+    // Remote cache over plain HTTP or accepting unsigned entries.
+    let r = &config.cache.remote;
+    if r.enabled && (r.endpoint.starts_with("http://") || r.allow_insecure_http) {
+        checks.push(DiagnosticCheck {
+            status: DiagnosticStatus::Fail,
+            ..warn(
+                "Remote cache over HTTP",
+                format!("remote cache endpoint '{}' is plain HTTP", r.endpoint),
+                "Use an https:// endpoint; entries over HTTP can be rewritten on the wire",
+            )
+        });
+    }
+    if r.enabled && r.allow_unsigned {
+        checks.push(warn(
+            "Unsigned remote cache entries",
+            "remoteCache.allowUnsigned = true accepts entries anyone with write access made"
+                .to_string(),
+            "Sign entries with PLEDGE_CACHE_SIGN_KEY and drop allowUnsigned",
+        ));
+    }
+
+    // Weak capability grants in the PledgeStack build policy.
+    let policy_path = root.join(".pledge/build-policy.json");
+    if let Ok(text) = std::fs::read_to_string(&policy_path) {
+        match crate::policy::BuildPolicy::parse(&text) {
+            Ok(policy) => {
+                for (scope, grants) in policy
+                    .capabilities
+                    .modules
+                    .iter()
+                    .chain(policy.capabilities.packages.iter())
+                    .map(|(k, v)| (k.as_str(), v))
+                    .chain(std::iter::once((
+                        "default_app",
+                        &policy.capabilities.default_app,
+                    )))
+                    .chain(std::iter::once((
+                        "default_package",
+                        &policy.capabilities.default_package,
+                    )))
+                {
+                    let weak: Vec<&str> = grants
+                        .iter()
+                        .map(String::as_str)
+                        .filter(|g| matches!(*g, "process" | "eval" | "fs" | "net" | "env"))
+                        .collect();
+                    let broad_scope = matches!(scope, "default_app" | "default_package")
+                        || scope == "**"
+                        || scope == "app/**";
+                    if !weak.is_empty()
+                        && (broad_scope || weak.iter().any(|g| matches!(*g, "process" | "eval")))
+                    {
+                        checks.push(warn(
+                            "Broad capability grant",
+                            format!("{scope} is granted {}", weak.join(", ")),
+                            "Grant the narrowest capability (e.g. fs:read:./uploads, net:api.example.com) to the narrowest glob",
+                        ));
+                    }
+                }
+            }
+            Err(e) => checks.push(DiagnosticCheck {
+                status: DiagnosticStatus::Fail,
+                ..warn(
+                    "Invalid build policy",
+                    format!(".pledge/build-policy.json: {e}"),
+                    "Fix the policy; builds with --policy exit 3 (PP-POL-001)",
+                )
+            }),
+        }
+    }
+    checks
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// ROADMAP goal 91 / SECURITY-100 #91: doctor reports plain-HTTP remote
+    /// caches, unsigned remote entries and broad capability grants.
+    #[test]
+    fn doctor_security_section_reports_http_cache_and_broad_grants() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = crate::config::PledgeConfig {
+            root: dir.path().to_path_buf(),
+            ..Default::default()
+        };
+        config.cache.remote.enabled = true;
+        config.cache.remote.endpoint = "http://cache.example".into();
+        config.cache.remote.allow_unsigned = true;
+        std::fs::create_dir_all(dir.path().join(".pledge")).unwrap();
+        std::fs::write(
+            dir.path().join(".pledge/build-policy.json"),
+            r#"{"schema_version":1,"capabilities":{"modules":{"app/**":["fs"]},"packages":{"left-pad":["process"]}}}"#,
+        )
+        .unwrap();
+        let checks = check_security_posture(dir.path(), &config);
+        let names: Vec<&str> = checks.iter().map(|c| c.name.as_str()).collect();
+        assert!(names.contains(&"Remote cache over HTTP"), "{names:?}");
+        assert!(
+            names.contains(&"Unsigned remote cache entries"),
+            "{names:?}"
+        );
+        assert_eq!(
+            names
+                .iter()
+                .filter(|n| **n == "Broad capability grant")
+                .count(),
+            2,
+            "{names:?}"
+        );
+        std::fs::write(
+            dir.path().join(".pledge/build-policy.json"),
+            r#"{"schema_version":7}"#,
+        )
+        .unwrap();
+        let checks = check_security_posture(dir.path(), &config);
+        assert!(checks.iter().any(|c| c.name == "Invalid build policy"));
+    }
 
     /// SECURITY-100 goal 38: opting out of plugin signature verification
     /// shows up in doctor as a warning — it can't be forgotten in
@@ -973,8 +1121,10 @@ mod tests {
     #[test]
     fn doctor_warns_when_plugin_signing_is_off_or_keyless() {
         let dir = tempfile::tempdir().unwrap();
-        let mut config = crate::config::PledgeConfig::default();
-        config.root = dir.path().to_path_buf();
+        let mut config = crate::config::PledgeConfig {
+            root: dir.path().to_path_buf(),
+            ..Default::default()
+        };
 
         // require_signed = false → warning.
         config.plugin_security.require_signed = false;

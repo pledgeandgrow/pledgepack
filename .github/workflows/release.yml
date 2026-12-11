@@ -117,7 +117,7 @@ jobs:
   # between the last CI run on this commit and the tag push. ci.yml already
   # runs these checks on every push/PR, but a release can be tagged days or
   # weeks after the commit that produced it was last checked — this closes
-  # that window. See PRODUCTION-READINESS-100.md goal 28.
+  # that window. See PR-100 goal 28.
   security-gate:
     name: Security Gate (audit + deny)
     needs: prepare
@@ -242,6 +242,16 @@ jobs:
         run: cargo build --release --locked --target ${{ matrix.target }} -p pledgepack-cli
         env:
           CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER: ${{ matrix.cross == true && 'aarch64-linux-gnu-gcc' || '' }}
+          # ROADMAP goal 87 / SECURITY-100 #89: Control Flow Guard on
+          # Windows (MSVC). Linux already gets PIE + full RELRO + NX by
+          # default and macOS PIE; scripts/check-hardening.sh verifies.
+          CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS: -C control-flow-guard
+          CARGO_TARGET_AARCH64_PC_WINDOWS_MSVC_RUSTFLAGS: -C control-flow-guard
+
+      - name: Check binary hardening
+        if: matrix.cross != true
+        shell: bash
+        run: bash scripts/check-hardening.sh target/${{ matrix.target }}/release/${{ matrix.binary }}
 
       - name: Package binary (Unix)
         if: matrix.archive == 'tar.gz'
@@ -339,6 +349,17 @@ jobs:
           done
         env:
           COSIGN_EXPERIMENTAL: "1"
+
+      - name: SLSA provenance (ROADMAP goal 79, SECURITY-100 #81)
+        # One in-toto SLSA v1 attestation per archive, keyless-signed with
+        # the workflow's OIDC identity; the *.intoto.bundle files are
+        # attached to the release next to the .sig/.pem pairs. Verify with
+        #   cosign verify-blob-attestation --type slsaprovenance1 \
+        #     --bundle <f>.intoto.bundle \
+        #     --certificate-identity-regexp 'release.yml' \
+        #     --certificate-oidc-issuer https://token.actions.githubusercontent.com <f>
+        if: needs.prepare.outputs.dry_run != 'true'
+        run: bash scripts/slsa-provenance.sh artifacts
 
       - name: Create GitHub Release
         if: needs.prepare.outputs.dry_run != 'true'

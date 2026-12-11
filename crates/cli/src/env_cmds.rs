@@ -257,7 +257,7 @@ pub fn hooks_run(root: &Path, config: &PledgeConfig) -> Result<()> {
             .current_dir(root)
             .output()
             .ok()
-            .and_then(|o| o.status.success().then(|| o.stdout))
+            .and_then(|o| o.status.success().then_some(o.stdout))
             .and_then(|b| String::from_utf8(b).ok())
             .or_else(|| std::fs::read_to_string(f).ok());
         let Some(content) = blob else { continue };

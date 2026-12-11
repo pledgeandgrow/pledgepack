@@ -49,3 +49,17 @@ doc = false
 bench = false
 
 [workspace]
+
+[[bin]]
+name = "html_doc"
+path = "fuzz_targets/html_doc.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "build_policy"
+path = "fuzz_targets/build_policy.rs"
+test = false
+doc = false
+bench = false
