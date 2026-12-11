@@ -3,11 +3,31 @@ Generate API docs from a plugin source file (#69)
 Usage: pledgepack plugin docs [OPTIONS] <FILE>
 
 Arguments:
-  <FILE>  Path to the plugin source file (index.js or index.ts)
+  <FILE>
+          Path to the plugin source file (index.js or index.ts)
 
 Options:
-  -o, --output <OUTPUT>  Output file path (default: stdout)
-      --root <ROOT>      Project root directory (default: current directory)
-      --config <CONFIG>  Config file path (default: auto-detect pledge.json)
-      --strict           Treat config-file problems (unknown / misspelled keys) as errors
-  -h, --help             Print help
+  -o, --output <OUTPUT>
+          Output file path (default: stdout)
+
+      --root <ROOT>
+          Project root directory (default: current directory)
+
+      --config <CONFIG>
+          Config file path (default: auto-detect pledge.json)
+
+      --strict
+          Treat config-file problems (unknown / misspelled keys) as errors
+
+      --framework <FRAMEWORK>
+          Framework adapter to run. Without it (and without --policy) pledgepack is a plain bundler: no sitemap, no route manifest
+
+          Possible values:
+          - none:        Plain bundler: no PledgeStack adapter, sitemap or route manifest
+          - pledgestack: Run the PledgeStack adapter (route manifest v2, policy checks)
+
+      --policy <POLICY>
+          PledgeStack build policy (`.pledge/build-policy.json`). Enables the capability, secret, boundary, budget and CSP checks; violations exit with code 3 and are written to `.pledge/build-diagnostics.json`
+
+  -h, --help
+          Print help (see a summary with '-h')

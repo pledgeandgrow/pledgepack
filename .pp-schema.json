@@ -307,7 +307,7 @@
         "cors": {
           "$ref": "#/$defs/DevServerCors",
           "default": "same-origin",
-          "description": "CORS policy (default: same-origin). Previously the dev server sent\n`Access-Control-Allow-Origin: *` unconditionally on every route,\nincluding the raw-filesystem `/@fs/*` handler — any webpage open in\nthe same browser could read project files cross-origin. See\nPRODUCTION-READINESS-100.md goal 16."
+          "description": "CORS policy (default: same-origin). Previously the dev server sent\n`Access-Control-Allow-Origin: *` unconditionally on every route,\nincluding the raw-filesystem `/@fs/*` handler — any webpage open in\nthe same browser could read project files cross-origin. See\nPR-100 goal 16."
         },
         "hmr": {
           "default": true,

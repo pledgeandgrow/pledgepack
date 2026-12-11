@@ -374,7 +374,7 @@ Three audit batches implementing 150 production-readiness goals across security,
 > resulting binary *runs* — as of this correction it didn't: the compiled
 > `pledge` CLI segfaulted on every invocation (root cause found and fixed
 > the same day, see the entry below and
-> [`PRODUCTION-READINESS-100.md`](PRODUCTION-READINESS-100.md)). See that
+> [ROADMAP](../ROADMAP.md) (retired PR-100 register)). See that
 > document for source-verified, test-backed status going forward — 150
 > goals "implemented" here were self-reported, not individually
 > re-verified in this pass.
@@ -396,7 +396,7 @@ Three audit batches implementing 150 production-readiness goals across security,
 - Full write-up of both fixes, plus Phase 7 (PledgeStack integration
   hardening), Phase 8 (testing/coverage discipline), and Phase 9
   (documentation, CHANGELOG-entry release gate, benchmarks, stress test,
-  scorecard) in [`PRODUCTION-READINESS-100.md`](PRODUCTION-READINESS-100.md).
+  scorecard) in [ROADMAP](../ROADMAP.md) (retired PR-100 register).
 - **BREAKING:** removed the `pledge` bin alias from `package.json` —
   `pledgepack` is now the only npm-registered command name. `pledgestack`
   (the separate full-stack framework) also registers a `pledge` command,
@@ -423,7 +423,7 @@ Three audit batches implementing 150 production-readiness goals across security,
   installed there either) couldn't resolve it. Reverted to `channel =
   "stable"` (the previously-committed value, resolves to MSVC by default on
   Windows — the target this session's segfault fix is actually gated
-  around). See `PRODUCTION-READINESS-100.md`'s "Known blockers" section for
+  around). See `PR-100`'s "Known blockers" section for
   the full account.
 
 ### Security

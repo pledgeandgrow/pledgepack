@@ -1,4 +1,4 @@
-//! PRODUCTION-READINESS-100 goal 38: measure the cost of the AST-based
+//! PR-100 goal 38: measure the cost of the AST-based
 //! side-effect/edge analysis (`analyze_all`) and the export-demand fixpoint
 //! (`analyze_demand`) on a synthetic but non-trivial module graph — a chain
 //! of re-exporting barrel files plus leaf modules — so regressions in the

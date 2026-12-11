@@ -73,9 +73,7 @@ pledgepack/
 └── docs/
     ├── ARCHITECTURE.md     # System architecture deep dive
     ├── CHANGELOG.md        # Development history
-    ├── LIMITATIONS.md      # Known limitations
-    ├── ROADMAP.md          # Roadmap
-    ├── ANALYSIS.md         # Analysis docs
+    ├── STATUS.md           # Generated counts + known limitations
     ├── BENCHMARK.md        # Benchmark docs
     └── CONNECTION.md       # Connection docs
 ```
@@ -518,26 +516,16 @@ MIT License ([LICENSE](LICENSE)).
 
 ## Status
 
-Current version: **0.4.0** — published on npm as `pledgepack@0.4.0`
-(`latest` dist-tag, tagged `v0.4.0` in git). For the honest, source-verified picture of what
-works and what doesn't, see
-[docs/PRODUCTION-READINESS-100.md](docs/PRODUCTION-READINESS-100.md) — it is
-the authoritative status document (a goal only counts as done when backed by
-a CI-enforced regression test). As of 2026-09-17 the headline items are:
+Repo version: **0.5.0** (unpublished; the latest npm release is 0.4.x).
+0.5.0 implements contract v2 with PledgeStack
+([docs/CONTRACT.md](docs/CONTRACT.md)): `--framework pledgestack`,
+`--policy`, build diagnostics with exit code 3, route manifest v2, SRI by
+default, and `verify-dist --against` for reproducible builds.
 
-- `wasm-plugin-host` compiles and is fully green: the `task_transform` /
-  `ast_pool` modules were wired into `pledgepack-core`, the WASI
-  integration was migrated to the wasmtime-48 API, and the crate passes
-  40 unit + 20 e2e tests (real WASM component, sandboxed instantiation,
-  hook dispatch) — no longer excluded from CI's workspace commands.
-- `cargo deny check advisories` / `cargo audit` are green (commit
-  `75946ba`): wasmtime 28.0.1 → 48.0.2 cleared all 20 disclosed RUSTSEC
-  advisories; rustls was bumped alongside it.
-- Workspace `clippy -D warnings` is green with no crate exclusions.
-- The previously `#[ignore]`d Windows heap-corruption resolver test
-  (`pnpm_virtual_store_fallback_...`, goal 54) now passes — the crash was
-  a symptom of the runtime-shim bug fixed in `3e5874b`.
+The authoritative status is [ROADMAP.md](ROADMAP.md): a goal is `[x]` only
+when a named test or CI command proves it, and its "Current state" section
+is regenerated from real `cargo build` / `cargo test` / `cargo clippy` runs.
 
-See [docs/ROADMAP.md](docs/ROADMAP.md) for the roadmap.
-See [docs/LIMITATIONS.md](docs/LIMITATIONS.md) for known limitations.
+See [ROADMAP.md](ROADMAP.md) for the 100 goals.
+See [docs/STATUS.md](docs/STATUS.md) for generated counts and known limitations.
 See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for the full architecture deep dive.

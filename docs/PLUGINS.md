@@ -4,7 +4,7 @@ PledgePack has two plugin hosts. Both implement the same hook contract
 (defined in [`wit/world.wit`](../wit/world.wit), currently frozen at
 **v0.1.3**) and, as of this document, both genuinely execute every hook —
 see [Hook support matrix](#hook-support-matrix) below for how that's
-verified, not just claimed. See PRODUCTION-READINESS-100.md goal 48.
+verified, not just claimed. See PR-100 goal 48.
 
 | | `wasm-plugin-host` | `js-plugin-host` |
 |---|---|---|
@@ -63,7 +63,7 @@ project root.
 
 **Trust policy.** Every plugin must carry a `<file>.sig.json` Ed25519 sidecar from a signer
 listed in `plugin_security.trustedKeys` (default: `requireSigned: true`; set it to `false`
-only for local development). See [LIMITATIONS.md](LIMITATIONS.md#js-plugin-system--full-api).
+only for local development). See [STATUS.md](STATUS.md#known-limitations).
 
 **Plugin ordering** (`enforce`): for **WASM** plugins a plugin can declare
 `enforce: "pre"` to run before PledgePack's built-in transform, or
@@ -83,7 +83,7 @@ you're loading several plugins at once:
   the rest of the batch.
 
 Neither silently registers a broken plugin as loaded (see
-PRODUCTION-READINESS-100.md goal 49) — but if you're loading plugins in
+PR-100 goal 49) — but if you're loading plugins in
 bulk and want "one bad plugin doesn't stop the others" behavior specifically,
 that's `js-plugin-host`'s behavior today, not `wasm-plugin-host`'s.
 

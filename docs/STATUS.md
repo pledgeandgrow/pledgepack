@@ -1,0 +1,78 @@
+# PledgePack status
+
+The one status page (ROADMAP goal 20). Goals and their proofs live in
+[../ROADMAP.md](../ROADMAP.md); the security register is
+[SECURITY-100.md](SECURITY-100.md); the PledgeStack contract is
+[CONTRACT.md](CONTRACT.md). This page replaces the former `ANALYSIS.md` and
+`LIMITATIONS.md` (their unverified "Done" tables were dropped — ROADMAP
+goal 16) and the status notes that used to head `ARCHITECTURE.md`.
+
+## Generated counts
+
+The block below is generated (ROADMAP goal 19), never hand-edited:
+`scripts/update-status.sh` regenerates it, and the test
+`status_page_counts_are_current` (`crates/cli/tests/cli_help_docs.rs`) fails
+in CI when it is stale.
+
+<!-- generated:counts -->
+| Measure | Value |
+|---|---|
+| Workspace crates | 12 |
+| Workspace dependencies (`[workspace.dependencies]`) | 70 |
+| Rust source files under `crates/` | 144 |
+| Non-blank Rust lines under `crates/` | 97408 |
+| `#[test]` / `#[tokio::test]` functions | 1205 |
+| Version | 0.5.0 |
+<!-- /generated:counts -->
+
+## Binary size (2026-12-11, Windows x86_64)
+
+| Build | Size |
+|---|---|
+| `target/release/pledge.exe` (fat LTO, stripped) | 42.1 MB |
+| `target/debug/pledge.exe` (line-tables-only) | 91.3 MB (was 100.3 MB) |
+
+## Known limitations
+
+Each entry is current as of 0.5.0. When one is fixed, delete it here and
+cite the fixing test in ROADMAP.md.
+
+- **Output format.** Production output is a module registry
+  (`__pp.def`/`__pp.req` wrapped in the `__pp` runtime,
+  `crates/core/src/bundle.rs`), not scope-hoisted ESM (ROADMAP goal 61).
+- **No published benchmarks.** `bench/` holds a working harness; no results
+  are committed (ROADMAP goal 66). PledgePack makes no speed claim.
+- **JS plugin hooks.**
+  - `transform` hooks run on the loaded source *before* the built-in
+    TS/JSX/CSS transform; `enforce: "post"` placement after it is not
+    supported (goal 68).
+  - The dev server runs only `configureServer` and `handleHotUpdate`, not
+    per-module hooks (goal 67).
+  - QuickJS has no timers or I/O: an `async` hook waiting on anything but
+    already-resolved promises is reported as "did not settle".
+  - `generateBundle` receives `({}, {})`; the files are already on disk.
+- **WASM plugin host.** `WasmPluginHostBridge` serializes calls through one
+  `Mutex`; the CLI installs no `resolve-import` resolver, so plugins see
+  "unresolved".
+- **Frameworks.** PledgeStack is React-only. Vue, Svelte, Astro and Solid
+  sources are rejected with an "unsupported" error (ROADMAP goal 24); the
+  React/Solid/Next/TanStack adapter crates were removed (goals 21–23).
+- **Dev server.** HMR WebSocket has no per-message-deflate (axum's upgrade
+  API does not negotiate it).
+- **`pledgepack test --visual`** needs a local Chrome/Chromium/Edge
+  (`PLEDGE_CHROME`) and a server already running on `dev_server.port`.
+- **Resolved paths** are canonicalized (verbatim `\\?\` prefix on Windows)
+  and can appear in dev diagnostics. Production output is checked for
+  absolute paths (`production_output_has_no_source_maps_or_absolute_paths`).
+
+## Accepted dependency risks
+
+- **lightningcss 1.0.0-alpha.72**: no stable release exists. Built with
+  `default-features = false`, which keeps `parcel_sourcemap` and its
+  vulnerable `rkyv 0.7` (RUSTSEC-2026-0235) out of the tree. Re-reviewed
+  2026-12-11; next review date is the `review-by` marker in the workspace
+  `Cargo.toml`, enforced by `lightningcss_risk_review_is_not_overdue` and
+  `scripts/check-stale-ignores.sh`.
+- Audit ignores (unmaintained crates, no CVE; each with a review-by date):
+  `bincode` 2.0.1, `paste`, `fxhash` — see `.cargo/audit.toml` and
+  `deny.toml`.

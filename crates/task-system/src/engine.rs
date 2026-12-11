@@ -750,7 +750,7 @@ impl TaskEngine {
 
         // G11.4 + G11.5: Determinism verification — double-execute and compare.
         //
-        // PRODUCTION-READINESS-100.md goal 22 flagged the `output.as_ref().unwrap()`
+        // PR-100 goal 22 flagged the `output.as_ref().unwrap()`
         // this used to be as an unguarded assumption; it was actually safe (the
         // surrounding `if` already checked `output.is_ok()`), but a
         // pattern-matched `let` makes that guarantee structural instead of

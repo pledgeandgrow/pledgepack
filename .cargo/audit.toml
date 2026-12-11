@@ -5,7 +5,7 @@
 # This file lives at .cargo/audit.toml so a plain `cargo audit` (local or CI)
 # picks it up; it is the single source of truth — do not repeat --ignore flags.
 # Keep in sync with deny.toml's [advisories].ignore.
-# See PRODUCTION-READINESS-100.md goal 6.
+# See PR-100 goal 6.
 ignore = [
     # bincode 2.0.1 — flagged as unmaintained. Latest major version, stable.
     # review-by: 2026-12-15

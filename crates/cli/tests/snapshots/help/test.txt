@@ -3,12 +3,39 @@ Run tests (Vitest-compatible API)
 Usage: pledgepack test [OPTIONS]
 
 Options:
-  -p, --pattern <PATTERN>  Test file pattern (glob)
-      --root <ROOT>        Project root directory (default: current directory)
-      --config <CONFIG>    Config file path (default: auto-detect pledge.json)
-  -w, --watch              Watch mode
-      --strict             Treat config-file problems (unknown / misspelled keys) as errors
-      --ui                 UI mode (browser)
-      --visual             Visual regression testing — screenshot comparison (#75)
-      --update-baselines   Update visual baselines instead of comparing
-  -h, --help               Print help
+  -p, --pattern <PATTERN>
+          Test file pattern (glob)
+
+      --root <ROOT>
+          Project root directory (default: current directory)
+
+      --config <CONFIG>
+          Config file path (default: auto-detect pledge.json)
+
+  -w, --watch
+          Watch mode
+
+      --strict
+          Treat config-file problems (unknown / misspelled keys) as errors
+
+      --ui
+          UI mode (browser)
+
+      --framework <FRAMEWORK>
+          Framework adapter to run. Without it (and without --policy) pledgepack is a plain bundler: no sitemap, no route manifest
+
+          Possible values:
+          - none:        Plain bundler: no PledgeStack adapter, sitemap or route manifest
+          - pledgestack: Run the PledgeStack adapter (route manifest v2, policy checks)
+
+      --visual
+          Visual regression testing — screenshot comparison (#75)
+
+      --policy <POLICY>
+          PledgeStack build policy (`.pledge/build-policy.json`). Enables the capability, secret, boundary, budget and CSP checks; violations exit with code 3 and are written to `.pledge/build-diagnostics.json`
+
+      --update-baselines
+          Update visual baselines instead of comparing
+
+  -h, --help
+          Print help (see a summary with '-h')

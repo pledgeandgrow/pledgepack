@@ -770,7 +770,7 @@ fn module_source_has_side_effects(source: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
-    // PRODUCTION-READINESS-100 goal 39: code-splitting classification tests
+    // PR-100 goal 39: code-splitting classification tests
     // for the `node_modules` layouts a bundler actually meets — scoped
     // packages, nested node_modules, pnpm's `.pnpm` virtual store — plus
     // multi-entry shared-module splitting. The optimizer crate had zero

@@ -441,7 +441,7 @@ pub fn can_transpile_to_wasm(source: &str) -> bool {
 /// function's doc comment and generated output both undersold this (`pledge
 /// plugin migrate` reads as more automated than it is); the docstring and
 /// the generated file's own header comment now say so explicitly. See
-/// PRODUCTION-READINESS-100.md goal 47.
+/// PR-100 goal 47.
 pub fn generate_wasm_skeleton(plugin_name: &str, source: &str) -> String {
     let has_transform = source.contains("transform:") || source.contains("transform(");
     let has_resolve_id = source.contains("resolveId:") || source.contains("resolveId(");

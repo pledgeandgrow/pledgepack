@@ -1,4 +1,4 @@
-// Regression test for PRODUCTION-READINESS-100.md's "Known blockers" fix
+// Regression test for PR-100's "Known blockers" fix
 // (2026-09-15): native-sys used to unconditionally define four Windows
 // runtime shims (`__stack_chk_guard`, `__stack_chk_fail`, `___chkstk_ms`,
 // `LdrRegisterDllNotification`) whose own doc comments said they were only

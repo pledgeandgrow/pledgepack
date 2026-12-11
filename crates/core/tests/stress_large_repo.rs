@@ -1,10 +1,10 @@
-// PRODUCTION-READINESS-100.md goal 99: large-repo build stress test.
+// PR-100 goal 99: large-repo build stress test.
 //
 // Generates a synthetic 5,000-module TypeScript "repo" in memory and drives
 // it through the real transform pipeline (`BuildEngine::transform_modules_
 // parallel`), tracking wall-clock time. Scope note: this deliberately drives
 // the pipeline through `BuildEngine`'s library API rather than the compiled
-// `pledge` CLI binary — see PRODUCTION-READINESS-100.md's "Known blockers"
+// `pledge` CLI binary — see PR-100's "Known blockers"
 // section, the CLI binary currently segfaults on every invocation on at
 // least one dev machine, so a true CLI-level end-to-end stress test isn't
 // runnable right now. This test still exercises the real, shared transform

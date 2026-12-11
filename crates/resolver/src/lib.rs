@@ -33,7 +33,7 @@ pub mod package_map;
 /// resolved. A project using Yarn PnP will fail to resolve its
 /// dependencies with this resolver. This was previously undocumented
 /// rather than explicitly unsupported; confirmed absent (not just
-/// unfinished) as of PRODUCTION-READINESS-100.md goal 57 — adding real
+/// unfinished) as of PR-100 goal 57 — adding real
 /// support would mean parsing and querying the PnP manifest's package
 /// registry, a separate resolution strategy from everything above, not an
 /// extension of it.
@@ -228,7 +228,7 @@ struct CompilerOptions {
 /// removed between the existence check and this call), a permissions
 /// error, or a symlink cycle. Previously this fell back silently, which for
 /// a stale/dangling entry could resolve to something misleading with no
-/// indication anything was wrong. See PRODUCTION-READINESS-100.md goal 53.
+/// indication anything was wrong. See PR-100 goal 53.
 fn canonicalize_or_warn(path: PathBuf) -> PathBuf {
     match path.canonicalize() {
         Ok(canonical) => {
@@ -274,7 +274,7 @@ fn browser_map_lookup(
 /// case-sensitive filesystem this is unreachable: a mis-cased path simply
 /// wouldn't have passed the `is_file()`/`is_dir()` check every call site of
 /// [`canonicalize_or_warn`] already did before reaching here. See
-/// PRODUCTION-READINESS-100.md goal 51.
+/// PR-100 goal 51.
 fn warn_on_case_mismatch(requested: &Path, canonical: &Path) {
     let (Some(requested_name), Some(actual_name)) = (
         requested.file_name().and_then(|n| n.to_str()),
@@ -1541,7 +1541,7 @@ mod tests {
     // (module-graph traversal and codegen, in `pledgepack-core`, not this
     // crate) preserves correct ESM live-binding semantics through a cycle
     // is a separate, open question this crate can't answer — see
-    // PRODUCTION-READINESS-100.md goal 55's note on scope.
+    // PR-100 goal 55's note on scope.
     #[test]
     fn resolving_both_directions_of_an_import_cycle_terminates() {
         let dir = tempfile::tempdir().unwrap();

@@ -3,16 +3,51 @@ Create a production build
 Usage: pledgepack build [OPTIONS]
 
 Options:
-  -o, --out-dir <OUT_DIR>  Output directory
-      --root <ROOT>        Project root directory (default: current directory)
-      --config <CONFIG>    Config file path (default: auto-detect pledge.json)
-      --no-sourcemap       Disable source maps
-      --profile            Enable build profiling (timing per phase)
-      --strict             Treat config-file problems (unknown / misspelled keys) as errors
-      --watch              Watch mode — rebuild on file change
-      --verify             Verify build output integrity after emit
-      --type-check         Run TypeScript type checking during build (#71)
-      --check-budgets      Check bundle size budgets and exit non-zero on violations (#102)
-      --env <ENV>          Environment-specific build (#117) Loads .env.{env} and sets process.env.NODE_ENV accordingly
-      --codegen            GraphQL code generation (#116) Generates TypeScript types from .graphql schema files
-  -h, --help               Print help
+  -o, --out-dir <OUT_DIR>
+          Output directory
+
+      --root <ROOT>
+          Project root directory (default: current directory)
+
+      --config <CONFIG>
+          Config file path (default: auto-detect pledge.json)
+
+      --no-sourcemap
+          Disable source maps
+
+      --profile
+          Enable build profiling (timing per phase)
+
+      --strict
+          Treat config-file problems (unknown / misspelled keys) as errors
+
+      --framework <FRAMEWORK>
+          Framework adapter to run. Without it (and without --policy) pledgepack is a plain bundler: no sitemap, no route manifest
+
+          Possible values:
+          - none:        Plain bundler: no PledgeStack adapter, sitemap or route manifest
+          - pledgestack: Run the PledgeStack adapter (route manifest v2, policy checks)
+
+      --watch
+          Watch mode — rebuild on file change
+
+      --policy <POLICY>
+          PledgeStack build policy (`.pledge/build-policy.json`). Enables the capability, secret, boundary, budget and CSP checks; violations exit with code 3 and are written to `.pledge/build-diagnostics.json`
+
+      --verify
+          Verify build output integrity after emit
+
+      --type-check
+          Run TypeScript type checking during build (#71)
+
+      --check-budgets
+          Check bundle size budgets and exit non-zero on violations (#102)
+
+      --env <ENV>
+          Environment-specific build (#117) Loads .env.{env} and sets process.env.NODE_ENV accordingly
+
+      --codegen
+          GraphQL code generation (#116) Generates TypeScript types from .graphql schema files
+
+  -h, --help
+          Print help (see a summary with '-h')

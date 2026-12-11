@@ -17,7 +17,7 @@
 > measured data doesn't have that inconsistency. Given this, and separately,
 > that the compiled `pledge` binary segfaulted on every invocation until a
 > fix landed in this same session (see
-> [`PRODUCTION-READINESS-100.md`](PRODUCTION-READINESS-100.md)'s "Known
+> [ROADMAP](../ROADMAP.md) (retired PR-100 register)'s "Known
 > blockers"), there is no realistic way those specific numbers were measured
 > on a working build recently. Treating fabricated numbers as real
 > comparative data is worse than having no benchmark doc at all, so it's
@@ -39,7 +39,7 @@ Two genuine, runnable benchmark tools exist in this codebase today:
   numbers against other tools.
 - **`cargo bench -p pledgepack-core`** — criterion benchmarks for the core
   transform pipeline (`crates/core/benches/transform_bench.rs`), added
-  2026-09-15 (`PRODUCTION-READINESS-100.md` Phase 9 goal 98), tracked in CI
+  2026-09-15 (`PR-100` Phase 9 goal 98), tracked in CI
   as a build artifact per push. Also internal-only.
 
 None of these three currently compare against Vite, Turbopack, esbuild, or

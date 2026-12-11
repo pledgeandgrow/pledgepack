@@ -6,7 +6,7 @@
 //
 // # This is obfuscation, not encryption — by construction, not by omission
 //
-// PRODUCTION-READINESS-100.md goal 14 asked whether this should use
+// PR-100 goal 14 asked whether this should use
 // `aes-gcm`/`chacha20poly1305` instead of XOR. It shouldn't, and swapping the
 // cipher wouldn't fix the actual problem: the decryption key is embedded
 // directly in the same JS bundle as the "encrypted" strings (see the
@@ -74,7 +74,7 @@ fn get_or_create_key(config: &EncryptConfig) -> Vec<u8> {
         // who can see roughly when the build ran (e.g. from an HTTP
         // `Last-Modified` header or a git commit timestamp) and the
         // (non-secret) list of env var names being obfuscated. See
-        // PRODUCTION-READINESS-100.md goal 15.
+        // PR-100 goal 15.
         let mut key = vec![0u8; 32];
         rand::RngCore::fill_bytes(&mut rand::rngs::OsRng, &mut key);
         key

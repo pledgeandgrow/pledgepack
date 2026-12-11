@@ -3,8 +3,27 @@ Self-update PledgePack to the latest (or a specific) version
 Usage: pledgepack update [OPTIONS]
 
 Options:
-      --root <ROOT>        Project root directory (default: current directory)
-      --version <VERSION>  Version to update to (default: latest)
-      --config <CONFIG>    Config file path (default: auto-detect pledge.json)
-      --strict             Treat config-file problems (unknown / misspelled keys) as errors
-  -h, --help               Print help
+      --root <ROOT>
+          Project root directory (default: current directory)
+
+      --version <VERSION>
+          Version to update to (default: latest)
+
+      --config <CONFIG>
+          Config file path (default: auto-detect pledge.json)
+
+      --strict
+          Treat config-file problems (unknown / misspelled keys) as errors
+
+      --framework <FRAMEWORK>
+          Framework adapter to run. Without it (and without --policy) pledgepack is a plain bundler: no sitemap, no route manifest
+
+          Possible values:
+          - none:        Plain bundler: no PledgeStack adapter, sitemap or route manifest
+          - pledgestack: Run the PledgeStack adapter (route manifest v2, policy checks)
+
+      --policy <POLICY>
+          PledgeStack build policy (`.pledge/build-policy.json`). Enables the capability, secret, boundary, budget and CSP checks; violations exit with code 3 and are written to `.pledge/build-diagnostics.json`
+
+  -h, --help
+          Print help (see a summary with '-h')

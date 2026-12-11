@@ -3,8 +3,27 @@ Migrate config from Vite/webpack/CRA/Next.js to pledge.config.ts
 Usage: pledgepack migrate [OPTIONS]
 
 Options:
-      --dry-run          Dry run — show what would be migrated without writing files
-      --root <ROOT>      Project root directory (default: current directory)
-      --config <CONFIG>  Config file path (default: auto-detect pledge.json)
-      --strict           Treat config-file problems (unknown / misspelled keys) as errors
-  -h, --help             Print help
+      --dry-run
+          Dry run — show what would be migrated without writing files
+
+      --root <ROOT>
+          Project root directory (default: current directory)
+
+      --config <CONFIG>
+          Config file path (default: auto-detect pledge.json)
+
+      --strict
+          Treat config-file problems (unknown / misspelled keys) as errors
+
+      --framework <FRAMEWORK>
+          Framework adapter to run. Without it (and without --policy) pledgepack is a plain bundler: no sitemap, no route manifest
+
+          Possible values:
+          - none:        Plain bundler: no PledgeStack adapter, sitemap or route manifest
+          - pledgestack: Run the PledgeStack adapter (route manifest v2, policy checks)
+
+      --policy <POLICY>
+          PledgeStack build policy (`.pledge/build-policy.json`). Enables the capability, secret, boundary, budget and CSP checks; violations exit with code 3 and are written to `.pledge/build-diagnostics.json`
+
+  -h, --help
+          Print help (see a summary with '-h')

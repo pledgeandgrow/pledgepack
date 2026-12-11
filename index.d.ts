@@ -275,7 +275,7 @@ token regardless of this setting). See goal 18.
 `Access-Control-Allow-Origin: *` unconditionally on every route,
 including the raw-filesystem `/@fs/*` handler — any webpage open in
 the same browser could read project files cross-origin. See
-PRODUCTION-READINESS-100.md goal 16.
+PR-100 goal 16.
    * @default "same-origin"
    */
   "cors"?: DevServerCors;

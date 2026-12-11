@@ -8,4 +8,5 @@ Options:
       --config <CONFIG>        Config file path (default: auto-detect pledge.json)
       --framework <FRAMEWORK>  Skip framework detection, use this framework
       --strict                 Treat config-file problems (unknown / misspelled keys) as errors
+      --policy <POLICY>        PledgeStack build policy (`.pledge/build-policy.json`). Enables the capability, secret, boundary, budget and CSP checks; violations exit with code 3 and are written to `.pledge/build-diagnostics.json`
   -h, --help                   Print help

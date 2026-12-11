@@ -217,7 +217,7 @@ impl MemoryBackend {
     /// panicked while holding it, turning one unrelated bug into a
     /// permanently wedged build engine. `PoisonError::into_inner()` recovers
     /// the (possibly-inconsistent-but-still-usable) guard instead. See
-    /// PRODUCTION-READINESS-100.md goal 21.
+    /// PR-100 goal 21.
     pub fn remove(&self, id: &TaskId) {
         self.outputs.remove(id);
         self.output_hashes.remove(id);

@@ -1,7 +1,7 @@
 // Asset pipeline — MDX, GraphQL, YAML/CSV/TSV, image auto-selection,
 // audio/video, PDF, and asset manifest generation.
 //
-// Features 31-37 from the roadmap.
+// Historical feature IDs 31-37 (retired feature list; ROADMAP goal 18).
 
 use std::collections::HashMap;
 use std::path::Path;

@@ -3,12 +3,42 @@ Start the dev server with HMR
 Usage: pledgepack dev [OPTIONS]
 
 Options:
-  -p, --port <PORT>      Port to serve on
-      --root <ROOT>      Project root directory (default: current directory)
-      --config <CONFIG>  Config file path (default: auto-detect pledge.json)
-      --host <HOST>      Host to bind to
-      --open             Open browser on start
-      --strict           Treat config-file problems (unknown / misspelled keys) as errors
-      --https            Enable HTTPS dev server (auto-generates self-signed certs if not provided)
-      --socket <SOCKET>  Unix socket path to listen on (Unix only, overrides --port/--host)
-  -h, --help             Print help
+  -p, --port <PORT>
+          Port to serve on
+
+      --root <ROOT>
+          Project root directory (default: current directory)
+
+      --config <CONFIG>
+          Config file path (default: auto-detect pledge.json)
+
+      --host <HOST>
+          Host to bind to
+
+      --open
+          Open browser on start
+
+      --strict
+          Treat config-file problems (unknown / misspelled keys) as errors
+
+      --framework <FRAMEWORK>
+          Framework adapter to run. Without it (and without --policy) pledgepack is a plain bundler: no sitemap, no route manifest
+
+          Possible values:
+          - none:        Plain bundler: no PledgeStack adapter, sitemap or route manifest
+          - pledgestack: Run the PledgeStack adapter (route manifest v2, policy checks)
+
+      --https
+          Enable HTTPS dev server (auto-generates self-signed certs if not provided)
+
+      --policy <POLICY>
+          PledgeStack build policy (`.pledge/build-policy.json`). Enables the capability, secret, boundary, budget and CSP checks; violations exit with code 3 and are written to `.pledge/build-diagnostics.json`
+
+      --token-file <TOKEN_FILE>
+          Read the dev access token from this file instead of the CLI/env — keeps it out of shell history (0600 recommended)
+
+      --socket <SOCKET>
+          Unix socket path to listen on (Unix only, overrides --port/--host)
+
+  -h, --help
+          Print help (see a summary with '-h')

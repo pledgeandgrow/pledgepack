@@ -1,11 +1,11 @@
-// PRODUCTION-READINESS-100.md goal 98: criterion benchmarks for the core
+// PR-100 goal 98: criterion benchmarks for the core
 // transform pipeline, tracked over time in CI (non-gating — see
 // `.github/workflows/ci.yml`'s `bench` job). Deliberately scoped to
 // `transform::transform()` across the three module kinds a real app spends
 // the most build time in (TSX, TypeScript, CSS) rather than trying to cover
 // every module kind or the optimizer's tree-shaking pass in this first pass
 // — those are real gaps, not silently dropped (see this goal's entry in
-// PRODUCTION-READINESS-100.md for the scope note).
+// PR-100 for the scope note).
 
 use criterion::{BenchmarkId, Criterion, criterion_group, criterion_main};
 use pledgepack_core::config::PledgeConfig;

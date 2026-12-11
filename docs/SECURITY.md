@@ -147,7 +147,67 @@ so the embedded key proves consistency, not origin). Deploy pipelines
 should pin the signing key's public half in `PLEDGE_DIST_TRUSTED_KEYS`
 and treat a failed `verify-dist` as a deploy blocker.
 
+## 7. Deployment hardening guide
+
+ROADMAP goal 99 / SECURITY-100 #99. What PledgePack writes versus what the
+host must configure. The header list below is checked against the
+generator by `ops_guide_lists_every_generated_header`.
+
+**What the build emits**
+
+- `_headers` (Netlify / Cloudflare Pages format, `security.csp.headers`):
+  <!-- ops-headers -->`Content-Security-Policy`, `X-Content-Type-Options`, `X-Frame-Options`, `Referrer-Policy`, `Permissions-Policy`, `Cross-Origin-Opener-Policy`, `Cross-Origin-Resource-Policy`, `X-Permitted-Cross-Domain-Policies`, `X-DNS-Prefetch-Control`<!-- /ops-headers -->
+  (plus `Cross-Origin-Embedder-Policy` when `coep` is on).
+- A `<meta http-equiv="Content-Security-Policy">` copy of the policy without
+  `frame-ancestors` (invalid in meta), for hosts that ignore `_headers`.
+- `integrity` + `crossorigin` on every emitted script and stylesheet (SRI,
+  sha384 by default), and with `--framework pledgestack` the CSP hashes in
+  `__pledge_ps_manifest.json` (`csp.script_hashes`, `csp.style_hashes`).
+- `.pledge-manifest.json`, signed when `PLEDGE_DIST_SIGN_KEY` is set; check
+  it at deploy time with `pledge verify-dist <dir>`, and compare two builds
+  with `pledge verify-dist <a> --against <b>`.
+
+**Per host**
+
+| Host | `_headers` honoured | What to add |
+|---|---|---|
+| Netlify, Cloudflare Pages | yes | nothing; keep `_headers` in the publish dir |
+| Vercel | no | copy the headers into `vercel.json` `headers` |
+| nginx / Caddy / Apache | no | `add_header` / `header` / `Header set` per line of `_headers`, plus HSTS |
+| S3 + CloudFront | no | a CloudFront response-headers policy with the same values |
+| PledgeStack server | n/a | PledgeStack sets the CSP (nonce or hash mode) from the manifest; serve `dist/` through it |
+
+**Always configure at the server or proxy** (a static file cannot):
+`Strict-Transport-Security` (HTTPS only), TLS settings, request size and
+rate limits, `Cache-Control: immutable` for hashed assets and `no-cache`
+for HTML, and denial of dotfiles (`.pledge/`, `.env*`). Behind a reverse
+proxy, forward the original `Host` and scheme so origin checks keep
+working, and never cache responses that set cookies.
+
+## 8. Threat model (summary)
+
+ROADMAP goal 100 / SECURITY-100 #100. Published so an external reviewer
+can check it; no independent audit has happened yet, and PledgePack makes
+no "audited" claim until one does.
+
+| Asset | Attacker | Entry point | Control (proof) |
+|---|---|---|---|
+| Developer machine | malicious npm package or plugin | plugin load, build-time code | Ed25519-signed plugins by default; WASM plugins get only declared WASI interfaces and confined preopens (SECURITY-100 E) |
+| Server secrets | app code shipped to the browser | client bundle | PP-SEC-001/002 and PP-BND-001 graph checks with `--policy` (CONTRACT §4) |
+| Server capabilities | dependency reaching `fs`/`net`/`process` | import graph | PP-CAP-001: packages get no capabilities by default |
+| End users | script injection through build output | HTML, generated JS | no inline scripts in forbid mode, SRI on every asset, CSP hashes, `js_str` escaping, Trusted Types-safe HMR client |
+| Build output | tampered artifact or cache entry | deploy pipeline, remote cache | signed `.pledge-manifest.json`, `verify-dist --against`, signed remote-cache entries |
+| Release binary | compromised release pipeline | npm/GitHub release | sha256 + cosign keyless signatures, SBOM, SLSA provenance (once released) |
+| Dev server | other local users / web pages | HTTP, WebSocket | token gate, origin checks, `fs_guard` path containment, frame caps |
+
+Out of scope: runtime request handling, sessions, CSRF and SSR (PledgeStack,
+CONTRACT §8); a compromised developer account or toolchain.
+
 ## Reporting
 
 Report vulnerabilities privately per the policy in the framework repo's
 `SECURITY.md` — do not open public issues for security reports.
+
+Disclosure targets (SECURITY-100 #90): acknowledgement within 3 business
+days, a fix or mitigation for critical/high issues within 30 days, and a
+published advisory once a fixed release is available.

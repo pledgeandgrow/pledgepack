@@ -1,4 +1,4 @@
-A Rust+Zig bundler with incremental computation, JS plugins, and Rollup-quality output
+The Rust+Zig build engine of PledgeStack: incremental builds, signed plugins, and policy-checked output
 
 Usage: pledgepack [OPTIONS] <COMMAND>
 
@@ -26,11 +26,33 @@ Commands:
   why                 Analyze why a module is included in the bundle (#82)
   clean               Clean build artifacts and caches
   update              Self-update PledgePack to the latest (or a specific) version
+  verify-dist         Verify a build output directory against its signed .pledge-manifest.json (SECURITY-100 goal 10) — recomputes sha256 for every file and checks the Ed25519 signature against PLEDGE_DIST_TRUSTED_KEYS
+  env                 Environment surface audit and .env tooling (SECURITY-100 goals 11, 13, 14)
+  hooks               Git hook management — install a pre-commit secret scanner (goal 12)
   help                Print this message or the help of the given subcommand(s)
 
 Options:
-      --root <ROOT>      Project root directory (default: current directory)
-      --config <CONFIG>  Config file path (default: auto-detect pledge.json)
-      --strict           Treat config-file problems (unknown / misspelled keys) as errors
-  -h, --help             Print help
-  -V, --version          Print version
+      --root <ROOT>
+          Project root directory (default: current directory)
+
+      --config <CONFIG>
+          Config file path (default: auto-detect pledge.json)
+
+      --strict
+          Treat config-file problems (unknown / misspelled keys) as errors
+
+      --framework <FRAMEWORK>
+          Framework adapter to run. Without it (and without --policy) pledgepack is a plain bundler: no sitemap, no route manifest
+
+          Possible values:
+          - none:        Plain bundler: no PledgeStack adapter, sitemap or route manifest
+          - pledgestack: Run the PledgeStack adapter (route manifest v2, policy checks)
+
+      --policy <POLICY>
+          PledgeStack build policy (`.pledge/build-policy.json`). Enables the capability, secret, boundary, budget and CSP checks; violations exit with code 3 and are written to `.pledge/build-diagnostics.json`
+
+  -h, --help
+          Print help (see a summary with '-h')
+
+  -V, --version
+          Print version

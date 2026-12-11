@@ -2,7 +2,7 @@
 # cargo-deny checks for known vulnerabilities in dependencies.
 # Each ignored advisory carries a `review-by` date. `scripts/check-stale-ignores.sh`
 # (run in CI's `audit` job) fails the build once that date passes, so an ignore
-# can't silently become permanent — see PRODUCTION-READINESS-100.md goal 6.
+# can't silently become permanent — see PR-100 goal 6.
 version = 2
 ignore = [
     # bincode 2.0.1 — flagged as unmaintained. This is the latest major version
@@ -59,7 +59,7 @@ multiple-versions = "deny"
 wildcards = "deny"
 allow-wildcard-paths = true
 #
-# Exceptions for known duplicates, as of 2026-09-15 (crates/PRODUCTION-READINESS-100.md
+# Exceptions for known duplicates, as of 2026-09-15 (crates/PR-100
 # goals 4-5). Each entry below is a version this workspace does NOT treat as
 # canonical; a bare `cargo tree -d` still shows the duplicate, but it is
 # accounted for here so `cargo deny check bans` gives a real signal instead of
@@ -260,7 +260,7 @@ version = "0.4.6"
 #
 # (E) WITHIN OUR CONTROL — workspace-internal version split, not a third-party
 #     transitive artifact. Tracked as a follow-up (needs a build-verified PR,
-#     not a blind version bump — see goal 5 in PRODUCTION-READINESS-100.md):
+#     not a blind version bump — see goal 5 in PR-100):
 #   - reqwest: crates/dev-server/Cargo.toml pins "0.13" directly (for the
 #     `rustls-no-provider` feature) instead of `{ workspace = true }`
 #     ("0.12", used by pledgepack-cache). Unify once verified buildable.

@@ -5,7 +5,7 @@
 ### PledgePack (Bundler / Build Tool)
 - **Role:** Framework-agnostic bundler, dev server, and build tool (like Turbopack/esbuild/SWC)
 - **Repository:** `https://github.com/pledgeandgrow/pledgepack`
-- **npm package:** `pledgepack` (latest published: `0.4.0`, `latest` dist-tag — tagged `v0.4.0` in this repo)
+- **npm package:** `pledgepack` (repo version <!-- pkg-version -->`0.5.0`<!-- /pkg-version -->, unpublished; latest published: `0.4.x`)
 - **Binary:** Native Rust binary (`pledge.exe` / `pledge`) distributed via GitHub Releases + postinstall download
 - **Language:** Rust (Oxc parser, Lightning CSS, QuickJS JS runtime for plugin host and tests, wasmtime for WASM plugins)
 - **CLI:** `pledgepack dev`, `pledgepack build`, `pledgepack serve`, `pledgepack preview`, `pledgepack test`, `pledgepack analyze`, `pledgepack create`, `pledgepack init`, `pledgepack migrate`, `pledgepack doctor`, `pledgepack bench`, `pledgepack cache`, `pledgepack clean`, `pledgepack config`, `pledgepack update`, `pledgepack why`, `pledgepack schema`, `pledgepack generate-env-types`, `pledgepack completions`, `pledgepack manpages`, `pledgepack dashboard`, `pledgepack playground`, `pledgepack plugin` (`create`/`docs`/`install`/`keygen`/`list`/`search`/`sign`)
@@ -31,15 +31,16 @@ User installs pledgestack (framework)
 ```json
 {
   "dependencies": {
-    "pledgepack": "^0.4.0"
+    "pledgepack": "^0.5.0"
   }
 }
 ```
 
-> **Note (2026-09-23):** PledgeStack's dependency range is `^0.4.0` in all
-> four pledgejs `package.json`s (plus the `minimumReleaseAgeExclude` pin in
-> `pnpm-workspace.yaml`), matching `pledgepack@0.4.0` — published to npm and
-> resolvable (`latest = 0.4.0`).
+> **Note (2026-12-11):** contract v2
+> ([docs/CONTRACT.md](CONTRACT.md)) makes 0.5.0 a breaking release (manifest v2, `--framework`/`--policy`,
+> exit code 3). It is not published; pledgejs tests against a local binary
+> through `PLEDGEPACK_BINARY`. The range above is checked against
+> `package.json` by `connection_doc_matches_package_version`.
 
 ---
 
@@ -286,7 +287,7 @@ pledgepack/
 │   └── postinstall.js     # Downloads binary from GitHub Releases
 ├── index.js               # JS entry — exports `defineConfig` (typed config helper only)
 ├── index.d.ts             # Generated config types (`pnpm gen:types`, from `pledgepack schema`)
-├── package.json           # name: "pledgepack", version: "0.4.0"
+├── package.json           # name: "pledgepack", version: "0.5.0"
 ├── README.md
 └── LICENSE
 ```
@@ -416,7 +417,7 @@ export default {
 > **Note (2026-09-15):** PledgePack's npm package used to also register a
 > `pledge` bin alias, identical to PledgeStack's own command name — removed
 > because the two packages claiming the same global bin name made which one
-> actually ran non-deterministic (see `PRODUCTION-READINESS-100.md`).
+> actually ran non-deterministic (see `PR-100`).
 > PledgePack's commands are `pledgepack dev`/`pledgepack build`/etc. below;
 > PledgeStack's own top-level command is still `pledge` (unaffected — it's a
 > separate package with its own, non-colliding bin registration). The
@@ -473,7 +474,7 @@ Inside each archive: a single binary named `pledge` (Unix) or `pledge.exe` (Wind
 - `crates/core/src/edge.rs` — Edge bundle generation
 - `bin/pledge.js` — JS shim that resolves and spawns native binary
 - `bin/postinstall.js` — Downloads binary from GitHub Releases
-- `package.json` — npm package definition (version `0.4.0`, published on npm as `latest`)
+- `package.json` — npm package definition (version `0.5.0`, unpublished)
 
 ### PledgeStack (pledgeandgrow/pledgestack repo)
 - `packages/cli/` — Main framework package (published as `pledgestack` on npm)
@@ -493,15 +494,15 @@ Inside each archive: a single binary named `pledge` (Unix) or `pledge.exe` (Wind
 ## Versioning Strategy
 
 - **PledgePack** and **PledgeStack** version independently
-- PledgeStack `package.json` specifies `pledgepack: "^0.4.0"` (caret range, all four package.jsons + `pnpm-workspace.yaml`) — it matches this repo's `0.4.0`, which is published on npm (`latest` dist-tag) and resolves normally
+- PledgeStack `package.json` should specify `pledgepack: "^0.5.0"` once 0.5.0 is published; until then pledgejs uses `PLEDGEPACK_BINARY`
 - Breaking changes in PledgePack require PledgeStack to update its dependency range
-- PledgeStack can pin PledgePack version for stability: `pledgepack: "0.4.0"` (exact)
+- PledgeStack can pin PledgePack version for stability: `pledgepack: "0.5.0"` (exact)
 
 ---
 
 ## Compatibility Matrix
 
-PRODUCTION-READINESS-100.md goal 86. This is the actual mechanism, and the
+PR-100 goal 86. This is the actual mechanism, and the
 actual verified-together versions as of this writing — **not** a claim that
 every listed PledgePack version has been tested against every listed
 PledgeStack version. There is no cross-repo CI yet enforcing this (see the
@@ -511,6 +512,7 @@ independently verified compatibility.
 
 | PledgePack | `bundler-pledgepack` | PledgeStack (`pledgestack` CLI) | Manifest schema version | Date | Verified together? |
 |---|---|---|---|---|---|
+| 0.5.0 (unpublished) | contract v2 | contract v2 | 2 (manifest v2, CONTRACT §5) | 2026-12-11 | Pending — cross-repo `contract-e2e.mjs` (CONTRACT §9). |
 | 0.4.0 | 0.2.0 | 0.2.0 | 1 (`RouteManifest::SCHEMA_VERSION`) | 2026-09-23 | No — versions recorded from each repo's package.json, not cross-tested. pledgejs's `^0.4.0` range resolves against published `pledgepack@0.4.0`. |
 | 0.3.3 | 0.1.4 | 0.1.12 | 1 (`RouteManifest::SCHEMA_VERSION`, added 2026-09-15) | 2026-09-17 | No — versions recorded, not cross-tested. See goal 87. |
 
@@ -537,7 +539,7 @@ shape changes in a way a consumer should know about.
 
 ## Integration Failure Modes
 
-PRODUCTION-READINESS-100.md goal 88. The exact, current user-facing
+PR-100 goal 88. The exact, current user-facing
 behavior for each way this integration can fail — so failures are
 predictable and testable, not "whatever the stack trace happens to say."
 Message text below is quoted from the actual source as of 2026-09-15; if
@@ -566,7 +568,7 @@ existing analogue, which doesn't cover this specific kind of drift).
 
 ## Cross-Repo CI
 
-PRODUCTION-READINESS-100.md goal 87 — **not implemented.** Each repo's CI
+PR-100 goal 87 — **not implemented.** Each repo's CI
 (`pledgepack/.github/workflows/ci.yml`, and pledgejs's own CI) tests itself
 in isolation; nothing runs PledgeStack's dev/build flow against a freshly
 built PledgePack binary (or vice versa) before either side ships. This is
@@ -577,7 +579,7 @@ reasonable shape for this (not yet built): a workflow in one repo that
 checks out the other at a pinned ref, builds it, and runs a real
 `pledge dev` + a PledgeStack page request against it — attempted; blocked
 on this pass by the same repo-in-flux constraints noted elsewhere in
-PRODUCTION-READINESS-100.md (Phase 3-4's verification notes).
+PR-100 (Phase 3-4's verification notes).
 
 ---
 

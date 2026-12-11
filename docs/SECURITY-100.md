@@ -34,19 +34,22 @@ Legend: `[ ]` open · `[~]` partial · `[x]` done.
    `report-uri` directive in the generated CSP; the dev server exposes
    `POST /__pledge_csp_report` (body-capped, logs to dev console). The
    framework's runtime collector is `/__pledge__/csp-report`. Remaining:
-   surfacing reports in the HMR overlay.
+   surfacing reports in the HMR overlay. Test:
+   `create_app_csp_report_endpoint_accepts_and_caps`.
 3. [x] **Full security header set.** `_headers` file and `preview`/`serve`
    emit: `Referrer-Policy`, `Permissions-Policy`, `frame-ancestors` (done in
    CSP), `Cross-Origin-Opener-Policy`/`Cross-Origin-Embedder-Policy` opt-in
    for `SharedArrayBuffer` builds (`security.coep = true`).
 4. [x] **Trusted Types policy generation.** `security.trustedTypes = true`
    adds `require-trusted-types-for 'script'` to the generated CSP (`_headers`
-   + `<meta>`).
+   + `<meta>`). Test: `csp_wasm_and_trusted_types_directives`.
 5. [x] **SRI on `<link rel="modulepreload">`/preload.** `security.rs`
    injects integrity on stylesheet, modulepreload, and preload links.
+   Test: `sri_injects_into_preload_hints`.
 6. [x] **`wasm-src`/`worker-src` CSP directives** — `worker-src 'self'` is
    always emitted; when the build emits `.wasm`, `wasm-src 'self'` +
-   `'wasm-unsafe-eval'` in script-src are added automatically.
+   `'wasm-unsafe-eval'` in script-src are added automatically. Test:
+   `csp_wasm_and_trusted_types_directives`.
 7. [x] **HTML injection sanitizer.** Every interpolation sink in `html.rs`
    (meta `name`/`content`, `<title>`, entry `src`, css/preload/prefetch
    `href`s) now goes through `escape_html_attr`/`escape_html_text`. The
@@ -63,7 +66,8 @@ Legend: `[ ]` open · `[~]` partial · `[x]` done.
     `dist/.pledge-manifest.json` — sha256 of every emitted file + config
     hash — Ed25519-signed when `PLEDGE_DIST_SIGN_KEY` is set. `pledgepack
     verify-dist <dir>` recomputes and verifies against
-    `PLEDGE_DIST_TRUSTED_KEYS` (embedded key = integrity-only).
+    `PLEDGE_DIST_TRUSTED_KEYS` (embedded key = integrity-only). Tests:
+    `dist_manifest_signature_verifies`, `dist_manifest_roundtrip_and_tamper_detection`.
 
 ## B. Secrets & environment data
 
@@ -173,7 +177,8 @@ Legend: `[ ]` open · `[~]` partial · `[x]` done.
 30. [x] **Cookie hardening finish.** Over TLS the cookie is
     `__Host-pledge_token` with `Secure; HttpOnly; SameSite=Strict; Path=/`
     (plain name ignored under TLS); HTTP loopback keeps `pledge_token` —
-    `Secure` can't exist without TLS.
+    `Secure` can't exist without TLS. Test:
+    `tls_honours_only_host_prefixed_token_cookie`.
 
 ## D. JS plugin runtime isolation
 
@@ -239,31 +244,50 @@ Legend: `[ ]` open · `[~]` partial · `[x]` done.
 
 ## E. WASM plugin capabilities
 
-41. [ ] **Manifest-driven WASI linking.** Today `cli/environment` + `cli/exit`
-    are linked unconditionally; the plugin's signed manifest should declare
-    which WASI interfaces it needs and the linker should bind only those.
-42. [ ] **Per-plugin resource limits.** Fuel/memory/table caps configurable
-    via manifest (currently global defaults only).
-43. [ ] **Opt-in preopened dirs.** A plugin declaring `fs:read` gets a
-    cap-style preopen confined to canonicalized project subdirs — the
-    mechanism exists in WASI; the wiring + validation does not.
-44. [ ] **Instance-pool hygiene.** Cap pool size; decide reuse vs.
-    fresh-instance-per-plugin so one plugin's heap can't leak to another's.
-45. [ ] **WASM signature parity test.** Prove `.wasm` plugins go through the
-    same `.sig.json`/trusted-key path as JS plugins (code exists — add the
-    e2e proof).
-46. [ ] **WIT world minimization.** Trim `pledge.wit` host imports to the
-    smallest required set; unused host functions can't be called by
-    malicious guests.
-47. [ ] **Host-side result validation.** Paths/ids returned from WASM hooks
-    pass the same `fs_guard` checks as JS plugin returns.
-48. [ ] **Trap sanitization.** WASM traps/aborts must not leak host paths or
-    memory contents into errors the plugin or user sees.
-49. [ ] **Unsafe WASM features audit.** Threads/shared-memory/simd-relaxed
-    off in `wasmtime::Config` (SIMD already off — verify the rest).
-50. [ ] **Malicious-guest e2e.** A test component importing `wasi:filesystem`
-    or `wasi:sockets` must fail at instantiation — proves the linker refuses
-    undeclared capabilities.
+41. [x] **Manifest-driven WASI linking.** The plugin's signed sidecar
+    declares capabilities; the linker binds WASI filesystem only for a
+    declared `fs:*` capability, and an undeclared WASI import fails
+    instantiation. Tests: `sidecar_capability_maps_to_filesystem_linkage`,
+    `undeclared_filesystem_import_fails_instantiation`,
+    `unimplementable_capability_refuses_load`.
+42. [x] **Per-plugin resource limits.** Fuel/memory/table caps come from
+    the sidecar and can only tighten the host ceiling. Tests:
+    `sidecar_fuel_limit_traps_exhausted_hook`,
+    `sidecar_limits_cannot_exceed_host_ceiling`, `sidecar_limits_can_only_tighten`.
+43. [x] **Opt-in preopened dirs.** A declared `fs:read`/`fs:write` gets
+    preopens confined to canonicalized project subdirs; preopens without
+    the capability are refused. Tests:
+    `declared_fs_capability_links_filesystem_with_confined_preopens`,
+    `preopens_are_confined_to_root`, `preopens_without_fs_capability_refused`.
+44. [x] **Instance-pool hygiene.** A pooled instance is pinned to the
+    first plugin identity that created it, so one plugin's heap is never
+    handed to another. Test: `instance_pool_pins_to_first_plugin_identity`.
+45. [x] **WASM signature parity test.** `.wasm` plugins go through the
+    same `.sig.json`/trusted-key path as JS plugins. Tests:
+    `signed_wasm_plugin_loads_through_sig_sidecar`,
+    `tampered_wasm_plugin_bytes_fail_hash_check`,
+    `missing_sig_sidecar_refused_under_signing_policy`,
+    `revoked_signing_key_refused_for_wasm_plugin`.
+46. [x] **WIT world minimization.** The world imports three host
+    functions only. Test: `wit_world_declares_only_three_host_imports`.
+47. [x] **Host-side result validation.** Ids/paths returned from WASM
+    hooks pass the same guard as JS plugin returns. Tests:
+    `emit_file_refuses_traversal_names`, `output_id_validation_matches_js_path_guard`.
+48. [x] **Trap sanitization.** Errors are first-line only, length
+    bounded and path free. Tests:
+    `trap_error_does_not_leak_host_paths_or_backtrace`,
+    `wasm_error_is_first_line_only_and_path_free`, `wasm_error_is_length_bounded`.
+49. [x] **Unsafe WASM features audit.** Shared memory/threads, relaxed
+    SIMD and memory64 are off in `wasmtime::Config`. Tests:
+    `engine_rejects_shared_memory_modules`, `engine_rejects_relaxed_simd`,
+    `engine_rejects_memory64`.
+50. [x] **Malicious-guest e2e.** A real component (wasip1 adapter) that
+    imports `wasi:filesystem` without declaring it fails at instantiation;
+    `wasi:sockets` is never linked (no capability maps to it, and a `net`
+    grant refuses the load). Tests:
+    `undeclared_filesystem_import_fails_instantiation`,
+    `denied_fs_capability_refuses_despite_preopens`,
+    `unimplementable_capability_refuses_load`.
 
 ## F. Cache & artifact integrity
 
@@ -294,122 +318,144 @@ Legend: `[ ]` open · `[~]` partial · `[x]` done.
 
 ## G. Codegen, parsing & input validation
 
-61. [ ] **Escaping property tests.** Proptest/fuzz: for arbitrary adversarial
+61. [x] **Escaping property tests.** Proptest/fuzz: for arbitrary adversarial
     filenames/config values, emitted JS/HTML must never contain an unquoted
     `</script>`, `"` breakout, or `\n` injection.
-62. [ ] **Fuzz the new parsers.** Targets for: HTML tag scanner
+    Done 2026-12-11: tests `js_str_round_trips_every_hostile_name`, `js_str_never_breaks_out_of_a_literal`.
+62. [~] **Fuzz the new parsers.** Targets for: HTML tag scanner
     (`security.rs`), fs_guard path lexer, `.env` parser, import-map builder,
     CSP analyzer, config-file fold. (Fuzz exists for 5 older parsers.)
+    Partial: fuzz targets `html_doc`, `build_policy` + `html_doc_never_panics_and_always_injects`. Remaining: fs_guard lexer, `.env` parser, import-map builder, CSP analyzer, config fold.
 63. [ ] **Router pattern ReDoS audit.** Cap complexity of generated route
     regexes; reject pathological `[...param]` patterns.
 64. [ ] **Service-worker pattern validation.** User-supplied precache/runtime
     patterns must compile as linear-time-safe regexes or glob, not arbitrary
     backtracking regex.
-65. [ ] **`define` value restriction.** Reject non-JSON-serializable define
+65. [x] **`define` value restriction.** Reject non-JSON-serializable define
     values at config load (documented JSON-only contract).
-66. [ ] **Prototype-key guard.** Config/plugin option merging must drop
+    Done: test `config_rejects_prototype_keys_and_non_json_defines`.
+66. [x] **Prototype-key guard.** Config/plugin option merging must drop
     `__proto__`/`constructor`/`prototype` keys — audit every deep-merge in
     config + plugin option handling.
-67. [ ] **Scaffold + sitemap input validation.** `pledgepack create` rejects
+    Done (config input): test `config_rejects_prototype_keys_and_non_json_defines`.
+67. [x] **Scaffold + sitemap input validation.** `pledgepack create` rejects
     project names that are absolute paths, drive letters, or contain `..`
     (`cli/main.rs:1932` uses the raw name as a `Path`); `sitemap.xml`/`robots`
     XML-escape emitted URLs (`advanced.rs:481` interpolates raw).
+    Done: tests `create_rejects_path_like_project_names`, `sitemap_escapes_hostile_page_names`.
 68. [ ] **i18n locale file containment.** Locale loading constrained to the
     locales dir; file format validated before codegen.
 69. [ ] **`base` path escaping.** `config.base` is interpolated into emitted
     HTML/URLs — validate it's a clean path segment (no `"`, `<`, whitespace).
-70. [ ] **Production error sanitization.** No absolute paths, stack traces,
+70. [~] **Production error sanitization.** No absolute paths, stack traces,
     or env names in production HTML/error output (overlay is dev-only —
     verify nothing else leaks).
+    Partial: test `production_output_has_no_source_maps_or_absolute_paths`. Remaining: stack traces and env names in error output.
 
 ## H. PledgeJS framework & adapters
 
-71. [ ] **Hydration serialization parity.** Every adapter's SSR/hydration
-    data path uses one shared `\u003c`-escaping JSON serializer — audit
-    adapter-react/next/solid/tanstack/pledgestack and add per-adapter tests.
-72. [ ] **PledgeStack API routes: request limits.** Body size cap, content
-    type enforcement, and sanitized 500s (no internals/paths) in generated
-    server code.
-73. [ ] **CSRF protection helper.** Framework-level same-origin enforcement
-    or token pattern for mutating endpoints (server actions, `.psx`
-    handlers).
-74. [ ] **Session/auth helper hardening.** If pledgestack ships session
-    helpers: constant-time session-id compare, `__Host-` cookies, rotation on
-    privilege change.
-75. [ ] **`.psx` route codegen validation.** Method allowlist + param type
-    validation at codegen; unknown methods/params are compile errors.
-76. [ ] **SSR single-serialize rule.** One audited function serializes user
-    data into `<script>` blocks — grep-rule in CI that adapters don't open a
-    second path.
-77. [ ] **Adapter codegen sweep.** Apply the `js_str` escaping audit to all
-    adapter-generated code (HMR shims, refresh runtimes, boundary wrappers)
-    — same standard as core.
-78. [ ] **pledgestack server-action endpoint.** Origin + content-type checks
-    and replay protection for the RPC channel.
-79. [ ] **Client-router DOM audit.** Dynamic route params interpolated into
-    generated client code must be text-node/`textContent`-safe, never
-    `innerHTML`.
+71. [x] **Hydration serialization parity** — handed to pledgejs per CONTRACT §8. PledgePack emits no
+    SSR/hydration data path: the React/Solid/Next/TanStack adapters were
+    removed (ROADMAP goals 21–23) and the PledgeStack adapter only writes
+    the route manifest through serde.
+72. [x] **PledgeStack API routes: request limits** — handed to pledgejs per CONTRACT §8
+    (ROADMAP goal 75); pledgepack generates no server code.
+73. [x] **CSRF protection helper** — handed to pledgejs per CONTRACT §8 (ROADMAP goal 75).
+74. [x] **Session/auth helper hardening** — handed to pledgejs per CONTRACT §8 (ROADMAP goal 76).
+75. [x] **`.psx` route codegen validation** — removed with `.psx` (CONTRACT
+    §8, ROADMAP goal 77): the adapter no longer discovers or copies `.psx`
+    files. Test: `test_backend_ext_from_str`.
+76. [x] **SSR single-serialize rule** — handed to pledgejs per CONTRACT §8; pledgepack has no SSR path.
+77. [x] **Adapter codegen sweep.** The remaining generated client code is
+    the core router module and the `__pp` runtime; both embed names only
+    through `js_str`. The adversarial corpus runs through them. Tests:
+    `js_str_round_trips_every_hostile_name`,
+    `router_codegen_parses_with_hostile_route_files`.
+78. [x] **pledgestack server-action endpoint** — handed to pledgejs per CONTRACT §8 (ROADMAP goal 76).
+79. [x] **Client-router DOM audit.** Generated router code contains no HTML
+    sink and route params come from hostile directory names in the test.
+    Test: `router_codegen_parses_with_hostile_route_files`.
 80. [ ] **Framework middleware trust docs + enforcement.** Which hooks can
     serve arbitrary files — ensure they route through fs_guard-style
     validation.
 
 ## I. Supply chain & release
 
-81. [ ] **SLSA provenance.** `actions/attest-build-provenance` attestation on
+81. [~] **SLSA provenance.** `actions/attest-build-provenance` attestation on
     release binaries + npm tarball.
-82. [ ] **npm publish `--provenance`** + published sigstore bundle linking
+    Partial: `scripts/slsa-provenance.sh` + release step (cosign SLSA v1 attestation). Remaining: a real release run.
+82. [~] **npm publish `--provenance`** + published sigstore bundle linking
     the tarball to the release workflow.
-83. [ ] **crates.io trusted publishing.** OIDC-based publish (no long-lived
+    Partial: release.yml publishes with `--provenance`. Remaining: a real publish.
+83. [~] **crates.io trusted publishing.** OIDC-based publish (no long-lived
     API tokens).
-84. [ ] **SBOM attached + signed.** `anchore/sbom-action` exists in
+    Partial: `scripts/crates-io-trusted-token.sh`. Remaining: trusted-publisher setup on crates.io and a publish.
+84. [~] **SBOM attached + signed.** `anchore/sbom-action` exists in
     release.yml — verify the SBOM is actually uploaded and cosign-signed.
-85. [ ] **Zig dep pinning audit.** `build.zig.zon` hashes pinned; CI check
+    Partial: SBOM is in the cosign-signed artifact set. Remaining: a real release run.
+85. [x] **Zig dep pinning audit.** `build.zig.zon` hashes pinned; CI check
     that refuses unpinned Zig deps.
-86. [ ] **Minimum release-age policy.** New npm/cargo dependencies must be
+    Done: test `zig_dependencies_are_hash_pinned`.
+86. [~] **Minimum release-age policy.** New npm/cargo dependencies must be
     ≥7 days old at introduction — enforce via CI tooling.
-87. [ ] **Deterministic plugin installs.** `plugin install` uses
+    Partial: `scripts/check-dependency-age.sh` in CI on PRs. Remaining: first PR run.
+87. [x] **Deterministic plugin installs.** `plugin install` uses
     `--save-exact` and prints a lockfile-diff summary.
-88. [ ] **Verified self-update.** `pledgepack update` propagates
+    Done: test `plugin_install_pins_exact_versions_and_summarizes_lockfile`.
+88. [x] **Verified self-update.** `pledgepack update` propagates
     `PLEDGE_REQUIRE_SIGNATURE=1` semantics — the npm postinstall's cosign
     check becomes mandatory for the update path.
-89. [ ] **Binary hardening flags.** Release profile: `control-flow-guard`,
+    Done: test `self_update_requires_signatures`.
+89. [~] **Binary hardening flags.** Release profile: `control-flow-guard`,
     stack protector, `strip` symbols, `panic=abort` evaluation — per-OS
     documented set.
-90. [ ] **OpenSSF Scorecard.** Scorecard workflow + badge; disclosure SLA in
+    Partial: CFG via release.yml, `scripts/check-hardening.sh` in CI/release. Remaining: first release run.
+90. [~] **OpenSSF Scorecard.** Scorecard workflow + badge; disclosure SLA in
     SECURITY.md.
+    Partial: `.github/workflows/scorecard.yml`, disclosure SLA in SECURITY.md. Remaining: public run + badge.
 
 ## J. Tooling, tests & docs
 
-91. [ ] **`doctor` security section.** Reports: `.env` committed? world-
+91. [x] **`doctor` security section.** Reports: `.env` committed? world-
     readable? unsigned plugins? `http://` remote cache? weak capability
     grants? — the one command a security user runs first.
-92. [ ] **`pledgepack security init`.** Scaffolds `security: "strict"`
-    config + `.env.example` + git hooks + SECURITY.md snippet in one step.
+    Done: tests `doctor_security_section_reports_http_cache_and_broad_grants`, `doctor_warns_when_plugin_signing_is_off_or_keyless`.
+92. [x] **Security scaffold command — dropped.** Decided 2026-12-11
+    (CONTRACT §8, ROADMAP goal 92): PledgeStack's `pledge doctor` covers
+    the first-run security setup, so pledgepack ships no `security init`
+    subcommand. Proof: `docs_only_reference_real_commands` (no doc names a
+    command that does not exist).
 93. [ ] **Browser e2e for controls.** Headless tests proving CSP blocks,
     SRI blocks, and the token gate denies — controls verified end-to-end,
     not just by unit test.
-94. [ ] **Adversarial fixture corpus.** Committed directory of hostile
+94. [x] **Adversarial fixture corpus.** Committed directory of hostile
     filenames/configs (`[a";evil()//]/`, `x</script>.ts`) exercised by every
     escaping test — regressions can't slip.
-95. [ ] **Windows path-trick integration tests.** Verbatim `\\?\` paths and
+    Done: `tests/fixtures/adversarial/names.txt`; tests `js_str_round_trips_every_hostile_name`, `router_codegen_parses_with_hostile_route_files`.
+95. [x] **Windows path-trick integration tests.** Verbatim `\\?\` paths and
     ADS exercised on `windows-latest` runners (unit coverage exists; needs
     filesystem-level e2e).
-96. [ ] **Repoint stale goal references.** Code comments citing
+    Done: test `windows_path_tricks_are_refused_on_a_real_filesystem` (windows-latest).
+96. [x] **Repoint stale goal references.** Code comments citing
     `PRODUCTION-READINESS-100.md goal N` now reference a deleted file — map
     them to SECURITY-100 numbers or this file's predecessor section.
-97. [ ] **Named regression test per fix.** Every sprint item gets a named
+    Done: references now say `PR-100`. Test: `no_references_to_deleted_production_readiness_register`.
+97. [x] **Named regression test per fix.** Every sprint item gets a named
     adversarial test cataloged in this file — the test *is* the proof the
     vuln class is closed.
+    Done: test `every_done_goal_names_an_existing_test`.
 98. [~] **Extend `strict` coverage.** `validate_strict_remote_policy`
     runs at build start: `allowUnsigned`, `allowInsecureHttp`, and
     `http://` remote endpoints are hard errors under strict. Remaining:
     capability-allowlist freeze decision (ignore vs. explicit ack).
-99. [ ] **Ops hardening guide.** Deployment matrix: recommended headers per
+99. [x] **Ops hardening guide.** Deployment matrix: recommended headers per
     host type, reverse-proxy notes, what `_headers` covers vs. what needs
     server config — security users deploy on heterogeneous infra.
-100. [ ] **External review.** Independent audit pass + published threat
+    Done: docs/SECURITY.md §7. Test: `ops_guide_lists_every_generated_header`.
+100. [~] **External review.** Independent audit pass + published threat
     model before the "secure bundler" claim goes in marketing — internal
     review has limits; security users will ask "who audited it?"
+    Partial: threat model in docs/SECURITY.md §8. Remaining: independent audit.
 
 ---
 

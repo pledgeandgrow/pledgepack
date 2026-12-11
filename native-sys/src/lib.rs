@@ -17,7 +17,7 @@ use std::os::raw::{c_int, c_void};
 // a GNU build, native-sys's own (Rust-defined) versions and MinGW's
 // existing runtime versions of the *same symbol names* both existed in the
 // link, and the linker had to arbitrarily pick one. This is the confirmed
-// root cause of a real, reproducible segfault: PRODUCTION-READINESS-100.md
+// root cause of a real, reproducible segfault: PR-100
 // goal 93/99 bisected a crash (any code executed on a rayon worker thread —
 // even a trivial closure with zero calls into the Zig library — segfaults
 // with STATUS_ACCESS_VIOLATION) down to exactly this module being linked

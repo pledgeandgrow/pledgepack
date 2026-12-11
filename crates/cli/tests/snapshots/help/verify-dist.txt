@@ -1,0 +1,35 @@
+Verify a build output directory against its signed .pledge-manifest.json (SECURITY-100 goal 10) — recomputes sha256 for every file and checks the Ed25519 signature against PLEDGE_DIST_TRUSTED_KEYS
+
+Usage: pledgepack verify-dist [OPTIONS] [DIR]
+
+Arguments:
+  [DIR]
+          Output directory containing .pledge-manifest.json (default: dist)
+          
+          [default: dist]
+
+Options:
+      --against <AGAINST>
+          Compare against a second build tree instead: exit 0 when both are byte-identical, else 1 listing the differing files (reproducible-build check, CONTRACT §7)
+
+      --root <ROOT>
+          Project root directory (default: current directory)
+
+      --config <CONFIG>
+          Config file path (default: auto-detect pledge.json)
+
+      --strict
+          Treat config-file problems (unknown / misspelled keys) as errors
+
+      --framework <FRAMEWORK>
+          Framework adapter to run. Without it (and without --policy) pledgepack is a plain bundler: no sitemap, no route manifest
+
+          Possible values:
+          - none:        Plain bundler: no PledgeStack adapter, sitemap or route manifest
+          - pledgestack: Run the PledgeStack adapter (route manifest v2, policy checks)
+
+      --policy <POLICY>
+          PledgeStack build policy (`.pledge/build-policy.json`). Enables the capability, secret, boundary, budget and CSP checks; violations exit with code 3 and are written to `.pledge/build-diagnostics.json`
+
+  -h, --help
+          Print help (see a summary with '-h')

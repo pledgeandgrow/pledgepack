@@ -65,12 +65,12 @@ pub struct JsPlugin {
     pub has_generate_bundle: bool,
     /// Hook: renderChunk(code, filename, chunkType) → { code, map } | null.
     /// Mirrors the WIT contract's `render-chunk` hook (added there in
-    /// v0.1.2) — previously WASM-only; see PRODUCTION-READINESS-100.md goal 44.
+    /// v0.1.2) — previously WASM-only; see PR-100 goal 44.
     pub has_render_chunk: bool,
     /// Hook: handleHotUpdate(file, timestamp) → { moduleIds } | null.
     /// Mirrors the WIT contract's `handle-hot-update` hook (added there in
     /// v0.1.3) — previously absent from both plugin hosts entirely; see
-    /// PRODUCTION-READINESS-100.md goal 43.
+    /// PR-100 goal 43.
     pub has_handle_hot_update: bool,
     /// Raw source of the plugin file (for evaluation)
     pub source: String,
@@ -159,7 +159,7 @@ pub struct JsPluginHost {
     /// Per-plugin provenance (source hash + sidecar signer), index-aligned
     /// with `plugins` — recorded into the build manifest (goal 39).
     provenances: Vec<pledgepack_core::security::PluginProvenance>,
-    /// Optional signature verifier (PRODUCTION-READINESS-100.md goal 12).
+    /// Optional signature verifier (PR-100 goal 12).
     /// `None` (the default) preserves prior behavior exactly. See the
     /// equivalent field on `pledgepack_wasm_plugin_host::WasmPluginHost` for
     /// the full rationale — same sidecar-file mechanism, same opt-in default.
@@ -501,7 +501,7 @@ impl JsPluginHost {
             let eval_result =
                 self.with_guarded_ctx(&context, |ctx| ctx.eval::<(), _>(js_source.as_str()));
             if let Err(e) = eval_result {
-                // PRODUCTION-READINESS-100.md goal 49: this used to warn and
+                // PR-100 goal 49: this used to warn and
                 // then push the plugin into `self.plugins` anyway. Every
                 // subsequent hook call for it would then silently no-op
                 // forever — `globalThis['__pledge_plugin_N']` was never
@@ -942,7 +942,7 @@ impl JsPluginHost {
     /// sequential chain (each plugin sees the previous plugin's output) —
     /// mirrors `transform`'s chaining above and the WIT contract's
     /// `render-chunk` hook, which `wasm-plugin-host` already implements.
-    /// Was WASM-only until now; see PRODUCTION-READINESS-100.md goal 44.
+    /// Was WASM-only until now; see PR-100 goal 44.
     pub fn render_chunk(
         &mut self,
         code: &str,
@@ -1019,7 +1019,7 @@ impl JsPluginHost {
     /// (matching `resolve_id`/`load`'s "first wins" semantics, not
     /// `transform`/`render_chunk`'s chaining — see the WIT contract's
     /// ordering note on this hook). Previously absent from both plugin
-    /// hosts entirely; see PRODUCTION-READINESS-100.md goal 43.
+    /// hosts entirely; see PR-100 goal 43.
     pub fn handle_hot_update(&mut self, file: &str, timestamp: u64) -> Option<HotUpdateResult> {
         for (plugin_idx, plugin) in self.plugins.iter().enumerate() {
             if !plugin.has_handle_hot_update {
@@ -1693,7 +1693,7 @@ fn strip_esm_and_assign(source: &str, global_name: &str) -> String {
 /// whether a *plugin* can declare the hook. See
 /// `pledgepack_core::plugin_system::PLUGIN_HOOK_NAMES` for the canonical
 /// hook-name list this should be checked against, and
-/// PRODUCTION-READINESS-100.md goals 45-46. Before those goals, `buildStart`/
+/// PR-100 goals 45-46. Before those goals, `buildStart`/
 /// `buildEnd`/`generateBundle` were detected but silently never executed —
 /// exactly the failure mode this function (and goal 46's integration tests)
 /// exist to make impossible to reintroduce unnoticed.

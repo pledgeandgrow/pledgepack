@@ -3,13 +3,46 @@ Sign a plugin file — writes a `<file>.sig.json` trust sidecar that plugin host
 Usage: pledgepack plugin sign [OPTIONS] --identity <IDENTITY> <FILE>
 
 Arguments:
-  <FILE>  Path to the plugin file to sign
+  <FILE>
+          Path to the plugin file to sign
 
 Options:
-      --identity <IDENTITY>        Signer identity (e.g. "@myorg" or "github:username")
-      --root <ROOT>                Project root directory (default: current directory)
-      --config <CONFIG>            Config file path (default: auto-detect pledge.json)
-      --secret-key <SECRET_KEY>    Ed25519 secret key (64 hex chars). Defaults to the PLEDGEPACK_PLUGIN_SIGNING_KEY environment variable
-      --capability <CAPABILITIES>  Capability to declare in the sidecar (repeatable), e.g. --capability fs:read --capability network
-      --strict                     Treat config-file problems (unknown / misspelled keys) as errors
-  -h, --help                       Print help
+      --identity <IDENTITY>
+          Signer identity (e.g. "@myorg" or "github:username")
+
+      --root <ROOT>
+          Project root directory (default: current directory)
+
+      --config <CONFIG>
+          Config file path (default: auto-detect pledge.json)
+
+      --secret-key <SECRET_KEY>
+          Ed25519 secret key (64 hex chars). Defaults to the PLEDGEPACK_PLUGIN_SIGNING_KEY environment variable, then the signing keyring (~/.pledge/keys) when exactly one key is saved
+
+      --key <KEY>
+          Signing keyring key name to use (from `keygen --save <name>`)
+
+      --strict
+          Treat config-file problems (unknown / misspelled keys) as errors
+
+      --capability <CAPABILITIES>
+          Capability to declare in the sidecar (repeatable), e.g. --capability fs:read --capability network
+
+      --framework <FRAMEWORK>
+          Framework adapter to run. Without it (and without --policy) pledgepack is a plain bundler: no sitemap, no route manifest
+
+          Possible values:
+          - none:        Plain bundler: no PledgeStack adapter, sitemap or route manifest
+          - pledgestack: Run the PledgeStack adapter (route manifest v2, policy checks)
+
+      --policy <POLICY>
+          PledgeStack build policy (`.pledge/build-policy.json`). Enables the capability, secret, boundary, budget and CSP checks; violations exit with code 3 and are written to `.pledge/build-diagnostics.json`
+
+      --wasi-preopen <WASI_PREOPENS>
+          Directory a WASM plugin may read as a WASI preopen, relative to the plugin file's directory (repeatable). Requires --capability fs:read or fs:write
+
+      --wasi-limit <KEY=VALUE>
+          WASM resource limit override as key=value (repeatable): one of fuel_per_call, lifetime_fuel, memory_bytes, table_elements. Overrides can only tighten the host defaults
+
+  -h, --help
+          Print help (see a summary with '-h')

@@ -1,34 +1,12 @@
 # Pledge Architecture
 
-> **2026-09-15 correction:** a source-level audit found two factual errors
-> below, now fixed inline: this document said "Wasmtime v47" in two places —
-> `Cargo.lock` actually pins `wasmtime`/`wasmtime-wasi` at **28.0.1**, which
-> carries multiple disclosed RUSTSEC advisories (see
-> [`PRODUCTION-READINESS-100.md`](PRODUCTION-READINESS-100.md) Phase 1 and
-> [`LIMITATIONS.md`](LIMITATIONS.md)); and the WIT contract version
-> references here (v0.1.0/v0.1.1) are stale — it's at **v0.1.3** as of this
-> session (a `handle-hot-update` hook was added, see
-> `PRODUCTION-READINESS-100.md` Phase 3 goal 43). Treat other specific
-> version numbers and "Done"/"Implemented" claims elsewhere in this document
-> as unverified in this pass — `PRODUCTION-READINESS-100.md` is the
-> currently test-verified source of truth for what's actually working.
->
-> **2026-09-17 update:** the wasmtime 28 → 48 bump has landed (commit
-> `75946ba` — `Cargo.lock` now pins 48.0.2, clearing all 20 RUSTSEC
-> advisories on 28.0.1; `cargo audit`/`cargo deny` pass), and
-> `wasm-plugin-host`'s compile break is fixed: `task_transform`/`ast_pool`
-> were wired into `pledgepack-core` and the WASI code migrated to the 48
-> API — the crate now compiles and passes all tests (40 unit + 20 e2e) on
-> wasmtime 48.0.2, and is back in CI's workspace commands. Stray "wasmtime
-> 28.0.1" references below describe the pre-bump state.
->
-> **0.4.0 update:** production emit was rewritten — modules are lowered
-> into `__pp.def`/`__pp.req` records wrapped in the `__pp` runtime
-> (`crates/core/src/bundle.rs`), chunks are content-hashed files keyed in
-> `manifest.json`, and emitted output is scanned for secrets. The
-> duplicated engine resolver was unified onto `pledgepack-resolver`, and
-> `dep_bundler`/`watcher`/`lazy_pipeline`/`middleware`/`hmr_diff` now live
-> in `dev-server`, `remote`/`git_cache` in `cache` (paths below updated).
+> Design reference only. What works today, with proofs, is in
+> [../ROADMAP.md](../ROADMAP.md) and [STATUS.md](STATUS.md); this file makes
+> no "Done" claims (ROADMAP goal 16). Production emit lowers modules into
+> `__pp.def`/`__pp.req` records wrapped in the `__pp` runtime
+> (`crates/core/src/bundle.rs`); chunks are content-hashed and keyed in
+> `manifest.json`. The PledgeStack contract (`--framework pledgestack`,
+> `--policy`, manifest v2) is [CONTRACT.md](CONTRACT.md).
 
 ## Overview
 
@@ -775,7 +753,7 @@ v0.1.0 is frozen. Additive changes (new hooks, new optional fields) allowed in v
 
 ### Decision 6: No `config`/`configResolved` Hooks in v0.1.0
 
-Plugins cannot read or modify PledgePack config in v0.1.0. ✅ **Implemented in v0.1.1** — `get-config` host import added. Plugins can call `get-config()` to read resolved config JSON. Also added `emit-file()` and `resolve-import()` host imports.
+Plugins cannot read or modify PledgePack config in v0.1.0. Added in WIT v0.1.1: `get-config` host import added. Plugins can call `get-config()` to read resolved config JSON. Also added `emit-file()` and `resolve-import()` host imports.
 
 ### Decision 7: `configure-server` Returns Middleware Source
 
@@ -800,8 +778,8 @@ Instead of receiving a server object to mutate, `configure-server` returns `serv
 
 ### Resolved Open Questions
 
-1. **Plugin ordering:** ✅ **Implemented in v0.1.1** — `enforce: option<string>` in `plugin-metadata`. Both JS and WASM plugins support `enforce: "pre"|"post"`.
-2. **Host imports:** ✅ **Implemented in v0.1.1** — `get-config`, `emit-file`, `resolve-import` added for both WASM (wasmtime linker) and JS (`pledgepack` global).
+1. **Plugin ordering:** Added in WIT v0.1.1: `enforce: option<string>` in `plugin-metadata`. Both JS and WASM plugins support `enforce: "pre"|"post"`.
+2. **Host imports:** Added in WIT v0.1.1: `get-config`, `emit-file`, `resolve-import` added for both WASM (wasmtime linker) and JS (`pledgepack` global).
 3. **Error handling:** Host catches the trap, logs it, treats the hook as returning `none`.
 4. **Resource limits:** Configurable in pledgepack.config, default 128MB memory, no CPU limit.
 5. **Plugin discovery:** `plugins: ["./my-plugin.wasm"]` in config, same as JS plugins.
