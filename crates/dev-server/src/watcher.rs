@@ -16,7 +16,7 @@ use tracing::{info, warn};
 #[derive(Debug, Clone)]
 pub struct FileEvent {
     pub path: PathBuf,
-    // PRODUCTION-READINESS-100.md goal 91: the struct-level `#[allow(dead_code)]`
+    // PR-100 goal 91: the struct-level `#[allow(dead_code)]`
     // that used to be here was imprecise — `path` above is read all over
     // `crates/dev-server/src/lib.rs`'s HMR handling, only `kind` is
     // populated (every `FileEvent { path, kind }` construction site sets
@@ -863,7 +863,7 @@ fn watch_macos(
 
 // ─── Fallback: notify-debouncer crate ──────────────────────────────────────────────────
 
-// PRODUCTION-READINESS-100.md goal 91: this `#[allow(dead_code)]` was stale —
+// PR-100 goal 91: this `#[allow(dead_code)]` was stale —
 // `watch_notify_fallback` has 4 real, unconditionally-reachable call sites,
 // one in each platform-specific `cfg` branch of `start_watcher()` below.
 fn watch_notify_fallback(root: &Path, config: &WatcherConfig, tx: &mpsc::Sender<FileEvent>) {

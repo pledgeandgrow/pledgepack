@@ -55,7 +55,7 @@ const MAX_MODULES: usize = 50_000;
 /// Module count at which we start warning about memory usage.
 const WARN_MODULES: usize = 10_000;
 
-// PRODUCTION-READINESS-100.md goal 91: `read_file_bytes_mmap` was removed
+// PR-100 goal 91: `read_file_bytes_mmap` was removed
 // from here — zero call sites; `module_graph.rs` and `asset_pipeline.rs`
 // each have their own mmap-based readers already wired into real call paths.
 
@@ -700,12 +700,7 @@ document.addEventListener("click", function(e) {
                 if err_str.contains("Cannot resolve module") {
                     let entry_path = self.config.root.join(entry);
                     if !entry_path.exists() {
-                        anyhow::bail!(
-                            "File not found: {} \n\
-                             This file is referenced in your pledge.config.ts. \n\
-                             Create it or fix the path.",
-                            entry
-                        );
+                        anyhow::bail!("{}", Self::missing_entry_message(entry, &self.config.root));
                     }
                 }
                 return Err(e);
@@ -1618,7 +1613,7 @@ document.addEventListener("click", function(e) {
         }
     }
 
-    // PRODUCTION-READINESS-100.md goal 91: the single-module `transform_module`
+    // PR-100 goal 91: the single-module `transform_module`
     // async method was removed from here — zero call sites, fully superseded
     // by `transform_modules_parallel` below (same transform/i18n/encrypt
     // pipeline, run across all modules via rayon instead of one at a time).
@@ -2638,33 +2633,17 @@ document.addEventListener("click", function(e) {
                 // producing a broken page that 404s trying to load the
                 // former.
                 let template = remove_entry_script_tags(&template, &entries);
-                let mut html = template;
-                let has_head = html.contains("</head>");
-                let has_body = html.contains("</body>");
+                // ROADMAP goal 1: a template without <head>/<body> gets them.
+                let mut html = crate::html_doc::normalize_document(&template);
 
                 if !css_links.is_empty() {
-                    let injection = format!("{}\n", css_links);
-                    if let Some(pos) = html.rfind("</head>") {
-                        html.insert_str(pos, &injection);
-                    } else if !has_head {
-                        html.push_str(&injection);
-                    }
+                    html = crate::html_doc::inject_head_end(&html, &css_links);
                 }
                 if !module_preloads.is_empty() {
-                    let injection = format!("{}\n", module_preloads);
-                    if let Some(pos) = html.rfind("</head>") {
-                        html.insert_str(pos, &injection);
-                    } else if !has_head {
-                        html.push_str(&injection);
-                    }
+                    html = crate::html_doc::inject_head_end(&html, &module_preloads);
                 }
                 if !script_tags.is_empty() {
-                    let injection = format!("{}\n", script_tags);
-                    if let Some(pos) = html.rfind("</body>") {
-                        html.insert_str(pos, &injection);
-                    } else if !has_body {
-                        html.push_str(&injection);
-                    }
+                    html = crate::html_doc::inject_body_end(&html, &script_tags);
                 }
                 html
             } else {
@@ -2701,6 +2680,26 @@ document.addEventListener("click", function(e) {
         }
 
         Ok(())
+    }
+
+    /// ROADMAP goal 12: say where a missing entry came from. With a config
+    /// file it is "referenced in <that file>"; without one it is the built-in
+    /// default (`src/index.tsx` or an `index.html` script), and the message
+    /// says so instead of blaming a config file that does not exist.
+    pub fn missing_entry_message(entry: &str, root: &Path) -> String {
+        match crate::config::PledgeConfig::find_config_file(root) {
+            Some(cfg) => format!(
+                "File not found: {entry}\n  It is referenced by `entry` in {}. Create it or fix the path.",
+                cfg.file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_default()
+            ),
+            None => format!(
+                "File not found: {entry}\n  No config file was found, so `{entry}` is the default entry \
+             (or comes from an index.html <script>). Create it, or add a pledge.json with \
+             \"entry\": [\"path/to/entry.tsx\"]."
+            ),
+        }
     }
 
     /// Generate a default index.html when the project doesn't have one.
@@ -3278,62 +3277,36 @@ document.addEventListener("click", function(e) {
                 // Strip the dev-mode entry `<script src="...">` tag(s) before
                 // injecting the built, hashed chunk's — see the identical
                 // fix's doc comment on `remove_entry_script_tags` above for
-                // why this is necessary (PRODUCTION-READINESS-100.md: found
+                // why this is necessary (PR-100: found
                 // via an actual end-to-end `pledge build` smoke test).
                 let template = remove_entry_script_tags(&template, &entries);
                 // Inject CSS links and script tags into the custom template
-                let mut html = template;
-                let has_head = html.contains("</head>");
-                let has_body = html.contains("</body>");
+                // ROADMAP goal 1: a template without <head>/<body> gets them.
+                let mut html = crate::html_doc::normalize_document(&template);
 
                 // Inject CSS links before </head>
                 if !css_links.is_empty() {
-                    let injection = format!("{}\n", css_links);
-                    if let Some(pos) = html.rfind("</head>") {
-                        html.insert_str(pos, &injection);
-                    } else if !has_head {
-                        html.push_str(&injection);
-                    }
+                    html = crate::html_doc::inject_head_end(&html, &css_links);
                 }
 
                 // Inject module preloads before </head>
                 if !module_preloads.is_empty() {
-                    let injection = format!("{}\n", module_preloads);
-                    if let Some(pos) = html.rfind("</head>") {
-                        html.insert_str(pos, &injection);
-                    } else if !has_head {
-                        html.push_str(&injection);
-                    }
+                    html = crate::html_doc::inject_head_end(&html, &module_preloads);
                 }
 
                 // Inject preload links before </head>
                 if !preload_links.is_empty() {
-                    let injection = format!("{}\n", preload_links);
-                    if let Some(pos) = html.rfind("</head>") {
-                        html.insert_str(pos, &injection);
-                    } else if !has_head {
-                        html.push_str(&injection);
-                    }
+                    html = crate::html_doc::inject_head_end(&html, &preload_links);
                 }
 
                 // Inject prefetch links before </head>
                 if !prefetch_links.is_empty() {
-                    let injection = format!("{}\n", prefetch_links);
-                    if let Some(pos) = html.rfind("</head>") {
-                        html.insert_str(pos, &injection);
-                    } else if !has_head {
-                        html.push_str(&injection);
-                    }
+                    html = crate::html_doc::inject_head_end(&html, &prefetch_links);
                 }
 
                 // Inject script tags before </body>
                 if !script_tags.is_empty() {
-                    let injection = format!("{}\n", script_tags);
-                    if let Some(pos) = html.rfind("</body>") {
-                        html.insert_str(pos, &injection);
-                    } else if !has_body {
-                        html.push_str(&injection);
-                    }
+                    html = crate::html_doc::inject_body_end(&html, &script_tags);
                 }
 
                 html
@@ -4306,7 +4279,7 @@ mod tests {
     }
 
     // Regression test for a real bug found via an end-to-end `pledge build`
-    // smoke test (2026-09-15, see PRODUCTION-READINESS-100.md): production
+    // smoke test (2026-09-15, see PR-100): production
     // HTML generation injected the built, hashed entry chunk's <script> tag
     // but never removed the template's original dev-mode entry <script>
     // (which points at the raw, untransformed source file) — producing a

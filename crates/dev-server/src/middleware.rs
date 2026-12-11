@@ -227,7 +227,7 @@ impl MiddlewareFn {
     }
 }
 
-// PRODUCTION-READINESS-100.md goal 91: `apply_cors_headers` and
+// PR-100 goal 91: `apply_cors_headers` and
 // `apply_rewrite` were removed from here — both were confirmed genuinely
 // unused (zero call sites anywhere in this repo or in pledgejs) rather than
 // reserved for a specific planned feature. `apply_cors_headers` in

@@ -1,4 +1,7 @@
-// Advanced features — Roadmap v2 items 110, 115-120
+// Advanced build features (web components, federation, GraphQL codegen,
+// env builds, post-build hooks). The "110, 115-120" numbers in the
+// section headers below are historical feature IDs from the retired v2
+// feature list, kept only as stable anchors; ROADMAP goal 18.
 
 use anyhow::Result;
 use std::collections::HashMap;
@@ -544,6 +547,14 @@ pub fn run_post_build_hooks(ctx: &PostBuildContext) -> Result<PostBuildResult> {
     Ok(result)
 }
 
+fn xml_escape(s: &str) -> String {
+    s.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+        .replace('\'', "&apos;")
+}
+
 fn generate_sitemap(_out_dir: &Path, chunks: &[String]) -> String {
     let mut urls = vec![
         "  <url><loc>/</loc><changefreq>daily</changefreq><priority>1.0</priority></url>"
@@ -553,7 +564,8 @@ fn generate_sitemap(_out_dir: &Path, chunks: &[String]) -> String {
         if chunk.ends_with(".html") {
             let path = chunk.trim_end_matches(".html");
             if !path.is_empty() {
-                urls.push(format!("  <url><loc>/{}</loc><changefreq>weekly</changefreq><priority>0.8</priority></url>", path));
+                // SECURITY-100 #67: file names are XML-escaped into <loc>.
+                urls.push(format!("  <url><loc>/{}</loc><changefreq>weekly</changefreq><priority>0.8</priority></url>", xml_escape(path)));
             }
         }
     }
@@ -572,19 +584,12 @@ fn inject_meta_tags(html: &str) -> (String, Vec<String>) {
                 .to_string(),
         );
     }
-    if !result.contains("name=\"description\"") {
-        tags.push(r#"<meta name="description" content="Built with Pledgepack" />"#.to_string());
-    }
     if !result.contains("charset=") {
         tags.push(r#"<meta charset="UTF-8" />"#.to_string());
     }
     if !tags.is_empty() {
-        let injection = format!("\n{}\n", tags.join("\n"));
-        if let Some(pos) = result.find("</head>") {
-            result.insert_str(pos, &injection);
-        } else {
-            result = format!("{}\n{}", tags.join("\n"), result);
-        }
+        // ROADMAP goal 1: never write before <!doctype>; synthesize <head>.
+        result = crate::html_doc::inject_head_end(&result, &tags.join("\n"));
     }
     (result, tags)
 }
@@ -850,5 +855,17 @@ mod tests {
         let sitemap = generate_sitemap(&ctx.out_dir, &ctx.chunks);
         assert!(sitemap.contains("<urlset"));
         assert!(sitemap.contains("<loc>/</loc>"));
+    }
+
+    /// SECURITY-100 #67 / ROADMAP goal 74: hostile page names cannot break
+    /// out of `<loc>`.
+    #[test]
+    fn sitemap_escapes_hostile_page_names() {
+        let xml = generate_sitemap(Path::new("."), &["a</loc><evil>&\"'.html".to_string()]);
+        assert!(
+            xml.contains("<loc>/a&lt;/loc&gt;&lt;evil&gt;&amp;&quot;&apos;</loc>"),
+            "{xml}"
+        );
+        assert_eq!(xml.matches("<loc>").count(), xml.matches("</loc>").count());
     }
 }

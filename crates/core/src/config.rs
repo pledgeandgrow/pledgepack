@@ -187,6 +187,12 @@ pub struct PledgeConfig {
     #[serde(default = "default_true")]
     pub source_maps: bool,
 
+    /// Set when the config file names `sourceMaps` explicitly. Production
+    /// builds emit source maps only then (ROADMAP goal 42, CONTRACT §6).
+    #[serde(skip)]
+    #[schemars(skip)]
+    pub source_maps_explicit: bool,
+
     /// Resolve aliases (e.g., { "@": "./src" })
     #[serde(default)]
     pub resolve_alias: Vec<PathAlias>,
@@ -728,7 +734,10 @@ pub enum BuildMode {
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, JsonSchema, Default, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
 pub enum Framework {
-    #[default]
+    /// PledgeStack. Selecting it in config only sets the React JSX defaults;
+    /// the PledgeStack adapter itself runs only with `--framework
+    /// pledgestack` or `--policy` (CONTRACT §2).
+    #[serde(alias = "pledgestack")]
     Pledge,
     React,
     Vue,
@@ -737,6 +746,10 @@ pub enum Framework {
     Next,
     TanStack,
     Astro,
+    /// No framework adapter (default, ROADMAP goal 13): React JSX defaults,
+    /// plain bundler output.
+    #[default]
+    #[serde(alias = "none")]
     Auto,
 }
 
@@ -882,7 +895,7 @@ pub struct DevServerConfig {
     /// `Access-Control-Allow-Origin: *` unconditionally on every route,
     /// including the raw-filesystem `/@fs/*` handler — any webpage open in
     /// the same browser could read project files cross-origin. See
-    /// PRODUCTION-READINESS-100.md goal 16.
+    /// PR-100 goal 16.
     #[serde(default)]
     pub cors: DevServerCors,
     /// Access token required (as `?token=` or an `X-Pledge-Token` header) to
@@ -1265,7 +1278,7 @@ impl Default for PledgeConfig {
             out_dir: PathBuf::from(".pledge"),
             root: PathBuf::from("."),
             mode: BuildMode::Development,
-            framework: Framework::Pledge,
+            framework: Framework::Auto,
             alias: vec![],
             extensions: vec![
                 ".tsx".to_string(),
@@ -1279,6 +1292,7 @@ impl Default for PledgeConfig {
             cache: CacheConfig::default(),
             dev_server: DevServerConfig::default(),
             source_maps: true,
+            source_maps_explicit: false,
             resolve_alias: vec![],
             resolve: None,
             optimize: None,
@@ -1585,11 +1599,49 @@ impl PledgeConfig {
         };
         let raw = Self::raw_config_value(&content, path);
         let issues = raw
-            .map(|v| crate::config_validate::find_unknown_fields(&v))
+            .as_ref()
+            .map(crate::config_validate::find_unknown_fields)
             .unwrap_or_default();
+        if let Some(v) = raw.as_ref() {
+            Self::validate_raw_input(v).map_err(|e| anyhow::anyhow!("{}: {e}", path.display()))?;
+        }
         let mut config = config;
+        config.source_maps_explicit = raw.as_ref().is_some_and(|v| {
+            ["sourceMaps", "source_maps", "sourcemap"]
+                .iter()
+                .any(|k| v.get(k).is_some())
+        });
         config.apply_security_preset();
         Ok((config, issues))
+    }
+
+    /// Input checks on the raw config object (SECURITY-100 #65, #66;
+    /// ROADMAP goal 73): no `__proto__`/`constructor`/`prototype` key at
+    /// any depth (they poison JS-side deep merges of the same object), and
+    /// every `define` value is JSON text — the documented contract — so a
+    /// define can never inject a statement into emitted code.
+    pub fn validate_raw_input(raw: &serde_json::Value) -> anyhow::Result<()> {
+        if let Some(at) = crate::policy::find_prototype_key(raw, "") {
+            anyhow::bail!("prototype key `{at}` is not allowed in config");
+        }
+        if let Some(define) = raw.get("define").and_then(|d| d.as_object()) {
+            for (k, v) in define {
+                let ok = match v {
+                    serde_json::Value::String(s) => {
+                        serde_json::from_str::<serde_json::Value>(s).is_ok()
+                    }
+                    serde_json::Value::Object(_) | serde_json::Value::Array(_) => false,
+                    _ => true,
+                };
+                if !ok {
+                    anyhow::bail!(
+                        "define.{k} must be a JSON value written as a string \
+                         (e.g. '\"production\"', 'true', '42'), got {v}"
+                    );
+                }
+            }
+        }
+        Ok(())
     }
 
     /// The config file's top-level object as a raw JSON value (nothing dropped
@@ -1709,7 +1761,7 @@ impl PledgeConfig {
     }
 }
 
-// PRODUCTION-READINESS-100.md goal 91: `strip_comments_string_aware` and
+// PR-100 goal 91: `strip_comments_string_aware` and
 // `convert_quotes_string_aware` were removed from here — both were
 // hand-written JS-comment/quote normalizers superseded by the `json5` crate
 // (see `js_object_to_json` above) and had zero remaining call sites.
@@ -1874,10 +1926,14 @@ impl Default for WorkspaceConfig {
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct SecurityConfig {
-    /// Generate Subresource Integrity hashes for script/link tags (default: false)
-    /// #81 — SHA-256 integrity attributes
-    #[serde(default)]
+    /// Generate Subresource Integrity hashes for script/link tags.
+    /// Default: on (ROADMAP goal 37) — set `sri: false` to opt out.
+    #[serde(default = "default_true")]
     pub sri: bool,
+    /// SRI hash algorithm: `sha256`, `sha384` (default) or `sha512`. A build
+    /// policy's `sri` field overrides it (CONTRACT §5).
+    #[serde(default = "default_sri_algorithm")]
+    pub sri_algorithm: String,
     /// Content Security Policy generation mode: "auto", "off" (default: "off")
     /// #82 — auto-generate CSP headers from build output, writes _headers file
     #[serde(default = "default_csp_mode")]
@@ -1923,7 +1979,8 @@ pub struct SecurityConfig {
 impl Default for SecurityConfig {
     fn default() -> Self {
         Self {
-            sri: false,
+            sri: true,
+            sri_algorithm: default_sri_algorithm(),
             csp: default_csp_mode(),
             secret_scan: true,
             coep: false,
@@ -1933,6 +1990,10 @@ impl Default for SecurityConfig {
             preset: default_security_preset(),
         }
     }
+}
+
+fn default_sri_algorithm() -> String {
+    "sha384".to_string()
 }
 
 fn default_security_preset() -> String {
@@ -2110,5 +2171,26 @@ mod base_path_tests {
         // Standard preset tolerates the same insecure settings.
         config.security = Some(SecurityConfig::default());
         assert!(config.validate_strict_remote_policy().is_ok());
+    }
+}
+
+#[cfg(test)]
+mod raw_input_tests {
+    use super::PledgeConfig;
+
+    /// SECURITY-100 #65/#66, ROADMAP goal 73.
+    #[test]
+    fn config_rejects_prototype_keys_and_non_json_defines() {
+        let ok = serde_json::json!({"define": {"__APP__": "\"x\"", "N": "42", "B": true}});
+        PledgeConfig::validate_raw_input(&ok).unwrap();
+        for bad in [
+            serde_json::json!({"define": {"X": "alert(1); 1"}}),
+            serde_json::json!({"define": {"X": "process.exit()"}}),
+            serde_json::json!({"alias": {"__proto__": {"polluted": true}}}),
+            serde_json::json!({"security": {"constructor": {}}}),
+            serde_json::json!({"plugins": [{"prototype": 1}]}),
+        ] {
+            assert!(PledgeConfig::validate_raw_input(&bad).is_err(), "{bad}");
+        }
     }
 }

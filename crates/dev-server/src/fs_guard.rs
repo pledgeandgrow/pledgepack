@@ -509,3 +509,52 @@ mod tests {
         }
     }
 }
+
+/// ROADMAP goal 95 / SECURITY-100 #95: Windows path tricks against the real
+/// filesystem (runs on the `windows-latest` CI runner).
+#[cfg(all(test, windows))]
+mod windows_fs_tests {
+    use super::*;
+
+    fn project() -> (tempfile::TempDir, PathBuf) {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("app");
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        std::fs::write(root.join("src/main.ts"), "export {};\n").unwrap();
+        std::fs::write(root.join(".env"), "SECRET=1\n").unwrap();
+        std::fs::write(dir.path().join("outside.ts"), "export {};\n").unwrap();
+        (dir, root)
+    }
+
+    #[test]
+    fn windows_path_tricks_are_refused_on_a_real_filesystem() {
+        let (dir, root) = project();
+        // Baseline: a normal module is servable.
+        assert!(resolve_servable(&root, "/src/main.ts", &root.join("src/main.ts")).is_ok());
+
+        // Real NTFS alternate data stream on a servable file.
+        let ads = root.join("src/main.ts:hidden");
+        std::fs::write(&ads, "secret stream").unwrap();
+        for req in ["/src/main.ts:hidden", "/src/main.ts::$DATA", "/.env::$DATA"] {
+            let cand = root.join(req.trim_start_matches('/'));
+            assert!(resolve_servable(&root, req, &cand).is_err(), "{req}");
+        }
+
+        // Trailing dots/spaces: Win32 strips them, so `.env.` opens `.env`.
+        for req in ["/.env.", "/.env ", "/.env. .", "/.ENV"] {
+            let cand = root.join(req.trim_start_matches('/'));
+            assert!(resolve_servable(&root, req, &cand).is_err(), "{req}");
+        }
+
+        // Verbatim `\\?\` path outside the root, and a DOS device path.
+        let outside = dir.path().join("outside.ts");
+        let verbatim = format!(r"\\?\{}", outside.display());
+        assert!(resolve_servable(&root, &verbatim, Path::new(&verbatim)).is_err());
+        assert!(resolve_servable(&root, "/CON", &root.join("CON")).is_err());
+        assert!(resolve_servable(&root, "/aux.ts", &root.join("aux.ts")).is_err());
+
+        // `..` and encoded backslash traversal out of the root.
+        let cand = root.join(r"src\..\..\outside.ts");
+        assert!(resolve_servable(&root, r"/src\..\..\outside.ts", &cand).is_err());
+    }
+}

@@ -26,10 +26,6 @@ pledgepack-dev-server = { workspace = true }
 pledgepack-cache = { workspace = true }
 pledgepack-resolver = { workspace = true }
 pledgepack-js-plugin-host = { workspace = true }
-pledgepack-adapter-react = { workspace = true }
-pledgepack-adapter-solid = { workspace = true }
-pledgepack-adapter-next = { workspace = true }
-pledgepack-adapter-tanstack = { workspace = true }
 pledgepack-adapter-pledgestack = { workspace = true }
 pledgepack-optimizer = { workspace = true }
 axum = { workspace = true }
@@ -50,6 +46,9 @@ clap_mangen = { workspace = true }
 schemars = { workspace = true }
 dirs = "6"
 regex = { workspace = true }
+sha2 = { workspace = true }
+base64 = { workspace = true }
+scraper = { workspace = true }
 
 [features]
 default = []
@@ -61,5 +60,6 @@ jemalloc = ["dep:tikv-jemallocator"]
 tikv-jemallocator = { workspace = true, optional = true }
 
 [dev-dependencies]
+toml = { workspace = true }
 tempfile = { workspace = true }
 tower = { version = "0.5", features = ["util"] }

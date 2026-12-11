@@ -21,11 +21,6 @@ static GLOBAL: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
 use anyhow::Result;
 use camino::Utf8PathBuf;
 use clap::{Parser, Subcommand};
-use pledgepack_adapter_next::NextAdapter;
-use pledgepack_adapter_pledgestack::PledgeStackAdapter;
-use pledgepack_adapter_react::ReactAdapter;
-use pledgepack_adapter_solid::SolidAdapter;
-use pledgepack_adapter_tanstack::TanStackAdapter;
 use pledgepack_core::compression;
 use pledgepack_core::config::BuildMode;
 use pledgepack_core::config::Framework;
@@ -46,18 +41,13 @@ use tracing_subscriber::EnvFilter;
 ///
 /// Keeping these in one place makes it trivial to bump versions across all
 /// templates (cached and from-scratch) without hunting through string literals.
+mod contract;
 mod env_cmds;
 mod redact;
 
 mod template_versions {
-    /// React + ReactDOM (used by pledge, react, next, and tanstack templates)
+    /// React + ReactDOM (used by the pledge and react templates)
     pub const REACT: &str = "^19.0.0";
-    /// SolidJS (used by the solid template)
-    pub const SOLID: &str = "^1.8.0";
-    /// Vue 3 (used by the vue template)
-    pub const VUE: &str = "^3.4.0";
-    /// Svelte (used by the svelte template)
-    pub const SVELTE: &str = "^4.2.0";
 
     // CSS framework devDependencies
     pub const TAILWINDCSS: &str = "^3.4.0";
@@ -71,18 +61,9 @@ mod template_versions {
 /// Build the framework dependencies JSON object for a given template name.
 fn framework_deps(template: &str) -> serde_json::Value {
     match template {
-        "pledge" | "react" | "next" | "tanstack" => serde_json::json!({
+        "pledge" | "react" => serde_json::json!({
             "react": template_versions::REACT,
             "react-dom": template_versions::REACT
-        }),
-        "solid" => serde_json::json!({
-            "solid-js": template_versions::SOLID
-        }),
-        "vue" => serde_json::json!({
-            "vue": template_versions::VUE
-        }),
-        "svelte" => serde_json::json!({
-            "svelte": template_versions::SVELTE
         }),
         _ => serde_json::json!({}),
     }
@@ -138,72 +119,6 @@ export default defineConfig({
 });
 "#
         }
-        "vue" => {
-            r#"import { defineConfig } from 'pledgepack';
-
-export default defineConfig({
-  entry: ['src/index.tsx'],
-  framework: 'vue',
-  devServer: {
-    port: 3000,
-    hmr: true,
-  },
-});
-"#
-        }
-        "svelte" => {
-            r#"import { defineConfig } from 'pledgepack';
-
-export default defineConfig({
-  entry: ['src/index.tsx'],
-  framework: 'svelte',
-  devServer: {
-    port: 3000,
-    hmr: true,
-  },
-});
-"#
-        }
-        "solid" => {
-            r#"import { defineConfig } from 'pledgepack';
-
-export default defineConfig({
-  entry: ['src/index.tsx'],
-  framework: 'solid',
-  devServer: {
-    port: 3000,
-    hmr: true,
-  },
-});
-"#
-        }
-        "next" => {
-            r#"import { defineConfig } from 'pledgepack';
-
-export default defineConfig({
-  entry: ['src/index.tsx'],
-  framework: 'next',
-  devServer: {
-    port: 3000,
-    hmr: true,
-  },
-  plugins: [],
-});
-"#
-        }
-        "tanstack" => {
-            r#"import { defineConfig } from 'pledgepack';
-
-export default defineConfig({
-  entry: ['src/index.tsx'],
-  framework: 'tanstack',
-  devServer: {
-    port: 3000,
-    hmr: true,
-  },
-});
-"#
-        }
         _ => {
             r#"import { defineConfig } from 'pledgepack';
 
@@ -256,18 +171,10 @@ fn template_tsconfig(template: &str) -> serde_json::Value {
     });
     let map = opts.as_object_mut().expect("object literal");
     match template {
-        "solid" => {
-            map.insert("jsx".into(), "preserve".into());
-            map.insert("jsxImportSource".into(), "solid-js".into());
-        }
-        "vue" => {
-            map.insert("jsx".into(), "preserve".into());
-            map.insert("jsxImportSource".into(), "vue".into());
-        }
-        "svelte" | "vanilla" => {
+        "vanilla" => {
             map.insert("jsx".into(), "preserve".into());
         }
-        // pledge / react / next / tanstack (React runtime) and anything unknown.
+        // pledge / react (React runtime) and anything unknown.
         _ => {
             map.insert("jsx".into(), "react-jsx".into());
         }
@@ -322,7 +229,7 @@ fn css_framework_dev_deps(css: &str) -> serde_json::Value {
     name = "pledgepack",
     bin_name = "pledgepack",
     version,
-    about = "A Rust+Zig bundler with incremental computation, JS plugins, and Rollup-quality output"
+    about = "The Rust+Zig build engine of PledgeStack: incremental builds, signed plugins, and policy-checked output"
 )]
 struct Cli {
     /// Project root directory (default: current directory)
@@ -336,6 +243,17 @@ struct Cli {
     /// Treat config-file problems (unknown / misspelled keys) as errors
     #[arg(long, global = true)]
     strict: bool,
+
+    /// Framework adapter to run. Without it (and without --policy)
+    /// pledgepack is a plain bundler: no sitemap, no route manifest
+    #[arg(long, global = true, value_enum)]
+    framework: Option<contract::FrameworkFlag>,
+
+    /// PledgeStack build policy (`.pledge/build-policy.json`). Enables the
+    /// capability, secret, boundary, budget and CSP checks; violations exit
+    /// with code 3 and are written to `.pledge/build-diagnostics.json`
+    #[arg(long, global = true)]
+    policy: Option<PathBuf>,
 
     #[command(subcommand)]
     command: Commands,
@@ -444,7 +362,7 @@ enum Commands {
 
     /// Scaffold a new project (defaults to PledgeStack if no template given)
     Create {
-        /// Template name (pledge, react, vue, svelte, solid, next, tanstack, vanilla)
+        /// Template name (pledge, react, vanilla; alias: pledgestack)
         /// If omitted, defaults to pledge
         template: Option<String>,
 
@@ -607,6 +525,12 @@ enum Commands {
         /// Output directory containing .pledge-manifest.json (default: dist)
         #[arg(default_value = "dist")]
         dir: std::path::PathBuf,
+
+        /// Compare against a second build tree instead: exit 0 when both
+        /// are byte-identical, else 1 listing the differing files
+        /// (reproducible-build check, CONTRACT §7)
+        #[arg(long)]
+        against: Option<std::path::PathBuf>,
     },
 
     /// Environment surface audit and .env tooling (SECURITY-100 goals 11, 13, 14)
@@ -708,6 +632,18 @@ enum PluginAction {
         /// --capability fs:read --capability network
         #[arg(long = "capability")]
         capabilities: Vec<String>,
+
+        /// Directory a WASM plugin may read as a WASI preopen, relative to
+        /// the plugin file's directory (repeatable). Requires
+        /// --capability fs:read or fs:write.
+        #[arg(long = "wasi-preopen")]
+        wasi_preopens: Vec<String>,
+
+        /// WASM resource limit override as key=value (repeatable): one of
+        /// fuel_per_call, lifetime_fuel, memory_bytes, table_elements.
+        /// Overrides can only tighten the host defaults.
+        #[arg(long = "wasi-limit", value_name = "KEY=VALUE")]
+        wasi_limits: Vec<String>,
     },
 
     /// Generate a fresh Ed25519 keypair for plugin signing
@@ -737,9 +673,61 @@ enum CacheAction {
     Stats,
 }
 
+/// Frameworks removed in 0.5.0 (ROADMAP goals 21-24).
+fn unsupported_framework(f: &Framework) -> Option<&'static str> {
+    match f {
+        Framework::Vue => Some("vue"),
+        Framework::Svelte => Some("svelte"),
+        Framework::Solid => Some("solid"),
+        Framework::Next => Some("next"),
+        Framework::TanStack => Some("tanstack"),
+        Framework::Astro => Some("astro"),
+        Framework::Pledge | Framework::React | Framework::Auto => None,
+    }
+}
+
+/// `pledge create <name>` (SECURITY-100 #67, ROADMAP goal 74): the name
+/// becomes a directory under the current one and the package.json `name`,
+/// so it must be one plain path component: no absolute path, drive
+/// letter, separator, `..`, control character or reserved device name.
+fn validate_project_name(name: &str) -> anyhow::Result<()> {
+    let reserved = [
+        "con", "prn", "aux", "nul", "com1", "com2", "com3", "lpt1", "lpt2", "lpt3",
+    ];
+    let stem = name.split('.').next().unwrap_or("").to_ascii_lowercase();
+    let bad = name.is_empty()
+        || name.len() > 214
+        || name == "."
+        || name == ".."
+        || name.starts_with('.')
+        || name.contains(['/', '\\', ':', '<', '>', '"', '|', '?', '*'])
+        || name.chars().any(|c| c.is_control())
+        || name.ends_with([' ', '.'])
+        || reserved.contains(&stem.as_str());
+    if bad {
+        anyhow::bail!(
+            "invalid project name {name:?}: use one plain directory name (letters, digits, '-', '_', '.')"
+        );
+    }
+    Ok(())
+}
+
+/// Environment for `pledge update`'s npm install (ROADMAP goal 86): the
+/// npm postinstall refuses binaries without a verified cosign signature.
+const SELF_UPDATE_ENV: &[(&str, &str)] = &[("PLEDGE_REQUIRE_SIGNATURE", "1")];
+
 #[tokio::main]
 async fn main() {
-    if let Err(e) = run().await {
+    // `run()`'s future is large (every subcommand's locals); keep it on the
+    // heap so debug builds don't overflow Windows' 1 MiB main-thread stack.
+    if let Err(e) = Box::pin(run()).await {
+        // CONTRACT §4: policy violations exit with code 3 after the
+        // diagnostics file has been written.
+        if let Some(v) = e.downcast_ref::<pledgepack_core::policy::PolicyViolation>() {
+            eprint!("{}", v.diagnostics.render());
+            eprintln!("error: {v}");
+            std::process::exit(pledgepack_core::policy::DIAGNOSTICS_EXIT_CODE);
+        }
         // SECURITY-100 goal 15: error chains can embed env values (e.g. a
         // failing config line) — scrub known credential values before print.
         let msg = redact::redact_known_secrets(&format!("{:#}", e));
@@ -793,6 +781,31 @@ async fn run() -> Result<()> {
     };
     let strict = cli.strict || config.strict;
     anchor_config_to_root(&mut config, root_path);
+    // ROADMAP goals 21-24: PledgeStack is React-only. A config that names a
+    // removed framework is an error, not a silent React build.
+    if let Some(name) = unsupported_framework(&config.framework) {
+        anyhow::bail!(
+            "framework \"{name}\" is not supported: PledgePack is the React-only build \
+             engine of PledgeStack (Vue, Svelte, Astro, Solid, Next and TanStack support \
+             was removed in 0.5.0). Use \"react\", \"pledgestack\" or \"auto\"."
+        );
+    }
+
+    // CONTRACT §2/§3: build policy and framework selection.
+    let (policy, policy_bytes) = match cli.policy.as_ref() {
+        Some(p) => {
+            let (pol, bytes) = contract::load_policy(p, &config.root)?;
+            (Some(pol), Some(bytes))
+        }
+        None => (None, None),
+    };
+    let pledgestack_mode = contract::pledgestack_mode(cli.framework, policy.as_ref());
+    if pledgestack_mode {
+        config.framework = Framework::Pledge;
+    }
+    if let Some(ref pol) = policy {
+        contract::apply_policy_to_config(&mut config, pol);
+    }
 
     // Unknown / misspelled config keys: a warning by default, an error under
     // `strict` / `--strict`. `pledge config` reports them itself.
@@ -912,6 +925,26 @@ async fn run() -> Result<()> {
             apply_dev_token_env(&mut config);
             config.mode = pledgepack_core::config::BuildMode::Development;
 
+            // CONTRACT §3–§4 in dev: run the graph checks once at startup
+            // and write the diagnostics file for the devtools security
+            // panel, but keep serving — the build gate is `pledge build`.
+            if let Some(ref pol) = policy {
+                let (_, routes) = contract::discover_routes(&config.root)?;
+                let report = pledgepack_core::policy_graph::analyze(
+                    &pledgepack_core::policy_graph::GraphInput {
+                        root: &config.root,
+                        policy: pol,
+                        routes,
+                        exclude: vec![config.root.join(&config.out_dir)],
+                    },
+                );
+                let file = pledgepack_core::policy::DiagnosticsFile::new(report.diagnostics);
+                if let Err(e) = file.write(&config.root) {
+                    tracing::warn!("could not write build diagnostics: {e}");
+                }
+                eprint!("{}", file.render());
+            }
+
             let protocol = if config.https.is_some() {
                 "https"
             } else {
@@ -943,6 +976,11 @@ async fn run() -> Result<()> {
                 config.out_dir = std::path::absolute(&out).unwrap_or(out);
             }
             if no_sourcemap {
+                config.source_maps = false;
+            }
+            // ROADMAP goal 42 / CONTRACT §6: production output carries no
+            // source maps unless the config sets `sourceMaps` explicitly.
+            if !config.source_maps_explicit {
                 config.source_maps = false;
             }
             if profile {
@@ -1098,6 +1136,16 @@ async fn run() -> Result<()> {
             };
 
             println!("\n  \x1b[36mpledge\x1b[0m building for production...\n");
+
+            // CONTRACT §3–§4 / ROADMAP 31–33: capability, secret and
+            // boundary checks run before bundling (exit 3 on violations).
+            let graph_report = match policy.as_ref() {
+                Some(pol) => {
+                    let (_, routes) = contract::discover_routes(&config.root)?;
+                    Some(contract::pre_build_checks(&config, pol, &routes)?)
+                }
+                None => None,
+            };
 
             use indicatif::{ProgressBar, ProgressStyle};
             let pb = ProgressBar::new(4);
@@ -1262,81 +1310,6 @@ async fn run() -> Result<()> {
             engine.emit_with_chunks_hooks(&emit_chunks, plugin_hooks)?;
             let emit_ms = emit_start.elapsed().as_millis();
             pb.inc(1);
-
-            // Run framework adapter for route generation, SSR manifests, and full-stack features
-            let out_dir_full = config.root.join(&config.out_dir);
-            match config.framework {
-                Framework::Next => {
-                    pb.set_message("Generating Next.js routes");
-                    let mut next_adapter = NextAdapter::new(&config.root);
-                    next_adapter.discover_routes()?;
-                    let router_code = next_adapter.generate_router_code();
-                    let router_path = out_dir_full.join("__pledge_next_router.js");
-                    std::fs::create_dir_all(&out_dir_full)?;
-                    std::fs::write(&router_path, &router_code)?;
-                    let ssr_manifest = next_adapter.generate_ssr_manifest();
-                    let manifest_path = out_dir_full.join("__pledge_next_ssr_manifest.json");
-                    std::fs::write(&manifest_path, &ssr_manifest)?;
-                    tracing::info!(
-                        "Next.js adapter: {} routes, SSR manifest generated",
-                        next_adapter.routes.len()
-                    );
-                    pb.inc(1);
-                }
-                Framework::TanStack => {
-                    pb.set_message("Generating TanStack routes");
-                    let mut tanstack_adapter = TanStackAdapter::new(&config.root);
-                    tanstack_adapter.discover_routes()?;
-                    let route_tree = tanstack_adapter.generate_route_tree();
-                    let route_path = out_dir_full.join("__pledge_tanstack_route_tree.js");
-                    std::fs::create_dir_all(&out_dir_full)?;
-                    std::fs::write(&route_path, &route_tree)?;
-                    let route_manifest = tanstack_adapter.generate_route_manifest();
-                    let manifest_path = out_dir_full.join("__pledge_tanstack_manifest.json");
-                    std::fs::write(&manifest_path, &route_manifest)?;
-                    tracing::info!(
-                        "TanStack adapter: {} routes, manifest generated",
-                        tanstack_adapter.routes.len()
-                    );
-                    pb.inc(1);
-                }
-                Framework::Pledge => {
-                    pb.set_message("Generating PledgeStack routes");
-                    let mut ps_adapter = PledgeStackAdapter::new(&config.root);
-                    ps_adapter.discover()?;
-                    std::fs::create_dir_all(&out_dir_full)?;
-                    // Write route manifest (frontend + API + backend + middleware)
-                    let manifest_path = out_dir_full.join("__pledge_ps_manifest.json");
-                    ps_adapter.write_manifest(&manifest_path)?;
-                    // Prepare .psx files for Rust compilation
-                    let copied = ps_adapter.prepare_psx_files(&out_dir_full)?;
-                    if !copied.is_empty() {
-                        tracing::info!(
-                            "PledgeStack: copied {} .psx files for compilation",
-                            copied.len()
-                        );
-                    }
-                    let manifest = ps_adapter.manifest();
-                    tracing::info!(
-                        "PledgeStack adapter: {} frontend routes, {} API routes, {} backend routes",
-                        manifest.frontend.len(),
-                        manifest.api.len(),
-                        manifest.backend.len()
-                    );
-                    pb.inc(1);
-                }
-                Framework::Solid => {
-                    // Solid adapter transform is handled inline by core transform.rs
-                    // The adapter is available for advanced HMR boundary detection if needed
-                    let _solid = SolidAdapter::new();
-                }
-                Framework::React => {
-                    // React adapter transform is handled inline by core transform.rs
-                    // The adapter is available for advanced Fast Refresh boundary detection if needed
-                    let _react = ReactAdapter::new();
-                }
-                _ => {}
-            }
 
             // Generate env type declarations if enabled
             if config.env_dts {
@@ -1586,8 +1559,10 @@ async fn run() -> Result<()> {
                 }
             }
 
-            // Feature 118: Post-build optimization hooks
-            {
+            // Feature 118: Post-build optimization hooks (sitemap, meta
+            // tags). PledgeStack-only (CONTRACT §2, ROADMAP goal 13): a
+            // plain build gets no sitemap and no injected meta tags.
+            if pledgestack_mode {
                 let out_dir_full = config.root.join(&config.out_dir);
                 let html_path = out_dir_full.join("index.html");
                 let chunk_names: Vec<String> = chunks.iter().map(|c| c.id.clone()).collect();
@@ -1664,14 +1639,20 @@ async fn run() -> Result<()> {
 
             // #81: SRI (Subresource Integrity) hashes
             // #82: CSP (Content Security Policy) generation
-            if let Some(ref sec_cfg) = config.security {
+            // ROADMAP goal 37: SRI is on by default — a project without a
+            // `security` block gets the defaults (sha384 SRI, no CSP).
+            {
+                let sec_cfg = &config.security.clone().unwrap_or_default();
                 let out_dir_full = config.root.join(&config.out_dir);
                 let html_path = out_dir_full.join("index.html");
 
                 if sec_cfg.sri && html_path.exists() {
                     let html = std::fs::read_to_string(&html_path)?;
-                    let html_with_sri =
-                        pledgepack_core::security::inject_sri_into_html(&html, &out_dir_full);
+                    let html_with_sri = pledgepack_core::security::inject_sri_into_html_with(
+                        &html,
+                        &out_dir_full,
+                        &sec_cfg.sri_algorithm,
+                    );
                     std::fs::write(&html_path, &html_with_sri)?;
                     println!("  \x1b[32m✓ SRI\x1b[0m integrity hashes injected into HTML");
                 }
@@ -1711,6 +1692,57 @@ async fn run() -> Result<()> {
                     tracing::info!("CSP generated: {}", csp);
                     println!("  \x1b[32m✓ CSP\x1b[0m _headers file + <meta> fallback generated");
                 }
+            }
+
+            // CONTRACT §4–§6: PledgeStack route manifest v2, JS budgets,
+            // inline-script check and the diagnostics file (exit 3 on errors).
+            if pledgestack_mode {
+                let out_dir_abs = config.root.join(&config.out_dir);
+                let out_dir_abs = out_dir_abs.canonicalize().unwrap_or(out_dir_abs);
+                let mut async_chunk_of = std::collections::BTreeMap::new();
+                let chunk_files: std::collections::BTreeMap<String, serde_json::Value> =
+                    std::fs::read_to_string(out_dir_abs.join("manifest.json"))
+                        .ok()
+                        .and_then(|t| serde_json::from_str(&t).ok())
+                        .unwrap_or_default();
+                for c in emit_chunks.iter().filter(|c| c.is_async) {
+                    let Some(file) = chunk_files
+                        .get(&c.id)
+                        .and_then(|v| v.get("file"))
+                        .and_then(|v| v.as_str())
+                    else {
+                        continue;
+                    };
+                    for m in &c.modules {
+                        if let Some(module) = engine.modules().get(m) {
+                            let p = module.path.canonicalize().unwrap_or(module.path.clone());
+                            async_chunk_of.insert(p, file.to_string());
+                        }
+                    }
+                }
+                let module_paths: Vec<PathBuf> =
+                    engine.modules().values().map(|m| m.path.clone()).collect();
+                let config_file = cli_config_path
+                    .clone()
+                    .or_else(|| PledgeConfig::find_config_file(&config.root));
+                let warnings = contract::post_emit(contract::PostEmit {
+                    config: &config,
+                    config_file: config_file.as_deref(),
+                    policy: policy.as_ref(),
+                    policy_bytes: policy_bytes.as_deref(),
+                    graph: graph_report.as_ref(),
+                    emit: contract::EmitInfo {
+                        out_dir: out_dir_abs,
+                        async_chunk_of,
+                        module_paths,
+                    },
+                })?;
+                for w in &warnings {
+                    eprintln!("  \x1b[33m⚠ {}\x1b[0m {}", w.code, w.message);
+                }
+                println!(
+                    "  \x1b[32m✓ pledgestack\x1b[0m __pledge_ps_manifest.json (schema v2) written"
+                );
             }
 
             // Post-build secret re-scan: the emit-time scan runs before sw.js,
@@ -1820,8 +1852,6 @@ async fn run() -> Result<()> {
                                         | "css"
                                         | "scss"
                                         | "less"
-                                        | "vue"
-                                        | "svelte"
                                         | "html"
                                         | "json"
                                 ) {
@@ -1939,9 +1969,9 @@ async fn run() -> Result<()> {
 
             // Templates `create` can scaffold. `pledgestack` is accepted as an
             // alias for `pledge` (it *is* the PledgeStack app template).
-            const KNOWN_TEMPLATES: &[&str] = &[
-                "pledge", "react", "vue", "svelte", "solid", "next", "tanstack", "vanilla",
-            ];
+            // ROADMAP goals 21-24: PledgeStack is React-only; the Vue,
+            // Svelte, Solid, Next and TanStack templates were removed.
+            const KNOWN_TEMPLATES: &[&str] = &["pledge", "react", "vanilla"];
             let explicit_template = template.is_some();
 
             // #12: Flash create — skip wizard, use defaults, minimal output
@@ -1968,11 +1998,6 @@ async fn run() -> Result<()> {
                 let frameworks = [
                     "PledgeStack (React + Rust full-stack)",
                     "React",
-                    "Vue",
-                    "Svelte",
-                    "Solid",
-                    "Next.js (React adapter)",
-                    "TanStack Router (React adapter)",
                     "Vanilla (no framework)",
                 ];
                 let framework_idx = Select::new()
@@ -1984,11 +2009,6 @@ async fn run() -> Result<()> {
                 let template = match framework_idx {
                     0 => "pledge",
                     1 => "react",
-                    2 => "vue",
-                    3 => "svelte",
-                    4 => "solid",
-                    5 => "next",
-                    6 => "tanstack",
                     _ => "vanilla",
                 }
                 .to_string();
@@ -2095,6 +2115,7 @@ async fn run() -> Result<()> {
                 "vanilla".to_string()
             };
 
+            validate_project_name(&project_name)?;
             let project_dir = std::path::Path::new(&project_name);
 
             if project_dir.exists() {
@@ -2268,78 +2289,6 @@ PLEDGE_API_URL=http://localhost:3000
                 let entry = match template.as_str() {
                     // `pledge` apps render app/ routes — no src/index.tsx entry.
                     "pledge" => "",
-                    "vue" => {
-                        r##"// Vue template
-const root = document.getElementById("root");
-if (root) {
-  root.innerHTML = `
-    <div style="display:flex;flex-direction:column;align-items:center;justify-content:center;min-height:100vh;margin:0;font-family:system-ui,-apple-system,sans-serif;background:#000;color:#e0e0e0;overflow:hidden;position:relative;">
-      <div style="position:absolute;top:50%;left:50%;transform:translate(-50%,-50%);width:600px;height:600px;border-radius:50%;background:radial-gradient(circle,rgba(66,184,131,0.15) 0%,transparent 70%);filter:blur(60px);pointer-events:none;"></div>
-      <div style="position:relative;z-index:1;text-align:center;">
-        <h1 style="font-size:clamp(3rem,12vw,7rem);font-weight:900;letter-spacing:-0.05em;margin:0;background:linear-gradient(135deg,#42b883 0%,#35495e 100%);-webkit-background-clip:text;-webkit-text-fill-color:transparent;background-clip:text;line-height:1;">PledgePack</h1>
-        <div style="display:inline-block;margin-top:1rem;padding:0.3rem 1rem;border-radius:9999px;background:rgba(66,184,131,0.15);border:1px solid rgba(66,184,131,0.3);font-size:0.9rem;font-weight:600;color:#42b883;letter-spacing:0.05em;">Vue</div>
-        <p style="font-size:clamp(0.9rem,2vw,1.1rem);color:#666;margin-top:1.5rem;max-width:480px;line-height:1.6;">Native-speed bundler powered by Rust + Oxc. Zero config, instant HMR, and on-demand transforms — built for Vue.</p>
-        <div style="margin-top:2rem;display:flex;gap:0.5rem;flex-wrap:wrap;justify-content:center;">
-          <span style="padding:0.25rem 0.75rem;border-radius:6px;background:rgba(255,255,255,0.05);border:1px solid rgba(255,255,255,0.08);font-size:0.75rem;color:#888;">Rust Engine</span>
-          <span style="padding:0.25rem 0.75rem;border-radius:6px;background:rgba(255,255,255,0.05);border:1px solid rgba(255,255,255,0.08);font-size:0.75rem;color:#888;">Oxc Parser</span>
-          <span style="padding:0.25rem 0.75rem;border-radius:6px;background:rgba(255,255,255,0.05);border:1px solid rgba(255,255,255,0.08);font-size:0.75rem;color:#888;">Instant HMR</span>
-          <span style="padding:0.25rem 0.75rem;border-radius:6px;background:rgba(255,255,255,0.05);border:1px solid rgba(255,255,255,0.08);font-size:0.75rem;color:#888;">Zero Config</span>
-        </div>
-      </div>
-    </div>
-  `;
-}
-export default {};
-"##
-                    }
-                    "svelte" => {
-                        r##"// Svelte template
-const root = document.getElementById("root");
-if (root) {
-  root.innerHTML = `
-    <div style="display:flex;flex-direction:column;align-items:center;justify-content:center;min-height:100vh;margin:0;font-family:system-ui,-apple-system,sans-serif;background:#000;color:#e0e0e0;overflow:hidden;position:relative;">
-      <div style="position:absolute;top:50%;left:50%;transform:translate(-50%,-50%);width:600px;height:600px;border-radius:50%;background:radial-gradient(circle,rgba(255,62,0,0.15) 0%,transparent 70%);filter:blur(60px);pointer-events:none;"></div>
-      <div style="position:relative;z-index:1;text-align:center;">
-        <h1 style="font-size:clamp(3rem,12vw,7rem);font-weight:900;letter-spacing:-0.05em;margin:0;background:linear-gradient(135deg,#ff3e00 0%,#ff8e00 100%);-webkit-background-clip:text;-webkit-text-fill-color:transparent;background-clip:text;line-height:1;">PledgePack</h1>
-        <div style="display:inline-block;margin-top:1rem;padding:0.3rem 1rem;border-radius:9999px;background:rgba(255,62,0,0.15);border:1px solid rgba(255,62,0,0.3);font-size:0.9rem;font-weight:600;color:#ff8e00;letter-spacing:0.05em;">Svelte</div>
-        <p style="font-size:clamp(0.9rem,2vw,1.1rem);color:#666;margin-top:1.5rem;max-width:480px;line-height:1.6;">Native-speed bundler powered by Rust + Oxc. Zero config, instant HMR, and on-demand transforms — built for Svelte.</p>
-        <div style="margin-top:2rem;display:flex;gap:0.5rem;flex-wrap:wrap;justify-content:center;">
-          <span style="padding:0.25rem 0.75rem;border-radius:6px;background:rgba(255,255,255,0.05);border:1px solid rgba(255,255,255,0.08);font-size:0.75rem;color:#888;">Rust Engine</span>
-          <span style="padding:0.25rem 0.75rem;border-radius:6px;background:rgba(255,255,255,0.05);border:1px solid rgba(255,255,255,0.08);font-size:0.75rem;color:#888;">Oxc Parser</span>
-          <span style="padding:0.25rem 0.75rem;border-radius:6px;background:rgba(255,255,255,0.05);border:1px solid rgba(255,255,255,0.08);font-size:0.75rem;color:#888;">Instant HMR</span>
-          <span style="padding:0.25rem 0.75rem;border-radius:6px;background:rgba(255,255,255,0.05);border:1px solid rgba(255,255,255,0.08);font-size:0.75rem;color:#888;">Zero Config</span>
-        </div>
-      </div>
-    </div>
-  `;
-}
-export default {};
-"##
-                    }
-                    "solid" => {
-                        r##"// Solid template
-const root = document.getElementById("root");
-if (root) {
-  root.innerHTML = `
-    <div style="display:flex;flex-direction:column;align-items:center;justify-content:center;min-height:100vh;margin:0;font-family:system-ui,-apple-system,sans-serif;background:#000;color:#e0e0e0;overflow:hidden;position:relative;">
-      <div style="position:absolute;top:50%;left:50%;transform:translate(-50%,-50%);width:600px;height:600px;border-radius:50%;background:radial-gradient(circle,rgba(44,79,124,0.15) 0%,transparent 70%);filter:blur(60px);pointer-events:none;"></div>
-      <div style="position:relative;z-index:1;text-align:center;">
-        <h1 style="font-size:clamp(3rem,12vw,7rem);font-weight:900;letter-spacing:-0.05em;margin:0;background:linear-gradient(135deg,#2c4f7c 0%,#61dafb 100%);-webkit-background-clip:text;-webkit-text-fill-color:transparent;background-clip:text;line-height:1;">PledgePack</h1>
-        <div style="display:inline-block;margin-top:1rem;padding:0.3rem 1rem;border-radius:9999px;background:rgba(44,79,124,0.15);border:1px solid rgba(97,218,251,0.3);font-size:0.9rem;font-weight:600;color:#61dafb;letter-spacing:0.05em;">Solid</div>
-        <p style="font-size:clamp(0.9rem,2vw,1.1rem);color:#666;margin-top:1.5rem;max-width:480px;line-height:1.6;">Native-speed bundler powered by Rust + Oxc. Zero config, instant HMR, and on-demand transforms — built for Solid.</p>
-        <div style="margin-top:2rem;display:flex;gap:0.5rem;flex-wrap:wrap;justify-content:center;">
-          <span style="padding:0.25rem 0.75rem;border-radius:6px;background:rgba(255,255,255,0.05);border:1px solid rgba(255,255,255,0.08);font-size:0.75rem;color:#888;">Rust Engine</span>
-          <span style="padding:0.25rem 0.75rem;border-radius:6px;background:rgba(255,255,255,0.05);border:1px solid rgba(255,255,255,0.08);font-size:0.75rem;color:#888;">Oxc Parser</span>
-          <span style="padding:0.25rem 0.75rem;border-radius:6px;background:rgba(255,255,255,0.05);border:1px solid rgba(255,255,255,0.08);font-size:0.75rem;color:#888;">Instant HMR</span>
-          <span style="padding:0.25rem 0.75rem;border-radius:6px;background:rgba(255,255,255,0.05);border:1px solid rgba(255,255,255,0.08);font-size:0.75rem;color:#888;">Zero Config</span>
-        </div>
-      </div>
-    </div>
-  `;
-}
-export default {};
-"##
-                    }
                     "vanilla" => {
                         r#"// Vanilla template
 const root = document.getElementById("root");
@@ -2363,190 +2312,6 @@ if (root) {
 }
 export default {};
 "#
-                    }
-                    "next" => {
-                        r##"// Next.js template
-import { createRoot } from 'react-dom/client';
-
-function App() {
-  return (
-    <div style={{
-      display: "flex",
-      flexDirection: "column",
-      alignItems: "center",
-      justifyContent: "center",
-      minHeight: "100vh",
-      margin: 0,
-      fontFamily: "system-ui, -apple-system, sans-serif",
-      background: "#000",
-      color: "#e0e0e0",
-      overflow: "hidden",
-      position: "relative",
-    }}>
-      <div style={{
-        position: "absolute",
-        top: "50%",
-        left: "50%",
-        transform: "translate(-50%, -50%)",
-        width: "600px",
-        height: "600px",
-        borderRadius: "50%",
-        background: "radial-gradient(circle, rgba(255,255,255,0.08) 0%, transparent 70%)",
-        filter: "blur(60px)",
-        pointerEvents: "none",
-      }} />
-      <div style={{ position: "relative", zIndex: 1, textAlign: "center" }}>
-        <h1 style={{
-          fontSize: "clamp(3rem, 12vw, 7rem)",
-          fontWeight: 900,
-          letterSpacing: "-0.05em",
-          margin: 0,
-          background: "linear-gradient(135deg, #ffffff 0%, #888888 100%)",
-          WebkitBackgroundClip: "text",
-          WebkitTextFillColor: "transparent",
-          backgroundClip: "text",
-          lineHeight: 1,
-        }}>PledgePack</h1>
-        <div style={{
-          display: "inline-block",
-          marginTop: "1rem",
-          padding: "0.3rem 1rem",
-          borderRadius: "9999px",
-          background: "rgba(255,255,255,0.08)",
-          border: "1px solid rgba(255,255,255,0.15)",
-          fontSize: "0.9rem",
-          fontWeight: 600,
-          color: "#ccc",
-          letterSpacing: "0.05em",
-        }}>Next.js</div>
-        <p style={{
-          fontSize: "clamp(0.9rem, 2vw, 1.1rem)",
-          color: "#666",
-          marginTop: "1.5rem",
-          maxWidth: "480px",
-          lineHeight: 1.6,
-        }}>Native-speed bundler powered by Rust + Oxc. Zero config, instant HMR, and on-demand transforms — built for Next.js.</p>
-        <div style={{
-          marginTop: "2rem",
-          display: "flex",
-          gap: "0.5rem",
-          flexWrap: "wrap",
-          justifyContent: "center",
-        }}>
-          {["Rust Engine", "Oxc Parser", "Instant HMR", "Zero Config"].map((tag) => (
-            <span key={tag} style={{
-              padding: "0.25rem 0.75rem",
-              borderRadius: "6px",
-              background: "rgba(255,255,255,0.05)",
-              border: "1px solid rgba(255,255,255,0.08)",
-              fontSize: "0.75rem",
-              color: "#888",
-            }}>{tag}</span>
-          ))}
-        </div>
-      </div>
-    </div>
-  );
-}
-
-const root = document.getElementById("root");
-if (root) {
-  createRoot(root).render(<App />);
-}
-export default App;
-"##
-                    }
-                    "tanstack" => {
-                        r##"// TanStack template
-import { createRoot } from 'react-dom/client';
-
-function App() {
-  return (
-    <div style={{
-      display: "flex",
-      flexDirection: "column",
-      alignItems: "center",
-      justifyContent: "center",
-      minHeight: "100vh",
-      margin: 0,
-      fontFamily: "system-ui, -apple-system, sans-serif",
-      background: "#000",
-      color: "#e0e0e0",
-      overflow: "hidden",
-      position: "relative",
-    }}>
-      <div style={{
-        position: "absolute",
-        top: "50%",
-        left: "50%",
-        transform: "translate(-50%, -50%)",
-        width: "600px",
-        height: "600px",
-        borderRadius: "50%",
-        background: "radial-gradient(circle, rgba(0,180,216,0.15) 0%, transparent 70%)",
-        filter: "blur(60px)",
-        pointerEvents: "none",
-      }} />
-      <div style={{ position: "relative", zIndex: 1, textAlign: "center" }}>
-        <h1 style={{
-          fontSize: "clamp(3rem, 12vw, 7rem)",
-          fontWeight: 900,
-          letterSpacing: "-0.05em",
-          margin: 0,
-          background: "linear-gradient(135deg, #00b4d8 0%, #0077b6 100%)",
-          WebkitBackgroundClip: "text",
-          WebkitTextFillColor: "transparent",
-          backgroundClip: "text",
-          lineHeight: 1,
-        }}>PledgePack</h1>
-        <div style={{
-          display: "inline-block",
-          marginTop: "1rem",
-          padding: "0.3rem 1rem",
-          borderRadius: "9999px",
-          background: "rgba(0,180,216,0.15)",
-          border: "1px solid rgba(0,180,216,0.3)",
-          fontSize: "0.9rem",
-          fontWeight: 600,
-          color: "#00b4d8",
-          letterSpacing: "0.05em",
-        }}>TanStack</div>
-        <p style={{
-          fontSize: "clamp(0.9rem, 2vw, 1.1rem)",
-          color: "#666",
-          marginTop: "1.5rem",
-          maxWidth: "480px",
-          lineHeight: 1.6,
-        }}>Native-speed bundler powered by Rust + Oxc. Zero config, instant HMR, and on-demand transforms — built for TanStack.</p>
-        <div style={{
-          marginTop: "2rem",
-          display: "flex",
-          gap: "0.5rem",
-          flexWrap: "wrap",
-          justifyContent: "center",
-        }}>
-          {["Rust Engine", "Oxc Parser", "Instant HMR", "Zero Config"].map((tag) => (
-            <span key={tag} style={{
-              padding: "0.25rem 0.75rem",
-              borderRadius: "6px",
-              background: "rgba(255,255,255,0.05)",
-              border: "1px solid rgba(255,255,255,0.08)",
-              fontSize: "0.75rem",
-              color: "#888",
-            }}>{tag}</span>
-          ))}
-        </div>
-      </div>
-    </div>
-  );
-}
-
-const root = document.getElementById("root");
-if (root) {
-  createRoot(root).render(<App />);
-}
-export default App;
-"##
                     }
                     _ => {
                         r##"// React template
@@ -4321,6 +4086,8 @@ export default defineConfig({
                 secret_key,
                 key,
                 capabilities,
+                wasi_preopens,
+                wasi_limits,
             } => {
                 // Key resolution order (goal 37): explicit --key name →
                 // --secret-key → env var → the keyring's single entry.
@@ -4344,7 +4111,40 @@ export default defineConfig({
                     .iter()
                     .map(|c| pledgepack_core::plugin_system::PluginCapability::parse(c))
                     .collect();
-                match pledgepack_core::plugin_registry::sign_plugin(&file, &identity, &key, &caps) {
+                // SECURITY-100 goals 41–43: WASM sandbox policy fields the
+                // sidecar can declare — preopens and per-plugin limit
+                // overrides the WASM host enforces at load time.
+                let mut wasm_policy = pledgepack_core::plugin_system::WasmSidecarPolicy {
+                    preopens: wasi_preopens,
+                    ..Default::default()
+                };
+                for kv in &wasi_limits {
+                    let (k, v) = kv.split_once('=').ok_or_else(|| {
+                        anyhow::anyhow!("--wasi-limit expects key=value, got {kv:?}")
+                    })?;
+                    let value: u64 = v.trim().parse().map_err(|_| {
+                        anyhow::anyhow!(
+                            "--wasi-limit value must be a non-negative integer, got {v:?}"
+                        )
+                    })?;
+                    match k.trim() {
+                        "fuel_per_call" => wasm_policy.limits.fuel_per_call = Some(value),
+                        "lifetime_fuel" => wasm_policy.limits.lifetime_fuel = Some(value),
+                        "memory_bytes" => wasm_policy.limits.memory_bytes = Some(value),
+                        "table_elements" => wasm_policy.limits.table_elements = Some(value),
+                        other => anyhow::bail!(
+                            "unknown --wasi-limit key {other:?} (expected fuel_per_call, \
+                             lifetime_fuel, memory_bytes, or table_elements)"
+                        ),
+                    }
+                }
+                match pledgepack_core::plugin_registry::sign_plugin(
+                    &file,
+                    &identity,
+                    &key,
+                    &caps,
+                    &wasm_policy,
+                ) {
                     Ok(sidecar) => {
                         println!(
                             "  \x1b[32m✓\x1b[0m Signed {} → {}",
@@ -4511,9 +4311,15 @@ export default defineConfig({
                 && output.status.success()
             {
                 println!("  \x1b[90mUpdating via npm...\x1b[0m");
-                let status = std::process::Command::new(npm_bin)
-                    .args(["install", "-g", &format!("pledgepack@{}", target_version)])
-                    .status();
+                // ROADMAP goal 86 / SECURITY-100 #88: the update path makes
+                // postinstall's cosign check mandatory — no signature, no
+                // update (a plain `npm install` keeps it best-effort).
+                let mut cmd = std::process::Command::new(npm_bin);
+                cmd.args(["install", "-g", &format!("pledgepack@{}", target_version)]);
+                for (k, v) in SELF_UPDATE_ENV {
+                    cmd.env(k, v);
+                }
+                let status = cmd.status();
                 if status.map(|s| s.success()).unwrap_or(false) {
                     println!(
                         "\n  \x1b[32m✓\x1b[0m Updated to pledgepack@{}\n",
@@ -4535,7 +4341,27 @@ export default defineConfig({
             println!("    cargo:  cargo install pledgepack\n");
         }
 
-        Commands::VerifyDist { dir } => {
+        Commands::VerifyDist {
+            dir,
+            against: Some(other),
+        } => {
+            let diff = contract::compare_trees(&dir, &other)?;
+            if diff.is_empty() {
+                println!(
+                    "  \x1b[32m✓\x1b[0m {} and {} are byte-identical",
+                    dir.display(),
+                    other.display()
+                );
+            } else {
+                for f in &diff {
+                    eprintln!("  \x1b[31m✗ differs:\x1b[0m {f}");
+                }
+                eprintln!("{} file(s) differ", diff.len());
+                std::process::exit(1);
+            }
+        }
+
+        Commands::VerifyDist { dir, against: None } => {
             let report = pledgepack_core::security::verify_dist_manifest(&dir)?;
             let mut failed = false;
             if report.missing_manifest {
@@ -4641,15 +4467,7 @@ fn prewarm_module_graph(project_dir: &std::path::Path, pledge_dir: &std::path::P
                     let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("");
                     if matches!(
                         ext,
-                        "ts" | "tsx"
-                            | "js"
-                            | "jsx"
-                            | "css"
-                            | "json"
-                            | "vue"
-                            | "svelte"
-                            | "scss"
-                            | "sass"
+                        "ts" | "tsx" | "js" | "jsx" | "css" | "json" | "scss" | "sass"
                     ) {
                         let rel = pledgepack_core::normalize_path(
                             path.strip_prefix(root).unwrap_or(&path),
@@ -4983,7 +4801,7 @@ async fn static_response_headers(
 
 #[cfg(test)]
 mod tests {
-    // PRODUCTION-READINESS-100.md goal 89: this 3,800+-line entry point —
+    // PR-100 goal 89: this 3,800+-line entry point —
     // the primary way any user actually interacts with PledgePack — had
     // zero tests before this pass. `Cli`/`Commands`/`PluginAction`/
     // `CacheAction` don't derive `Debug`/`PartialEq`, so these tests match
@@ -5214,6 +5032,27 @@ mod tests {
     }
 
     #[test]
+    fn create_rejects_path_like_project_names() {
+        for ok in ["my-app", "app_2", "x.y"] {
+            validate_project_name(ok).unwrap();
+        }
+        for bad in [
+            "", "..", "../x", "/abs", "C:\\x", "C:x", "a/b", "a\\b", ".hidden", "con", "nul.txt",
+            "x\n", "x.",
+        ] {
+            assert!(validate_project_name(bad).is_err(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn self_update_requires_signatures() {
+        assert!(SELF_UPDATE_ENV.contains(&("PLEDGE_REQUIRE_SIGNATURE", "1")));
+        // bin/postinstall.js honours exactly this variable.
+        let post = include_str!("../../../bin/postinstall.js");
+        assert!(post.contains("process.env.PLEDGE_REQUIRE_SIGNATURE === '1'"));
+    }
+
+    #[test]
     fn plugin_install_requires_a_name_and_parses_dev_flag() {
         assert!(parse(&["plugin", "install"]).is_err()); // missing required `name`
         let cli = parse(&["plugin", "install", "@pledge/css-modules", "--dev"]).unwrap();
@@ -5280,29 +5119,20 @@ mod tests {
     #[test]
     fn framework_deps_maps_known_templates_to_their_packages() {
         assert_eq!(framework_deps("react")["react"], template_versions::REACT);
-        assert_eq!(
-            framework_deps("solid")["solid-js"],
-            template_versions::SOLID
-        );
-        assert_eq!(framework_deps("vue")["vue"], template_versions::VUE);
-        assert_eq!(
-            framework_deps("svelte")["svelte"],
-            template_versions::SVELTE
-        );
-        // "pledge", "next", and "tanstack" all use the React runtime.
         assert_eq!(framework_deps("pledge")["react"], template_versions::REACT);
-        assert_eq!(framework_deps("next")["react"], template_versions::REACT);
-        assert_eq!(
-            framework_deps("tanstack")["react"],
-            template_versions::REACT
-        );
+        // Removed frameworks (ROADMAP goals 21-24) get no dependencies.
+        for gone in ["vue", "svelte", "solid", "next", "tanstack"] {
+            assert_eq!(framework_deps(gone), serde_json::json!({}), "{gone}");
+            assert!(
+                unsupported_framework(&serde_json::from_value(serde_json::json!(gone)).unwrap())
+                    .is_some()
+            );
+        }
     }
 
     #[test]
     fn every_template_gets_a_valid_tsconfig_with_the_right_jsx_mode() {
-        for tpl in [
-            "pledge", "react", "vue", "svelte", "solid", "vanilla", "next", "tanstack",
-        ] {
+        for tpl in ["pledge", "react", "vanilla"] {
             let dir = tempfile::tempdir().unwrap();
             ensure_tsconfig(dir.path(), tpl).unwrap();
             let text = std::fs::read_to_string(dir.path().join("tsconfig.json")).unwrap();
@@ -5319,11 +5149,7 @@ mod tests {
             "react-jsx"
         );
         assert_eq!(
-            template_tsconfig("solid")["compilerOptions"]["jsxImportSource"],
-            "solid-js"
-        );
-        assert_eq!(
-            template_tsconfig("vue")["compilerOptions"]["jsx"],
+            template_tsconfig("vanilla")["compilerOptions"]["jsx"],
             "preserve"
         );
     }
@@ -5588,7 +5414,7 @@ mod tests {
         let resp = app
             .clone()
             .oneshot(
-                axum::http::Request::get(&format!("/?token={token}"))
+                axum::http::Request::get(format!("/?token={token}"))
                     .header("host", "evil.example")
                     .body(axum::body::Body::empty())
                     .unwrap(),
@@ -5601,7 +5427,7 @@ mod tests {
         let resp = app
             .clone()
             .oneshot(
-                axum::http::Request::get(&format!("/?token={token}"))
+                axum::http::Request::get(format!("/?token={token}"))
                     .header("host", "0.0.0.0:4000")
                     .body(axum::body::Body::empty())
                     .unwrap(),

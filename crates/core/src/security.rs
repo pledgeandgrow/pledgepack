@@ -46,7 +46,7 @@ fn safe_path_within(base: &Path, input: &str) -> Option<PathBuf> {
 }
 
 /// Generate a cryptographically random hex token — e.g. for the dev
-/// server's access token (PRODUCTION-READINESS-100.md goal 18). `byte_len`
+/// server's access token (PR-100 goal 18). `byte_len`
 /// is the number of random bytes before hex-encoding, so the returned
 /// string is `byte_len * 2` hex characters.
 pub fn generate_random_token(byte_len: usize) -> String {
@@ -60,10 +60,47 @@ pub fn generate_random_token(byte_len: usize) -> String {
 /// Generate SRI hash for a file's content (SHA-384 — the hash function
 /// recommended by the SRI spec and documented for this feature).
 pub fn generate_sri_hash(content: &[u8]) -> String {
-    let mut hasher = sha2::Sha384::new();
-    hasher.update(content);
-    let hash = hasher.finalize();
-    format!("sha384-{}", base64_encode(&hash))
+    generate_sri_hash_with(content, "sha384")
+}
+
+/// SRI / CSP hash with an explicit algorithm (`sha256`, `sha384`, `sha512`;
+/// anything else falls back to `sha384`). CONTRACT §5: `integrity` uses the
+/// build policy's `sri` algorithm.
+pub fn generate_sri_hash_with(content: &[u8], algorithm: &str) -> String {
+    match algorithm {
+        "sha256" => format!("sha256-{}", base64_encode(&sha2::Sha256::digest(content))),
+        "sha512" => format!("sha512-{}", base64_encode(&sha2::Sha512::digest(content))),
+        _ => format!("sha384-{}", base64_encode(&sha2::Sha384::digest(content))),
+    }
+}
+
+/// Raw text of every inline `<script>` (no `src`) and `<style>` element in
+/// `html`, exactly as the browser hashes it for CSP (never trimmed).
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct InlineBlocks {
+    pub scripts: Vec<String>,
+    pub styles: Vec<String>,
+}
+
+/// Collect inline script/style bodies (CONTRACT §6, ROADMAP goals 34–35).
+/// JSON data blocks (`type="application/json"` / `importmap`) count as
+/// scripts too: CSP governs them like any other inline script.
+pub fn inline_blocks(html: &str) -> InlineBlocks {
+    let document = Html::parse_document(html);
+    let mut out = InlineBlocks::default();
+    if let Ok(sel) = Selector::parse("script") {
+        for el in document.select(&sel) {
+            if el.value().attr("src").is_none() {
+                out.scripts.push(el.text().collect());
+            }
+        }
+    }
+    if let Ok(sel) = Selector::parse("style") {
+        for el in document.select(&sel) {
+            out.styles.push(el.text().collect());
+        }
+    }
+    out
 }
 
 /// Byte offset spans of every HTML tag matching `wanted_names`
@@ -188,6 +225,11 @@ fn tag_attr<'a>(tag: &'a str, attr: &str) -> Option<&'a str> {
 /// tags that already carry `integrity`, and paths that escape `out_dir` are
 /// left alone.
 pub fn inject_sri_into_html(html: &str, out_dir: &Path) -> String {
+    inject_sri_into_html_with(html, out_dir, "sha384")
+}
+
+/// [`inject_sri_into_html`] with an explicit hash algorithm.
+pub fn inject_sri_into_html_with(html: &str, out_dir: &Path, algorithm: &str) -> String {
     let spans = tag_spans(html, &["script", "link"]);
     if spans.is_empty() {
         return html.to_string();
@@ -228,7 +270,7 @@ pub fn inject_sri_into_html(html: &str, out_dir: &Path) -> String {
                 match safe_path_within(out_dir, u) {
                     Some(file_path) => match std::fs::read(&file_path) {
                         Ok(content) => {
-                            let integrity = generate_sri_hash(&content);
+                            let integrity = generate_sri_hash_with(&content, algorithm);
                             // Insert before the closing '>' (or '/>').
                             let insert_at = if tag.ends_with("/>") {
                                 tag.len() - 2
@@ -461,22 +503,16 @@ pub fn inject_csp_meta(html: &str, csp: &str) -> String {
     {
         return html.to_string();
     }
-    let Some(head_start) = html.find("<head") else {
-        return html.to_string();
-    };
-    let Some(open_end) = html[head_start..].find('>').map(|i| head_start + i + 1) else {
-        return html.to_string();
-    };
     let escaped = csp
         .replace('&', "&amp;")
         .replace('"', "&quot;")
         .replace('<', "&lt;")
         .replace('>', "&gt;");
-    format!(
-        "{}<meta http-equiv=\"Content-Security-Policy\" content=\"{}\">\n{}",
-        &html[..open_end],
-        escaped,
-        &html[open_end..]
+    // ROADMAP goal 1: `<header>` is not `<head>`, and a document without
+    // `<head>` gets one instead of losing the policy.
+    crate::html_doc::inject_head_start(
+        html,
+        &format!("<meta http-equiv=\"Content-Security-Policy\" content=\"{escaped}\">"),
     )
 }
 
@@ -1366,7 +1402,13 @@ pub fn scan_code_for_secrets_full(
         regex::Regex::new(r#"["'`]([A-Za-z0-9+/=_\-]{24,})["'`]"#).expect("static literal pattern");
     for cap in lit_re.captures_iter(code) {
         let s = cap.get(1).unwrap().as_str();
-        if s.starts_with("sha256-") || s.starts_with("data:") {
+        // SRI / CSP digests (`sha256-`/`sha384-`/`sha512-` + base64) are
+        // public integrity metadata, not secrets.
+        if s.starts_with("sha256-")
+            || s.starts_with("sha384-")
+            || s.starts_with("sha512-")
+            || s.starts_with("data:")
+        {
             continue;
         }
         if shannon_entropy(s) > 4.5 {
@@ -1617,14 +1659,50 @@ fn manifest_payload(m: &DistManifest) -> anyhow::Result<Vec<u8>> {
 /// provenance of every plugin that ran (SECURITY-100 goal 39); the
 /// plugin-security posture is derived from `config`. Returns whether the
 /// manifest was signed.
+/// Hash of the config that is identical across machines and runs
+/// (ROADMAP goal 38, CONTRACT §7): keys are sorted (serde_json `Value`
+/// maps are BTreeMaps, so HashMap fields lose their random order) and the
+/// absolute project root is replaced by `.` everywhere.
+pub fn reproducible_config_hash(config: &crate::config::PledgeConfig) -> String {
+    fn relativize(v: &mut serde_json::Value, roots: &[String]) {
+        match v {
+            serde_json::Value::String(s) => {
+                for r in roots {
+                    if !r.is_empty() && s.starts_with(r.as_str()) {
+                        let rest = s[r.len()..].trim_start_matches(['/', '\\']);
+                        *s = if rest.is_empty() {
+                            ".".to_string()
+                        } else {
+                            format!("./{}", rest.replace('\\', "/"))
+                        };
+                        break;
+                    }
+                }
+            }
+            serde_json::Value::Array(a) => a.iter_mut().for_each(|x| relativize(x, roots)),
+            serde_json::Value::Object(m) => m.values_mut().for_each(|x| relativize(x, roots)),
+            _ => {}
+        }
+    }
+    let mut value = serde_json::to_value(config).unwrap_or(serde_json::Value::Null);
+    let root = config.root.to_string_lossy().to_string();
+    let canon = config
+        .root
+        .canonicalize()
+        .map(|p| p.to_string_lossy().to_string())
+        .unwrap_or_default();
+    let mut roots = vec![root, canon];
+    roots.sort_by_key(|r| std::cmp::Reverse(r.len()));
+    relativize(&mut value, &roots);
+    hex::encode(sha2::Sha256::digest(canonical_json(&value)))
+}
+
 pub fn write_dist_manifest(
     out_dir: &Path,
     config: &crate::config::PledgeConfig,
     plugins: &[PluginProvenance],
 ) -> anyhow::Result<bool> {
-    let config_json =
-        serde_json::to_vec(config).unwrap_or_else(|_| format!("{:?}", config).into_bytes());
-    let config_hash = hex::encode(sha2::Sha256::digest(&config_json));
+    let config_hash = reproducible_config_hash(config);
     // Zeroizing so the env-read seed's heap copy is scrubbed after the
     // keypair is derived (SECURITY-100 goal 16).
     let seed = std::env::var(DIST_SIGN_KEY_ENV)
@@ -2286,5 +2364,23 @@ mod tests {
             vk.verify(&super::canonical_json(&tampered), &sig).is_err(),
             "tampered payload must not verify"
         );
+    }
+}
+
+#[cfg(test)]
+mod ops_guide_tests {
+    /// ROADMAP goal 99: docs/SECURITY.md's deployment guide lists every
+    /// header the `_headers` generator emits (so the guide cannot drift).
+    #[test]
+    fn ops_guide_lists_every_generated_header() {
+        let doc = include_str!("../../../docs/SECURITY.md");
+        let a = doc.find("<!-- ops-headers -->").expect("marker");
+        let b = doc.find("<!-- /ops-headers -->").expect("marker");
+        let listed = &doc[a..b];
+        let generated = super::CspGenerator::new().generate_headers_file(std::path::Path::new("."));
+        for line in generated.lines().skip(1) {
+            let name = line.trim().split(':').next().unwrap();
+            assert!(listed.contains(&format!("`{name}`")), "guide misses {name}");
+        }
     }
 }

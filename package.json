@@ -1,7 +1,7 @@
 {
   "name": "pledgepack",
-  "version": "0.4.2",
-  "description": "A Rust+Zig bundler with incremental computation, JS plugins, and Rollup-quality output. Like Vite, Webpack, or Turbopack — but faster.",
+  "version": "0.5.0",
+  "description": "The Rust+Zig build engine of PledgeStack: incremental builds, signed plugins, and policy-checked output (capabilities, secrets, CSP, SRI).",
   "type": "module",
   "main": "./index.js",
   "types": "./index.d.ts",

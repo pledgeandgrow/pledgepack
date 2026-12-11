@@ -589,6 +589,7 @@ pub fn try_create_app_with_plugin_hooks(
     let app = Router::new()
         .route("/", get(index_handler))
         .route("/__pledge_hmr", get(hmr_websocket_handler))
+        .route("/__pledge_hmr_client.js", get(hmr_client_handler))
         .route("/__pledge_error", get(error_overlay_handler))
         .route("/__pledge_router", get(router_handler))
         .route("/__pledge_entry", get(entry_module_handler))
@@ -905,7 +906,7 @@ pub async fn serve(engine: BuildEngine, config: &PledgeConfig) -> Result<()> {
     let host = config.dev_server.host.clone();
 
     // Non-loopback exposure: warn loudly, and require an access token unless
-    // the user explicitly opted out. See PRODUCTION-READINESS-100.md goals
+    // the user explicitly opted out. See PR-100 goals
     // 17-18 — binding to e.g. `0.0.0.0` for LAN device testing previously
     // gave zero indication that it also exposes `/@fs/*` (arbitrary
     // read-within-project-root) to everyone on the network.
@@ -1047,6 +1048,7 @@ pub async fn serve(engine: BuildEngine, config: &PledgeConfig) -> Result<()> {
     let mut app = Router::new()
         .route("/", get(index_handler))
         .route("/__pledge_hmr", get(hmr_websocket_handler))
+        .route("/__pledge_hmr_client.js", get(hmr_client_handler))
         .route("/__pledge_error", get(error_overlay_handler))
         .route("/__pledge_router", get(router_handler))
         .route("/__pledge_entry", get(entry_module_handler))
@@ -1431,7 +1433,7 @@ fn token_from_header(headers: &HeaderMap) -> Option<String> {
 /// order) against `?token=`, the `X-Pledge-Token` header, and a
 /// `pledge_token` cookie. On success via query param, sets that cookie so
 /// subsequent requests (including the HMR WebSocket handshake) don't need
-/// to repeat it. See PRODUCTION-READINESS-100.md goal 18.
+/// to repeat it. See PR-100 goal 18.
 async fn require_access_token(
     expected_token: Arc<str>,
     tls: bool,
@@ -1601,17 +1603,35 @@ async fn shell_preview_handler(State(state): State<Arc<DevServerState>>) -> Resp
 /// hooks. Single source of truth — this previously existed as three inline
 /// copies (index, SPA-fallback, and multi-entry handlers) that had diverged:
 /// only one had framework `.vue`/`.svelte` HMR and the full error overlay.
-const HMR_CLIENT_TAG: &str = include_str!("hmr_client.html");
+///
+/// CONTRACT §6 / ROADMAP goals 34 and 36: the client is an external script
+/// (`/__pledge_hmr_client.js`), so a dev page needs no inline `<script>`,
+/// and it writes DOM sinks only through the `pledge#hmr` Trusted Types
+/// policy (or textContent).
+const HMR_CLIENT_JS: &str = include_str!("hmr_client.js");
+/// The tag injected into served HTML.
+const HMR_CLIENT_TAG: &str = r#"<script src="/__pledge_hmr_client.js"></script>"#;
+
+/// `GET /__pledge_hmr_client.js`.
+async fn hmr_client_handler() -> impl IntoResponse {
+    (
+        [
+            (
+                header::CONTENT_TYPE,
+                "application/javascript; charset=utf-8",
+            ),
+            (header::CACHE_CONTROL, "no-cache"),
+        ],
+        HMR_CLIENT_JS,
+    )
+}
 
 /// Insert the HMR client `<script>` block immediately before the first
 /// `</body>`; when the document has no body close tag, append one.
 fn inject_hmr_client(html: &mut String) {
-    if html.contains("</body>") {
-        *html = html.replacen("</body>", &format!("{}\n</body>", HMR_CLIENT_TAG), 1);
-    } else {
-        html.push_str(HMR_CLIENT_TAG);
-        html.push_str("\n</body></html>");
-    }
+    // ROADMAP goal 1: a page without <body> gets one; nothing is written
+    // after </html>.
+    *html = pledgepack_core::html_doc::inject_body_end(html, HMR_CLIENT_TAG);
 }
 
 /// Serve the index.html shell
@@ -4314,7 +4334,7 @@ async fn virtual_id_handler(
     // components and read arbitrary files outside the project, served back
     // to the requester. Fixed by checking `is_path_within` (the same guard
     // `public_dir_handler` already uses below) before every read. See
-    // PRODUCTION-READINESS-100.md goal 77 — found while writing adversarial
+    // PR-100 goal 77 — found while writing adversarial
     // tests for this handler, not merely confirming an existing guard.
     //
     // Every branch is additionally gated by `fs_guard::resolve_servable`
@@ -4848,7 +4868,7 @@ mod hmr_client_tests {
         // comes from `hmr_client.html` — pin the essential surface so a future
         // edit can't silently drop a capability (framework HMR, CSS updates,
         // the error overlay, WS reconnect).
-        assert_eq!(HMR_CLIENT_TAG.matches("<script>").count(), 1);
+        assert_eq!(HMR_CLIENT_TAG.matches("<script").count(), 1);
         assert_eq!(HMR_CLIENT_TAG.matches("</script>").count(), 1);
         for marker in [
             "__pledge_connect_ws",
@@ -4864,7 +4884,42 @@ mod hmr_client_tests {
             ".vue",
             ".svelte",
         ] {
-            assert!(HMR_CLIENT_TAG.contains(marker), "missing {marker}");
+            assert!(HMR_CLIENT_JS.contains(marker), "missing {marker}");
+        }
+    }
+
+    /// ROADMAP goal 36 / CONTRACT §6: the HMR client is external (no
+    /// inline script in served HTML) and never assigns raw strings to DOM
+    /// sinks — script URLs go through the `pledge#hmr` Trusted Types policy.
+    #[test]
+    fn hmr_client_is_external_and_trusted_types_safe() {
+        assert!(HMR_CLIENT_TAG.contains("src=\"/__pledge_hmr_client.js\""));
+        assert!(
+            !HMR_CLIENT_TAG.contains("<script>"),
+            "no inline script body"
+        );
+        let code: String = HMR_CLIENT_JS
+            .lines()
+            .filter(|l| !l.trim_start().starts_with("//"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        for sink in [
+            "innerHTML",
+            "outerHTML",
+            "insertAdjacentHTML",
+            "document.write",
+            "onclick=",
+            "eval(",
+            "new Function",
+        ] {
+            assert!(!code.contains(sink), "HMR client uses raw sink {sink}");
+        }
+        assert!(code.contains("createPolicy('pledge#hmr'"));
+        for line in code.lines().filter(|l| l.contains(".src =")) {
+            assert!(
+                line.contains("__pledge_script_url("),
+                "raw script URL: {line}"
+            );
         }
     }
 
@@ -4872,7 +4927,7 @@ mod hmr_client_tests {
     fn inject_hmr_client_places_script_before_body_close_once() {
         let mut html = "<html><body><div>app</div></body></html>".to_string();
         inject_hmr_client(&mut html);
-        let script_at = html.find("<script>").unwrap();
+        let script_at = html.find("<script").unwrap();
         let body_close = html.find("</body>").unwrap();
         assert!(script_at < body_close);
         assert_eq!(html.matches("</body>").count(), 1);
@@ -4882,8 +4937,8 @@ mod hmr_client_tests {
     fn inject_hmr_client_appends_when_no_body_tag() {
         let mut html = "<html><div>app</div></html>".to_string();
         inject_hmr_client(&mut html);
-        assert!(html.contains("<script>"));
-        assert!(html.ends_with("</body></html>"));
+        assert!(html.contains(HMR_CLIENT_TAG));
+        assert!(html.trim_end().ends_with("</body>\n</html>"), "{html}");
     }
 
     // ── Goal 21: create_app guard-stack parity ────────────────────────
@@ -5162,5 +5217,28 @@ mod security_100_c_tests {
         std::fs::write(&path, b"stale").unwrap();
         let listener = bind_unix_listener(path.to_str().unwrap()).unwrap();
         drop(listener);
+    }
+}
+
+#[cfg(test)]
+mod cookie_hardening_tests {
+    use super::*;
+
+    /// SECURITY-100 #30: over TLS only the `__Host-` cookie is honoured; a
+    /// plain-name cookie (settable from a subdomain) is ignored. Plain HTTP
+    /// loopback accepts both.
+    #[test]
+    fn tls_honours_only_host_prefixed_token_cookie() {
+        let mut h = HeaderMap::new();
+        h.insert(header::COOKIE, "pledge_token=plain".parse().unwrap());
+        assert_eq!(token_from_cookie(&h, true), None);
+        assert_eq!(token_from_cookie(&h, false).as_deref(), Some("plain"));
+        h.insert(
+            header::COOKIE,
+            "pledge_token=plain; __Host-pledge_token=hosted"
+                .parse()
+                .unwrap(),
+        );
+        assert_eq!(token_from_cookie(&h, true).as_deref(), Some("hosted"));
     }
 }

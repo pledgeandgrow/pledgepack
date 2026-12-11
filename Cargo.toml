@@ -8,10 +8,6 @@ members = [
     "crates/dev-server",
     "crates/optimizer",
     "crates/js-plugin-host",
-    "crates/adapter-react",
-    "crates/adapter-solid",
-    "crates/adapter-next",
-    "crates/adapter-tanstack",
     "crates/adapter-pledgestack",
     "crates/task-system",
     "crates/task-system-macros",
@@ -20,11 +16,11 @@ members = [
 ]
 
 [workspace.package]
-version = "0.4.2"
+version = "0.5.0"
 edition = "2024"
 license = "MIT"
 # None of these crates are published to crates.io today (see
-# PRODUCTION-READINESS-100.md goal 62) — no workflow runs `cargo publish` or
+# PR-100 goal 62) — no workflow runs `cargo publish` or
 # sets CARGO_REGISTRY_TOKEN. `publish = false` here (inherited via
 # `publish.workspace = true` in each crate) guards against an accidental
 # publish and satisfies cargo-deny's wildcard-dependency check, since
@@ -66,7 +62,12 @@ oxc = { version = "0.141", features = ["transformer", "codegen", "minifier", "se
 # vulnerable rkyv 0.7 (RUSTSEC-2026-0235) from the dependency tree entirely;
 # (2) CSS output is covered by the crate's CSS tests. Re-check for a stable
 # release on the review date below.
-# review-by: 2026-12-15
+# Re-reviewed 2026-12-11 (ROADMAP goal 17): `cargo search`/`cargo info` still
+# show 1.0.0-alpha.72 as the newest release; `cargo deny check advisories`
+# lists no advisory against it; the default-features=false mitigation still
+# keeps parcel_sourcemap/rkyv out of the tree. Risk stays accepted.
+# The test `lightningcss_risk_review_is_not_overdue` fails after this date.
+# review-by: 2027-03-15
 lightningcss = { version = "1.0.0-alpha.72", default-features = false }
 
 # Hashing (for cache keys and SRI)
@@ -175,7 +176,7 @@ reqwest = { version = "0.12", default-features = false, features = ["blocking", 
 # Temporary directories for tests
 tempfile = "3"
 
-# Benchmarking (PRODUCTION-READINESS-100.md goal 98)
+# Benchmarking (PR-100 goal 98)
 criterion = "0.5"
 
 # Compression for cache entries
@@ -197,10 +198,6 @@ pledgepack-resolver = { path = "crates/resolver" }
 pledgepack-dev-server = { path = "crates/dev-server" }
 pledgepack-optimizer = { path = "crates/optimizer" }
 pledgepack-js-plugin-host = { path = "crates/js-plugin-host" }
-pledgepack-adapter-react = { path = "crates/adapter-react" }
-pledgepack-adapter-solid = { path = "crates/adapter-solid" }
-pledgepack-adapter-next = { path = "crates/adapter-next" }
-pledgepack-adapter-tanstack = { path = "crates/adapter-tanstack" }
 pledgepack-adapter-pledgestack = { path = "crates/adapter-pledgestack" }
 pledgepack-task-system = { path = "crates/task-system" }
 pledgepack-wasm-plugin-host = { path = "crates/wasm-plugin-host" }
@@ -208,6 +205,7 @@ pledgepack-wasm-plugin-host = { path = "crates/wasm-plugin-host" }
 # WASM Component Model plugin host
 wasmtime = "48"
 wasmtime-wasi = "48"
+wasmtime-wasi-io = "48"
 parking_lot = "0.12"
 pledgepack-task-system-macros = { path = "crates/task-system-macros" }
 
@@ -229,3 +227,10 @@ strip = false
 [profile.dev]
 opt-level = 0
 incremental = true
+# ROADMAP goals 8 and 27: line tables are enough for backtraces; full
+# DWARF/PDB for every dependency made each test binary ~100 MB and the
+# parallel links ran the machine out of memory.
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+debug = false

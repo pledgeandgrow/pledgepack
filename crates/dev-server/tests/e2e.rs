@@ -1660,7 +1660,7 @@ async fn test_fs_handler_node_modules_bypass_blocked() {
 // containment check at all, in any of its three resolution branches
 // (node_modules direct, root-relative, package.json main/module entry).
 // Fixed alongside these tests, not found by them after the fact — see
-// PRODUCTION-READINESS-100.md goal 77.
+// PR-100 goal 77.
 
 #[tokio::test]
 async fn test_id_handler_root_relative_traversal_blocked() {

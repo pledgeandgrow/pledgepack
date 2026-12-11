@@ -250,7 +250,11 @@ pub(super) fn transform_js(
     if !is_production
         && matches!(
             config.framework,
-            Framework::React | Framework::Next | Framework::TanStack | Framework::Pledge
+            Framework::React
+                | Framework::Next
+                | Framework::TanStack
+                | Framework::Pledge
+                | Framework::Auto
         )
         && is_react_component(source, file_path)
     {

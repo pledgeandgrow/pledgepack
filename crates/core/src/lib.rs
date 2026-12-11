@@ -18,9 +18,9 @@
 /// `RouteManifest`'s shape changes in a way a consumer should know about —
 /// see `RouteManifest::SCHEMA_VERSION`'s doc comment in
 /// `pledgepack-adapter-pledgestack` for the full versioning policy.
-/// PRODUCTION-READINESS-100.md goal 81 — there was previously no version
-/// field anywhere in this contract at all.
-pub const PLEDGESTACK_MANIFEST_SCHEMA_VERSION: u32 = 1;
+/// CONTRACT.md v2 §1: manifest v2 (v1 fields kept) and
+/// `X-Pledgepack-Schema-Version: 2`.
+pub const PLEDGESTACK_MANIFEST_SCHEMA_VERSION: u32 = 2;
 
 pub mod a11y;
 pub mod advanced;
@@ -55,6 +55,7 @@ pub mod export_check;
 pub mod favicons;
 pub mod fonts;
 pub mod html;
+pub mod html_doc;
 pub mod i18n;
 pub mod image_pipeline;
 pub mod js_config;
@@ -75,9 +76,10 @@ pub mod plugin_registry;
 pub mod plugin_system;
 pub mod plugin_template;
 pub mod plugin_types;
+pub mod policy;
+pub mod policy_graph;
 pub mod polyfills;
 pub mod postcss;
-pub mod presets;
 pub mod prisma;
 pub mod router;
 pub mod rtl;
