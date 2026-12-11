@@ -209,14 +209,37 @@ pub(super) fn transform_js(
         );
     }
 
+    // The mangler renames symbols in the returned scoping, not in the AST:
+    // codegen must be given it, or every binding keeps its original name.
+    // (Before 0.5.1 the return value was dropped and nothing was mangled.)
+    let mut mangled: Option<oxc::minifier::MinifierReturn> = None;
     if is_production {
+        // Every bundled module is wrapped in a `__pp.def(key, function(module,
+        // exports, require){…})` factory, so its top-level bindings are
+        // function locals and safe to rename. oxc only mangles top level for
+        // ES modules / CommonJS by default; prebuilt `.js` files such as
+        // React's `cjs/*.production.js` parse as scripts and kept every
+        // top-level name (≈480 kB vendor chunk). Exported names are only
+        // protected when the file parses as a module, so a file with ESM
+        // syntax that did not parse as one keeps the default. Workers are
+        // standalone scripts and keep the default too.
+        let has_esm = program.body.iter().any(|s| s.is_module_declaration());
+        let mangle_top_level =
+            kind != ModuleKind::Worker && (program.source_type.is_module() || !has_esm);
         let minifier = oxc::minifier::Minifier::new(oxc::minifier::MinifierOptions {
-            mangle: Some(Default::default()),
+            mangle: Some(oxc::minifier::MangleOptions {
+                top_level: Some(mangle_top_level),
+                ..Default::default()
+            }),
             compress: Some(Default::default()),
         });
-        minifier.minify(&allocator, &mut program);
+        mangled = Some(minifier.minify(&allocator, &mut program));
     }
 
+    let (scoping, private_mappings) = match mangled {
+        Some(ret) => (ret.scoping, ret.class_private_mappings),
+        None => (None, None),
+    };
     let codegen_result = Codegen::new()
         .with_options(CodegenOptions {
             minify: is_production,
@@ -225,6 +248,8 @@ pub(super) fn transform_js(
                 .then(|| Path::new(file_path).to_path_buf()),
             ..CodegenOptions::default()
         })
+        .with_scoping(scoping)
+        .with_private_member_mappings(private_mappings)
         .build(&program);
 
     let dynamic_imports = detect_dynamic_imports(source);

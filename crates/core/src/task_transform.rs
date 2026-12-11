@@ -1362,6 +1362,10 @@ fn config_hash(config: &PledgeConfig) -> u64 {
     // Hash framework as a string (Framework doesn't impl Hash directly)
     format!("{:?}", config.framework).hash(&mut hasher);
     format!("{:?}", config.mode).hash(&mut hasher);
+    // Compiler identity: task outputs from another pledgepack version or
+    // transform revision must not be reused.
+    env!("CARGO_PKG_VERSION").hash(&mut hasher);
+    crate::engine::TRANSFORM_REVISION.hash(&mut hasher);
     config.source_maps.hash(&mut hasher);
     config.build.env_inline.hash(&mut hasher);
     if let Some(opt) = &config.optimize {

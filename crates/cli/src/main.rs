@@ -1465,8 +1465,10 @@ async fn run() -> Result<()> {
             } else {
                 0
             };
+            // History lives in the cache dir, never under the out dir: it
+            // holds wall-clock data that would break reproducible builds.
             let _ = pledgepack_core::telemetry::record_build(
-                &config.root,
+                &config.root.join(&config.cache.dir),
                 total_ms,
                 result.modules_built,
                 result.modules_cached,
@@ -3791,7 +3793,14 @@ export default defineConfig({
             let port = port.unwrap_or(4300);
             println!("\n  \x1b[36mpledge dashboard\x1b[0m — build telemetry\n");
 
-            let history = pledgepack_core::telemetry::BuildHistory::load(&config.root)?;
+            let mut history = pledgepack_core::telemetry::BuildHistory::load(
+                &config.root.join(&config.cache.dir),
+            )?;
+            if history.builds.is_empty() {
+                // Pre-0.5.1 builds wrote history to `.pledge/history.json`.
+                history =
+                    pledgepack_core::telemetry::BuildHistory::load(&config.root.join(".pledge"))?;
+            }
 
             if history.builds.is_empty() {
                 println!(

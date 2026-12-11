@@ -1664,12 +1664,22 @@ fn manifest_payload(m: &DistManifest) -> anyhow::Result<Vec<u8>> {
 /// maps are BTreeMaps, so HashMap fields lose their random order) and the
 /// absolute project root is replaced by `.` everywhere.
 pub fn reproducible_config_hash(config: &crate::config::PledgeConfig) -> String {
+    fn norm_path(p: &str) -> String {
+        let p = p.strip_prefix(r"\\?\").unwrap_or(p);
+        p.replace('\\', "/").trim_end_matches('/').to_string()
+    }
     fn relativize(v: &mut serde_json::Value, roots: &[String]) {
         match v {
             serde_json::Value::String(s) => {
+                // Compare in one spelling: forward slashes, no `\\?\` prefix
+                // (paths in the config may use either separator).
+                let norm = norm_path(s);
                 for r in roots {
-                    if !r.is_empty() && s.starts_with(r.as_str()) {
-                        let rest = s[r.len()..].trim_start_matches(['/', '\\']);
+                    if !r.is_empty()
+                        && norm.starts_with(r.as_str())
+                        && matches!(norm.as_bytes().get(r.len()), None | Some(b'/'))
+                    {
+                        let rest = norm[r.len()..].trim_start_matches('/');
                         *s = if rest.is_empty() {
                             ".".to_string()
                         } else {
@@ -1691,7 +1701,7 @@ pub fn reproducible_config_hash(config: &crate::config::PledgeConfig) -> String 
         .canonicalize()
         .map(|p| p.to_string_lossy().to_string())
         .unwrap_or_default();
-    let mut roots = vec![root, canon];
+    let mut roots = vec![norm_path(&root), norm_path(&canon)];
     roots.sort_by_key(|r| std::cmp::Reverse(r.len()));
     relativize(&mut value, &roots);
     hex::encode(sha2::Sha256::digest(canonical_json(&value)))

@@ -1,7 +1,11 @@
 // Build telemetry — build history tracking and dashboard (#101)
 //
 // Records build metrics (duration, module count, cache hit rate, bundle size)
-// to .pledge/history.json and serves an interactive web dashboard.
+// to <cache dir>/history.json and serves an interactive web dashboard.
+//
+// History holds wall-clock times and durations, so it must never be written
+// into a build's output directory: PledgeStack's out dir is `.pledge/`, and a
+// history file there made every build differ (reproducible builds, verify-dist).
 
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
@@ -40,9 +44,9 @@ pub struct BuildHistory {
 }
 
 impl BuildHistory {
-    /// Load history from .pledge/history.json
-    pub fn load(root: &Path) -> Result<Self> {
-        let path = root.join(".pledge").join("history.json");
+    /// Load history from `<dir>/history.json` (`dir` is the cache directory).
+    pub fn load(dir: &Path) -> Result<Self> {
+        let path = dir.join("history.json");
         if path.exists() {
             let content = std::fs::read_to_string(&path)?;
             Ok(serde_json::from_str(&content).unwrap_or_default())
@@ -51,10 +55,9 @@ impl BuildHistory {
         }
     }
 
-    /// Save history to .pledge/history.json
-    pub fn save(&self, root: &Path) -> Result<()> {
-        let dir = root.join(".pledge");
-        std::fs::create_dir_all(&dir)?;
+    /// Save history to `<dir>/history.json` (`dir` is the cache directory).
+    pub fn save(&self, dir: &Path) -> Result<()> {
+        std::fs::create_dir_all(dir)?;
         let path = dir.join("history.json");
         let json = serde_json::to_string_pretty(self)?;
         std::fs::write(&path, json)?;
@@ -97,7 +100,7 @@ impl BuildHistory {
 /// Record a build result into history
 #[allow(clippy::too_many_arguments)]
 pub fn record_build(
-    root: &Path,
+    dir: &Path,
     duration_ms: u128,
     modules_built: usize,
     modules_cached: usize,
@@ -107,7 +110,7 @@ pub fn record_build(
     success: bool,
     error: Option<String>,
 ) -> Result<()> {
-    let mut history = BuildHistory::load(root)?;
+    let mut history = BuildHistory::load(dir)?;
 
     let total_modules = modules_built + modules_cached;
     let cache_hit_rate = if total_modules > 0 {
@@ -134,7 +137,7 @@ pub fn record_build(
         error,
     });
 
-    history.save(root)?;
+    history.save(dir)?;
     info!(
         "Telemetry: build recorded ({}ms, {} modules)",
         duration_ms, total_modules

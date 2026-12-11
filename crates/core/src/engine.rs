@@ -50,6 +50,13 @@ fn remove_entry_script_tags(html: &str, entries: &[String]) -> String {
 
 /// Maximum number of modules the engine will hold before bailing.
 /// Protects against unbounded memory growth on pathological builds.
+/// Bump when a change to the transform pipeline changes its output for the
+/// same input (minifier options, env inlining, …). Part of every transform
+/// cache key, so stale outputs are never reused across such changes.
+/// 1: production mangles top-level names of wrapped script/CJS modules.
+/// 2: mangled names reach codegen (scoping from `Minifier::minify`).
+pub(crate) const TRANSFORM_REVISION: u32 = 2;
+
 const MAX_MODULES: usize = 50_000;
 
 /// Module count at which we start warning about memory usage.
@@ -482,6 +489,14 @@ impl BuildEngine {
             let mut pairs: Vec<(&String, &String)> = env.all().iter().collect();
             pairs.sort();
             let mut h = blake3::Hasher::new();
+            // Transform output also depends on the compiler and the build
+            // mode: without these, a dev transform (unminified) or one from
+            // an older pledgepack was served from the persistent cache to a
+            // production build, so cold and warm builds differed.
+            h.update(env!("CARGO_PKG_VERSION").as_bytes());
+            h.update(&TRANSFORM_REVISION.to_le_bytes());
+            h.update(format!("{:?}", config.mode).as_bytes());
+            h.update(&[0xfe]);
             for (k, v) in pairs {
                 h.update(k.as_bytes());
                 h.update(&[0]);
@@ -823,7 +838,10 @@ document.addEventListener("click", function(e) {
                     let pkey = pledgepack_cache::make_key(
                         module.content_hash,
                         "transform",
-                        &module.path.to_string_lossy().to_string(),
+                        &(
+                            module.path.to_string_lossy().to_string(),
+                            self.env_fingerprint,
+                        ),
                     );
                     if let Some(entry) = pc.get(&pkey) {
                         modules_cached += 1;
@@ -1035,7 +1053,10 @@ document.addEventListener("click", function(e) {
                     let pkey = pledgepack_cache::make_key(
                         module.content_hash,
                         "transform",
-                        &module.path.to_string_lossy().to_string(),
+                        &(
+                            module.path.to_string_lossy().to_string(),
+                            self.env_fingerprint,
+                        ),
                     );
                     pc.set(
                         pkey,
@@ -1079,6 +1100,7 @@ document.addEventListener("click", function(e) {
         }
 
         // Phase 3d: Wire up dependency graph for all modules (cached + transformed)
+        let is_production = self.config.mode == crate::config::BuildMode::Production;
         for (&module_id, module) in &self.modules {
             if let Some(cached) = self.function_cache.get(&module_cache_key(
                 module.content_hash,
@@ -1098,6 +1120,20 @@ document.addEventListener("click", function(e) {
                     }
                 }
                 for dep_path in &cached.deps {
+                    // Deps are scanned from the *source*. In production the
+                    // minifier folds `process.env.NODE_ENV` and drops dead
+                    // branches, e.g. React's
+                    // `if (NODE_ENV === "production") require("./x.production.js")
+                    //  else require("./x.development.js")`. A require whose
+                    // specifier no longer appears in the output is dead: no
+                    // edge, so the module never reaches a chunk.
+                    if is_production
+                        && !cached.is_css
+                        && !dep_path.contains('?')
+                        && !cached.code.contains(dep_path.as_str())
+                    {
+                        continue;
+                    }
                     if let Ok(Resolution::File(dep_path_resolved)) =
                         self.resolve_memo(&mut resolve_memo, dep_path, &module.path, runner)
                         && let Some(&dep_id) = self.path_to_id.get(&dep_path_resolved)
@@ -1206,7 +1242,7 @@ document.addEventListener("click", function(e) {
             let pkey = pledgepack_cache::make_key(
                 content_hash,
                 "transform",
-                &path.to_string_lossy().to_string(),
+                &(path.to_string_lossy().to_string(), self.env_fingerprint),
             );
             if let Some(entry) = pc.get(&pkey) {
                 return Some(CachedOutput {

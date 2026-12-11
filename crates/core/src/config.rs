@@ -1387,6 +1387,15 @@ impl PledgeConfig {
                         to: to.clone(),
                     })
                     .collect();
+                // `resolve.alias` is a HashMap: give the list a fixed order
+                // (longest prefix first, so `@/a/b` wins over `@/a`). A random
+                // order changed the reproducible config hash on every build.
+                self.resolve_alias.sort_by(|a, b| {
+                    b.from
+                        .len()
+                        .cmp(&a.from.len())
+                        .then_with(|| a.from.cmp(&b.from))
+                });
             }
             if !resolve.extensions.is_empty() && self.extensions.is_empty() {
                 self.extensions = resolve.extensions.clone();

@@ -355,6 +355,15 @@ impl Optimizer {
             })
             .collect();
 
+        // `reachable` is a HashSet walked in parallel, so the partition order
+        // changes from run to run. Sort by module path: chunk content (and so
+        // its content hash) must not depend on hash-map iteration order, or
+        // reproducible builds and `verify-dist` fail.
+        let mut vendor_modules = vendor_modules;
+        let mut shared_modules = shared_modules;
+        sort_by_path(&mut vendor_modules, modules);
+        sort_by_path(&mut shared_modules, modules);
+
         // Convert lookup Vecs to HashSets for O(1) `contains` in the hot
         // per-module loop below (avoids O(n²) linear scans).
         let vendor_set: HashSet<ModuleId> = vendor_modules.iter().copied().collect();
@@ -427,7 +436,12 @@ impl Optimizer {
         modules: &HashMap<ModuleId, ResolvedModule>,
         manual_chunks: &HashMap<String, Vec<String>>,
     ) {
-        for (chunk_name, patterns) in manual_chunks {
+        // Iterate chunk names in a fixed order: HashMap order would change
+        // which chunk claims a module matched by two patterns.
+        let mut names: Vec<&String> = manual_chunks.keys().collect();
+        names.sort();
+        for chunk_name in names {
+            let patterns = &manual_chunks[chunk_name];
             let mut chunk_modules: Vec<ModuleId> = Vec::new();
 
             // Build a GlobSet from the patterns for this chunk
@@ -456,6 +470,7 @@ impl Optimizer {
                 }
             }
 
+            sort_by_path(&mut chunk_modules, modules);
             if !chunk_modules.is_empty() {
                 // Convert to a HashSet for O(1) membership tests when removing
                 // these modules from other chunks (avoids O(n²) Vec::contains).
@@ -575,7 +590,7 @@ impl Optimizer {
     pub fn split_by_routes(
         &mut self,
         routes: &[(String, Vec<ModuleId>)],
-        _all_modules: &HashMap<ModuleId, ResolvedModule>,
+        all_modules: &HashMap<ModuleId, ResolvedModule>,
     ) {
         let mut module_route_count: HashMap<ModuleId, usize> = HashMap::new();
 
@@ -585,11 +600,12 @@ impl Optimizer {
             }
         }
 
-        let shared: Vec<ModuleId> = module_route_count
+        let mut shared: Vec<ModuleId> = module_route_count
             .iter()
             .filter(|(_, count)| **count > 1)
             .map(|(m, _)| *m)
             .collect();
+        sort_by_path(&mut shared, all_modules);
 
         // Convert to a HashSet for O(1) membership tests in the per-route
         // filter below (avoids O(n²) Vec::contains over every route's modules).
@@ -652,6 +668,16 @@ impl Optimizer {
 ///
 /// This is intentionally a heuristic — a full AST analysis would be more
 /// accurate, but it catches the common cases without paying for a parse.
+/// Sort chunk members by module path (module id as a tie-break), so chunk
+/// content never depends on HashSet/HashMap iteration order.
+fn sort_by_path(ids: &mut [ModuleId], modules: &HashMap<ModuleId, ResolvedModule>) {
+    ids.sort_by(|a, b| {
+        let pa = modules.get(a).map(|m| m.path.as_path());
+        let pb = modules.get(b).map(|m| m.path.as_path());
+        pa.cmp(&pb).then(a.cmp(b))
+    });
+}
+
 fn module_source_has_side_effects(source: &str) -> bool {
     // Immediately-invoked function expressions are always side effects.
     const IIFE_PATTERNS: &[&str] = &[
