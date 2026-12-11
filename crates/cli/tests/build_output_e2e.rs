@@ -393,9 +393,47 @@ fn sri_integrity_attributes_are_injected_into_index_html() {
 
     let html = std::fs::read_to_string(t.path().join(".pledge/index.html")).unwrap();
     assert!(
-        html.contains("integrity=\"sha256-"),
+        // ROADMAP goal 2: SRI is SHA-384 (CONTRACT §5 default `sri`).
+        html.contains("integrity=\"sha384-"),
         "no SRI integrity attribute in index.html:\n{html}"
     );
+}
+
+/// ROADMAP goal 1 / CONTRACT §6: an `index.html` with no `<head>` (the
+/// shared `scaffold` template) must still produce a well-formed document —
+/// html5ever reports no parse errors and nothing sits outside `<html>`.
+#[test]
+fn html_without_head_builds_valid_document() {
+    let t = tempfile::tempdir().unwrap();
+    scaffold(t.path());
+    write(
+        t.path(),
+        "src/index.ts",
+        "import './style.css';\nconsole.log('x');\n",
+    );
+    write(t.path(), "src/style.css", "body { color: red; }\n");
+    let out = pledge(t.path(), &["build"]);
+    assert!(out.status.success(), "build failed:\n{}", text(&out));
+    let html = std::fs::read_to_string(t.path().join(".pledge/index.html")).unwrap();
+    let doc = scraper::Html::parse_document(&html);
+    assert!(
+        doc.errors.is_empty(),
+        "parse errors {:?}:\n{html}",
+        doc.errors
+    );
+    let lower = html.to_ascii_lowercase();
+    assert!(lower.trim_start().starts_with("<!doctype html>"), "{html}");
+    let end = lower.rfind("</html>").expect("</html>");
+    assert!(
+        lower[end + 7..].trim().is_empty(),
+        "content after </html>:\n{html}"
+    );
+    let head_end = lower.find("</head>").expect("</head>");
+    for tag in ["<link", "<meta"] {
+        if let Some(i) = lower.find(tag) {
+            assert!(i < head_end, "{tag} outside <head>:\n{html}");
+        }
+    }
 }
 
 #[test]
@@ -435,7 +473,7 @@ fn secret_scan_passes_clean_build() {
 
 #[test]
 fn emitted_bundle_drops_an_unused_named_export_from_a_kept_module() {
-    // PRODUCTION-READINESS-100 goal 36 — before/after bundle-size proof that
+    // PR-100 goal 36 — before/after bundle-size proof that
     // export-level DCE genuinely removes an unused named export from an
     // otherwise-used module. `util.ts` is kept (its `used` export is
     // imported and run), so this exercises statement-level pruning inside a

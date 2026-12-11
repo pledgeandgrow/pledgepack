@@ -138,7 +138,7 @@ pub fn generate_production_html_with_base(
         .join("\n");
 
     if !css_links.is_empty() {
-        html = html.replace("</head>", &format!("{}\n</head>", css_links));
+        html = crate::html_doc::inject_head_end(&html, &css_links);
     }
 
     // Inject additional meta tags
@@ -155,7 +155,7 @@ pub fn generate_production_html_with_base(
         .join("\n");
 
     if !meta_tags.is_empty() {
-        html = html.replace("</head>", &format!("{}\n</head>", meta_tags));
+        html = crate::html_doc::inject_head_end(&html, &meta_tags);
     }
 
     html
@@ -272,7 +272,7 @@ pub fn generate_production_html_with_preloads_and_base(
     }
 
     if !head_injections.is_empty() {
-        html = html.replace("</head>", &format!("{}\n</head>", head_injections));
+        html = crate::html_doc::inject_head_end(&html, &head_injections);
     }
 
     html

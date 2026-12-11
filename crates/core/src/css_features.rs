@@ -1,7 +1,7 @@
 // CSS advanced features: @layer management, container queries polyfill,
 // critical CSS extraction, CSS source maps, PostCSS plugin caching.
 //
-// Features 26-30 from the roadmap.
+// Historical feature IDs 26-30 (retired feature list; ROADMAP goal 18).
 
 use regex::Regex;
 use std::collections::HashMap;
@@ -393,17 +393,8 @@ fn selector_matches(rule_selectors: Vec<String>, used: &std::collections::HashSe
 pub fn inline_critical_css(html: &str, critical_css: &str) -> String {
     let style_tag = format!("<style>\n{}\n</style>", critical_css);
 
-    // Insert before </head>
-    if let Some(pos) = html.find("</head>") {
-        let mut result = html[..pos].to_string();
-        result.push_str(&style_tag);
-        result.push('\n');
-        result.push_str(&html[pos..]);
-        result
-    } else {
-        // No </head>, prepend
-        format!("{}\n{}", style_tag, html)
-    }
+    // ROADMAP goal 1: never prepend before <!doctype>; synthesize <head>.
+    crate::html_doc::inject_head_end(html, &style_tag)
 }
 
 // ─── Feature 29: CSS source maps in dev ───────────────────────────────

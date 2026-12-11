@@ -322,28 +322,15 @@ fn render_tag(t: &HtmlTagSpec) -> String {
 pub fn inject_html_tags(html: &str, tags: &[HtmlTagSpec]) -> String {
     let mut out = html.to_string();
     for t in tags {
-        let rendered = format!("    {}\n", render_tag(t));
-        let target = t.inject_to.as_deref().unwrap_or("head");
-        let (close, open) = match target {
-            "body" => ("</body>", None),
-            "body-prepend" => ("", Some("<body")),
-            "head-prepend" => ("", Some("<head")),
-            _ => ("</head>", None),
+        let rendered = format!("    {}", render_tag(t));
+        // ROADMAP goal 1: anchors are synthesized when missing, so a tag is
+        // never appended after `</html>`.
+        out = match t.inject_to.as_deref().unwrap_or("head") {
+            "body" => crate::html_doc::inject_body_end(&out, &rendered),
+            "body-prepend" => crate::html_doc::inject_body_start(&out, rendered.trim_start()),
+            "head-prepend" => crate::html_doc::inject_head_start(&out, rendered.trim_start()),
+            _ => crate::html_doc::inject_head_end(&out, &rendered),
         };
-        if let Some(open_tag) = open {
-            // Insert right after the opening tag's `>`.
-            if let Some(start) = out.find(open_tag)
-                && let Some(gt) = out[start..].find('>')
-            {
-                out.insert_str(start + gt + 1, &format!("\n{}", rendered.trim_end()));
-                continue;
-            }
-        } else if let Some(pos) = out.rfind(close) {
-            out.insert_str(pos, &rendered);
-            continue;
-        }
-        // No anchor found: append so the tag is never silently lost.
-        out.push_str(&rendered);
     }
     out
 }
