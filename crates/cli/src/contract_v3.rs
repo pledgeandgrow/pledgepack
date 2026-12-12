@@ -15,8 +15,8 @@
 use crate::contract::{self, discover_routes, fail_with, inputs_hash, sha256_b64};
 use anyhow::Result;
 use pledgepack_adapter_pledgestack::{
-    AssetV3, BuildInfo, ClientAsset, CspHashes, EntryV3, InstallReportEntry, JsTransfer,
-    ManifestV2Extras, ManifestV3Extras, RouteEntry, ServerEntryV3, ServerV3,
+    AssetV3, BuildInfo, ClientAsset, CspHashes, EntryV3, ImportMapV3, InstallReportEntry,
+    JsTransfer, ManifestV2Extras, ManifestV3Extras, RouteEntry, ServerEntryV3, ServerV3,
 };
 use pledgepack_core::PledgeConfig;
 use pledgepack_core::client_v3::{self, ChunkPlan, PlanInput};
@@ -24,7 +24,8 @@ use pledgepack_core::engine::{BuildEngine, ClientEmit, ExportDemand};
 use pledgepack_core::module::ModuleId;
 use pledgepack_core::plugin_hooks::PluginHooks;
 use pledgepack_core::policy::{
-    BudgetMeasure, BuildPolicy, Diagnostic, DiagnosticsFile, EntryKind, Severity, codes,
+    BudgetMeasure, BuildPolicy, ChunkImports, Diagnostic, DiagnosticsFile, EntryKind, Severity,
+    codes,
 };
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -177,7 +178,9 @@ pub fn build(b: V3Build<'_>) -> Result<V3Summary> {
         // Goal 126: licence banners go to LICENSES.txt, not into chunks.
         let mut cc = config.clone();
         cc.build.strip_legal_comments = true;
-        let mut e = BuildEngine::new(Arc::new(cc)).without_router_generation();
+        let mut e = BuildEngine::new(Arc::new(cc))
+            .without_router_generation()
+            .with_bare_chunk_imports(policy.chunk_imports == ChunkImports::ImportMap);
         e.build_with_hooks(b.hooks)?;
         let entry_ids = e.entry_ids();
         let mut optimizer = pledgepack_optimizer::Optimizer::new();
@@ -353,6 +356,7 @@ pub fn build(b: V3Build<'_>) -> Result<V3Summary> {
         .collect();
     let mut route_entries: Vec<RouteEntry> = Vec::new();
     let mut preloaded: BTreeSet<String> = BTreeSet::new();
+    let mut route_preloads: Vec<(String, Vec<String>)> = Vec::new();
     for (path, file) in &route_list {
         let own: Vec<&str> = policy
             .entries
@@ -371,6 +375,7 @@ pub fn build(b: V3Build<'_>) -> Result<V3Summary> {
         };
         let preload = preload_for(&ids, &ep_index, &plan, &emit);
         preloaded.extend(preload.iter().cloned());
+        route_preloads.push((path.clone(), preload.clone()));
         let mut t = JsTransfer::default();
         for f in &preload {
             let fi = &info[f];
@@ -489,10 +494,18 @@ pub fn build(b: V3Build<'_>) -> Result<V3Summary> {
             entries: s.entries,
             externals: s.externals,
         }),
-        assets: Vec::<AssetV3>::new(),
+        assets: asset_list(&out_dir, &emit, &route_preloads, alg)?,
         lazy,
         licenses_file,
         install_report,
+        import_map: (policy.chunk_imports == ChunkImports::ImportMap).then(|| ImportMapV3 {
+            integrity: emit
+                .import_map
+                .values()
+                .filter_map(|f| info.get(f).map(|i| (f.clone(), i.integrity.clone())))
+                .collect(),
+            imports: emit.import_map.clone(),
+        }),
     };
     adapter.write_manifest_v3(&out_dir.join("__pledge_ps_manifest.json"), extras, Some(v3))?;
 
@@ -510,6 +523,40 @@ pub fn build(b: V3Build<'_>) -> Result<V3Summary> {
         chunks: emit.chunks.len(),
         warnings: file.diagnostics,
     })
+}
+
+/// Manifest v3 `assets` (goal 111): every image, font or other file the
+/// client chunks and their CSS reference, with integrity, size and the
+/// routes whose preloaded chunks use it (assets reached only through a
+/// lazy chunk list no route).
+fn asset_list(
+    out_dir: &Path,
+    emit: &ClientEmit,
+    route_preloads: &[(String, Vec<String>)],
+    alg: &str,
+) -> Result<Vec<AssetV3>> {
+    let mut routes_of: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    for c in &emit.chunks {
+        for a in &c.assets {
+            let routes = routes_of.entry(a.clone()).or_default();
+            for (route, preload) in route_preloads {
+                if preload.contains(&c.file) {
+                    routes.insert(route.clone());
+                }
+            }
+        }
+    }
+    let mut out = Vec::new();
+    for (file, routes) in routes_of {
+        let bytes = std::fs::read(out_dir.join(&file))?;
+        out.push(AssetV3 {
+            integrity: pledgepack_core::security::generate_sri_hash_with(&bytes, alg),
+            bytes: bytes.len() as u64,
+            routes: routes.into_iter().collect(),
+            file,
+        });
+    }
+    Ok(out)
 }
 
 /// Goal 121: PP-BND-001 for every server-only module key registered

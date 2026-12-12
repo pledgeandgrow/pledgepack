@@ -23,7 +23,7 @@ pub const DIAGNOSTICS_SCHEMA_VERSION: u32 = 1;
 /// `build-diagnostics.json` `schema_version` written for a v2 policy (CONTRACT-V3 §3).
 pub const DIAGNOSTICS_SCHEMA_VERSION_V2: u32 = 2;
 /// Top-level keys only a v2 policy may use.
-const V2_ONLY_KEYS: &[&str] = &["entries", "server", "integrity", "dev"];
+const V2_ONLY_KEYS: &[&str] = &["entries", "server", "integrity", "dev", "chunk_imports"];
 /// Process exit code when any error-severity diagnostic was produced.
 pub const DIAGNOSTICS_EXIT_CODE: i32 = 3;
 /// Project-relative location of the diagnostics file.
@@ -325,6 +325,28 @@ pub struct BuildPolicy {
     pub integrity: IntegrityPolicy,
     #[serde(default)]
     pub dev: DevPolicy,
+    /// How client chunks import each other (ROADMAP-2 goal 123; additive,
+    /// CONTRACT-NOTES 2026-12-12): `relative` (`./x.<hash>.js`, the
+    /// default) or `import_map` (`@pp-chunk/x`, mapped by the manifest's
+    /// `import_map`, so a chunk's hash does not change when only a chunk it
+    /// imports changes).
+    #[serde(default, skip_serializing_if = "ChunkImports::is_relative")]
+    pub chunk_imports: ChunkImports,
+}
+
+/// `chunk_imports` of a v2 policy.
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum ChunkImports {
+    #[default]
+    Relative,
+    ImportMap,
+}
+
+impl ChunkImports {
+    pub fn is_relative(&self) -> bool {
+        *self == ChunkImports::Relative
+    }
 }
 
 fn default_framework() -> String {

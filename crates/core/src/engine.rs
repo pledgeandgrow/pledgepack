@@ -56,7 +56,8 @@ fn remove_entry_script_tags(html: &str, entries: &[String]) -> String {
 /// 1: production mangles top-level names of wrapped script/CJS modules.
 /// 2: mangled names reach codegen (scoping from `Minifier::minify`).
 /// 3: deps include the JSX runtime import the transform adds.
-pub(crate) const TRANSFORM_REVISION: u32 = 3;
+/// 4: binary assets are transformed from their file bytes, not lossy text.
+pub(crate) const TRANSFORM_REVISION: u32 = 4;
 
 const MAX_MODULES: usize = 50_000;
 
@@ -265,6 +266,9 @@ pub struct ClientChunkOut {
     pub css: Option<String>,
     /// Chunks this chunk imports, in import order.
     pub imports: Vec<String>,
+    /// Images, fonts and other files its modules and CSS reference
+    /// (`client/<stem>.<hash>.<ext>`, goal 111).
+    pub assets: Vec<String>,
 }
 
 /// Result of [`BuildEngine::emit_client_v3`]: `chunks` is parallel to the
@@ -274,6 +278,23 @@ pub struct ClientEmit {
     pub chunks: Vec<ClientChunkOut>,
     /// `client/__pp_lazy.<hash>.js` when the plan has lazy chunks.
     pub lazy_map: Option<String>,
+    /// With bare chunk imports: specifier (`@pp-chunk/shared`) → file
+    /// (`client/shared.<hash>.js`) for every chunk and the lazy map.
+    pub import_map: std::collections::BTreeMap<String, String>,
+}
+
+/// Bare specifier prefix of chunks in import-map mode (goal 123).
+pub const CHUNK_SPECIFIER_PREFIX: &str = "@pp-chunk/";
+
+/// `shared.1a2b3c4d.js` → `shared`; `route-orders.js` → `route-orders`.
+fn chunk_stem(file: &str) -> &str {
+    let f = file.strip_suffix(".js").unwrap_or(file);
+    match f.rsplit_once('.') {
+        Some((stem, hash)) if hash.len() == 8 && hash.bytes().all(|b| b.is_ascii_hexdigit()) => {
+            stem
+        }
+        _ => f,
+    }
 }
 
 /// The rendered body of one chunk: lowered JS content, extracted CSS, and
@@ -282,6 +303,8 @@ struct RenderedChunk {
     content: String,
     css: String,
     map_sections: Vec<(usize, String)>,
+    /// Asset files written next to the chunk (v3 client emit, goal 111).
+    assets: Vec<String>,
 }
 
 pub struct BuildEngine {
@@ -329,6 +352,9 @@ pub struct BuildEngine {
     generate_router: bool,
     /// Server builds: packages left in `node_modules` (CONTRACT-V3 §2).
     externals: Option<crate::client_v3::ExternalsSpec>,
+    /// CONTRACT-V3 client chunks import each other by stable bare
+    /// specifiers resolved through an import map (ROADMAP-2 goal 123).
+    bare_chunk_imports: bool,
     /// Packages actually left external by [`Self::externals`].
     externals_used: Mutex<std::collections::BTreeSet<String>>,
     /// Accumulated i18n translation catalog from all modules (#13)
@@ -598,6 +624,7 @@ impl BuildEngine {
             entry_module_ids: Vec::new(),
             generate_router: true,
             externals: None,
+            bare_chunk_imports: false,
             externals_used: Mutex::new(Default::default()),
             worker_modules: HashSet::new(),
             i18n_catalog: crate::i18n::TranslationCatalog::default(),
@@ -2156,6 +2183,15 @@ document.addEventListener("click", function(e) {
         self
     }
 
+    /// Client v3 emit: chunks import each other as `@pp-chunk/<name>`
+    /// instead of `./<name>.<hash>.js`; the page maps the specifiers with
+    /// an import map ([`ClientEmit::import_map`]). A chunk's hash then
+    /// changes only when its own content does (ROADMAP-2 goal 123).
+    pub fn with_bare_chunk_imports(mut self, on: bool) -> Self {
+        self.bare_chunk_imports = on;
+        self
+    }
+
     /// Package names the build left external, sorted.
     pub fn externals_used(&self) -> Vec<String> {
         self.externals_used
@@ -2370,6 +2406,7 @@ document.addEventListener("click", function(e) {
             runner,
             crate::bundle::RUNTIME_PRELUDE,
             false,
+            None,
         )
     }
 
@@ -2388,9 +2425,11 @@ document.addEventListener("click", function(e) {
         runner: Option<&HookRunner<'_>>,
         prelude: &str,
         always_dyn: bool,
+        asset_dir: Option<&Path>,
     ) -> Result<RenderedChunk> {
         let mut chunk_content = String::from(prelude);
         let mut chunk_css = String::new();
+        let mut assets: Vec<String> = Vec::new();
         // (0-based line in the chunk where the module starts, module map)
         let mut map_sections: Vec<(usize, String)> = Vec::new();
         let mut line = prelude.matches('\n').count();
@@ -2415,8 +2454,31 @@ document.addEventListener("click", function(e) {
                 .get(&module_id)
                 .cloned()
                 .unwrap_or_else(|| crate::normalize_path(&module.path));
+            // Goal 111: v3 client assets are files next to the chunk; the
+            // module's value is their URL, resolved against the chunk.
+            if let Some(dir) = asset_dir
+                && module.kind == ModuleKind::Asset
+                && let Some(name) = emit_asset_file(dir, &module.path, &mut assets)?
+            {
+                let body = format!(
+                    "Object.defineProperty(exports,\"__esModule\",{{value:!0}});\nexports.default=new URL({},import.meta.url).href;\n",
+                    crate::bundle::js_str_pub(&format!("./{name}"))
+                );
+                let wrapped = crate::bundle::wrap_module(&module_key, &body, false);
+                line += wrapped.matches('\n').count();
+                chunk_content.push_str(&wrapped);
+                continue;
+            }
             if cached.is_css {
-                chunk_css.push_str(&cached.code);
+                match asset_dir {
+                    Some(dir) => chunk_css.push_str(&rewrite_css_urls(
+                        &cached.code,
+                        &module.path,
+                        dir,
+                        &mut assets,
+                    )?),
+                    None => chunk_css.push_str(&cached.code),
+                }
                 chunk_css.push('\n');
                 // Register a no-op module so a lowered `import "./x.css"`
                 // (now `__pp.req("key")`) resolves instead of throwing.
@@ -2489,7 +2551,15 @@ document.addEventListener("click", function(e) {
                 chunk_content.push_str(&wrapped);
                 // Extract CSS from JS modules
                 if let Some(ref extracted_css) = cached.extracted_css {
-                    chunk_css.push_str(extracted_css);
+                    match asset_dir {
+                        Some(dir) => chunk_css.push_str(&rewrite_css_urls(
+                            extracted_css,
+                            &module.path,
+                            dir,
+                            &mut assets,
+                        )?),
+                        None => chunk_css.push_str(extracted_css),
+                    }
                     chunk_css.push('\n');
                 }
             }
@@ -2522,6 +2592,7 @@ document.addEventListener("click", function(e) {
             content: chunk_content,
             css: chunk_css,
             map_sections,
+            assets,
         })
     }
 
@@ -3134,6 +3205,12 @@ document.addEventListener("click", function(e) {
                     &blake3::hash(code.as_bytes()).to_hex()[..8]
                 );
                 write_output_file(&client_dir.join(&name), &code)?;
+                if self.bare_chunk_imports && !server {
+                    result.import_map.insert(
+                        format!("{CHUNK_SPECIFIER_PREFIX}{}", chunk_stem(&name)),
+                        format!("{sub}/{name}"),
+                    );
+                }
                 result.lazy_map = Some(format!("{sub}/{name}"));
             }
 
@@ -3147,6 +3224,7 @@ document.addEventListener("click", function(e) {
                 runner,
                 &prelude,
                 true,
+                (!server).then_some(client_dir.as_path()),
             )?;
             let mut imports: Vec<String> = pc.imports.iter().map(|&d| files[d].clone()).collect();
             if let Some(e) = policy_entry
@@ -3155,12 +3233,15 @@ document.addEventListener("click", function(e) {
             {
                 imports.push(m[sub.len() + 1..].to_string());
             }
+            let bare = self.bare_chunk_imports && !server;
             let mut content = String::new();
             for f in &imports {
-                content.push_str(&format!(
-                    "import {};\n",
-                    crate::bundle::js_str_pub(&format!("./{f}"))
-                ));
+                let spec = if bare {
+                    format!("{CHUNK_SPECIFIER_PREFIX}{}", chunk_stem(f))
+                } else {
+                    format!("./{f}")
+                };
+                content.push_str(&format!("import {};\n", crate::bundle::js_str_pub(&spec)));
             }
             if server {
                 content.push_str(SERVER_CHUNK_HEADER);
@@ -3241,7 +3322,18 @@ document.addEventListener("click", function(e) {
                 std::fs::write(client_dir.join(&css_name), &rendered.css)?;
                 Some(format!("{sub}/{css_name}"))
             };
+            if self.bare_chunk_imports && !server {
+                result.import_map.insert(
+                    format!("{CHUNK_SPECIFIER_PREFIX}{}", chunk_stem(&filename)),
+                    format!("{sub}/{filename}"),
+                );
+            }
             result.chunks.push(ClientChunkOut {
+                assets: rendered
+                    .assets
+                    .iter()
+                    .map(|a| format!("{sub}/{a}"))
+                    .collect(),
                 file: format!("{sub}/{filename}"),
                 css,
                 imports: imports.iter().map(|f| format!("{sub}/{f}")).collect(),
@@ -4606,6 +4698,104 @@ fn strip_source_mapping_url(code: &str) -> &str {
 /// (browsers, `source-map`) understands, so no VLQ re-encoding is needed and
 /// mappings stay exact. A single map starting at line 0 is returned as a
 /// plain map. Unparseable maps are skipped.
+/// Copy an asset into `dir` as `<stem>.<hash8>.<ext>` (content hash) and
+/// record its name in `out` once (ROADMAP-2 goal 111). `None` when the file
+/// cannot be read (a virtual or missing module).
+fn emit_asset_file(dir: &Path, path: &Path, out: &mut Vec<String>) -> Result<Option<String>> {
+    let Ok(bytes) = std::fs::read(path) else {
+        return Ok(None);
+    };
+    let stem: String = path
+        .file_stem()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_default()
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '_' || c == '-' {
+                c
+            } else {
+                '-'
+            }
+        })
+        .take(48)
+        .collect();
+    let stem = if stem.is_empty() {
+        "asset".to_string()
+    } else {
+        stem
+    };
+    let ext: String = path
+        .extension()
+        .map(|e| e.to_string_lossy().to_ascii_lowercase())
+        .unwrap_or_default()
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .collect();
+    let hash = &blake3::hash(&bytes).to_hex()[..8];
+    let name = if ext.is_empty() {
+        format!("{stem}.{hash}")
+    } else {
+        format!("{stem}.{hash}.{ext}")
+    };
+    let target = dir.join(&name);
+    if !target.exists() {
+        std::fs::write(&target, &bytes)?;
+    }
+    if !out.contains(&name) {
+        out.push(name.clone());
+    }
+    Ok(Some(name))
+}
+
+/// Rewrite relative `url(…)` references of `css` (from the file `css_path`)
+/// to hashed copies in `dir` (goal 111): `url(./font.woff2)` →
+/// `url(./font.1a2b3c4d.woff2)`. Data, absolute, protocol-relative and
+/// fragment-only URLs, and files that do not exist, are left alone. A
+/// `?query`/`#hash` suffix is kept.
+fn rewrite_css_urls(
+    css: &str,
+    css_path: &Path,
+    dir: &Path,
+    out: &mut Vec<String>,
+) -> Result<String> {
+    let base = css_path.parent().unwrap_or(Path::new("."));
+    let mut result = String::with_capacity(css.len());
+    let mut rest = css;
+    while let Some(i) = rest.find("url(") {
+        result.push_str(&rest[..i + 4]);
+        rest = &rest[i + 4..];
+        let Some(close) = rest.find(')') else {
+            break;
+        };
+        let raw = rest[..close].trim();
+        let (quote, inner) = match raw.chars().next() {
+            Some(q @ ('"' | '\'')) if raw.len() >= 2 && raw.ends_with(q) => {
+                (Some(q), &raw[1..raw.len() - 1])
+            }
+            _ => (None, raw),
+        };
+        let skip = inner.is_empty()
+            || inner.starts_with('#')
+            || inner.starts_with('/')
+            || inner.contains(':');
+        let split = inner.find(['?', '#']).unwrap_or(inner.len());
+        let (file_part, suffix) = inner.split_at(split);
+        let target = base.join(file_part);
+        if !skip
+            && target.is_file()
+            && let Some(name) = emit_asset_file(dir, &target, out)?
+        {
+            let q = quote.map(String::from).unwrap_or_default();
+            result.push_str(&format!("{q}./{name}{suffix}{q})"));
+        } else {
+            result.push_str(&rest[..close + 1]);
+        }
+        rest = &rest[close + 1..];
+    }
+    result.push_str(rest);
+    Ok(result)
+}
+
 /// Rewrite absolute `sources` of a source map (also inside `sections`)
 /// relative to `map_dir`, with `/` separators (ROADMAP-2 goal 118).
 fn relative_map_sources(map: &str, map_dir: &Path) -> String {

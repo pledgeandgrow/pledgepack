@@ -241,6 +241,20 @@ pub struct RouteManifest {
     /// CONTRACT-V3 §4; additive (CONTRACT-NOTES 2026-12-12).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub install_report: Option<std::collections::BTreeMap<String, InstallReportEntry>>,
+    /// ROADMAP-2 goal 123: with policy `chunk_imports: "import_map"`, the
+    /// import map the page needs (specifiers → out-dir-relative files, and
+    /// each file's integrity). Additive (CONTRACT-NOTES 2026-12-12).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub import_map: Option<ImportMapV3>,
+}
+
+/// `import_map` of manifest v3 (ROADMAP-2 goal 123).
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct ImportMapV3 {
+    /// `@pp-chunk/<name>` → `client/<name>.<hash>.js`.
+    pub imports: std::collections::BTreeMap<String, String>,
+    /// `client/<name>.<hash>.js` → `sha384-…`.
+    pub integrity: std::collections::BTreeMap<String, String>,
 }
 
 /// `install_report[package]` (ROADMAP-2 goal 172).
@@ -375,6 +389,7 @@ pub struct ManifestV3Extras {
     pub lazy: std::collections::BTreeMap<String, String>,
     pub licenses_file: Option<String>,
     pub install_report: std::collections::BTreeMap<String, InstallReportEntry>,
+    pub import_map: Option<ImportMapV3>,
 }
 
 impl RouteManifest {
@@ -833,6 +848,7 @@ impl PledgeStackAdapter {
             lazy: None,
             licenses_file: None,
             install_report: None,
+            import_map: None,
         }
     }
 
@@ -890,6 +906,7 @@ impl PledgeStackAdapter {
             manifest.lazy = Some(v3.lazy);
             manifest.licenses_file = v3.licenses_file;
             manifest.install_report = (!v3.install_report.is_empty()).then_some(v3.install_report);
+            manifest.import_map = v3.import_map;
         }
         let mut value = serde_json::to_value(&manifest)?;
         if let Some((signature, public_key)) =

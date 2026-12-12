@@ -1259,9 +1259,11 @@ fn v3_tampered_lazy_chunk_is_refused_in_the_browser() {
         "--page",
         "orders.html",
         "--until",
-        &format!("(window.__ppRejections||[]).length>0||{CHART_LOADED}"),
+        &format!(
+            "((window.__ppRejections||[]).length>0||{CHART_LOADED})&&(globalThis.__log||[]).length>=3"
+        ),
         "--timeout",
-        "5000",
+        "8000",
         "--result",
         "[globalThis.__tampered===undefined, (globalThis.__log||[]).includes('chart'), (globalThis.__log||[]).length]",
     ])
@@ -1302,4 +1304,207 @@ fn v3_runtime_runs_under_trusted_types_without_violations() {
     assert_eq!(r["timed_out"], false, "{r:#}");
     assert!(r["violations"].as_array().unwrap().is_empty(), "{r:#}");
     assert!(r["errors"].as_array().unwrap().is_empty(), "{r:#}");
+}
+
+/// Client `.js` files of the last build (no `.gz`/`.br`).
+fn client_js(dir: &Path) -> BTreeSet<String> {
+    std::fs::read_dir(dir.join(".pledge/client"))
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().to_string())
+        .filter(|n| n.ends_with(".js"))
+        .collect()
+}
+
+/// Build, edit `lib/fmt.ts` (shared by the route and the island), build
+/// again; returns the client files that only one of the builds has.
+fn files_changed_by_a_shared_edit(dir: &Path) -> Vec<String> {
+    let out = build(dir);
+    assert!(out.status.success(), "{}", text(&out));
+    let before = client_js(dir);
+    write(
+        dir,
+        "lib/fmt.ts",
+        "export const fmt = (n: number) => 'N=' + n;\n",
+    );
+    let out = build(dir);
+    assert!(out.status.success(), "{}", text(&out));
+    let after = client_js(dir);
+    before
+        .symmetric_difference(&after)
+        .cloned()
+        .collect::<Vec<_>>()
+}
+
+/// ROADMAP-2 goal 123 (↔ PJ-110): with `chunk_imports: "import_map"`
+/// chunks import each other by stable specifiers, so editing a module in a
+/// shared chunk changes only that chunk's file (and the manifest), not the
+/// entry chunks that import it — which do change with relative imports.
+#[test]
+fn v3_import_map_mode_keeps_importer_hashes_stable() {
+    let stem = |f: &String| f.split('.').next().unwrap().to_string();
+    // Relative imports (default): the importers' names change too.
+    let t = tempfile::tempdir().unwrap();
+    app(t.path());
+    let changed: BTreeSet<String> = files_changed_by_a_shared_edit(t.path())
+        .iter()
+        .map(stem)
+        .collect();
+    assert!(
+        changed.contains("shared") && changed.contains("route-orders"),
+        "{changed:?}"
+    );
+
+    let t = tempfile::tempdir().unwrap();
+    let dir = t.path();
+    app(dir);
+    policy(dir, r#", "chunk_imports": "import_map""#);
+    let changed = files_changed_by_a_shared_edit(dir);
+    assert_eq!(
+        changed.len(),
+        2,
+        "old and new shared chunk only: {changed:?}"
+    );
+    assert!(
+        changed.iter().all(|f| f.starts_with("shared.")),
+        "{changed:?}"
+    );
+    let m = manifest(dir);
+    let imports = m["import_map"]["imports"].as_object().unwrap();
+    let shared = imports["@pp-chunk/shared"].as_str().unwrap();
+    assert!(dir.join(".pledge").join(shared).is_file(), "{shared}");
+    assert!(changed.iter().any(|f| shared.ends_with(f.as_str())));
+    for (spec, file) in imports {
+        let file = file.as_str().unwrap();
+        let bytes = std::fs::read(dir.join(".pledge").join(file)).unwrap();
+        assert_eq!(m["import_map"]["integrity"][file], sri(&bytes), "{spec}");
+    }
+    let route_chunk = m["entries"]["route:/orders"]["file"].as_str().unwrap();
+    let code = std::fs::read_to_string(dir.join(".pledge").join(route_chunk)).unwrap();
+    assert!(code.starts_with("import \"@pp-chunk/"), "{code}");
+    assert!(!code.contains("./shared."), "{code}");
+}
+
+/// Goal 123 in Chromium: an import-map build runs when the page carries
+/// the manifest's `import_map` (static chunks and the lazy chunk).
+#[test]
+fn v3_import_map_mode_runs_in_the_browser() {
+    let t = tempfile::tempdir().unwrap();
+    let dir = t.path();
+    app(dir);
+    policy(dir, r#", "chunk_imports": "import_map""#);
+    let out = build(dir);
+    assert!(out.status.success(), "{}", text(&out));
+    let m = manifest(dir);
+    let mut map = serde_json::json!({ "imports": {}, "integrity": {} });
+    for (spec, file) in m["import_map"]["imports"].as_object().unwrap() {
+        let url = format!("/{}", file.as_str().unwrap());
+        map["imports"][spec] = Value::String(url.clone());
+        map["integrity"][&url] = m["import_map"]["integrity"][file.as_str().unwrap()].clone();
+    }
+    let html = route_html(&m, "/orders").replace(
+        "<head>",
+        &format!("<head><script type=\"importmap\">{map}</script>\n"),
+    );
+    write(dir, ".pledge/orders.html", &html);
+    let Some(r) = browser(&[
+        "--root",
+        dir.join(".pledge").to_str().unwrap(),
+        "--page",
+        "orders.html",
+        "--until",
+        CHART_LOADED,
+        "--result",
+        "JSON.stringify(globalThis.__log)",
+    ]) else {
+        return;
+    };
+    assert_eq!(r["timed_out"], false, "{r:#}");
+    assert!(r["errors"].as_array().unwrap().is_empty(), "{r:#}");
+    let log = r["result"].as_str().unwrap();
+    assert!(
+        log.contains("orders-page") && log.contains("table:n=2"),
+        "{log}"
+    );
+}
+
+/// ROADMAP-2 goal 111 (CONTRACT-V3 §4 `assets`): an image imported from JS
+/// and a font and image referenced from CSS are copied under `client/` with
+/// content hashes, byte for byte; the chunk and the CSS point at the copies
+/// (the JS value is the URL resolved against the chunk), and manifest v3
+/// `assets` lists each with integrity, size and the routes that load it.
+#[test]
+fn v3_images_and_fonts_are_hashed_and_listed_per_route() {
+    let t = tempfile::tempdir().unwrap();
+    let dir = t.path();
+    app(dir);
+    let mut png = b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR".to_vec();
+    png.extend((0..5000u32).map(|i| (i % 251) as u8));
+    std::fs::create_dir_all(dir.join("lib")).unwrap();
+    std::fs::write(dir.join("lib/logo.png"), &png).unwrap();
+    let font: Vec<u8> = b"wOF2"
+        .iter()
+        .copied()
+        .chain((0..300u32).map(|i| (i * 7 % 256) as u8))
+        .collect();
+    std::fs::write(dir.join("lib/inter.woff2"), &font).unwrap();
+    write(
+        dir,
+        "lib/style.css",
+        "@font-face { font-family: Inter; src: url(./inter.woff2) format(\"woff2\"); }\nbody { background: url(\"./logo.png\"); }\na { background: url(data:image/gif;base64,R0lGOD) }\n",
+    );
+    write(
+        dir,
+        ".pledge/gen/client/islands/OrdersTable.tsx",
+        "import logo from '../../../../lib/logo.png';\nimport '../../../../lib/style.css';\n(globalThis as any).__logo = logo;\n(globalThis as any).__log.push('table');\n",
+    );
+    let out = build(dir);
+    assert!(out.status.success(), "{}", text(&out));
+    let m = manifest(dir);
+    let assets = m["assets"].as_array().unwrap();
+    assert_eq!(assets.len(), 2, "{assets:#?}");
+    let find = |ext: &str| {
+        assets
+            .iter()
+            .find(|a| a["file"].as_str().unwrap().ends_with(ext))
+            .unwrap_or_else(|| panic!("no {ext} asset: {assets:#?}"))
+    };
+    for (a, bytes, stem) in [
+        (find(".png"), &png, "logo."),
+        (find(".woff2"), &font, "inter."),
+    ] {
+        let file = a["file"].as_str().unwrap();
+        assert!(file.starts_with(&format!("client/{stem}")), "{file}");
+        let on_disk = std::fs::read(dir.join(".pledge").join(file)).unwrap();
+        assert_eq!(&on_disk, bytes, "{file} not copied byte for byte");
+        assert_eq!(a["bytes"], bytes.len() as u64);
+        assert_eq!(a["integrity"], sri(bytes));
+        assert_eq!(strs(&a["routes"]), ["/orders"]);
+    }
+    let png_name = find(".png")["file"]
+        .as_str()
+        .unwrap()
+        .trim_start_matches("client/")
+        .to_string();
+    let font_name = find(".woff2")["file"]
+        .as_str()
+        .unwrap()
+        .trim_start_matches("client/")
+        .to_string();
+    let island = m["entries"]["island:OrdersTable"]["file"].as_str().unwrap();
+    let code = std::fs::read_to_string(dir.join(".pledge").join(island)).unwrap();
+    assert!(
+        code.contains(&format!("new URL(\"./{png_name}\",import.meta.url)")),
+        "{code}"
+    );
+    let css = strs(&m["entries"]["island:OrdersTable"]["css"]);
+    let css = std::fs::read_to_string(dir.join(".pledge").join(&css[0])).unwrap();
+    assert!(css.contains(&format!("./{font_name}")), "{css}");
+    assert!(css.contains(&format!("./{png_name}")), "{css}");
+    assert!(css.contains("data:image/gif"), "{css}");
+    assert!(!css.contains("url(./inter.woff2)"), "{css}");
+    // No absolute paths of the build machine in the output.
+    let root = dir.canonicalize().unwrap();
+    let root = root.to_string_lossy();
+    let root = root.trim_start_matches(r"\\?\").replace('\\', "/");
+    assert!(!code.contains(&root), "{code}");
 }

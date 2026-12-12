@@ -69,7 +69,16 @@ pub fn transform(
         ModuleKind::Css => css::transform_css(source, file_path, is_production, config),
         ModuleKind::Json => assets::transform_json(source),
         ModuleKind::Asset => {
-            assets::transform_asset(file_path, source.as_bytes(), is_production, config)
+            // Callers pass text (lossy UTF-8, CRLF normalized above), which
+            // corrupts binary files: read the file's own bytes when it
+            // exists (virtual assets keep the text they were given).
+            let clean = file_path.split('?').next().unwrap_or(file_path);
+            match std::fs::read(clean) {
+                Ok(bytes) => assets::transform_asset(file_path, &bytes, is_production, config),
+                Err(_) => {
+                    assets::transform_asset(file_path, source.as_bytes(), is_production, config)
+                }
+            }
         }
         ModuleKind::Wasm => assets::transform_wasm(file_path, config),
         // ROADMAP goal 24: PledgeStack is React-only; the partial Vue,
