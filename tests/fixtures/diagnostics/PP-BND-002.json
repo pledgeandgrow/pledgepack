@@ -11,10 +11,7 @@
         "app/api/orders/route.ts"
       ],
       "route": "/orders",
-      "file": ".pledge/gen/client/routes/orders.tsx",
-      "line": 1,
-      "column": 20,
-      "frame": "> 1 | import { GET } from '../../../../app/api/orders/route';\n    |                    ^",
+      "file": "app/api/orders/route.ts",
       "docs": "PP-BND-002"
     }
   ]

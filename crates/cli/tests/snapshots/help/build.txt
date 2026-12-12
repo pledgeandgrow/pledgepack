@@ -15,8 +15,8 @@ Options:
       --no-sourcemap
           Disable source maps
 
-      --profile
-          Enable build profiling (timing per phase)
+      --profile[=<FILE>]
+          Enable build profiling (timing per phase). `--profile=<file>` also writes a Chrome trace (chrome://tracing, Perfetto) of every build phase to that file
 
       --strict
           Treat config-file problems (unknown / misspelled keys) as errors

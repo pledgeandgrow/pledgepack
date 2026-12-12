@@ -5024,7 +5024,7 @@ mod tests {
                 ..
             } => {
                 assert!(!no_sourcemap);
-                assert!(!profile);
+                assert!(profile.is_none());
                 assert!(!watch);
                 assert!(!verify);
                 assert!(!type_check);

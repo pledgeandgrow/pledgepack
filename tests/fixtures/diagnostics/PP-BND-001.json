@@ -11,10 +11,7 @@
         "lib/db.server.ts"
       ],
       "route": "/cart",
-      "file": "app/cart/cart.client.tsx",
-      "line": 2,
-      "column": 23,
-      "frame": "  1 | 'use client';\n> 2 | import { orders } from '../../lib/db.server';\n    |                       ^",
+      "file": "lib/db.server.ts",
       "docs": "PP-BND-001"
     }
   ]

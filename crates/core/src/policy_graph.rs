@@ -1472,6 +1472,13 @@ fn locate(
     root: &Path,
     sources: &mut HashMap<String, Option<String>>,
 ) {
+    // PP-BND-001/002 name the server module in `file` (CONTRACT-V3 §3);
+    // the offending import is in another file, so they keep that shape.
+    if d.code == codes::BOUNDARY && !d.message.contains(" marker ")
+        || d.code == codes::SERVER_ENTRY_IN_CLIENT
+    {
+        return;
+    }
     let chain = &d.import_chain;
     let (file, needles): (String, Vec<String>) = if d.code == codes::SECRET_ENV {
         let Some(m) = d.module.clone() else { return };
@@ -1731,11 +1738,9 @@ new Function("return 1");
         );
         let eval = by("PP-CAP-001", "app/misc/page.ts");
         assert_eq!(pos(&eval), ("app/misc/page.ts".into(), Some(2), Some(3)));
+        // Boundary diagnostics keep `file` = the server module, no position.
         let bnd = by("PP-BND-001", "lib/db.server.ts");
-        assert_eq!(
-            pos(&bnd),
-            ("app/shop/cart.client.tsx".into(), Some(1), Some(19))
-        );
+        assert_eq!(pos(&bnd), (String::new(), None, None));
         let sec = by("PP-SEC-001", "app/shop/cart.client.tsx");
         assert_eq!(
             pos(&sec),
@@ -1746,7 +1751,7 @@ new Function("return 1");
             pos(&env),
             ("app/shop/cart.client.tsx".into(), Some(4), Some(11))
         );
-        for d in &r.diagnostics {
+        for d in r.diagnostics.iter().filter(|d| d.code != "PP-BND-001") {
             assert!(
                 d.frame.as_deref().is_some_and(|f| f.contains('^')),
                 "{d:#?}"
