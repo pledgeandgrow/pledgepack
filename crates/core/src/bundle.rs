@@ -146,6 +146,9 @@ pub const RUNTIME_PRELUDE: &str = concat!(
 ///
 /// No DOM sink takes a string here: `link.href`/`integrity` are not
 /// Trusted Types sinks, so the runtime needs no policy (CONTRACT §6).
+///
+/// This is the full variant (server chunks of a build with lazy chunks);
+/// [`runtime_prelude_v3`] drops what a build does not use (goal 108).
 pub const RUNTIME_PRELUDE_V3: &str = concat!(
     "// pledgepack module runtime\n",
     "!(function(){\n",
@@ -188,6 +191,27 @@ pub const RUNTIME_PRELUDE_V3: &str = concat!(
     "};\n",
     "})();\n",
 );
+
+/// The v3 runtime for one build (ROADMAP-2 goal 108). Client chunks never
+/// fall back to a host `require` (browsers have none; server chunks load
+/// externals and builtins through it), and builds without lazy chunks get
+/// no `P.pre`/`P.dyn` loader. Every chunk of a build gets the same variant:
+/// the first chunk to run installs the runtime for all of them.
+pub fn runtime_prelude_v3(server: bool, lazy: bool) -> String {
+    let mut s = RUNTIME_PRELUDE_V3.to_string();
+    if !server {
+        s = s.replace(
+            "  if(!f){if(typeof require===\"function\")return require(id);\n    throw",
+            "  if(!f){throw",
+        );
+    }
+    if !lazy {
+        let a = s.find("P.pre=function").expect("runtime has P.pre");
+        let b = s.find("})();\n").expect("runtime ends");
+        s.replace_range(a..b, "");
+    }
+    s
+}
 
 /// The CONTRACT-V3 lazy-chunk map, an ES module under `client/`:
 /// module key → `[[url, integrity], …]` (the lazy chunk first, then the
@@ -1217,6 +1241,33 @@ pub(crate) fn specifier_only_in_strings(source: &str, spec: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// ROADMAP-2 goal 108: the v3 runtime stays under 1 kB brotli in every
+    /// variant, parses, and production variants carry no unused paths:
+    /// client chunks have no host-`require` fallback and builds without
+    /// `import()` have no lazy loader.
+    #[test]
+    fn v3_runtime_is_under_1kb_brotli_without_unused_paths() {
+        for server in [false, true] {
+            for lazy in [false, true] {
+                let r = runtime_prelude_v3(server, lazy);
+                let br = crate::compression::brotli_bytes(r.as_bytes()).len();
+                assert!(br < 1024, "server={server} lazy={lazy}: {br} bytes brotli");
+                let alloc = oxc::allocator::Allocator::default();
+                let ret =
+                    oxc::parser::Parser::new(&alloc, &r, oxc::span::SourceType::mjs()).parse();
+                assert!(!ret.diagnostics.has_errors(), "{r}");
+                assert_eq!(r.contains("require(id)"), server, "server={server}");
+                assert_eq!(r.contains("P.dyn="), lazy, "lazy={lazy}");
+                assert_eq!(r.contains("createElement"), lazy, "lazy={lazy}");
+            }
+        }
+        assert_eq!(runtime_prelude_v3(true, true), RUNTIME_PRELUDE_V3);
+        // The client runtime without lazy loading is the smallest variant.
+        let min =
+            crate::compression::brotli_bytes(runtime_prelude_v3(false, false).as_bytes()).len();
+        assert!(min < 512, "{min} bytes brotli");
+    }
 
     #[test]
     fn specifier_in_error_message_string_is_ignored() {

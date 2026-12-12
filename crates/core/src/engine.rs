@@ -3096,6 +3096,10 @@ document.addEventListener("click", function(e) {
         }
         let mut res_memo: HashMap<(String, PathBuf), Resolution> = HashMap::new();
         let mut files: Vec<String> = Vec::with_capacity(plan.chunks.len());
+        // Any `import()` of bundled code needs the loader, even one whose
+        // target is another entry (then the plan has no lazy entry point).
+        let lazy = plan.has_lazy() || plan.needs_lazy_map.iter().any(|x| *x);
+        let prelude = crate::bundle::runtime_prelude_v3(server, lazy);
         let mut result = ClientEmit::default();
         let sri_of = |name: &str| -> Result<String> {
             let bytes = std::fs::read(client_dir.join(name))?;
@@ -3141,7 +3145,7 @@ document.addEventListener("click", function(e) {
                 &emit_chunks,
                 &mut res_memo,
                 runner,
-                crate::bundle::RUNTIME_PRELUDE_V3,
+                &prelude,
                 true,
             )?;
             let mut imports: Vec<String> = pc.imports.iter().map(|&d| files[d].clone()).collect();

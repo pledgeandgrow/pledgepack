@@ -1154,3 +1154,152 @@ fn v3_licence_banners_move_from_chunks_to_licenses_txt() {
         assert!(lic.contains(banner), "{banner} missing from {lic}");
     }
 }
+
+/// Run `tests/browser/harness.mjs` (Chromium through Playwright). `None`
+/// when node, Playwright or a browser is missing: the caller skips.
+fn browser(args: &[&str]) -> Option<Value> {
+    let harness = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/browser/harness.mjs");
+    let o = match Command::new("node").arg(&harness).args(args).output() {
+        Ok(o) => o,
+        Err(_) => {
+            eprintln!("node not installed; skipping the browser check");
+            return None;
+        }
+    };
+    let stdout = String::from_utf8_lossy(&o.stdout);
+    let line = stdout.lines().last().unwrap_or_default();
+    if o.status.code() == Some(2) {
+        eprintln!("skipping the browser check: {line}");
+        return None;
+    }
+    assert!(o.status.success(), "harness failed: {}", text(&o));
+    Some(serde_json::from_str(line).unwrap_or_else(|e| panic!("{e}: {stdout}")))
+}
+
+/// The HTML pledgejs renders for a route (CONTRACT-V3 §5): modulepreload
+/// for `preload`, a module script per entry, integrity from the manifest.
+fn route_html(m: &Value, path: &str) -> String {
+    let r = route(m, path);
+    let integrity = |f: &str| -> String {
+        let all = m["entries"].as_object().unwrap();
+        all.values()
+            .find(|e| e["file"] == f)
+            .map(|e| e["integrity"].as_str().unwrap().to_string())
+            .or_else(|| {
+                r["client_assets"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .find(|a| a["file"] == f)
+                    .map(|a| a["integrity"].as_str().unwrap().to_string())
+            })
+            .unwrap_or_else(|| panic!("no integrity for {f}"))
+    };
+    let mut head = String::new();
+    for f in strs(&r["preload"]) {
+        head.push_str(&format!(
+            "<link rel=\"modulepreload\" href=\"/{f}\" integrity=\"{}\" crossorigin=\"anonymous\">\n",
+            integrity(&f)
+        ));
+    }
+    for id in strs(&r["entries"]) {
+        let f = m["entries"][&id]["file"].as_str().unwrap();
+        head.push_str(&format!(
+            "<script type=\"module\" src=\"/{f}\" integrity=\"{}\" crossorigin=\"anonymous\"></script>\n",
+            integrity(f)
+        ));
+    }
+    format!("<!doctype html><html><head>{head}</head><body></body></html>\n")
+}
+
+const CHART_LOADED: &str = "(globalThis.__log||[]).includes('chart')";
+
+/// ROADMAP-2 goal 109 (CONTRACT-V3 §4 `lazy`): in Chromium a route's lazy
+/// chunk loads through the integrity-checked loader, and after the chunk is
+/// tampered with the dynamic `import()` fails and its code never runs.
+#[test]
+fn v3_tampered_lazy_chunk_is_refused_in_the_browser() {
+    let t = tempfile::tempdir().unwrap();
+    let dir = t.path();
+    app(dir);
+    let out = build(dir);
+    assert!(out.status.success(), "{}", text(&out));
+    let m = manifest(dir);
+    write(dir, ".pledge/orders.html", &route_html(&m, "/orders"));
+    let root = dir.join(".pledge");
+    let root = root.to_str().unwrap();
+    let Some(ok) = browser(&[
+        "--root",
+        root,
+        "--page",
+        "orders.html",
+        "--until",
+        CHART_LOADED,
+        "--result",
+        "JSON.stringify(globalThis.__log)",
+    ]) else {
+        return;
+    };
+    assert_eq!(ok["timed_out"], false, "{ok:#}");
+    assert!(ok["errors"].as_array().unwrap().is_empty(), "{ok:#}");
+    assert!(
+        ok["result"].as_str().unwrap().contains("orders-page"),
+        "{ok:#}"
+    );
+
+    let lazy: Vec<String> = m["lazy"].as_object().unwrap().keys().cloned().collect();
+    assert_eq!(lazy.len(), 1, "{lazy:?}");
+    let p = dir.join(".pledge").join(&lazy[0]);
+    let mut code = std::fs::read_to_string(&p).unwrap();
+    code.push_str("\nglobalThis.__tampered = 1;\n");
+    std::fs::write(&p, code).unwrap();
+    let bad = browser(&[
+        "--root",
+        root,
+        "--page",
+        "orders.html",
+        "--until",
+        &format!("(window.__ppRejections||[]).length>0||{CHART_LOADED}"),
+        "--timeout",
+        "5000",
+        "--result",
+        "[globalThis.__tampered===undefined, (globalThis.__log||[]).includes('chart'), (globalThis.__log||[]).length]",
+    ])
+    .unwrap();
+    assert_eq!(
+        bad["result"],
+        serde_json::json!([true, false, 3]),
+        "{bad:#}"
+    );
+    let rejections = bad["rejections"].to_string();
+    assert!(rejections.contains("integrity"), "{bad:#}");
+}
+
+/// ROADMAP-2 goal 110: the production runtime (static chunks and the lazy
+/// loader) runs under `require-trusted-types-for 'script'` with only the
+/// `pledge` policy allowed, with no violation.
+#[test]
+fn v3_runtime_runs_under_trusted_types_without_violations() {
+    let t = tempfile::tempdir().unwrap();
+    let dir = t.path();
+    app(dir);
+    let out = build(dir);
+    assert!(out.status.success(), "{}", text(&out));
+    let m = manifest(dir);
+    write(dir, ".pledge/orders.html", &route_html(&m, "/orders"));
+    let Some(r) = browser(&[
+        "--root",
+        dir.join(".pledge").to_str().unwrap(),
+        "--page",
+        "orders.html",
+        "--csp",
+        "default-src 'self'; script-src 'self'; require-trusted-types-for 'script'; trusted-types pledge",
+        "--until",
+        CHART_LOADED,
+    ]) else {
+        return;
+    };
+    assert_eq!(r["timed_out"], false, "{r:#}");
+    assert!(r["violations"].as_array().unwrap().is_empty(), "{r:#}");
+    assert!(r["errors"].as_array().unwrap().is_empty(), "{r:#}");
+}

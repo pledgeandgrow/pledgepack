@@ -1707,7 +1707,16 @@ fn inject_refresh_runtime(html: &mut String, config: &PledgeConfig) {
         .as_ref()
         .is_some_and(|c| c.fast_refresh)
     {
-        *html = pledgepack_core::html_doc::inject_head_start(html, REFRESH_RUNTIME_TAG);
+        // After the import map (which must precede every module script),
+        // before everything else.
+        if let Some(at) = html.find("type=\"importmap\"")
+            && let Some(close) = html[at..].find("</script>")
+        {
+            let pos = at + close + "</script>".len();
+            html.insert_str(pos, &format!("\n{REFRESH_RUNTIME_TAG}"));
+        } else {
+            *html = pledgepack_core::html_doc::inject_head_start(html, REFRESH_RUNTIME_TAG);
+        }
     }
 }
 
@@ -1828,7 +1837,9 @@ async fn index_handler(State(state): State<Arc<DevServerState>>) -> impl IntoRes
         if !import_map.is_empty() {
             let map_tag = format!("<script type=\"importmap\">\n{}\n</script>\n", import_map);
             if html.contains("</head>") {
-                html = html.replace("</head>", &format!("{}\n</head>", map_tag));
+                // First in <head>: an import map after a module script
+                // started loading is ignored by the browser.
+                html = pledgepack_core::html_doc::inject_head_start(&html, &map_tag);
             } else if html.contains("<body") {
                 html = html.replace("<body", &format!("{}\n<body", map_tag));
             } else {
@@ -1912,7 +1923,9 @@ async fn app_route_handler(
         if !import_map.is_empty() {
             let map_tag = format!("<script type=\"importmap\">\n{}\n</script>\n", import_map);
             if html.contains("</head>") {
-                html = html.replace("</head>", &format!("{}\n</head>", map_tag));
+                // First in <head>: an import map after a module script
+                // started loading is ignored by the browser.
+                html = pledgepack_core::html_doc::inject_head_start(&html, &map_tag);
             } else if html.contains("<body") {
                 html = html.replace("<body", &format!("{}\n<body", map_tag));
             } else {
@@ -2464,6 +2477,23 @@ async fn module_handler(
     }
 
     let source_str = String::from_utf8_lossy(&source).to_string();
+
+    // Dependency pre-bundles are finished ES modules (CommonJS bundled into
+    // a shared registry, or re-export shims): served as written, never
+    // wrapped or transformed again.
+    if path.starts_with("node_modules/.pledge-deps/") {
+        return (
+            [
+                (
+                    header::CONTENT_TYPE,
+                    "application/javascript; charset=utf-8",
+                ),
+                (header::CACHE_CONTROL, "no-cache"),
+            ],
+            source_str,
+        )
+            .into_response();
+    }
 
     // Plugin `load` (may replace the file's content) then the chained
     // `transform` hooks, exactly as the production build applies them - before
@@ -3884,7 +3914,9 @@ async fn entry_index_handler(
         if !import_map.is_empty() {
             let map_tag = format!("<script type=\"importmap\">\n{}\n</script>\n", import_map);
             if html.contains("</head>") {
-                html = html.replace("</head>", &format!("{}\n</head>", map_tag));
+                // First in <head>: an import map after a module script
+                // started loading is ignored by the browser.
+                html = pledgepack_core::html_doc::inject_head_start(&html, &map_tag);
             } else if html.contains("<body") {
                 html = html.replace("<body", &format!("{}\n<body", map_tag));
             } else {
