@@ -182,3 +182,47 @@ fn compress_brotli(input: &Path, output: &str) -> Result<usize> {
 fn format_bytes(bytes: usize) -> String {
     crate::format_size(bytes)
 }
+
+/// Gzip `data` at level 9 with a zero mtime and no file name, so the
+/// output is reproducible (CONTRACT-V3 §4 `.gz` siblings and sizes).
+pub fn gzip_bytes(data: &[u8]) -> Vec<u8> {
+    use flate2::{Compression, GzBuilder};
+    let mut enc = GzBuilder::new()
+        .mtime(0)
+        .write(Vec::new(), Compression::best());
+    let _ = enc.write_all(data);
+    enc.finish().unwrap_or_default()
+}
+
+/// Brotli `data` at quality 11, window 22 (CONTRACT-V3 §4 `.br` siblings
+/// and sizes).
+pub fn brotli_bytes(data: &[u8]) -> Vec<u8> {
+    use std::io::Read;
+    let mut out = Vec::new();
+    let mut reader = brotli::CompressorReader::new(data, 4096, 11, 22);
+    let _ = reader.read_to_end(&mut out);
+    out
+}
+
+#[cfg(test)]
+mod bytes_tests {
+    use super::*;
+
+    #[test]
+    fn gzip_and_brotli_bytes_round_trip_and_are_deterministic() {
+        let data = b"export const x = 1;\n".repeat(200);
+        let g = gzip_bytes(&data);
+        assert_eq!(g, gzip_bytes(&data));
+        let mut d = flate2::read::GzDecoder::new(&g[..]);
+        let mut back = Vec::new();
+        std::io::Read::read_to_end(&mut d, &mut back).unwrap();
+        assert_eq!(back, data);
+        let b = brotli_bytes(&data);
+        assert_eq!(b, brotli_bytes(&data));
+        let mut back = Vec::new();
+        std::io::Read::read_to_end(&mut brotli::Decompressor::new(&b[..], 4096), &mut back)
+            .unwrap();
+        assert_eq!(back, data);
+        assert!(b.len() < data.len() / 10 && g.len() < data.len() / 10);
+    }
+}

@@ -1,0 +1,616 @@
+//! CLI side of CONTRACT-V3 (`build` with a schema_version 2 policy).
+//!
+//! - §2: client `entries` are built into one chunk per entry plus shared
+//!   and vendor chunks ([`pledgepack_core::client_v3`]), as ES modules under
+//!   `<out>/client/`.
+//! - §3: diagnostics v2 (PP-ENT-001, PP-BND-002, PP-SEC-003 and the v2
+//!   codes) with exit code 3 on errors.
+//! - §4: route manifest v3 — `entries`, `routes[].entries/preload/
+//!   js_transfer`, `lazy`, `assets`, `licenses_file`; `.gz`/`.br` siblings
+//!   for every client file over 1 kB; budgets measured per
+//!   `js_budgets.measure`.
+//!
+//! With a v1 policy none of this runs: `main` keeps the 0.5.0 path.
+
+use crate::contract::{self, discover_routes, fail_with, inputs_hash, sha256_b64};
+use anyhow::Result;
+use pledgepack_adapter_pledgestack::{
+    AssetV3, BuildInfo, ClientAsset, CspHashes, EntryV3, JsTransfer, ManifestV2Extras,
+    ManifestV3Extras, RouteEntry,
+};
+use pledgepack_core::PledgeConfig;
+use pledgepack_core::client_v3::{self, ChunkPlan, PlanInput};
+use pledgepack_core::engine::{BuildEngine, ClientEmit, ExportDemand};
+use pledgepack_core::module::ModuleId;
+use pledgepack_core::plugin_hooks::PluginHooks;
+use pledgepack_core::policy::{
+    BudgetMeasure, BuildPolicy, Diagnostic, DiagnosticsFile, EntryKind, Severity, codes,
+};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+/// Files at or under this size get no `.gz` / `.br` sibling (CONTRACT-V3 §4).
+pub const COMPRESS_MIN_BYTES: usize = 1024;
+
+/// Inputs of a v3 build.
+pub struct V3Build<'a> {
+    pub config: &'a PledgeConfig,
+    pub config_file: Option<&'a Path>,
+    pub policy: &'a BuildPolicy,
+    pub policy_bytes: &'a [u8],
+    pub hooks: Option<&'a dyn PluginHooks>,
+}
+
+/// What a v3 build produced (for the CLI summary and tests).
+#[derive(Debug, Default)]
+pub struct V3Summary {
+    pub modules: usize,
+    pub chunks: usize,
+    pub warnings: Vec<Diagnostic>,
+}
+
+/// Size facts of one emitted file.
+#[derive(Debug, Clone, Default)]
+struct FileInfo {
+    integrity: String,
+    bytes: u64,
+    gzip: u64,
+    brotli: u64,
+}
+
+fn file_info(out_dir: &Path, rel: &str, alg: &str) -> Result<FileInfo> {
+    let bytes = std::fs::read(out_dir.join(rel))?;
+    Ok(FileInfo {
+        integrity: pledgepack_core::security::generate_sri_hash_with(&bytes, alg),
+        bytes: bytes.len() as u64,
+        gzip: pledgepack_core::compression::gzip_bytes(&bytes).len() as u64,
+        brotli: pledgepack_core::compression::brotli_bytes(&bytes).len() as u64,
+    })
+}
+
+fn canon(p: &Path) -> PathBuf {
+    p.canonicalize().unwrap_or_else(|_| p.to_path_buf())
+}
+
+fn in_node_modules(p: &Path) -> bool {
+    p.components().any(|c| c.as_os_str() == "node_modules")
+}
+
+/// Plan the client chunks from the built module graph.
+pub fn plan_client(
+    engine: &BuildEngine,
+    policy: &BuildPolicy,
+    stubbed: &[ModuleId],
+) -> std::result::Result<ChunkPlan, Vec<Diagnostic>> {
+    let root = &engine_root(engine);
+    let by_path: HashMap<PathBuf, ModuleId> = engine
+        .modules()
+        .iter()
+        .map(|(id, m)| (canon(&m.path), *id))
+        .collect();
+    let mut entries = Vec::new();
+    let mut missing = Vec::new();
+    for e in &policy.entries {
+        match by_path.get(&canon(&root.join(&e.file))) {
+            Some(id) => entries.push((e.id.clone(), *id)),
+            None => {
+                let mut d = Diagnostic::new(
+                    codes::ENTRY,
+                    Severity::Error,
+                    format!("entry {:?}: {} was not part of the build", e.id, e.file),
+                );
+                d.module = Some(e.file.clone());
+                missing.push(d);
+            }
+        }
+    }
+    if !missing.is_empty() {
+        return Err(missing);
+    }
+    let deps: HashMap<ModuleId, (Vec<ModuleId>, Vec<ModuleId>)> = engine
+        .module_graph()
+        .modules
+        .iter()
+        .map(|(id, n)| {
+            (
+                *id,
+                (n.dependencies.clone(), n.dynamic_dependencies.clone()),
+            )
+        })
+        .collect();
+    let keys = engine.module_keys();
+    let vendor: HashSet<ModuleId> = engine
+        .modules()
+        .iter()
+        .filter(|(_, m)| in_node_modules(&m.path))
+        .map(|(id, _)| *id)
+        .collect();
+    let stubbed: HashSet<ModuleId> = stubbed.iter().copied().collect();
+    Ok(client_v3::plan(&PlanInput {
+        entries,
+        deps: &deps,
+        keys: &keys,
+        stubbed: &stubbed,
+        vendor: &vendor,
+    }))
+}
+
+fn engine_root(engine: &BuildEngine) -> PathBuf {
+    engine.config().root.clone()
+}
+
+/// Run a CONTRACT-V3 production build.
+pub fn build(b: V3Build<'_>) -> Result<V3Summary> {
+    let config = b.config;
+    let policy = b.policy;
+    let root = &config.root;
+    let version = policy.diagnostics_version();
+
+    // PP-ENT-001: every entry file must exist.
+    let missing = policy.missing_entry_files(root);
+    if !missing.is_empty() {
+        return Err(fail_with(root, missing, version));
+    }
+    // §3–§4 graph checks (capabilities, secrets, boundaries, PP-BND-002).
+    let (_, routes) = discover_routes(root)?;
+    let graph = contract::pre_build_checks(config, policy, &routes)?;
+
+    let out_dir = root.join(&config.out_dir);
+    std::fs::create_dir_all(&out_dir)?;
+    let out_dir = canon(&out_dir);
+    let alg = policy.sri.as_str();
+
+    let mut module_paths: Vec<PathBuf> = Vec::new();
+    let mut plan = ChunkPlan::default();
+    let mut emit = ClientEmit::default();
+    let mut engine: Option<BuildEngine> = None;
+    if policy.entries.is_empty() {
+        // Zero-JS app: no client chunks at all.
+        let client = out_dir.join("client");
+        if client.exists() {
+            std::fs::remove_dir_all(&client)?;
+        }
+        std::fs::create_dir_all(&client)?;
+    } else {
+        let mut e = BuildEngine::new(Arc::new(config.clone())).without_router_generation();
+        e.build_with_hooks(b.hooks)?;
+        let entry_ids = e.entry_ids();
+        let mut optimizer = pledgepack_optimizer::Optimizer::new();
+        {
+            let g = e.graph();
+            optimizer.optimize_with_config(&entry_ids, e.modules(), &g, &config.build)?;
+        }
+        let demand = ExportDemand {
+            used: optimizer.used_exports().clone(),
+            opaque: optimizer.export_opaque().clone(),
+        };
+        plan = match plan_client(&e, policy, optimizer.stubbed_modules()) {
+            Ok(p) => p,
+            Err(d) => return Err(fail_with(root, d, version)),
+        };
+        emit = e.emit_client_v3(&plan, Some(demand), b.hooks)?;
+        module_paths = e.modules().values().map(|m| m.path.clone()).collect();
+        engine = Some(e);
+    }
+
+    // ── Licences of bundled packages (goal 126) ──────────────────────
+    let licenses_file = match &engine {
+        Some(e) => write_licenses(&out_dir, e)?,
+        None => None,
+    };
+
+    // ── Sizes and integrity of every emitted chunk ───────────────────
+    let mut info: BTreeMap<String, FileInfo> = BTreeMap::new();
+    let mut all_files: Vec<String> = emit.chunks.iter().map(|c| c.file.clone()).collect();
+    all_files.extend(emit.chunks.iter().filter_map(|c| c.css.clone()));
+    all_files.extend(emit.lazy_map.clone());
+    for f in &all_files {
+        info.insert(f.clone(), file_info(&out_dir, f, alg)?);
+    }
+    let chunk_of_file: HashMap<&str, usize> = emit
+        .chunks
+        .iter()
+        .enumerate()
+        .map(|(i, c)| (c.file.as_str(), i))
+        .collect();
+
+    // ── entries ──────────────────────────────────────────────────────
+    let ep_index: HashMap<&str, usize> = plan
+        .entry_points
+        .iter()
+        .enumerate()
+        .filter(|(_, e)| !e.lazy)
+        .map(|(i, e)| (e.id.as_str(), i))
+        .collect();
+    let css_of = |files: &[String]| -> Vec<String> {
+        files
+            .iter()
+            .filter_map(|f| chunk_of_file.get(f.as_str()))
+            .filter_map(|&i| emit.chunks[i].css.clone())
+            .collect()
+    };
+    let mut entries_v3: BTreeMap<String, EntryV3> = BTreeMap::new();
+    for e in &policy.entries {
+        let Some(&ep) = ep_index.get(e.id.as_str()) else {
+            continue;
+        };
+        let own = &emit.chunks[plan.own_chunk[ep]];
+        let fi = &info[&own.file];
+        let mut closure = own.imports.clone();
+        closure.push(own.file.clone());
+        entries_v3.insert(
+            e.id.clone(),
+            EntryV3 {
+                kind: e.kind.as_str().to_string(),
+                file: own.file.clone(),
+                integrity: fi.integrity.clone(),
+                bytes: fi.bytes,
+                gzip: fi.gzip,
+                brotli: fi.brotli,
+                imports: own.imports.clone(),
+                css: css_of(&closure),
+            },
+        );
+    }
+
+    // ── routes ───────────────────────────────────────────────────────
+    let mut route_files: BTreeMap<String, String> = BTreeMap::new();
+    for (path, file) in &routes {
+        route_files
+            .entry(path.clone())
+            .or_insert_with(|| file.clone());
+    }
+    for e in &policy.entries {
+        for r in &e.routes {
+            route_files
+                .entry(r.clone())
+                .or_insert_with(|| e.file.clone());
+        }
+    }
+    // Every route the adapter discovered keeps its own (path, file) pairs.
+    let mut route_list: Vec<(String, String)> = routes.clone();
+    for (p, f) in &route_files {
+        if !route_list.iter().any(|(rp, _)| rp == p) {
+            route_list.push((p.clone(), f.clone()));
+        }
+    }
+    route_list.sort();
+    route_list.dedup();
+    let runtime_ids: Vec<&str> = policy
+        .entries
+        .iter()
+        .filter(|e| e.kind == EntryKind::Runtime)
+        .map(|e| e.id.as_str())
+        .collect();
+    let mut diagnostics: Vec<Diagnostic> = Vec::new();
+    let mut route_entries: Vec<RouteEntry> = Vec::new();
+    let mut preloaded: BTreeSet<String> = BTreeSet::new();
+    for (path, file) in &route_list {
+        let own: Vec<&str> = policy
+            .entries
+            .iter()
+            .filter(|e| e.kind != EntryKind::Runtime && e.routes.iter().any(|r| r == path))
+            .map(|e| e.id.as_str())
+            .collect();
+        let ids: Vec<String> = if own.is_empty() {
+            Vec::new()
+        } else {
+            runtime_ids
+                .iter()
+                .chain(own.iter())
+                .map(|s| s.to_string())
+                .collect()
+        };
+        let preload = preload_for(&ids, &ep_index, &plan, &emit);
+        preloaded.extend(preload.iter().cloned());
+        let mut t = JsTransfer::default();
+        for f in &preload {
+            let fi = &info[f];
+            t.raw += fi.bytes;
+            t.gzip += fi.gzip;
+            t.brotli += fi.brotli;
+        }
+        let mut client_assets: Vec<ClientAsset> = preload
+            .iter()
+            .map(|f| ClientAsset {
+                file: f.clone(),
+                integrity: info[f].integrity.clone(),
+                bytes: info[f].bytes,
+                kind: "script".into(),
+            })
+            .collect();
+        for css in css_of(&preload) {
+            client_assets.push(ClientAsset {
+                integrity: info[&css].integrity.clone(),
+                bytes: info[&css].bytes,
+                file: css,
+                kind: "style".into(),
+            });
+        }
+        if let Some(budget) = policy.budget_for(path) {
+            let measured = match policy.js_budgets.measure {
+                BudgetMeasure::Raw => t.raw,
+                BudgetMeasure::Gzip => t.gzip,
+                BudgetMeasure::Brotli => t.brotli,
+            };
+            if measured > budget {
+                let m = policy.js_budgets.measure.as_str();
+                let mut d = Diagnostic::new(
+                    codes::BUDGET,
+                    policy.soft_severity(),
+                    format!(
+                        "route {path} ships {measured} bytes of JS ({m}; raw {}, gzip {}, brotli {}), over its budget of {budget}",
+                        t.raw, t.gzip, t.brotli
+                    ),
+                );
+                d.module = Some(file.clone());
+                d.route = Some(path.clone());
+                diagnostics.push(d);
+            }
+        }
+        route_entries.push(RouteEntry {
+            path: path.clone(),
+            file: file.clone(),
+            client_assets,
+            js_bytes: t.raw,
+            capabilities: graph
+                .route_capabilities
+                .get(path)
+                .cloned()
+                .unwrap_or_default(),
+            entries: Some(ids),
+            preload: Some(preload),
+            js_transfer: Some(t),
+        });
+    }
+
+    // ── lazy ─────────────────────────────────────────────────────────
+    let mut lazy: BTreeMap<String, String> = BTreeMap::new();
+    for (i, c) in emit.chunks.iter().enumerate() {
+        if plan.is_lazy_only(i) && !preloaded.contains(&c.file) {
+            lazy.insert(c.file.clone(), info[&c.file].integrity.clone());
+        }
+    }
+
+    // ── PP-SEC-003: secrets in emitted client files ──────────────────
+    if let Some(e) = &engine {
+        for f in e.secret_findings(&out_dir.join("client")) {
+            if !f.hard && !policy.secrets.scan_output {
+                continue;
+            }
+            let severity = if f.hard {
+                Severity::Error
+            } else {
+                policy.soft_severity()
+            };
+            let file = format!("client/{}", f.file);
+            let mut d = Diagnostic::new(
+                codes::SECRET_OUTPUT,
+                severity,
+                format!(
+                    "{file} contains a secret-looking token ({}: {})",
+                    f.kind, f.redacted
+                ),
+            );
+            d.module = Some(file.clone());
+            d.file = Some(file);
+            d.line = Some(f.line as u32);
+            d.column = Some(f.column as u32);
+            diagnostics.push(d);
+        }
+    }
+
+    // ── .gz / .br siblings for every client file over 1 kB ───────────
+    compress_client_dir(&out_dir.join("client"))?;
+
+    // ── manifest v3 ──────────────────────────────────────────────────
+    let (adapter, _) = discover_routes(root)?;
+    let extras = ManifestV2Extras {
+        routes: route_entries,
+        csp: CspHashes::default(),
+        build: BuildInfo {
+            inputs_hash: inputs_hash(root, &module_paths, b.config_file, Some(b.policy_bytes)),
+            reproducible: policy.reproducible,
+            policy_hash: Some(sha256_b64(b.policy_bytes)),
+        },
+        capabilities_report: graph.capabilities_report.clone(),
+    };
+    let v3 = ManifestV3Extras {
+        entries: entries_v3,
+        server: None,
+        assets: Vec::<AssetV3>::new(),
+        lazy,
+        licenses_file,
+    };
+    adapter.write_manifest_v3(&out_dir.join("__pledge_ps_manifest.json"), extras, Some(v3))?;
+
+    // ── diagnostics v2 ───────────────────────────────────────────────
+    let mut all = graph.diagnostics.clone();
+    all.extend(diagnostics.iter().cloned());
+    let file = DiagnosticsFile::with_version(all, version);
+    if file.has_errors() {
+        return Err(fail_with(root, file.diagnostics, version));
+    }
+    file.write(root)?;
+
+    Ok(V3Summary {
+        modules: module_paths.len(),
+        chunks: emit.chunks.len(),
+        warnings: file.diagnostics,
+    })
+}
+
+/// Ordered preload list for a route's entries: shared chunks (in plan
+/// order), then the lazy-chunk map, then each entry's own chunk — every
+/// file after the files it imports.
+fn preload_for(
+    ids: &[String],
+    ep_index: &HashMap<&str, usize>,
+    plan: &ChunkPlan,
+    emit: &ClientEmit,
+) -> Vec<String> {
+    let mut shared: BTreeSet<usize> = BTreeSet::new();
+    let mut map = false;
+    let mut own: Vec<usize> = Vec::new();
+    for id in ids {
+        let Some(&ep) = ep_index.get(id.as_str()) else {
+            continue;
+        };
+        let c = plan.own_chunk[ep];
+        shared.extend(plan.chunks[c].imports.iter().copied());
+        if emit
+            .lazy_map
+            .as_ref()
+            .is_some_and(|m| emit.chunks[c].imports.contains(m))
+        {
+            map = true;
+        }
+        if !own.contains(&c) {
+            own.push(c);
+        }
+    }
+    let mut out: Vec<String> = shared
+        .iter()
+        .map(|&i| emit.chunks[i].file.clone())
+        .collect();
+    if map && let Some(m) = &emit.lazy_map {
+        out.push(m.clone());
+    }
+    out.extend(own.iter().map(|&i| emit.chunks[i].file.clone()));
+    out
+}
+
+/// Write `<name>.gz` and `<name>.br` next to every file in `dir` over
+/// [`COMPRESS_MIN_BYTES`] (reproducible: zero gzip mtime).
+pub fn compress_client_dir(dir: &Path) -> Result<usize> {
+    let mut files = Vec::new();
+    let mut stack = vec![dir.to_path_buf()];
+    while let Some(d) = stack.pop() {
+        let Ok(rd) = std::fs::read_dir(&d) else {
+            continue;
+        };
+        for e in rd.flatten() {
+            let ft = e.file_type()?;
+            let p = e.path();
+            if ft.is_dir() {
+                stack.push(p);
+            } else if ft.is_file() && !p.extension().is_some_and(|x| x == "gz" || x == "br") {
+                files.push(p);
+            }
+        }
+    }
+    files.sort();
+    let mut n = 0;
+    for f in files {
+        let bytes = std::fs::read(&f)?;
+        if bytes.len() <= COMPRESS_MIN_BYTES {
+            continue;
+        }
+        let mut gz = f.clone().into_os_string();
+        gz.push(".gz");
+        std::fs::write(gz, pledgepack_core::compression::gzip_bytes(&bytes))?;
+        let mut br = f.clone().into_os_string();
+        br.push(".br");
+        std::fs::write(br, pledgepack_core::compression::brotli_bytes(&bytes))?;
+        n += 1;
+    }
+    Ok(n)
+}
+
+/// `node_modules/<pkg>` (or `@scope/pkg`) directory holding `path`.
+fn package_dir(path: &Path) -> Option<PathBuf> {
+    let comps: Vec<_> = path.components().collect();
+    let idx = comps
+        .iter()
+        .rposition(|c| c.as_os_str() == "node_modules")?;
+    let first = comps.get(idx + 1)?.as_os_str().to_string_lossy();
+    let take = if first.starts_with('@') {
+        idx + 3
+    } else {
+        idx + 2
+    };
+    if comps.len() < take {
+        return None;
+    }
+    Some(comps[..take].iter().collect())
+}
+
+/// Write `client/LICENSES.txt` listing every bundled npm package with its
+/// version and licence (ROADMAP-2 goal 126). `None` when nothing from
+/// `node_modules` was bundled.
+fn write_licenses(out_dir: &Path, engine: &BuildEngine) -> Result<Option<String>> {
+    let mut pkgs: BTreeMap<String, (String, String)> = BTreeMap::new();
+    let dirs: BTreeSet<PathBuf> = engine
+        .modules()
+        .values()
+        .filter_map(|m| package_dir(&m.path))
+        .collect();
+    for dir in dirs {
+        let Ok(text) = std::fs::read_to_string(dir.join("package.json")) else {
+            continue;
+        };
+        let Ok(v) = serde_json::from_str::<serde_json::Value>(&text) else {
+            continue;
+        };
+        let name = v["name"].as_str().unwrap_or_default().to_string();
+        if name.is_empty() {
+            continue;
+        }
+        let version = v["version"].as_str().unwrap_or("").to_string();
+        let license = match &v["license"] {
+            serde_json::Value::String(s) => s.clone(),
+            serde_json::Value::Object(o) => o
+                .get("type")
+                .and_then(|t| t.as_str())
+                .unwrap_or("UNKNOWN")
+                .to_string(),
+            _ => "UNKNOWN".to_string(),
+        };
+        pkgs.insert(format!("{name}@{version}"), (name, license));
+    }
+    if pkgs.is_empty() {
+        return Ok(None);
+    }
+    let mut text = String::from("Third-party packages bundled into this build\n\n");
+    for (id, (_, license)) in &pkgs {
+        text.push_str(&format!("{id}: {license}\n"));
+    }
+    std::fs::write(out_dir.join("client/LICENSES.txt"), text)?;
+    Ok(Some("client/LICENSES.txt".to_string()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn package_dir_handles_scopes_and_nesting() {
+        let p = Path::new("/a/node_modules/react/cjs/react.js");
+        assert_eq!(package_dir(p).unwrap(), Path::new("/a/node_modules/react"));
+        let p = Path::new("/a/node_modules/@scope/pkg/index.js");
+        assert_eq!(
+            package_dir(p).unwrap(),
+            Path::new("/a/node_modules/@scope/pkg")
+        );
+        let p = Path::new("/a/node_modules/x/node_modules/y/i.js");
+        assert_eq!(
+            package_dir(p).unwrap(),
+            Path::new("/a/node_modules/x/node_modules/y")
+        );
+        assert!(package_dir(Path::new("/a/src/x.ts")).is_none());
+    }
+
+    #[test]
+    fn compress_writes_siblings_only_over_1kb() {
+        let t = tempfile::tempdir().unwrap();
+        std::fs::write(t.path().join("small.js"), "x".repeat(1024)).unwrap();
+        std::fs::write(t.path().join("big.js"), "y".repeat(1025)).unwrap();
+        assert_eq!(compress_client_dir(t.path()).unwrap(), 1);
+        assert!(t.path().join("big.js.gz").exists() && t.path().join("big.js.br").exists());
+        assert!(!t.path().join("small.js.gz").exists());
+        // idempotent: siblings are never compressed again
+        assert_eq!(compress_client_dir(t.path()).unwrap(), 1);
+        assert!(!t.path().join("big.js.gz.gz").exists());
+    }
+}

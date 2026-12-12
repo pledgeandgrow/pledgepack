@@ -21,6 +21,9 @@
 /// CONTRACT.md v2 §1: manifest v2 (v1 fields kept) and
 /// `X-Pledgepack-Schema-Version: 2`.
 pub const PLEDGESTACK_MANIFEST_SCHEMA_VERSION: u32 = 2;
+/// Route manifest `schema_version` written with a CONTRACT-V3 (policy v2)
+/// build; also the dev `X-Pledgepack-Schema-Version` header with a v2 policy.
+pub const PLEDGESTACK_MANIFEST_SCHEMA_VERSION_V3: u32 = 3;
 
 pub mod a11y;
 pub mod advanced;
@@ -31,6 +34,7 @@ pub mod ast_pool;
 pub mod bench;
 pub mod budgets;
 pub mod bundle;
+pub mod client_v3;
 pub mod compression;
 pub mod config;
 pub mod config_validate;

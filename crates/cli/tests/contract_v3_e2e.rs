@@ -1,0 +1,723 @@
+//! End-to-end proof of CONTRACT-V3 (policy v2 → manifest v3, diagnostics
+//! v2, client entries) through the real `pledge` binary.
+//!
+//! Each test names the ROADMAP-2 goal / CONTRACT-V3 section it proves.
+
+use serde_json::Value;
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::Path;
+use std::process::{Command, Output, Stdio};
+
+fn write(root: &Path, rel: &str, body: &str) {
+    let p = root.join(rel);
+    std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+    std::fs::write(p, body).unwrap();
+}
+
+fn pledge(dir: &Path, args: &[&str]) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_pledge"))
+        .current_dir(dir)
+        .args(args)
+        .env_remove("PLEDGE_DIST_SIGN_KEY")
+        .env("NO_COLOR", "1")
+        .env("RUST_LOG", "warn")
+        .stdin(Stdio::null())
+        .output()
+        .expect("spawn pledge")
+}
+
+fn text(o: &Output) -> String {
+    format!(
+        "{}{}",
+        String::from_utf8_lossy(&o.stdout),
+        String::from_utf8_lossy(&o.stderr)
+    )
+}
+
+const BUILD: &[&str] = &[
+    "--framework",
+    "pledgestack",
+    "--policy",
+    ".pledge/build-policy.json",
+    "build",
+    "--out-dir",
+    ".pledge",
+];
+
+fn build(dir: &Path) -> Output {
+    pledge(dir, BUILD)
+}
+
+/// The CONTRACT-V3 example app: runtime + route + island for `/orders`, a
+/// zero-JS `/` page, an API route, a package and a lazy chunk.
+fn app(dir: &Path) {
+    write(
+        dir,
+        "node_modules/tiny/package.json",
+        r#"{"name":"tiny","version":"1.2.3","license":"MIT","main":"index.js"}"#,
+    );
+    write(
+        dir,
+        "node_modules/tiny/index.js",
+        &format!(
+            "exports.tiny = function () {{ return 'tiny:{}'; }};\n",
+            "t".repeat(1500)
+        ),
+    );
+    write(
+        dir,
+        "app/orders/page.tsx",
+        "export default function Orders() { return 'orders-page'; }\n",
+    );
+    write(
+        dir,
+        "app/page.tsx",
+        "export default function Home() { return 'home'; }\n",
+    );
+    write(
+        dir,
+        "app/api/orders/route.ts",
+        "export function GET() { return new Response('[]'); }\n",
+    );
+    write(
+        dir,
+        ".pledge/gen/client/runtime.tsx",
+        "import { tiny } from 'tiny';\n(globalThis as any).__log = (globalThis as any).__log || [];\n(globalThis as any).__log.push('runtime:' + tiny().length);\n",
+    );
+    write(
+        dir,
+        ".pledge/gen/client/routes/orders.tsx",
+        "import Orders from '../../../../app/orders/page';\nimport { tiny } from 'tiny';\nimport { fmt } from '../../../../lib/fmt';\n(globalThis as any).__log.push(Orders() + ':' + fmt(1) + ':' + tiny().length);\nimport('../../../../lib/chart').then((m) => (globalThis as any).__log.push(m.chart()));\n",
+    );
+    write(
+        dir,
+        ".pledge/gen/client/islands/OrdersTable.tsx",
+        "import { fmt } from '../../../../lib/fmt';\n(globalThis as any).__log.push('table:' + fmt(2));\n",
+    );
+    write(
+        dir,
+        "lib/fmt.ts",
+        "export const fmt = (n: number) => 'n=' + n;\n",
+    );
+    write(dir, "lib/chart.ts", "export const chart = () => 'chart';\n");
+    policy(dir, "");
+}
+
+fn policy(dir: &Path, extra: &str) {
+    write(
+        dir,
+        ".pledge/build-policy.json",
+        &format!(
+            r#"{{
+  "schema_version": 2,
+  "mode": "strict",
+  "framework": "pledgestack",
+  "entries": [
+    {{ "id": "runtime", "kind": "runtime", "file": ".pledge/gen/client/runtime.tsx" }},
+    {{ "id": "route:/orders", "kind": "route", "file": ".pledge/gen/client/routes/orders.tsx", "routes": ["/orders"] }},
+    {{ "id": "island:OrdersTable", "kind": "island", "file": ".pledge/gen/client/islands/OrdersTable.tsx", "routes": ["/orders"] }}
+  ],
+  "server": {{
+    "entries": [
+      {{ "id": "server:route:/orders", "file": "app/orders/page.tsx" }},
+      {{ "id": "server:api:/api/orders", "file": "app/api/orders/route.ts" }}
+    ]
+  }},
+  "secrets": {{ "markers": ["@pledgestack/secret"], "public_env_prefix": "PUBLIC_", "scan_output": true }},
+  "sri": "sha384",
+  "reproducible": true{extra}
+}}"#
+        ),
+    );
+}
+
+fn manifest(dir: &Path) -> Value {
+    let t = std::fs::read_to_string(dir.join(".pledge/__pledge_ps_manifest.json"))
+        .expect("manifest written");
+    serde_json::from_str(&t).unwrap()
+}
+
+fn diagnostics(dir: &Path) -> Value {
+    let t = std::fs::read_to_string(dir.join(".pledge/build-diagnostics.json"))
+        .expect("diagnostics written");
+    serde_json::from_str(&t).unwrap()
+}
+
+fn codes(d: &Value) -> Vec<String> {
+    d["diagnostics"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|x| x["code"].as_str().unwrap().to_string())
+        .collect()
+}
+
+fn route<'a>(m: &'a Value, path: &str) -> &'a Value {
+    m["routes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["path"] == path)
+        .unwrap_or_else(|| panic!("route {path} in manifest"))
+}
+
+fn strs(v: &Value) -> Vec<String> {
+    v.as_array()
+        .unwrap()
+        .iter()
+        .map(|x| x.as_str().unwrap().to_string())
+        .collect()
+}
+
+/// `import "./x.js"` lines at the top of an emitted chunk.
+fn static_imports(code: &str) -> Vec<String> {
+    code.lines()
+        .take_while(|l| l.starts_with("import "))
+        .filter_map(|l| l.split('"').nth(1))
+        .map(|s| format!("client/{}", s.trim_start_matches("./")))
+        .collect()
+}
+
+fn sri(bytes: &[u8]) -> String {
+    use base64::Engine;
+    use sha2::Digest;
+    format!(
+        "sha384-{}",
+        base64::engine::general_purpose::STANDARD.encode(sha2::Sha384::digest(bytes))
+    )
+}
+
+/// CONTRACT-V3 §2/§4, goals 101, 104, 105: a v2 policy builds one chunk
+/// per entry under `client/`, writes manifest v3 whose sizes and integrity
+/// match the files, `.gz`/`.br` siblings over 1 kB, and a preload list per
+/// route that covers every static import, dependencies first.
+#[test]
+fn v3_build_writes_manifest_v3_with_entries_preload_and_sizes() {
+    let t = tempfile::tempdir().unwrap();
+    let dir = t.path();
+    app(dir);
+    let out = build(dir);
+    assert!(out.status.success(), "{}", text(&out));
+    let m = manifest(dir);
+    let pledge_dir = dir.join(".pledge");
+    assert_eq!(m["schema_version"], 3);
+    assert_eq!(m["pledgepack_version"], env!("CARGO_PKG_VERSION"));
+    assert_eq!(env!("CARGO_PKG_VERSION"), "0.6.0");
+    assert!(
+        m["frontend"].is_array() && m["api"].is_array(),
+        "v1 fields kept"
+    );
+    assert!(
+        m["build"]["inputs_hash"]
+            .as_str()
+            .unwrap()
+            .starts_with("sha256-")
+    );
+
+    // entries
+    let entries = m["entries"].as_object().unwrap();
+    let ids: BTreeSet<&str> = entries.keys().map(|s| s.as_str()).collect();
+    assert_eq!(
+        ids,
+        BTreeSet::from(["runtime", "route:/orders", "island:OrdersTable"])
+    );
+    for (id, e) in entries {
+        let file = e["file"].as_str().unwrap();
+        assert!(
+            file.starts_with("client/") && file.ends_with(".js"),
+            "{file}"
+        );
+        let bytes = std::fs::read(pledge_dir.join(file)).unwrap();
+        assert_eq!(e["bytes"], bytes.len() as u64, "{id}");
+        assert_eq!(e["integrity"], sri(&bytes), "{id}");
+        assert!(e["gzip"].as_u64().unwrap() > 0 && e["brotli"].as_u64().unwrap() > 0);
+        let code = String::from_utf8(bytes.clone()).unwrap();
+        assert_eq!(strs(&e["imports"]), static_imports(&code), "{id}: imports");
+        if bytes.len() > 1024 {
+            let gz = std::fs::read(pledge_dir.join(format!("{file}.gz"))).unwrap();
+            let br = std::fs::read(pledge_dir.join(format!("{file}.br"))).unwrap();
+            assert_eq!(
+                e["gzip"],
+                gz.len() as u64,
+                "{id}: gzip size is the .gz file"
+            );
+            assert_eq!(
+                e["brotli"],
+                br.len() as u64,
+                "{id}: brotli size is the .br file"
+            );
+        }
+    }
+    assert_eq!(entries["route:/orders"]["kind"], "route");
+    assert_eq!(entries["island:OrdersTable"]["kind"], "island");
+
+    // routes
+    let orders = route(&m, "/orders");
+    assert_eq!(
+        strs(&orders["entries"]),
+        ["runtime", "route:/orders", "island:OrdersTable"]
+    );
+    let preload = strs(&orders["preload"]);
+    for id in ["runtime", "route:/orders", "island:OrdersTable"] {
+        assert!(preload.contains(&entries[id]["file"].as_str().unwrap().to_string()));
+    }
+    // dependencies before dependents, every static import covered
+    for (i, f) in preload.iter().enumerate() {
+        let code = std::fs::read_to_string(pledge_dir.join(f)).unwrap();
+        for imp in static_imports(&code) {
+            let j = preload
+                .iter()
+                .position(|p| p == &imp)
+                .unwrap_or_else(|| panic!("{f} imports {imp}, which is not preloaded"));
+            assert!(j < i, "{imp} must come before {f}");
+        }
+    }
+    let mut raw = 0;
+    let mut gzip = 0;
+    let mut brotli = 0;
+    for f in &preload {
+        let b = std::fs::read(pledge_dir.join(f)).unwrap();
+        raw += b.len() as u64;
+        gzip += pledgepack_core::compression::gzip_bytes(&b).len() as u64;
+        brotli += pledgepack_core::compression::brotli_bytes(&b).len() as u64;
+    }
+    assert_eq!(orders["js_transfer"]["raw"], raw);
+    assert_eq!(orders["js_transfer"]["gzip"], gzip);
+    assert_eq!(orders["js_transfer"]["brotli"], brotli);
+    assert_eq!(orders["js_bytes"], raw, "js_bytes equals js_transfer.raw");
+    let scripts: Vec<String> = orders["client_assets"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|a| a["kind"] == "script")
+        .map(|a| a["file"].as_str().unwrap().to_string())
+        .collect();
+    assert_eq!(scripts, preload, "v2 client_assets keep their meaning");
+
+    // PJ-104: a route with no route/island entry ships no JS; API routes too.
+    for p in ["/", "/api/orders"] {
+        let r = route(&m, p);
+        assert!(strs(&r["entries"]).is_empty(), "{p}");
+        assert!(strs(&r["preload"]).is_empty(), "{p}");
+        assert_eq!(r["js_bytes"], 0);
+        assert_eq!(r["js_transfer"]["brotli"], 0);
+        assert!(r["client_assets"].as_array().unwrap().is_empty());
+    }
+
+    // lazy chunk with integrity
+    let lazy = m["lazy"].as_object().unwrap();
+    assert_eq!(lazy.len(), 1, "{lazy:?}");
+    let (lf, li) = lazy.iter().next().unwrap();
+    assert!(lf.starts_with("client/lazy-chart."), "{lf}");
+    assert!(!preload.contains(lf), "lazy chunks are not preloaded");
+    assert_eq!(li, &sri(&std::fs::read(pledge_dir.join(lf)).unwrap()));
+
+    // licences
+    assert_eq!(m["licenses_file"], "client/LICENSES.txt");
+    let lic = std::fs::read_to_string(pledge_dir.join("client/LICENSES.txt")).unwrap();
+    assert!(lic.contains("tiny@1.2.3: MIT"), "{lic}");
+
+    // .gz/.br only over 1 kB; nothing but client files under client/
+    for e in std::fs::read_dir(pledge_dir.join("client")).unwrap() {
+        let p = e.unwrap().path();
+        let name = p.file_name().unwrap().to_string_lossy().to_string();
+        if name.ends_with(".gz") || name.ends_with(".br") {
+            continue;
+        }
+        let len = std::fs::metadata(&p).unwrap().len();
+        let gz = p.with_file_name(format!("{name}.gz"));
+        assert_eq!(gz.exists(), len > 1024, "{name} ({len} bytes)");
+        assert!(!name.contains("server"), "{name}");
+    }
+    // pledgejs's own files in the out dir survive the build
+    assert!(dir.join(".pledge/build-policy.json").is_file());
+    assert!(dir.join(".pledge/gen/client/runtime.tsx").is_file());
+    assert!(!dir.join(".pledge/gen/__pledge_router.tsx").exists());
+    assert!(
+        !dir.join(".pledge/index.html").exists(),
+        "§5: no HTML with a policy"
+    );
+
+    let d = diagnostics(dir);
+    assert_eq!(d["schema_version"], 2);
+}
+
+/// Goal 101: the emitted chunks run. Loading the `/orders` entries in
+/// order (as the HTML would) executes the runtime, the route, the island
+/// and, on demand, the lazy chunk. Skipped when `node` is not installed.
+#[test]
+fn v3_chunks_execute_in_node() {
+    if Command::new("node").arg("--version").output().is_err() {
+        eprintln!("node not installed; skipping");
+        return;
+    }
+    let t = tempfile::tempdir().unwrap();
+    let dir = t.path();
+    app(dir);
+    let out = build(dir);
+    assert!(out.status.success(), "{}", text(&out));
+    let m = manifest(dir);
+    let files: Vec<String> = strs(&route(&m, "/orders")["entries"])
+        .iter()
+        .map(|id| m["entries"][id]["file"].as_str().unwrap().to_string())
+        .collect();
+    let script = format!(
+        "const base = {:?};\nfor (const f of {:?}) await import(new URL(f, base).href);\nawait new Promise((r) => setTimeout(r, 50));\nconsole.log(JSON.stringify(globalThis.__log));\n",
+        format!(
+            "file:///{}/",
+            dir.join(".pledge")
+                .to_string_lossy()
+                .replace('\\', "/")
+                .trim_start_matches('/')
+        ),
+        files
+    );
+    write(dir, "run.mjs", &script);
+    let o = Command::new("node")
+        .arg("run.mjs")
+        .current_dir(dir)
+        .output()
+        .unwrap();
+    assert!(o.status.success(), "{}", text(&o));
+    let log: Vec<String> = serde_json::from_str(String::from_utf8_lossy(&o.stdout).trim()).unwrap();
+    assert_eq!(log[0], "runtime:1505");
+    assert_eq!(log[1], "orders-page:n=1:1505");
+    assert!(log.contains(&"table:n=2".to_string()), "{log:?}");
+    assert!(
+        log.contains(&"chart".to_string()),
+        "lazy chunk loaded through __pp.dyn: {log:?}"
+    );
+    assert_eq!(log.len(), 4);
+}
+
+/// Goal 102: twenty routes, each with its own module, sharing a library.
+/// No route's preload contains another route's code.
+#[test]
+fn v3_twenty_routes_never_load_each_others_code() {
+    let t = tempfile::tempdir().unwrap();
+    let dir = t.path();
+    let mut entries = Vec::new();
+    for i in 0..20 {
+        write(
+            dir,
+            &format!("app/r{i}/page.tsx"),
+            &format!("export default function P() {{ return 'r{i}'; }}\n"),
+        );
+        write(
+            dir,
+            &format!("lib/only{i}.ts"),
+            &format!("export const only = 'ONLY_ROUTE_{i}_CODE';\n"),
+        );
+        write(
+            dir,
+            &format!(".pledge/gen/client/routes/r{i}.tsx"),
+            &format!(
+                "import {{ only }} from '../../../../lib/only{i}';\nimport {{ shared }} from '../../../../lib/shared';\nconsole.log(only, shared);\n"
+            ),
+        );
+        entries.push(format!(
+            r#"{{ "id": "route:/r{i}", "kind": "route", "file": ".pledge/gen/client/routes/r{i}.tsx", "routes": ["/r{i}"] }}"#
+        ));
+    }
+    write(
+        dir,
+        "lib/shared.ts",
+        "export const shared = 'SHARED_CODE';\n",
+    );
+    write(
+        dir,
+        ".pledge/gen/client/runtime.tsx",
+        "console.log('rt');\n",
+    );
+    write(
+        dir,
+        ".pledge/build-policy.json",
+        &format!(
+            r#"{{ "schema_version": 2, "entries": [{{ "id": "runtime", "kind": "runtime", "file": ".pledge/gen/client/runtime.tsx" }}, {}] }}"#,
+            entries.join(",")
+        ),
+    );
+    let out = build(dir);
+    assert!(out.status.success(), "{}", text(&out));
+    let m = manifest(dir);
+    for i in 0..20 {
+        let r = route(&m, &format!("/r{i}"));
+        let code: String = strs(&r["preload"])
+            .iter()
+            .map(|f| std::fs::read_to_string(dir.join(".pledge").join(f)).unwrap())
+            .collect();
+        assert!(code.contains(&format!("ONLY_ROUTE_{i}_CODE")));
+        assert!(code.contains("SHARED_CODE"));
+        for j in (0..20).filter(|j| *j != i) {
+            assert!(
+                !code.contains(&format!("ONLY_ROUTE_{j}_CODE")),
+                "route /r{i} loads route /r{j}'s code"
+            );
+        }
+        assert_eq!(
+            strs(&r["entries"]),
+            ["runtime".to_string(), format!("route:/r{i}")]
+        );
+    }
+}
+
+/// Goal 103: a page with one island loads the runtime and that island's
+/// chunk (plus shared code) — not the other island.
+#[test]
+fn v3_island_page_loads_runtime_and_its_island_only() {
+    let t = tempfile::tempdir().unwrap();
+    let dir = t.path();
+    write(dir, "app/a/page.tsx", "export default () => 'a';\n");
+    write(
+        dir,
+        ".pledge/gen/client/runtime.tsx",
+        "console.log('RUNTIME_CODE');\n",
+    );
+    write(
+        dir,
+        ".pledge/gen/client/islands/A.tsx",
+        "console.log('ISLAND_A_CODE');\n",
+    );
+    write(
+        dir,
+        ".pledge/gen/client/islands/B.tsx",
+        "console.log('ISLAND_B_CODE');\n",
+    );
+    write(
+        dir,
+        ".pledge/build-policy.json",
+        r#"{ "schema_version": 2, "entries": [
+            { "id": "runtime", "kind": "runtime", "file": ".pledge/gen/client/runtime.tsx" },
+            { "id": "island:A", "kind": "island", "file": ".pledge/gen/client/islands/A.tsx", "routes": ["/a"] },
+            { "id": "island:B", "kind": "island", "file": ".pledge/gen/client/islands/B.tsx", "routes": ["/b"] } ] }"#,
+    );
+    let out = build(dir);
+    assert!(out.status.success(), "{}", text(&out));
+    let m = manifest(dir);
+    let r = route(&m, "/a");
+    assert_eq!(strs(&r["entries"]), ["runtime", "island:A"]);
+    let preload = strs(&r["preload"]);
+    assert_eq!(
+        preload,
+        [
+            m["entries"]["runtime"]["file"].as_str().unwrap(),
+            m["entries"]["island:A"]["file"].as_str().unwrap()
+        ]
+    );
+    let code: String = preload
+        .iter()
+        .map(|f| std::fs::read_to_string(dir.join(".pledge").join(f)).unwrap())
+        .collect();
+    assert!(code.contains("ISLAND_A_CODE") && code.contains("RUNTIME_CODE"));
+    assert!(!code.contains("ISLAND_B_CODE"));
+}
+
+/// CONTRACT-V3 §3 PP-ENT-001: a missing entry file exits 3 with a v2
+/// diagnostic naming the file.
+#[test]
+fn v3_missing_entry_file_is_ent_001() {
+    let t = tempfile::tempdir().unwrap();
+    let dir = t.path();
+    app(dir);
+    std::fs::remove_file(dir.join(".pledge/gen/client/islands/OrdersTable.tsx")).unwrap();
+    let out = build(dir);
+    assert_eq!(out.status.code(), Some(3), "{}", text(&out));
+    let d = diagnostics(dir);
+    assert_eq!(d["schema_version"], 2);
+    assert_eq!(codes(&d), ["PP-ENT-001"]);
+    assert_eq!(
+        d["diagnostics"][0]["file"],
+        ".pledge/gen/client/islands/OrdersTable.tsx"
+    );
+    assert_eq!(d["diagnostics"][0]["docs"], "PP-ENT-001");
+}
+
+/// CONTRACT-V3 §3 PP-ENT-001 for a malformed entry, and PP-POL-001 for a
+/// malformed v2 policy, both with diagnostics v2.
+#[test]
+fn v3_invalid_entries_and_policy_exit_3() {
+    let t = tempfile::tempdir().unwrap();
+    let dir = t.path();
+    app(dir);
+    write(
+        dir,
+        ".pledge/build-policy.json",
+        r#"{"schema_version":2,"entries":[{"id":"x","kind":"widget","file":"a.tsx"}]}"#,
+    );
+    let out = build(dir);
+    assert_eq!(out.status.code(), Some(3), "{}", text(&out));
+    let d = diagnostics(dir);
+    assert_eq!(d["schema_version"], 2);
+    assert_eq!(codes(&d), ["PP-ENT-001"]);
+    write(
+        dir,
+        ".pledge/build-policy.json",
+        r#"{"schema_version":2,"nope":1}"#,
+    );
+    let out = build(dir);
+    assert_eq!(out.status.code(), Some(3), "{}", text(&out));
+    let d = diagnostics(dir);
+    assert_eq!(d["schema_version"], 2);
+    assert_eq!(codes(&d), ["PP-POL-001"]);
+}
+
+/// CONTRACT-V3 §3 PP-BND-002: a client entry that imports an API route
+/// module (a server-only entry) fails the build.
+#[test]
+fn v3_client_entry_reaching_server_entry_is_bnd_002() {
+    let t = tempfile::tempdir().unwrap();
+    let dir = t.path();
+    app(dir);
+    write(
+        dir,
+        ".pledge/gen/client/islands/OrdersTable.tsx",
+        "import { GET } from '../../../../app/api/orders/route';\nconsole.log(GET);\n",
+    );
+    let out = build(dir);
+    assert_eq!(out.status.code(), Some(3), "{}", text(&out));
+    let d = diagnostics(dir);
+    assert_eq!(codes(&d), ["PP-BND-002"]);
+    let x = &d["diagnostics"][0];
+    assert_eq!(x["module"], "app/api/orders/route.ts");
+    assert_eq!(x["route"], "/orders");
+    assert_eq!(x["file"], "app/api/orders/route.ts");
+}
+
+/// Goal 170 / CONTRACT-V3 §3 PP-SEC-003: a seeded key in client output
+/// fails the build with the file, line and column.
+#[test]
+fn v3_seeded_key_in_output_is_sec_003() {
+    let t = tempfile::tempdir().unwrap();
+    let dir = t.path();
+    app(dir);
+    let fake_key = format!("sk_live_{}", "4eC39HqLyjWDarjtT1zdp7dc");
+    write(
+        dir,
+        "lib/fmt.ts",
+        &format!("export const fmt = (n: number) => 'n=' + n + {fake_key:?};\n"),
+    );
+    let out = build(dir);
+    assert_eq!(out.status.code(), Some(3), "{}", text(&out));
+    let d = diagnostics(dir);
+    assert!(codes(&d).iter().all(|c| c == "PP-SEC-003"), "{d}");
+    let x = &d["diagnostics"][0];
+    assert!(x["file"].as_str().unwrap().starts_with("client/"));
+    assert!(x["line"].as_u64().unwrap() >= 1 && x["column"].as_u64().unwrap() > 1);
+    assert!(
+        !d.to_string().contains(&fake_key),
+        "the diagnostic never repeats the secret"
+    );
+}
+
+/// Goal 106 / CONTRACT-V3 §2 `js_budgets.measure`: budgets compare the
+/// chosen measure and report raw bytes too.
+#[test]
+fn v3_js_budget_uses_brotli_and_reports_raw() {
+    let t = tempfile::tempdir().unwrap();
+    let dir = t.path();
+    app(dir);
+    // Strict mode: over budget is an error.
+    policy(
+        dir,
+        r#", "js_budgets": { "measure": "brotli", "default": 100000, "routes": { "/orders": 500 } }"#,
+    );
+    let out = build(dir);
+    assert_eq!(out.status.code(), Some(3), "{}", text(&out));
+    let d = diagnostics(dir);
+    assert_eq!(codes(&d), ["PP-BUD-001"]);
+    let msg = d["diagnostics"][0]["message"].as_str().unwrap();
+    assert!(msg.contains("(brotli; raw "), "{msg}");
+    assert_eq!(d["diagnostics"][0]["route"], "/orders");
+    // The same raw size passes when the budget counts brotli bytes.
+    policy(
+        dir,
+        r#", "js_budgets": { "measure": "raw", "default": 100000, "routes": { "/orders": 500 } }"#,
+    );
+    let out = build(dir);
+    assert_eq!(out.status.code(), Some(3));
+    policy(
+        dir,
+        r#", "js_budgets": { "measure": "brotli", "default": 100000, "routes": { "/orders": 100000 } }"#,
+    );
+    let out = build(dir);
+    assert!(out.status.success(), "{}", text(&out));
+    let m = manifest(dir);
+    let tr = &route(&m, "/orders")["js_transfer"];
+    assert!(tr["brotli"].as_u64().unwrap() < tr["raw"].as_u64().unwrap());
+}
+
+/// Goal 118 (client part) / CONTRACT §7 with v3 output: two builds are
+/// byte-identical (manifest, chunks, .gz/.br siblings).
+#[test]
+fn v3_build_is_reproducible() {
+    let t = tempfile::tempdir().unwrap();
+    let dir = t.path();
+    app(dir);
+    let snap = |dir: &Path| -> BTreeMap<String, Vec<u8>> {
+        let mut out = BTreeMap::new();
+        let base = dir.join(".pledge");
+        let mut stack = vec![base.clone()];
+        while let Some(d) = stack.pop() {
+            for e in std::fs::read_dir(d).unwrap() {
+                let p = e.unwrap().path();
+                if p.is_dir() {
+                    stack.push(p);
+                } else {
+                    let rel = p
+                        .strip_prefix(&base)
+                        .unwrap()
+                        .to_string_lossy()
+                        .replace('\\', "/");
+                    out.insert(rel, std::fs::read(&p).unwrap());
+                }
+            }
+        }
+        out
+    };
+    assert!(build(dir).status.success());
+    let a = snap(dir);
+    assert!(build(dir).status.success());
+    let b = snap(dir);
+    assert_eq!(a.keys().collect::<Vec<_>>(), b.keys().collect::<Vec<_>>());
+    for (k, v) in &a {
+        assert!(v == &b[k], "{k} differs between builds");
+    }
+}
+
+/// CONTRACT-V3 §8 golden files: a real build writes every key the golden
+/// manifest v3 has (top level, `entries[*]`, `routes[*]`, `js_transfer`).
+#[test]
+fn built_manifest_has_golden_shape() {
+    let golden: Value = serde_json::from_str(include_str!(
+        "../../../tests/fixtures/contract-v3/manifest-v3.json"
+    ))
+    .unwrap();
+    let t = tempfile::tempdir().unwrap();
+    let dir = t.path();
+    app(dir);
+    let out = build(dir);
+    assert!(out.status.success(), "{}", text(&out));
+    let m = manifest(dir);
+    let keys = |v: &Value| -> BTreeSet<String> { v.as_object().unwrap().keys().cloned().collect() };
+    let missing: Vec<_> = keys(&golden)
+        .difference(&keys(&m))
+        .filter(|k| *k != "server")
+        .cloned()
+        .collect();
+    assert!(missing.is_empty(), "top-level keys missing: {missing:?}");
+    let ge = golden["entries"]
+        .as_object()
+        .unwrap()
+        .values()
+        .next()
+        .unwrap();
+    for e in m["entries"].as_object().unwrap().values() {
+        assert_eq!(keys(e), keys(ge));
+    }
+    let gr = route(&golden, "/orders");
+    assert_eq!(keys(route(&m, "/orders")), keys(gr));
+    assert_eq!(
+        keys(&route(&m, "/orders")["js_transfer"]),
+        keys(&gr["js_transfer"])
+    );
+}

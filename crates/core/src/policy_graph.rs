@@ -363,6 +363,22 @@ pub fn analyze(input: &GraphInput<'_>) -> GraphReport {
             roots.push(f.clone());
         }
     }
+    // CONTRACT-V3 §2: explicit client and server entries are roots too
+    // (they usually live under `.pledge/gen/`, which `walk` may skip).
+    for e in &policy.entries {
+        let p = root.join(&e.file);
+        if p.is_file() {
+            let p = p.canonicalize().unwrap_or(p);
+            client_roots.push(p.clone());
+            roots.push(p);
+        }
+    }
+    for e in policy.server_entries() {
+        let p = root.join(&e.file);
+        if p.is_file() {
+            roots.push(p.canonicalize().unwrap_or(p));
+        }
+    }
     roots.sort();
     roots.dedup();
     client_roots.sort();
@@ -595,6 +611,17 @@ pub fn analyze(input: &GraphInput<'_>) -> GraphReport {
             report
                 .route_capabilities
                 .insert(route.clone(), grant_for(&nodes[i]));
+        }
+    }
+    // v2 client entries name their routes.
+    for e in &policy.entries {
+        if let Some(route) = e.routes.first()
+            && let Some((i, _)) = nodes
+                .iter()
+                .enumerate()
+                .find(|(_, n)| n.owner == Owner::App && n.key == e.file)
+        {
+            route_of_root.entry(i).or_insert_with(|| route.clone());
         }
     }
     // Every module reachable from a route file inherits the first route.
@@ -835,8 +862,47 @@ pub fn analyze(input: &GraphInput<'_>) -> GraphReport {
         }
     };
     let mut reported_markers: BTreeSet<(usize, String)> = BTreeSet::new();
+    // PP-BND-002 (CONTRACT-V3 §3): server entries that are server-only —
+    // every id except `server:route:*`, whose page module is also the
+    // source of its route's hydration code — and not a client entry file.
+    let client_entry_files: BTreeSet<&str> =
+        policy.entries.iter().map(|e| e.file.as_str()).collect();
+    let server_only_entries: BTreeMap<&str, &str> = policy
+        .server_entries()
+        .iter()
+        .filter(|e| !e.id.starts_with("server:route:"))
+        .filter(|e| !client_entry_files.contains(e.file.as_str()))
+        .map(|e| (e.file.as_str(), e.id.as_str()))
+        .collect();
     while let Some(i) = q.pop_front() {
         let n = &nodes[i];
+        if n.owner == Owner::App
+            && !client_root_ids.contains(&i)
+            && let Some(id) = server_only_entries.get(n.key.as_str())
+        {
+            let chain = chain_of(i, &prev);
+            let mut d = Diagnostic::new(
+                codes::SERVER_ENTRY_IN_CLIENT,
+                Severity::Error,
+                format!(
+                    "server entry {} ({id}) is reachable from client entry {}",
+                    n.key, chain[0]
+                ),
+            );
+            d.module = Some(n.key.clone());
+            d.import_chain = chain;
+            // The route is the client entry's, not the server entry's own.
+            let mut top = i;
+            while let Some(&p) = prev.get(&top) {
+                top = p;
+            }
+            d.route = route_of_root
+                .get(&top)
+                .cloned()
+                .or_else(|| route_for_chain(i, &prev));
+            report.diagnostics.push(d);
+            continue;
+        }
         // Server-only module pulled into the client graph: stop here.
         if n.owner == Owner::App && server_globs.is_match(&n.key) && !client_root_ids.contains(&i) {
             let mut d = Diagnostic::new(
@@ -1178,6 +1244,56 @@ new Function("return 1");
             .collect();
         assert_eq!(sec2.len(), 1, "{:#?}", r.diagnostics);
         assert!(sec2[0].message.contains("STRIPE_KEY"));
+    }
+
+    #[test]
+    fn v2_entries_are_client_roots_and_server_entries_are_bnd_002() {
+        let t = tempfile::tempdir().unwrap();
+        let root = t.path();
+        write(
+            root,
+            ".pledge/gen/client/routes/orders.tsx",
+            "import Page from '../../../../app/orders/page';\nimport { list } from '../../../../app/api/orders/route';\nexport { Page, list };\n",
+        );
+        write(
+            root,
+            "app/orders/page.tsx",
+            "export default function P() { return 1; }\n",
+        );
+        write(
+            root,
+            "app/api/orders/route.ts",
+            "export function list() { return []; }\n",
+        );
+        let policy = BuildPolicy::parse(
+            r#"{"schema_version":2,
+                "entries":[{"id":"route:/orders","kind":"route","file":".pledge/gen/client/routes/orders.tsx","routes":["/orders"]}],
+                "server":{"entries":[
+                    {"id":"server:route:/orders","file":"app/orders/page.tsx"},
+                    {"id":"server:api:/api/orders","file":"app/api/orders/route.ts"}]}}"#,
+        )
+        .unwrap();
+        let report = analyze(&GraphInput {
+            root,
+            policy: &policy,
+            routes: vec![],
+            exclude: vec![root.join(".pledge")],
+        });
+        let bnd: Vec<_> = report
+            .diagnostics
+            .iter()
+            .filter(|d| d.code == codes::SERVER_ENTRY_IN_CLIENT)
+            .collect();
+        assert_eq!(bnd.len(), 1, "{:?}", report.diagnostics);
+        assert_eq!(bnd[0].module.as_deref(), Some("app/api/orders/route.ts"));
+        assert_eq!(bnd[0].route.as_deref(), Some("/orders"));
+        assert_eq!(
+            bnd[0].import_chain,
+            [
+                ".pledge/gen/client/routes/orders.tsx",
+                "app/api/orders/route.ts"
+            ]
+        );
     }
 
     #[test]

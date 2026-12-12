@@ -132,6 +132,81 @@ pub const RUNTIME_PRELUDE: &str = concat!(
     "})();\n",
 );
 
+/// Runtime prelude of CONTRACT-V3 client chunks (ES modules under
+/// `client/`). Same registry as [`RUNTIME_PRELUDE`]; `dyn` differs:
+///
+/// - a module already registered (its chunk was loaded statically) is
+///   required directly;
+/// - otherwise `chunks[id]` is a list of `[url, integrity]` pairs — the
+///   lazy chunk first, then every chunk it imports. Each is fetched through
+///   a `<link rel=modulepreload integrity>` first, so a tampered chunk fails
+///   its SRI check and the browser refuses to run it (the module map keeps
+///   the failed fetch, so the following `import()` fails too). Without a
+///   DOM (a worker) the pairs are imported directly.
+///
+/// No DOM sink takes a string here: `link.href`/`integrity` are not
+/// Trusted Types sinks, so the runtime needs no policy (CONTRACT §6).
+pub const RUNTIME_PRELUDE_V3: &str = concat!(
+    "// pledgepack module runtime\n",
+    "!(function(){\n",
+    "var P=globalThis.__pp||(globalThis.__pp={m:{},c:{},chunks:{}});\n",
+    "P.chunks=P.chunks||{};\n",
+    "if(P.def)return;\n",
+    "P.def=function(id,f){P.m[id]=f};\n",
+    "P.req=function(id){\n",
+    "  var c=P.c[id];if(c)return c.exports;\n",
+    "  var f=P.m[id];\n",
+    "  if(!f){if(typeof require===\"function\")return require(id);\n",
+    "    throw new Error(\"[pledgepack] cannot find module: \"+id)}\n",
+    "  var m={id:id,exports:{}};P.c[id]=m;\n",
+    "  f.call(m.exports,m,m.exports,P.req);\n",
+    "  return m.exports\n",
+    "};\n",
+    "P.d=function(m){return m&&m.__esModule?m.default:m};\n",
+    "P.live=function(e){var A=arguments;\n",
+    "  for(var i=1;i+1<A.length;i+=2)\n",
+    "    Object.defineProperty(e,A[i],{enumerable:true,configurable:true,get:A[i+1]})\n",
+    "};\n",
+    "P.star=function(e,m){if(!m)return;\n",
+    "  for(var k in m)\n",
+    "    if(k!==\"default\"&&k!==\"__esModule\"&&!Object.prototype.hasOwnProperty.call(e,k))\n",
+    "      (function(k){P.live(e,k,function(){return m[k]})})(k)\n",
+    "};\n",
+    "P.pre=function(e){var d=globalThis.document;\n",
+    "  if(!d||!d.head||!e[1])return;\n",
+    "  return new Promise(function(ok,no){var l=d.createElement(\"link\");\n",
+    "    l.rel=\"modulepreload\";l.crossOrigin=\"anonymous\";l.integrity=e[1];\n",
+    "    l.onload=ok;l.onerror=function(){no(new Error(\"[pledgepack] integrity check failed: \"+e[0]))};\n",
+    "    l.href=e[0];d.head.appendChild(l)})\n",
+    "};\n",
+    "P.dyn=function(id){\n",
+    "  if(P.m[id])return Promise.resolve().then(function(){return P.req(id)});\n",
+    "  var f=P.chunks[id];\n",
+    "  if(!f)return Promise.reject(new Error(\"[pledgepack] no chunk for module: \"+id));\n",
+    "  return Promise.all(f.map(P.pre)).then(function(){return import(f[0][0])})\n",
+    "    .then(function(){return P.req(id)})\n",
+    "};\n",
+    "})();\n",
+);
+
+/// The CONTRACT-V3 lazy-chunk map, an ES module under `client/`:
+/// module key → `[[url, integrity], …]` (the lazy chunk first, then the
+/// chunks it imports). URLs resolve against the map's own URL, so the
+/// client directory can be served under any prefix.
+pub fn lazy_map_code(map: &[(String, Vec<(String, String)>)]) -> String {
+    let mut s = String::from(
+        "// pledgepack lazy-chunk map (integrity-checked loads)\nvar P=globalThis.__pp||(globalThis.__pp={m:{},c:{},chunks:{}});\nP.chunks=P.chunks||{};\nvar u=function(f){return new URL(f,import.meta.url).href};\n",
+    );
+    for (k, files) in map {
+        let list: Vec<String> = files
+            .iter()
+            .map(|(f, i)| format!("[u({}),{}]", js_str(&format!("./{f}")), js_str(i)))
+            .collect();
+        s.push_str(&format!("P.chunks[{}]=[{}];\n", js_str(k), list.join(",")));
+    }
+    s
+}
+
 /// Quote a string for embedding in generated JS.
 ///
 /// `<` is escaped as `<` so the literal is safe to embed inside an

@@ -1,6 +1,10 @@
 //! PledgeStack build policy (input) and build diagnostics (output).
 //!
-//! CONTRACT.md §3 and §4 (cross-repo interface v2). pledgejs writes
+//! CONTRACT.md §3 and §4 (cross-repo interface v2), extended by
+//! CONTRACT-V3.md §2 (policy v2: `entries`, `server`, transfer-size budgets,
+//! `strict_dynamic`, output secret scan, `integrity`, `dev`) and §3
+//! (diagnostics v2: `file`, `line`, `column`, `frame`, `package`, `host`,
+//! `docs`). A v1 policy keeps the 0.5.0 behaviour exactly. pledgejs writes
 //! `.pledge/build-policy.json` and passes `--policy <path>`; pledgepack
 //! validates it (PP-POL-001), runs the graph checks in [`crate::policy_graph`]
 //! and writes `.pledge/build-diagnostics.json`. Any error-severity diagnostic
@@ -10,10 +14,16 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
-/// Supported `build-policy.json` `schema_version`.
+/// Original `build-policy.json` `schema_version` (CONTRACT v2), still accepted.
 pub const BUILD_POLICY_SCHEMA_VERSION: u32 = 1;
-/// `build-diagnostics.json` `schema_version`.
+/// Policy `schema_version` of CONTRACT-V3 §2.
+pub const BUILD_POLICY_SCHEMA_VERSION_V2: u32 = 2;
+/// `build-diagnostics.json` `schema_version` written for a v1 policy.
 pub const DIAGNOSTICS_SCHEMA_VERSION: u32 = 1;
+/// `build-diagnostics.json` `schema_version` written for a v2 policy (CONTRACT-V3 §3).
+pub const DIAGNOSTICS_SCHEMA_VERSION_V2: u32 = 2;
+/// Top-level keys only a v2 policy may use.
+const V2_ONLY_KEYS: &[&str] = &["entries", "server", "integrity", "dev"];
 /// Process exit code when any error-severity diagnostic was produced.
 pub const DIAGNOSTICS_EXIT_CODE: i32 = 3;
 /// Project-relative location of the diagnostics file.
@@ -28,6 +38,29 @@ pub mod codes {
     pub const BUDGET: &str = "PP-BUD-001";
     pub const CSP_INLINE: &str = "PP-CSP-001";
     pub const POLICY: &str = "PP-POL-001";
+    /// CONTRACT-V3 §3: a secret-looking token in an emitted client file.
+    pub const SECRET_OUTPUT: &str = "PP-SEC-003";
+    /// CONTRACT-V3 §3: a `node_modules` package does not match the lockfile.
+    pub const INTEGRITY: &str = "PP-INT-001";
+    /// CONTRACT-V3 §3: invalid or missing entry in `entries` / `server.entries`.
+    pub const ENTRY: &str = "PP-ENT-001";
+    /// CONTRACT-V3 §3: a client entry reaches a server-only entry module.
+    pub const SERVER_ENTRY_IN_CLIENT: &str = "PP-BND-002";
+
+    /// Every code pledgepack can emit (docs/diagnostics/<code>.md each).
+    pub const ALL: &[&str] = &[
+        CAPABILITY,
+        SECRET_MODULE,
+        SECRET_ENV,
+        SECRET_OUTPUT,
+        BOUNDARY,
+        SERVER_ENTRY_IN_CLIENT,
+        BUDGET,
+        CSP_INLINE,
+        POLICY,
+        INTEGRITY,
+        ENTRY,
+    ];
 }
 
 /// Keys that must never appear anywhere in a policy document.
@@ -53,6 +86,9 @@ pub struct ServerOnlyPolicy {
 pub struct SecretsPolicy {
     pub markers: Vec<String>,
     pub public_env_prefix: String,
+    /// v2: scan every emitted client file for secret-looking tokens (PP-SEC-003).
+    #[serde(skip_serializing_if = "is_false")]
+    pub scan_output: bool,
 }
 
 impl Default for SecretsPolicy {
@@ -60,8 +96,13 @@ impl Default for SecretsPolicy {
         Self {
             markers: Vec::new(),
             public_env_prefix: "PUBLIC_".into(),
+            scan_output: false,
         }
     }
+}
+
+fn is_false(b: &bool) -> bool {
+    !*b
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
@@ -78,10 +119,32 @@ pub struct CapabilitiesPolicy {
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
 pub struct JsBudgets {
+    /// v2: what the budget counts (`raw`, the v1 behaviour, `gzip` or `brotli`).
+    pub measure: BudgetMeasure,
     /// Default per-route JS budget in bytes (`None` = no budget).
     pub default: Option<u64>,
     /// Route path → budget in bytes.
     pub routes: BTreeMap<String, u64>,
+}
+
+/// `js_budgets.measure` (CONTRACT-V3 §2).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum BudgetMeasure {
+    #[default]
+    Raw,
+    Gzip,
+    Brotli,
+}
+
+impl BudgetMeasure {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            BudgetMeasure::Raw => "raw",
+            BudgetMeasure::Gzip => "gzip",
+            BudgetMeasure::Brotli => "brotli",
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -98,6 +161,9 @@ pub enum InlineScripts {
 pub struct CspPolicy {
     pub inline_scripts: InlineScripts,
     pub trusted_types_policies: Vec<String>,
+    /// v2: emit a loader that works under `'strict-dynamic'` (PP-177).
+    #[serde(skip_serializing_if = "is_false")]
+    pub strict_dynamic: bool,
 }
 
 impl Default for CspPolicy {
@@ -105,6 +171,122 @@ impl Default for CspPolicy {
         Self {
             inline_scripts: InlineScripts::Forbid,
             trusted_types_policies: vec!["pledge".into(), "pledge#hmr".into()],
+            strict_dynamic: false,
+        }
+    }
+}
+
+/// `entries[].kind` (CONTRACT-V3 §2).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, PartialOrd, Ord, Hash)]
+#[serde(rename_all = "lowercase")]
+pub enum EntryKind {
+    /// Loaded on every page that has any island or route entry.
+    Runtime,
+    /// Route-level hydration for the listed routes.
+    Route,
+    /// One interactive component, hydrated on its own.
+    Island,
+}
+
+impl EntryKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            EntryKind::Runtime => "runtime",
+            EntryKind::Route => "route",
+            EntryKind::Island => "island",
+        }
+    }
+}
+
+/// One client entry of a v2 policy.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PolicyEntry {
+    pub id: String,
+    pub kind: EntryKind,
+    /// Project-relative entry file (POSIX separators).
+    pub file: String,
+    /// Routes this entry hydrates (route / island kinds).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub routes: Vec<String>,
+}
+
+/// One server entry of a v2 policy.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ServerEntry {
+    pub id: String,
+    pub file: String,
+}
+
+/// `server.externals`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ExternalsPolicy {
+    /// Keep packages with native addons or install scripts external.
+    pub auto: bool,
+    /// More packages that always stay external.
+    pub always: Vec<String>,
+}
+
+impl Default for ExternalsPolicy {
+    fn default() -> Self {
+        Self {
+            auto: true,
+            always: Vec::new(),
+        }
+    }
+}
+
+/// `server` block of a v2 policy (CONTRACT-V3 §2, §4).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ServerPolicy {
+    pub entries: Vec<ServerEntry>,
+    /// Node target, `node<major>`.
+    pub target: String,
+    pub externals: ExternalsPolicy,
+}
+
+impl Default for ServerPolicy {
+    fn default() -> Self {
+        Self {
+            entries: Vec::new(),
+            target: "node20".into(),
+            externals: ExternalsPolicy::default(),
+        }
+    }
+}
+
+/// `integrity.node_modules` (CONTRACT-V3 §2, PP-INT-001).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum IntegrityMode {
+    #[default]
+    Off,
+    Warn,
+    Error,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct IntegrityPolicy {
+    pub node_modules: IntegrityMode,
+}
+
+/// `dev` block of a v2 policy (CONTRACT-V3 §6).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct DevPolicy {
+    pub live_diagnostics: bool,
+    pub allowed_hosts: Vec<String>,
+    pub fast_refresh: bool,
+}
+
+impl Default for DevPolicy {
+    fn default() -> Self {
+        Self {
+            live_diagnostics: false,
+            allowed_hosts: vec!["localhost".into(), "127.0.0.1".into()],
+            fast_refresh: false,
         }
     }
 }
@@ -134,6 +316,15 @@ pub struct BuildPolicy {
     pub sri: String,
     #[serde(default = "default_true")]
     pub reproducible: bool,
+    // ── v2 (CONTRACT-V3 §2) ────────────────────────────────────────────
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub entries: Vec<PolicyEntry>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub server: Option<ServerPolicy>,
+    #[serde(default)]
+    pub integrity: IntegrityPolicy,
+    #[serde(default)]
+    pub dev: DevPolicy,
 }
 
 fn default_framework() -> String {
@@ -148,30 +339,72 @@ fn default_true() -> bool {
 
 impl BuildPolicy {
     /// Parse and validate a policy document. Every failure is a
-    /// [`codes::POLICY`] diagnostic message.
+    /// [`codes::POLICY`] (or, for `entries`, [`codes::ENTRY`]) diagnostic
+    /// message; see [`BuildPolicy::parse_diagnostic`] for the code.
     pub fn parse(text: &str) -> Result<Self, String> {
+        Self::parse_diagnostic(text).map_err(|d| d.message)
+    }
+
+    /// [`BuildPolicy::parse`] returning the failure as a diagnostic with
+    /// the right code (PP-POL-001 or PP-ENT-001).
+    pub fn parse_diagnostic(text: &str) -> Result<Self, Diagnostic> {
+        let pol = |m: String| Diagnostic::new(codes::POLICY, Severity::Error, m);
         let value: serde_json::Value = serde_json::from_str(text)
-            .map_err(|e| format!("build policy is not valid JSON: {e}"))?;
+            .map_err(|e| pol(format!("build policy is not valid JSON: {e}")))?;
         let obj = value
             .as_object()
-            .ok_or_else(|| "build policy must be a JSON object".to_string())?;
+            .ok_or_else(|| pol("build policy must be a JSON object".to_string()))?;
         if let Some(path) = find_prototype_key(&value, "$") {
-            return Err(format!(
+            return Err(pol(format!(
                 "build policy contains a forbidden prototype key at {path}"
-            ));
+            )));
         }
-        match obj.get("schema_version").and_then(|v| v.as_u64()) {
-            Some(v) if v == BUILD_POLICY_SCHEMA_VERSION as u64 => {}
+        let version = match obj.get("schema_version").and_then(|v| v.as_u64()) {
+            Some(v)
+                if v == BUILD_POLICY_SCHEMA_VERSION as u64
+                    || v == BUILD_POLICY_SCHEMA_VERSION_V2 as u64 =>
+            {
+                v as u32
+            }
             Some(v) => {
-                return Err(format!(
-                    "unsupported build policy schema_version {v} (this pledgepack supports {BUILD_POLICY_SCHEMA_VERSION})"
+                return Err(pol(format!(
+                    "unsupported build policy schema_version {v} (this pledgepack supports {BUILD_POLICY_SCHEMA_VERSION} and {BUILD_POLICY_SCHEMA_VERSION_V2})"
+                )));
+            }
+            None => {
+                return Err(pol(
+                    "build policy is missing an integer schema_version".into()
                 ));
             }
-            None => return Err("build policy is missing an integer schema_version".into()),
+        };
+        if version == BUILD_POLICY_SCHEMA_VERSION
+            && let Some(k) = V2_ONLY_KEYS.iter().find(|k| obj.contains_key(**k))
+        {
+            return Err(pol(format!(
+                "invalid build policy: unknown field `{k}` (it needs schema_version {BUILD_POLICY_SCHEMA_VERSION_V2})"
+            )));
         }
-        let policy: BuildPolicy = serde_json::from_value(value.clone())
-            .map_err(|e| format!("invalid build policy: {e}"))?;
-        policy.validate()?;
+        // `entries` shape errors are PP-ENT-001, not PP-POL-001.
+        let ent = |m: String| Diagnostic::new(codes::ENTRY, Severity::Error, m);
+        if let Some(e) = obj.get("entries") {
+            serde_json::from_value::<Vec<PolicyEntry>>(e.clone())
+                .map_err(|e| ent(format!("invalid build policy entries: {e}")))?;
+        }
+        if let Some(e) = obj.get("server").and_then(|s| s.get("entries")) {
+            serde_json::from_value::<Vec<ServerEntry>>(e.clone())
+                .map_err(|e| ent(format!("invalid build policy server.entries: {e}")))?;
+        }
+        let mut policy: BuildPolicy = serde_json::from_value(value.clone())
+            .map_err(|e| pol(format!("invalid build policy: {e}")))?;
+        if version == BUILD_POLICY_SCHEMA_VERSION {
+            // A v1 policy behaves exactly as in 0.5.0: nested v2 keys were
+            // ignored there, so they are ignored here.
+            policy.js_budgets.measure = BudgetMeasure::Raw;
+            policy.csp.strict_dynamic = false;
+            policy.secrets.scan_output = false;
+        }
+        policy.validate().map_err(pol)?;
+        policy.validate_entries().map_err(ent)?;
         Ok(policy)
     }
 
@@ -233,6 +466,109 @@ impl BuildPolicy {
             return Err("secrets.public_env_prefix must not be empty".into());
         }
         Ok(())
+    }
+
+    /// `entries` / `server.entries` rules (PP-ENT-001). File existence is
+    /// checked at build time by [`BuildPolicy::missing_entry_files`].
+    fn validate_entries(&self) -> Result<(), String> {
+        let mut ids = std::collections::BTreeSet::new();
+        let server: &[ServerEntry] = self
+            .server
+            .as_ref()
+            .map(|s| s.entries.as_slice())
+            .unwrap_or(&[]);
+        let all = self
+            .entries
+            .iter()
+            .map(|e| (e.id.as_str(), e.file.as_str()))
+            .chain(server.iter().map(|e| (e.id.as_str(), e.file.as_str())));
+        for (id, file) in all {
+            if id.trim().is_empty() {
+                return Err("entry with an empty id".into());
+            }
+            if !ids.insert(id) {
+                return Err(format!("duplicate entry id {id:?}"));
+            }
+            if file.is_empty()
+                || file.contains('\\')
+                || Path::new(file).is_absolute()
+                || file.starts_with('/')
+                || file.split('/').any(|s| s == "..")
+            {
+                return Err(format!(
+                    "entry {id:?} file {file:?} must be project-relative with POSIX separators"
+                ));
+            }
+        }
+        for e in &self.entries {
+            if e.kind == EntryKind::Route && e.routes.is_empty() {
+                return Err(format!("route entry {:?} lists no routes", e.id));
+            }
+            if let Some(r) = e.routes.iter().find(|r| !r.starts_with('/')) {
+                return Err(format!(
+                    "entry {:?} route {r:?} must start with \"/\"",
+                    e.id
+                ));
+            }
+        }
+        if let Some(s) = &self.server {
+            let t = s.target.strip_prefix("node").unwrap_or("");
+            if t.parse::<u32>().map(|v| v < 14).unwrap_or(true) {
+                return Err(format!(
+                    "server.target must be node<major> with major >= 14, got {:?}",
+                    s.target
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    /// `true` for a CONTRACT-V3 (schema_version 2) policy.
+    pub fn is_v2(&self) -> bool {
+        self.schema_version >= BUILD_POLICY_SCHEMA_VERSION_V2
+    }
+
+    /// Diagnostics `schema_version` to write for this policy.
+    pub fn diagnostics_version(&self) -> u32 {
+        if self.is_v2() {
+            DIAGNOSTICS_SCHEMA_VERSION_V2
+        } else {
+            DIAGNOSTICS_SCHEMA_VERSION
+        }
+    }
+
+    /// Server entries (empty without a `server` block).
+    pub fn server_entries(&self) -> &[ServerEntry] {
+        self.server
+            .as_ref()
+            .map(|s| s.entries.as_slice())
+            .unwrap_or(&[])
+    }
+
+    /// PP-ENT-001 diagnostics for entry files that do not exist under `root`.
+    pub fn missing_entry_files(&self, root: &Path) -> Vec<Diagnostic> {
+        let client = self
+            .entries
+            .iter()
+            .map(|e| (e.id.as_str(), e.file.as_str()));
+        let server = self
+            .server_entries()
+            .iter()
+            .map(|e| (e.id.as_str(), e.file.as_str()));
+        client
+            .chain(server)
+            .filter(|(_, f)| !root.join(f).is_file())
+            .map(|(id, f)| {
+                let mut d = Diagnostic::new(
+                    codes::ENTRY,
+                    Severity::Error,
+                    format!("entry {id:?}: file {f} does not exist"),
+                );
+                d.module = Some(f.to_string());
+                d.file = Some(f.to_string());
+                d
+            })
+            .collect()
     }
 
     /// `true` in `mode: "strict"`: budget and CSP warnings become errors.
@@ -309,6 +645,28 @@ pub struct Diagnostic {
     pub import_chain: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub route: Option<String>,
+    // ── diagnostics v2 (CONTRACT-V3 §3) ───────────────────────────────
+    /// Project-relative file the problem is in.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub file: Option<String>,
+    /// 1-based line.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub line: Option<u32>,
+    /// 1-based column.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub column: Option<u32>,
+    /// Code frame (`  11 | …\n> 12 | …\n     |     ^`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub frame: Option<String>,
+    /// npm package the problem is in.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub package: Option<String>,
+    /// Host a `net` capability reaches.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host: Option<String>,
+    /// Docs key: the code (`docs/diagnostics/<code>.md`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub docs: Option<String>,
 }
 
 impl Diagnostic {
@@ -321,8 +679,80 @@ impl Diagnostic {
             capability: None,
             import_chain: Vec::new(),
             route: None,
+            file: None,
+            line: None,
+            column: None,
+            frame: None,
+            package: None,
+            host: None,
+            docs: None,
         }
     }
+
+    /// Set `file`, `line`, `column` and a code `frame` from source text
+    /// (1-based line and column).
+    pub fn with_location(mut self, file: &str, source: &str, line: u32, column: u32) -> Self {
+        self.file = Some(file.to_string());
+        self.line = Some(line);
+        self.column = Some(column);
+        self.frame = Some(code_frame(source, line, column));
+        self
+    }
+
+    /// Fill the v2 fields that follow from v1 ones (`docs`, `file`,
+    /// `package`).
+    fn enrich_v2(&mut self) {
+        if self.docs.is_none() {
+            self.docs = Some(self.code.clone());
+        }
+        let is_package_diag = self.message.starts_with("package ");
+        if let Some(m) = &self.module {
+            if is_package_diag {
+                if self.package.is_none() {
+                    self.package = Some(m.clone());
+                }
+            } else if self.file.is_none() && (m.contains('/') || m.contains('.')) {
+                self.file = Some(m.clone());
+            }
+        }
+        if self.host.is_none()
+            && let Some(c) = &self.capability
+            && let Some(h) = c.strip_prefix("net:")
+        {
+            self.host = Some(h.to_string());
+        }
+    }
+
+    /// Drop every v2 field (a v1 document keeps the 0.5.0 shape).
+    fn strip_v2(&mut self) {
+        self.file = None;
+        self.line = None;
+        self.column = None;
+        self.frame = None;
+        self.package = None;
+        self.host = None;
+        self.docs = None;
+    }
+}
+
+/// A code frame around 1-based `line`/`column`: up to two lines before,
+/// the line itself marked with `>`, and a caret line.
+pub fn code_frame(source: &str, line: u32, column: u32) -> String {
+    let lines: Vec<&str> = source.lines().collect();
+    if line == 0 || line as usize > lines.len() {
+        return String::new();
+    }
+    let first = line.saturating_sub(2).max(1);
+    let width = line.to_string().len();
+    let mut out = Vec::new();
+    for n in first..=line {
+        let text: String = lines[n as usize - 1].chars().take(160).collect();
+        let mark = if n == line { '>' } else { ' ' };
+        out.push(format!("{mark} {n:>width$} | {text}"));
+    }
+    let col = column.max(1) as usize;
+    out.push(format!("  {:>width$} | {}^", "", " ".repeat(col - 1)));
+    out.join("\n")
 }
 
 /// The diagnostics document.
@@ -333,7 +763,21 @@ pub struct DiagnosticsFile {
 }
 
 impl DiagnosticsFile {
-    pub fn new(mut diagnostics: Vec<Diagnostic>) -> Self {
+    /// A v1 document (CONTRACT v2 §4).
+    pub fn new(diagnostics: Vec<Diagnostic>) -> Self {
+        Self::with_version(diagnostics, DIAGNOSTICS_SCHEMA_VERSION)
+    }
+
+    /// A document of the given `schema_version` (1, or 2 for a v2 policy:
+    /// CONTRACT-V3 §3 fields filled in).
+    pub fn with_version(mut diagnostics: Vec<Diagnostic>, version: u32) -> Self {
+        for d in &mut diagnostics {
+            if version >= DIAGNOSTICS_SCHEMA_VERSION_V2 {
+                d.enrich_v2();
+            } else {
+                d.strip_v2();
+            }
+        }
         // Deterministic order: errors first, then by code, module, message.
         diagnostics.sort_by(|a, b| {
             b.severity
@@ -344,7 +788,7 @@ impl DiagnosticsFile {
         });
         diagnostics.dedup();
         Self {
-            schema_version: DIAGNOSTICS_SCHEMA_VERSION,
+            schema_version: version,
             diagnostics,
         }
     }
@@ -384,6 +828,14 @@ impl DiagnosticsFile {
             }
             if let Some(r) = &d.route {
                 s.push_str(&format!("    route: {r}\n"));
+            }
+            if let (Some(f), Some(l)) = (&d.file, d.line) {
+                s.push_str(&format!("    at {f}:{l}:{}\n", d.column.unwrap_or(1)));
+            }
+            if let Some(fr) = d.frame.as_ref().filter(|f| !f.is_empty()) {
+                for line in fr.lines() {
+                    s.push_str(&format!("    {line}\n"));
+                }
             }
         }
         s
@@ -432,8 +884,8 @@ mod tests {
 
     #[test]
     fn policy_rejects_unknown_schema_version() {
-        let e = BuildPolicy::parse(r#"{"schema_version":2}"#).unwrap_err();
-        assert!(e.contains("schema_version 2"), "{e}");
+        let e = BuildPolicy::parse(r#"{"schema_version":3}"#).unwrap_err();
+        assert!(e.contains("schema_version 3"), "{e}");
         assert!(BuildPolicy::parse(r#"{}"#).is_err());
     }
 
@@ -497,6 +949,144 @@ mod tests {
         let back: serde_json::Value = serde_json::to_value(&d).unwrap();
         let orig: serde_json::Value = serde_json::from_str(text).unwrap();
         assert_eq!(back, orig, "diagnostics serialize back to the golden shape");
+    }
+
+    const CONTRACT_V3_POLICY: &str =
+        include_str!("../../../tests/fixtures/contract-v3/build-policy-v2.json");
+
+    #[test]
+    fn contract_v3_golden_policy_parses() {
+        let p = BuildPolicy::parse(CONTRACT_V3_POLICY).expect("v2 golden policy parses");
+        assert!(p.is_v2());
+        assert_eq!(p.diagnostics_version(), 2);
+        assert_eq!(p.entries.len(), 3);
+        assert_eq!(p.entries[0].kind, EntryKind::Runtime);
+        assert_eq!(p.entries[1].id, "route:/orders");
+        assert_eq!(p.entries[1].routes, vec!["/orders"]);
+        assert_eq!(p.entries[2].kind, EntryKind::Island);
+        let server = p.server.as_ref().unwrap();
+        assert_eq!(server.entries.len(), 3);
+        assert_eq!(server.target, "node20");
+        assert!(server.externals.auto);
+        assert_eq!(server.externals.always, vec!["sharp", "better-sqlite3"]);
+        assert_eq!(p.js_budgets.measure, BudgetMeasure::Brotli);
+        assert_eq!(p.budget_for("/orders"), Some(130_000));
+        assert_eq!(p.budget_for("/x"), Some(90_000));
+        assert!(!p.csp.strict_dynamic);
+        assert!(p.secrets.scan_output);
+        assert_eq!(p.integrity.node_modules, IntegrityMode::Warn);
+        assert!(p.dev.live_diagnostics && p.dev.fast_refresh);
+        assert_eq!(p.dev.allowed_hosts, vec!["localhost", "127.0.0.1"]);
+    }
+
+    #[test]
+    fn v1_policy_rejects_v2_keys_and_ignores_nested_v2_values() {
+        for key in ["entries", "server", "integrity", "dev"] {
+            let doc = format!(r#"{{"schema_version":1,"{key}":{{}}}}"#);
+            let e = BuildPolicy::parse(&doc).unwrap_err();
+            assert!(e.contains(key), "{doc}: {e}");
+        }
+        let p = BuildPolicy::parse(
+            r#"{"schema_version":1,"js_budgets":{"measure":"brotli"},"csp":{"strict_dynamic":true},"secrets":{"scan_output":true}}"#,
+        )
+        .unwrap();
+        assert_eq!(p.js_budgets.measure, BudgetMeasure::Raw);
+        assert!(!p.csp.strict_dynamic && !p.secrets.scan_output);
+        assert_eq!(p.diagnostics_version(), 1);
+    }
+
+    #[test]
+    fn v2_entry_errors_are_pp_ent_001() {
+        for doc in [
+            r#"{"schema_version":2,"entries":[{"id":"a","kind":"widget","file":"a.tsx"}]}"#,
+            r#"{"schema_version":2,"entries":[{"id":"a","kind":"route","file":"a.tsx"}]}"#,
+            r#"{"schema_version":2,"entries":[{"id":"a","kind":"island","file":"../a.tsx"}]}"#,
+            r#"{"schema_version":2,"entries":[{"id":"a","kind":"island","file":"a.tsx"},{"id":"a","kind":"runtime","file":"b.tsx"}]}"#,
+            r#"{"schema_version":2,"entries":[{"id":"","kind":"runtime","file":"b.tsx"}]}"#,
+            r#"{"schema_version":2,"entries":[{"id":"r","kind":"route","file":"b.tsx","routes":["orders"]}]}"#,
+            r#"{"schema_version":2,"server":{"entries":[{"id":"s","file":"C:/x.ts"}]}}"#,
+            r#"{"schema_version":2,"server":{"entries":[{"file":"x.ts"}]}}"#,
+        ] {
+            let d = BuildPolicy::parse_diagnostic(doc).unwrap_err();
+            assert_eq!(d.code, codes::ENTRY, "{doc}: {}", d.message);
+        }
+        let d =
+            BuildPolicy::parse_diagnostic(r#"{"schema_version":2,"server":{"target":"node8"}}"#)
+                .unwrap_err();
+        assert_eq!(d.code, codes::ENTRY, "{}", d.message);
+        let d = BuildPolicy::parse_diagnostic(r#"{"schema_version":2,"bogus":1}"#).unwrap_err();
+        assert_eq!(d.code, codes::POLICY);
+    }
+
+    #[test]
+    fn missing_entry_files_are_reported() {
+        let t = tempfile::tempdir().unwrap();
+        std::fs::write(t.path().join("a.tsx"), "").unwrap();
+        let p = BuildPolicy::parse(
+            r#"{"schema_version":2,"entries":[{"id":"a","kind":"runtime","file":"a.tsx"},{"id":"b","kind":"island","file":"b.tsx"}],"server":{"entries":[{"id":"s","file":"s.ts"}]}}"#,
+        )
+        .unwrap();
+        let d = p.missing_entry_files(t.path());
+        let files: Vec<_> = d.iter().map(|d| d.file.clone().unwrap()).collect();
+        assert_eq!(files, ["b.tsx", "s.ts"]);
+        assert!(d.iter().all(|d| d.code == codes::ENTRY));
+    }
+
+    #[test]
+    fn contract_v3_golden_diagnostics_round_trip() {
+        let text = include_str!("../../../tests/fixtures/contract-v3/diagnostics-v2.json");
+        let d: DiagnosticsFile = serde_json::from_str(text).unwrap();
+        assert_eq!(d.schema_version, DIAGNOSTICS_SCHEMA_VERSION_V2);
+        let back: serde_json::Value = serde_json::to_value(&d).unwrap();
+        let orig: serde_json::Value = serde_json::from_str(text).unwrap();
+        assert_eq!(
+            back, orig,
+            "diagnostics v2 serialize back to the golden shape"
+        );
+        for code in [
+            codes::SECRET_OUTPUT,
+            codes::ENTRY,
+            codes::SERVER_ENTRY_IN_CLIENT,
+            codes::INTEGRITY,
+        ] {
+            assert!(d.diagnostics.iter().any(|x| x.code == code), "{code}");
+        }
+    }
+
+    #[test]
+    fn diagnostics_v2_fill_docs_file_package_and_v1_strips_them() {
+        let mut a = Diagnostic::new(codes::CAPABILITY, Severity::Error, "module app/x.ts uses");
+        a.module = Some("app/x.ts".into());
+        a.capability = Some("net:api.example.com".into());
+        let mut b = Diagnostic::new(codes::CAPABILITY, Severity::Error, "package left-pad uses");
+        b.module = Some("left-pad".into());
+        let v2 = DiagnosticsFile::with_version(vec![a.clone(), b.clone()], 2);
+        assert_eq!(v2.schema_version, 2);
+        let x = v2
+            .diagnostics
+            .iter()
+            .find(|d| d.module.as_deref() == Some("app/x.ts"))
+            .unwrap();
+        assert_eq!(x.docs.as_deref(), Some("PP-CAP-001"));
+        assert_eq!(x.file.as_deref(), Some("app/x.ts"));
+        assert_eq!(x.host.as_deref(), Some("api.example.com"));
+        let y = v2
+            .diagnostics
+            .iter()
+            .find(|d| d.module.as_deref() == Some("left-pad"))
+            .unwrap();
+        assert_eq!(y.package.as_deref(), Some("left-pad"));
+        assert!(y.file.is_none());
+        let v1 = DiagnosticsFile::new(vec![a.with_location("app/x.ts", "a\nb\n", 2, 1)]);
+        let json = serde_json::to_string(&v1).unwrap();
+        assert!(!json.contains("docs") && !json.contains("frame"), "{json}");
+    }
+
+    #[test]
+    fn code_frame_marks_line_and_column() {
+        let f = code_frame("one\ntwo\nthree\nfour", 3, 2);
+        assert_eq!(f, "  1 | one\n  2 | two\n> 3 | three\n    |  ^");
+        assert_eq!(code_frame("x", 5, 1), "");
     }
 
     #[test]

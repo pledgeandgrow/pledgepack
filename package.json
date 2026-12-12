@@ -1,6 +1,6 @@
 {
   "name": "pledgepack",
-  "version": "0.5.0",
+  "version": "0.6.0",
   "description": "The Rust+Zig build engine of PledgeStack: incremental builds, signed plugins, and policy-checked output (capabilities, secrets, CSP, SRI).",
   "type": "module",
   "main": "./index.js",

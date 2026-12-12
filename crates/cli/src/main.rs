@@ -42,6 +42,7 @@ use tracing_subscriber::EnvFilter;
 /// Keeping these in one place makes it trivial to bump versions across all
 /// templates (cached and from-scratch) without hunting through string literals.
 mod contract;
+mod contract_v3;
 mod env_cmds;
 mod redact;
 
@@ -832,7 +833,11 @@ async fn run() -> Result<()> {
             );
         }
     }
+    // CONTRACT-V3: a v2 policy supplies the entries (possibly none for a
+    // zero-JS app); missing entry files are PP-ENT-001, not this message.
+    let v2_policy = policy.as_ref().is_some_and(|p| p.is_v2());
     if matches!(cli.command, Commands::Build { .. } | Commands::Dev { .. })
+        && !v2_policy
         && let Some(guidance) = config_validate::missing_entry_guidance(&config)
     {
         anyhow::bail!("{}", guidance);
@@ -1136,6 +1141,54 @@ async fn run() -> Result<()> {
             };
 
             println!("\n  \x1b[36mpledge\x1b[0m building for production...\n");
+
+            // CONTRACT-V3: a schema_version 2 policy takes the client/server
+            // build path (manifest v3, diagnostics v2). v1 stays as in 0.5.0.
+            if let Some(pol) = policy.as_ref().filter(|p| p.is_v2()) {
+                let start = std::time::Instant::now();
+                let config_file = cli_config_path
+                    .clone()
+                    .or_else(|| PledgeConfig::find_config_file(&config.root));
+                let hooks: Option<&dyn pledgepack_core::plugin_hooks::PluginHooks> = plugin_host
+                    .as_ref()
+                    .map(|h| h as &dyn pledgepack_core::plugin_hooks::PluginHooks);
+                let summary = contract_v3::build(contract_v3::V3Build {
+                    config: &config,
+                    config_file: config_file.as_deref(),
+                    policy: pol,
+                    policy_bytes: policy_bytes.as_deref().unwrap_or_default(),
+                    hooks,
+                })?;
+                if let Some(ref host) = plugin_host {
+                    host.generate_bundle()?;
+                    host.build_end()?;
+                }
+                for w in &summary.warnings {
+                    eprintln!("  \x1b[33m⚠ {}\x1b[0m {}", w.code, w.message);
+                }
+                let out_dir_full = config.root.join(&config.out_dir);
+                let provenance: &[pledgepack_core::security::PluginProvenance] = plugin_host
+                    .as_ref()
+                    .map(|h| h.plugin_provenance())
+                    .unwrap_or(&[]);
+                if let Err(e) = pledgepack_core::security::write_dist_manifest(
+                    &out_dir_full,
+                    &config,
+                    provenance,
+                ) {
+                    tracing::warn!("failed to write dist manifest: {}", e);
+                }
+                println!(
+                    "  \x1b[32m✓ pledgestack\x1b[0m __pledge_ps_manifest.json (schema v3) written: {} client chunk(s)",
+                    summary.chunks
+                );
+                println!(
+                    "  \x1b[32m✓\x1b[0m Built {} modules in {}ms",
+                    summary.modules,
+                    start.elapsed().as_millis()
+                );
+                return Ok(());
+            }
 
             // CONTRACT §3–§4 / ROADMAP 31–33: capability, secret and
             // boundary checks run before bundling (exit 3 on violations).

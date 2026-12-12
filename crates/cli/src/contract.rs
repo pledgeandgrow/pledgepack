@@ -43,24 +43,45 @@ pub fn pledgestack_mode(flag: Option<FrameworkFlag>, policy: Option<&BuildPolicy
 pub fn load_policy(path: &Path, root: &Path) -> Result<(BuildPolicy, Vec<u8>)> {
     let bytes = std::fs::read(path).ok();
     let result = match &bytes {
-        Some(b) => BuildPolicy::parse(&String::from_utf8_lossy(b)),
-        None => Err(format!(
-            "cannot read build policy {}",
-            pledgepack_core::display_path(path)
+        Some(b) => BuildPolicy::parse_diagnostic(&String::from_utf8_lossy(b)),
+        None => Err(Diagnostic::new(
+            codes::POLICY,
+            Severity::Error,
+            format!(
+                "cannot read build policy {}",
+                pledgepack_core::display_path(path)
+            ),
         )),
     };
     match result {
         Ok(p) => Ok((p, bytes.unwrap_or_default())),
-        Err(msg) => {
-            let d = Diagnostic::new(codes::POLICY, Severity::Error, msg);
-            Err(fail(root, vec![d]))
+        Err(d) => {
+            // A document that declares schema_version 2 gets diagnostics v2
+            // even when it does not parse (CONTRACT-V3 §3).
+            let version = bytes
+                .as_deref()
+                .and_then(|b| serde_json::from_slice::<serde_json::Value>(b).ok())
+                .and_then(|v| v.get("schema_version").and_then(|x| x.as_u64()))
+                .filter(|v| *v == 2)
+                .map(|_| pledgepack_core::policy::DIAGNOSTICS_SCHEMA_VERSION_V2)
+                .unwrap_or(pledgepack_core::policy::DIAGNOSTICS_SCHEMA_VERSION);
+            Err(fail_with(root, vec![d], version))
         }
     }
 }
 
 /// Write the diagnostics file and return the violation error.
 fn fail(root: &Path, diagnostics: Vec<Diagnostic>) -> anyhow::Error {
-    let file = DiagnosticsFile::new(diagnostics);
+    fail_with(
+        root,
+        diagnostics,
+        pledgepack_core::policy::DIAGNOSTICS_SCHEMA_VERSION,
+    )
+}
+
+/// [`fail`] writing a diagnostics document of the given schema version.
+pub fn fail_with(root: &Path, diagnostics: Vec<Diagnostic>, version: u32) -> anyhow::Error {
+    let file = DiagnosticsFile::with_version(diagnostics, version);
     if let Err(e) = file.write(root) {
         tracing::warn!("could not write build diagnostics: {e}");
     }
@@ -73,6 +94,16 @@ pub fn apply_policy_to_config(config: &mut PledgeConfig, policy: &BuildPolicy) {
     let sec = config.security.get_or_insert_with(Default::default);
     sec.sri = true;
     sec.sri_algorithm = policy.sri.clone();
+    // CONTRACT-V3 §2: a v2 policy's `entries` are the client entries.
+    if policy.is_v2() {
+        let mut files: Vec<String> = Vec::new();
+        for e in &policy.entries {
+            if !files.contains(&e.file) {
+                files.push(e.file.clone());
+            }
+        }
+        config.entry = files;
+    }
 }
 
 /// Routes discovered by the PledgeStack adapter (`(path, file)`).
@@ -107,7 +138,11 @@ pub fn pre_build_checks(
         .iter()
         .any(|d| d.severity == Severity::Error)
     {
-        return Err(fail(&config.root, report.diagnostics.clone()));
+        return Err(fail_with(
+            &config.root,
+            report.diagnostics.clone(),
+            policy.diagnostics_version(),
+        ));
     }
     Ok(report)
 }
@@ -331,6 +366,7 @@ pub fn post_emit(p: PostEmit<'_>) -> Result<Vec<Diagnostic>> {
             client_assets: assets,
             js_bytes,
             capabilities,
+            ..Default::default()
         });
     }
 

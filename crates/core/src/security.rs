@@ -1233,6 +1233,8 @@ pub struct SecretFinding {
     pub file: String,
     /// 1-based line number.
     pub line: usize,
+    /// 1-based column (in characters) on that line.
+    pub column: usize,
     /// Credential shape, e.g. "GitHub token" or "env value `DB_PASSWORD`".
     pub kind: String,
     /// Where the secret appeared, with the middle elided (first 4 + last 2
@@ -1242,6 +1244,12 @@ pub struct SecretFinding {
     /// `true` = recognized credential / leaked env value → fail the build.
     /// `false` = entropy-only heuristic → warn.
     pub hard: bool,
+}
+
+/// 1-based character column of byte offset `pos` in `code`.
+fn column_at(code: &str, pos: usize) -> usize {
+    let start = code[..pos].rfind('\n').map(|i| i + 1).unwrap_or(0);
+    code[start..pos].chars().count() + 1
 }
 
 fn redact(secret: &str) -> String {
@@ -1338,9 +1346,11 @@ pub fn scan_code_for_secrets_full(
     for re in extra_patterns {
         for m in re.find_iter(code) {
             let line = code[..m.start()].bytes().filter(|&b| b == b'\n').count() + 1;
+            let column = column_at(code, m.start());
             findings.push(SecretFinding {
                 file: file.to_string(),
                 line,
+                column,
                 kind: "custom secret pattern".to_string(),
                 redacted: redact(m.as_str()),
                 hard: true,
@@ -1352,9 +1362,11 @@ pub fn scan_code_for_secrets_full(
         let re = regex::Regex::new(pattern).expect("static secret pattern");
         for m in re.find_iter(code) {
             let line = code[..m.start()].bytes().filter(|&b| b == b'\n').count() + 1;
+            let column = column_at(code, m.start());
             findings.push(SecretFinding {
                 file: file.to_string(),
                 line,
+                column,
                 kind: kind.to_string(),
                 redacted: redact(m.as_str()),
                 hard: true,
@@ -1385,9 +1397,11 @@ pub fn scan_code_for_secrets_full(
             .min_by_key(|(p, _)| *p)
         {
             let line = code[..pos].bytes().filter(|&b| b == b'\n').count() + 1;
+            let column = column_at(code, pos);
             findings.push(SecretFinding {
                 file: file.to_string(),
                 line,
+                column,
                 kind: format!("non-public env value `{name}` inlined"),
                 redacted: redact(value),
                 hard: true,
@@ -1414,9 +1428,11 @@ pub fn scan_code_for_secrets_full(
         if shannon_entropy(s) > 4.5 {
             let pos = cap.get(0).unwrap().start();
             let line = code[..pos].bytes().filter(|&b| b == b'\n').count() + 1;
+            let column = column_at(code, pos);
             findings.push(SecretFinding {
                 file: file.to_string(),
                 line,
+                column,
                 kind: "high-entropy string (possible secret)".to_string(),
                 redacted: redact(s),
                 hard: false,

@@ -219,6 +219,69 @@ pub struct RouteManifest {
     /// Module or package → capability names it uses (ROADMAP goal 41).
     #[serde(default)]
     pub capabilities_report: std::collections::BTreeMap<String, Vec<String>>,
+
+    // ── v3 (CONTRACT-V3 §4) — absent from v2 manifests ────────────────
+    /// Entry id → its own chunk.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub entries: Option<std::collections::BTreeMap<String, EntryV3>>,
+    /// Server bundles.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub server: Option<ServerV3>,
+    /// Images, fonts and other files the client loads.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub assets: Option<Vec<AssetV3>>,
+    /// Dynamically imported chunk → integrity.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lazy: Option<std::collections::BTreeMap<String, String>>,
+    /// Licences of every bundled package.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub licenses_file: Option<String>,
+}
+
+/// `entries[id]` of manifest v3.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct EntryV3 {
+    /// `runtime`, `route` or `island`.
+    pub kind: String,
+    pub file: String,
+    pub integrity: String,
+    pub bytes: u64,
+    pub gzip: u64,
+    pub brotli: u64,
+    /// Chunks the entry chunk imports (all statically).
+    pub imports: Vec<String>,
+    pub css: Vec<String>,
+}
+
+/// `routes[].js_transfer` of manifest v3.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct JsTransfer {
+    pub raw: u64,
+    pub gzip: u64,
+    pub brotli: u64,
+}
+
+/// `server` block of manifest v3.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct ServerV3 {
+    pub entries: std::collections::BTreeMap<String, ServerEntryV3>,
+    pub externals: Vec<String>,
+}
+
+/// `server.entries[id]` of manifest v3.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct ServerEntryV3 {
+    pub file: String,
+    pub capabilities: Vec<String>,
+}
+
+/// `assets[]` of manifest v3.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct AssetV3 {
+    pub file: String,
+    pub integrity: String,
+    pub bytes: u64,
+    pub routes: Vec<String>,
 }
 
 /// One route in manifest v2's `routes` array.
@@ -236,6 +299,15 @@ pub struct RouteEntry {
     /// Effective capability grant of the route module (qualifiers kept so
     /// pledgejs can enforce hosts/paths at run time).
     pub capabilities: Vec<String>,
+    /// v3: entry ids the route loads (runtime first).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub entries: Option<Vec<String>>,
+    /// v3: chunks to `modulepreload`, dependencies first.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preload: Option<Vec<String>>,
+    /// v3: raw, gzip and brotli bytes of every chunk in `preload`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub js_transfer: Option<JsTransfer>,
 }
 
 /// A client asset with its SRI hash.
@@ -273,6 +345,16 @@ pub struct ManifestV2Extras {
     pub csp: CspHashes,
     pub build: BuildInfo,
     pub capabilities_report: std::collections::BTreeMap<String, Vec<String>>,
+}
+
+/// The v3 additions computed by the CLI after a CONTRACT-V3 build.
+#[derive(Debug, Clone, Default)]
+pub struct ManifestV3Extras {
+    pub entries: std::collections::BTreeMap<String, EntryV3>,
+    pub server: Option<ServerV3>,
+    pub assets: Vec<AssetV3>,
+    pub lazy: std::collections::BTreeMap<String, String>,
+    pub licenses_file: Option<String>,
 }
 
 impl RouteManifest {
@@ -725,6 +807,11 @@ impl PledgeStackAdapter {
             csp: CspHashes::default(),
             build: BuildInfo::default(),
             capabilities_report: Default::default(),
+            entries: None,
+            server: None,
+            assets: None,
+            lazy: None,
+            licenses_file: None,
         }
     }
 
@@ -758,11 +845,30 @@ impl PledgeStackAdapter {
 
     /// [`write_manifest`](Self::write_manifest) with the v2 blocks filled in.
     pub fn write_manifest_v2(&self, out_path: &Path, extras: ManifestV2Extras) -> Result<()> {
+        self.write_manifest_v3(out_path, extras, None)
+    }
+
+    /// Write manifest v3 (CONTRACT-V3 §4) when `v3` is given, else v2.
+    /// All v2 fields are kept; signing is unchanged.
+    pub fn write_manifest_v3(
+        &self,
+        out_path: &Path,
+        extras: ManifestV2Extras,
+        v3: Option<ManifestV3Extras>,
+    ) -> Result<()> {
         let mut manifest = self.manifest();
         manifest.routes = extras.routes;
         manifest.csp = extras.csp;
         manifest.build = extras.build;
         manifest.capabilities_report = extras.capabilities_report;
+        if let Some(v3) = v3 {
+            manifest.schema_version = pledgepack_core::PLEDGESTACK_MANIFEST_SCHEMA_VERSION_V3;
+            manifest.entries = Some(v3.entries);
+            manifest.server = v3.server;
+            manifest.assets = Some(v3.assets);
+            manifest.lazy = Some(v3.lazy);
+            manifest.licenses_file = v3.licenses_file;
+        }
         let mut value = serde_json::to_value(&manifest)?;
         if let Some((signature, public_key)) =
             pledgepack_core::security::sign_document_with_env_key(
@@ -1159,6 +1265,34 @@ mod tests {
             m.routes[0].client_assets[0]
                 .integrity
                 .starts_with("sha384-")
+        );
+        let back = serde_json::to_value(&m).unwrap();
+        let orig: serde_json::Value = serde_json::from_str(text).unwrap();
+        assert_eq!(back, orig);
+    }
+
+    /// CONTRACT-V3 §4: the manifest v3 golden file parses into the
+    /// production types and serializes back to the same JSON.
+    #[test]
+    fn contract_v3_golden_manifest_matches_types() {
+        let text = include_str!("../../../tests/fixtures/contract-v3/manifest-v3.json");
+        let m: RouteManifest = serde_json::from_str(text).unwrap();
+        assert_eq!(m.schema_version, 3);
+        let entries = m.entries.as_ref().unwrap();
+        assert_eq!(entries["route:/orders"].kind, "route");
+        let orders = m.routes.iter().find(|r| r.path == "/orders").unwrap();
+        let t = orders.js_transfer.unwrap();
+        assert_eq!(t.raw, orders.js_bytes);
+        assert_eq!(
+            orders.entries.as_deref().unwrap(),
+            ["runtime", "route:/orders", "island:OrdersTable"]
+        );
+        assert!(
+            m.server
+                .as_ref()
+                .unwrap()
+                .entries
+                .contains_key("server:main")
         );
         let back = serde_json::to_value(&m).unwrap();
         let orig: serde_json::Value = serde_json::from_str(text).unwrap();

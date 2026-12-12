@@ -217,6 +217,26 @@ impl ExportDemand {
     }
 }
 
+/// One emitted CONTRACT-V3 client chunk (paths relative to the out dir).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ClientChunkOut {
+    /// `client/<name>.<hash>.js`
+    pub file: String,
+    /// Extracted CSS of this chunk's modules, if any.
+    pub css: Option<String>,
+    /// Chunks this chunk imports, in import order.
+    pub imports: Vec<String>,
+}
+
+/// Result of [`BuildEngine::emit_client_v3`]: `chunks` is parallel to the
+/// plan's chunks.
+#[derive(Debug, Clone, Default)]
+pub struct ClientEmit {
+    pub chunks: Vec<ClientChunkOut>,
+    /// `client/__pp_lazy.<hash>.js` when the plan has lazy chunks.
+    pub lazy_map: Option<String>,
+}
+
 /// The rendered body of one chunk: lowered JS content, extracted CSS, and
 /// `(line, module source map)` section offsets for the merged chunk map.
 struct RenderedChunk {
@@ -265,6 +285,9 @@ pub struct BuildEngine {
     auto_entries: Vec<String>,
     /// Module IDs of the actual entry points (not all modules)
     entry_module_ids: Vec<ModuleId>,
+    /// Write `.pledge/gen/__pledge_router.tsx` when the project has an app
+    /// dir (off for CONTRACT-V3 builds: pledgejs generates its entries).
+    generate_router: bool,
     /// Accumulated i18n translation catalog from all modules (#13)
     i18n_catalog: crate::i18n::TranslationCatalog,
     /// Task-graph engine driving the read/parse/transform pipeline.
@@ -524,6 +547,7 @@ impl BuildEngine {
             is_incremental,
             auto_entries: Vec::new(),
             entry_module_ids: Vec::new(),
+            generate_router: true,
             worker_modules: HashSet::new(),
             i18n_catalog: crate::i18n::TranslationCatalog::default(),
             env_fingerprint,
@@ -667,7 +691,7 @@ document.addEventListener("click", function(e) {
                     );
                 }
             }
-        } else {
+        } else if self.generate_router {
             // Entry points exist (e.g. from HTML), but still generate __pledge_router
             // so that entry.tsx's `import { render } from "/__pledge_router"` can resolve
             if let Some(app_dir) = self.config.resolve_app_dir() {
@@ -2018,6 +2042,26 @@ document.addEventListener("click", function(e) {
     /// The runtime module key for a path — a project-relative path when the
     /// module lives under the root, otherwise its normalized absolute path.
     /// Keys are the identity used by `__pp.def`/`__pp.req` in emitted output.
+    /// Do not write `.pledge/gen/__pledge_router.tsx` (CONTRACT-V3 builds:
+    /// pledgejs owns `.pledge/gen/` and generates every entry itself).
+    pub fn without_router_generation(mut self) -> Self {
+        self.generate_router = false;
+        self
+    }
+
+    /// The config this engine builds with.
+    pub fn config(&self) -> &PledgeConfig {
+        &self.config
+    }
+
+    /// Module id → runtime key (project-relative path) for every module.
+    pub fn module_keys(&self) -> HashMap<ModuleId, String> {
+        self.modules
+            .iter()
+            .map(|(id, m)| (*id, self.module_key(&m.path)))
+            .collect()
+    }
+
     fn module_key(&self, path: &Path) -> String {
         match path.strip_prefix(&self.config.root) {
             Ok(rel) => crate::normalize_path(rel),
@@ -2107,11 +2151,40 @@ document.addEventListener("click", function(e) {
         res_memo: &mut HashMap<(String, PathBuf), Resolution>,
         runner: Option<&HookRunner<'_>>,
     ) -> Result<RenderedChunk> {
-        let mut chunk_content = String::from(crate::bundle::RUNTIME_PRELUDE);
+        self.render_chunk_with(
+            chunk,
+            module_keys,
+            id_by_key,
+            chunk_of,
+            chunks,
+            res_memo,
+            runner,
+            crate::bundle::RUNTIME_PRELUDE,
+            false,
+        )
+    }
+
+    /// [`render_chunk`](Self::render_chunk) with an explicit runtime
+    /// prelude; `always_dyn` lowers every internal `import()` to `__pp.dyn`
+    /// (CONTRACT-V3 client chunks: a page never has every static chunk).
+    #[allow(clippy::too_many_arguments)]
+    fn render_chunk_with(
+        &self,
+        chunk: &EmitChunk,
+        module_keys: &HashMap<ModuleId, String>,
+        id_by_key: &HashMap<String, ModuleId>,
+        chunk_of: &HashMap<ModuleId, usize>,
+        chunks: &[EmitChunk],
+        res_memo: &mut HashMap<(String, PathBuf), Resolution>,
+        runner: Option<&HookRunner<'_>>,
+        prelude: &str,
+        always_dyn: bool,
+    ) -> Result<RenderedChunk> {
+        let mut chunk_content = String::from(prelude);
         let mut chunk_css = String::new();
         // (0-based line in the chunk where the module starts, module map)
         let mut map_sections: Vec<(usize, String)> = Vec::new();
-        let mut line = crate::bundle::RUNTIME_PRELUDE.matches('\n').count();
+        let mut line = prelude.matches('\n').count();
 
         for &module_id in &chunk.modules {
             let module = self.modules.get(&module_id).ok_or_else(|| {
@@ -2171,6 +2244,7 @@ document.addEventListener("click", function(e) {
                 // `__pp.dyn` + the manifest.
                 let mut is_static_target = |_: &str, res: &crate::bundle::SpecResolution| match res
                 {
+                    crate::bundle::SpecResolution::Module(_) if always_dyn => false,
                     crate::bundle::SpecResolution::Module(k) => id_by_key
                         .get(k)
                         .and_then(|id| chunk_of.get(id))
@@ -2716,6 +2790,198 @@ document.addEventListener("click", function(e) {
         }
 
         Ok(())
+    }
+
+    /// CONTRACT-V3 client emit (ROADMAP-2 goals 101–105, 109): write the
+    /// planned chunks as ES modules under `<out>/client/`.
+    ///
+    /// Each chunk starts with `import "./<dep>.js"` lines for the chunks it
+    /// imports, then the v3 runtime prelude and its `__pp.def`
+    /// registrations; an entry point's own chunk ends with the bootstrap
+    /// `__pp.req(<entry>)`. When the plan has lazy entry points, a lazy-chunk
+    /// map (`__pp_lazy.<hash>.js`, module key → `[url, integrity]` list) is
+    /// written after the lazy chunks and imported by every policy entry
+    /// chunk. Only `<out>/client/` is replaced: the rest of the out dir
+    /// (PledgeStack's HTML, policy and generated entries) is left alone.
+    pub fn emit_client_v3(
+        &self,
+        plan: &crate::client_v3::ChunkPlan,
+        export_demand: Option<ExportDemand>,
+        hooks: Option<&dyn PluginHooks>,
+    ) -> Result<ClientEmit> {
+        let runner = hooks.map(HookRunner::new);
+        let runner = runner.as_ref();
+        let out_dir = &self.config.out_dir;
+        if out_dir == &self.config.root {
+            anyhow::bail!("Output directory cannot be the same as project root");
+        }
+        let client_dir = out_dir.join("client");
+        ensure_safe_out_dir(&client_dir, &self.config.root, &self.config.entry)?;
+        std::fs::create_dir_all(out_dir)?;
+        let _output_lock = OutputLock::acquire(&client_dir)?;
+        if client_dir.exists() {
+            std::fs::remove_dir_all(&client_dir)?;
+        }
+        std::fs::create_dir_all(&client_dir)?;
+
+        let alg = self
+            .config
+            .security
+            .as_ref()
+            .map(|s| s.sri_algorithm.clone())
+            .unwrap_or_else(|| "sha384".to_string());
+        let module_keys: HashMap<ModuleId, String> = self
+            .modules
+            .iter()
+            .map(|(id, m)| (*id, self.module_key(&m.path)))
+            .collect();
+        let id_by_key: HashMap<String, ModuleId> =
+            module_keys.iter().map(|(id, k)| (k.clone(), *id)).collect();
+        let emit_chunks: Vec<EmitChunk> = plan
+            .chunks
+            .iter()
+            .map(|c| EmitChunk {
+                id: c.name.clone(),
+                modules: c.modules.clone(),
+                is_entry: false,
+                is_async: false,
+                stubbed: c.stubbed.clone(),
+                export_demand: export_demand.clone(),
+            })
+            .collect();
+        let mut chunk_of: HashMap<ModuleId, usize> = HashMap::new();
+        for (i, c) in emit_chunks.iter().enumerate() {
+            for m in &c.modules {
+                chunk_of.insert(*m, i);
+            }
+        }
+        let mut res_memo: HashMap<(String, PathBuf), Resolution> = HashMap::new();
+        let mut files: Vec<String> = Vec::with_capacity(plan.chunks.len());
+        let mut result = ClientEmit::default();
+        let sri_of = |name: &str| -> Result<String> {
+            let bytes = std::fs::read(client_dir.join(name))?;
+            Ok(crate::security::generate_sri_hash_with(&bytes, &alg))
+        };
+
+        for (i, pc) in plan.chunks.iter().enumerate() {
+            let policy_entry = pc.owner.filter(|&e| !plan.entry_points[e].lazy);
+            if policy_entry.is_some() && plan.has_lazy() && result.lazy_map.is_none() {
+                let mut map: Vec<(String, Vec<(String, String)>)> = Vec::new();
+                for (e, ep) in plan.entry_points.iter().enumerate() {
+                    if !ep.lazy {
+                        continue;
+                    }
+                    let Some(key) = module_keys.get(&ep.module) else {
+                        continue;
+                    };
+                    let own = plan.own_chunk[e];
+                    let mut list = Vec::new();
+                    for c in std::iter::once(own).chain(plan.chunks[own].imports.iter().copied()) {
+                        let f = files.get(c).ok_or_else(|| {
+                            anyhow::anyhow!("lazy chunk {c} emitted out of order")
+                        })?;
+                        list.push((f.clone(), sri_of(f)?));
+                    }
+                    map.push((key.clone(), list));
+                }
+                map.sort();
+                let code = crate::bundle::lazy_map_code(&map);
+                let name = format!(
+                    "__pp_lazy.{}.js",
+                    &blake3::hash(code.as_bytes()).to_hex()[..8]
+                );
+                write_output_file(&client_dir.join(&name), &code)?;
+                result.lazy_map = Some(format!("client/{name}"));
+            }
+
+            let rendered = self.render_chunk_with(
+                &emit_chunks[i],
+                &module_keys,
+                &id_by_key,
+                &chunk_of,
+                &emit_chunks,
+                &mut res_memo,
+                runner,
+                crate::bundle::RUNTIME_PRELUDE_V3,
+                true,
+            )?;
+            let mut imports: Vec<String> = pc.imports.iter().map(|&d| files[d].clone()).collect();
+            if let Some(e) = policy_entry
+                && plan.needs_lazy_map.get(e).copied().unwrap_or(true)
+                && let Some(m) = &result.lazy_map
+            {
+                imports.push(m.trim_start_matches("client/").to_string());
+            }
+            let mut content = String::new();
+            for f in &imports {
+                content.push_str(&format!(
+                    "import {};\n",
+                    crate::bundle::js_str_pub(&format!("./{f}"))
+                ));
+            }
+            let header_lines = imports.len();
+            content.push_str(&rendered.content);
+            if let Some(e) = policy_entry
+                && let Some(key) = module_keys.get(&plan.entry_points[e].module)
+            {
+                content.push_str(&format!("__pp.req({});\n", crate::bundle::js_str_pub(key)));
+            }
+
+            let mut plugin_map: Option<String> = None;
+            let mut code_rendered = false;
+            if let Some(r) = runner {
+                let chunk_type = if pc.owner.is_some() { "entry" } else { "chunk" };
+                if let Some(res) =
+                    r.render_chunk(&content, &format!("{}.js", pc.name), chunk_type)?
+                {
+                    content = res.code;
+                    plugin_map = res.map;
+                    code_rendered = true;
+                }
+            }
+            let hash = blake3::hash(content.as_bytes());
+            let filename = format!("{}.{}.js", pc.name, &hash.to_hex()[..8]);
+            let sections: Vec<(usize, String)> = rendered
+                .map_sections
+                .into_iter()
+                .map(|(l, m)| (l + header_lines, m))
+                .collect();
+            let chunk_map = if code_rendered {
+                plugin_map
+            } else {
+                merge_chunk_source_maps(&filename, &sections)
+            };
+            let write_map = chunk_map.is_some() && self.config.build.source_map_mode != "hidden";
+            if write_map {
+                write_output_file(
+                    &client_dir.join(&filename),
+                    &format!("{content}//# sourceMappingURL={filename}.map\n"),
+                )?;
+                if let Some(map) = &chunk_map {
+                    std::fs::write(client_dir.join(format!("{filename}.map")), map)?;
+                }
+            } else {
+                write_output_file(&client_dir.join(&filename), &content)?;
+            }
+            let css = if rendered.css.is_empty() {
+                None
+            } else {
+                let css_name = format!(
+                    "{}.{}.css",
+                    pc.name,
+                    &blake3::hash(rendered.css.as_bytes()).to_hex()[..8]
+                );
+                std::fs::write(client_dir.join(&css_name), &rendered.css)?;
+                Some(format!("client/{css_name}"))
+            };
+            result.chunks.push(ClientChunkOut {
+                file: format!("client/{filename}"),
+                css,
+                imports: imports.iter().map(|f| format!("client/{f}")).collect(),
+            });
+            files.push(filename);
+        }
+        Ok(result)
     }
 
     /// ROADMAP goal 12: say where a missing entry came from. With a config
@@ -3411,6 +3677,17 @@ document.addEventListener("click", function(e) {
     /// `sw.js`, SRI-rewritten `index.html`, the CSP `_headers` file — all of
     /// which previously shipped unverified.
     pub fn scan_emitted_for_secrets(&self, out_dir: &std::path::Path) -> Result<()> {
+        let findings = self.secret_findings(out_dir);
+        self.report_secret_findings(findings)
+    }
+
+    /// Every secret-scan finding in the files under `out_dir` (paths in the
+    /// findings are relative to `out_dir`). CONTRACT-V3 PP-SEC-003 turns
+    /// these into diagnostics.
+    pub fn secret_findings(
+        &self,
+        out_dir: &std::path::Path,
+    ) -> Vec<crate::security::SecretFinding> {
         // Non-prefixed .env values must never appear in client output —
         // collecting them here catches leaks even when some other code path
         // (a plugin, a define, a manual string) smuggled them past
@@ -3520,6 +3797,10 @@ document.addEventListener("click", function(e) {
             ));
         }
 
+        findings
+    }
+
+    fn report_secret_findings(&self, findings: Vec<crate::security::SecretFinding>) -> Result<()> {
         if findings.is_empty() {
             return Ok(());
         }

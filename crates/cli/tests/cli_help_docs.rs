@@ -695,3 +695,42 @@ fn no_unproven_marketing_claims() {
         "ARCHITECTURE.md carries a status checkmark"
     );
 }
+
+/// ROADMAP-2 goals 138 and 198: every diagnostic code pledgepack can emit
+/// has `docs/diagnostics/<code>.md` with cause, fix and example, and every
+/// `PP-XXX-NNN` code that appears in the sources is a known code.
+#[test]
+fn every_diagnostic_code_has_a_docs_page() {
+    let root = repo_root();
+    for code in pledgepack_core::policy::codes::ALL {
+        let p = root.join(format!("docs/diagnostics/{code}.md"));
+        let t = std::fs::read_to_string(&p).unwrap_or_else(|_| panic!("missing {}", p.display()));
+        for section in ["## Cause", "## Fix", "## Example"] {
+            assert!(t.contains(section), "{code}: no {section}");
+        }
+        assert!(t.starts_with(&format!("# {code}: ")), "{code}: title");
+    }
+    let re = regex::Regex::new(r"PP-[A-Z]{3}-\d{3}").unwrap();
+    let mut stack = vec![root.join("crates")];
+    let mut unknown = std::collections::BTreeSet::new();
+    while let Some(d) = stack.pop() {
+        for e in std::fs::read_dir(&d).unwrap().flatten() {
+            let p = e.path();
+            if p.is_dir() {
+                if p.file_name().is_some_and(|n| n != "target") {
+                    stack.push(p);
+                }
+            } else if p.extension().is_some_and(|x| x == "rs")
+                && p.components().any(|c| c.as_os_str() == "src")
+            {
+                let t = std::fs::read_to_string(&p).unwrap_or_default();
+                for m in re.find_iter(&t) {
+                    if !pledgepack_core::policy::codes::ALL.contains(&m.as_str()) {
+                        unknown.insert(format!("{} in {}", m.as_str(), p.display()));
+                    }
+                }
+            }
+        }
+    }
+    assert!(unknown.is_empty(), "codes without docs: {unknown:?}");
+}

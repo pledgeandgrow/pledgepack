@@ -5,7 +5,7 @@
 ### PledgePack (Bundler / Build Tool)
 - **Role:** Framework-agnostic bundler, dev server, and build tool (like Turbopack/esbuild/SWC)
 - **Repository:** `https://github.com/pledgeandgrow/pledgepack`
-- **npm package:** `pledgepack` (repo version <!-- pkg-version -->`0.5.0`<!-- /pkg-version -->, unpublished; latest published: `0.4.x`)
+- **npm package:** `pledgepack` (repo version <!-- pkg-version -->`0.6.0`<!-- /pkg-version -->, unpublished; latest published: `0.4.x`)
 - **Binary:** Native Rust binary (`pledge.exe` / `pledge`) distributed via GitHub Releases + postinstall download
 - **Language:** Rust (Oxc parser, Lightning CSS, QuickJS JS runtime for plugin host and tests, wasmtime for WASM plugins)
 - **CLI:** `pledgepack dev`, `pledgepack build`, `pledgepack serve`, `pledgepack preview`, `pledgepack test`, `pledgepack analyze`, `pledgepack create`, `pledgepack init`, `pledgepack migrate`, `pledgepack doctor`, `pledgepack bench`, `pledgepack cache`, `pledgepack clean`, `pledgepack config`, `pledgepack update`, `pledgepack why`, `pledgepack schema`, `pledgepack generate-env-types`, `pledgepack completions`, `pledgepack manpages`, `pledgepack dashboard`, `pledgepack playground`, `pledgepack plugin` (`create`/`docs`/`install`/`keygen`/`list`/`search`/`sign`)
@@ -31,10 +31,16 @@ User installs pledgestack (framework)
 ```json
 {
   "dependencies": {
-    "pledgepack": "^0.5.0"
+    "pledgepack": "^0.6.0"
   }
 }
 ```
+
+> **Note (2026-12-12):** contract v3
+> ([../../CONTRACT-V3.md](../../CONTRACT-V3.md)) makes 0.6.0 the version
+> pledgejs requires (policy v2, manifest v3, diagnostics v2). A v1 policy
+> still builds exactly as 0.5.0 did. Unpublished: pledgejs tests against
+> the handoff binary through `PLEDGEPACK_BINARY`.
 
 > **Note (2026-12-11):** contract v2
 > ([docs/CONTRACT.md](CONTRACT.md)) makes 0.5.0 a breaking release (manifest v2, `--framework`/`--policy`,
@@ -287,7 +293,7 @@ pledgepack/
 │   └── postinstall.js     # Downloads binary from GitHub Releases
 ├── index.js               # JS entry — exports `defineConfig` (typed config helper only)
 ├── index.d.ts             # Generated config types (`pnpm gen:types`, from `pledgepack schema`)
-├── package.json           # name: "pledgepack", version: "0.5.0"
+├── package.json           # name: "pledgepack", version: "0.6.0"
 ├── README.md
 └── LICENSE
 ```
@@ -474,7 +480,7 @@ Inside each archive: a single binary named `pledge` (Unix) or `pledge.exe` (Wind
 - `crates/core/src/edge.rs` — Edge bundle generation
 - `bin/pledge.js` — JS shim that resolves and spawns native binary
 - `bin/postinstall.js` — Downloads binary from GitHub Releases
-- `package.json` — npm package definition (version `0.5.0`, unpublished)
+- `package.json` — npm package definition (version `0.6.0`, unpublished)
 
 ### PledgeStack (pledgeandgrow/pledgestack repo)
 - `packages/cli/` — Main framework package (published as `pledgestack` on npm)
@@ -512,6 +518,7 @@ independently verified compatibility.
 
 | PledgePack | `bundler-pledgepack` | PledgeStack (`pledgestack` CLI) | Manifest schema version | Date | Verified together? |
 |---|---|---|---|---|---|
+| 0.6.0 (unpublished) | contract v3 | contract v3 | 3 (manifest v3, CONTRACT-V3 §4; 2 with a v1 policy) | 2026-12-12 | Pending — pledgejs `contract-e2e.mjs` against the handoff binary (CONTRACT-V3 §8). |
 | 0.5.0 (unpublished) | contract v2 | contract v2 | 2 (manifest v2, CONTRACT §5) | 2026-12-11 | Pending — cross-repo `contract-e2e.mjs` (CONTRACT §9). |
 | 0.4.0 | 0.2.0 | 0.2.0 | 1 (`RouteManifest::SCHEMA_VERSION`) | 2026-09-23 | No — versions recorded from each repo's package.json, not cross-tested. pledgejs's `^0.4.0` range resolves against published `pledgepack@0.4.0`. |
 | 0.3.3 | 0.1.4 | 0.1.12 | 1 (`RouteManifest::SCHEMA_VERSION`, added 2026-09-15) | 2026-09-17 | No — versions recorded, not cross-tested. See goal 87. |
