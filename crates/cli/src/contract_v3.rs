@@ -154,8 +154,10 @@ pub fn build(b: V3Build<'_>) -> Result<V3Summary> {
         return Err(fail_with(root, missing, version));
     }
     // §3–§4 graph checks (capabilities, secrets, boundaries, PP-BND-002).
+    let policy_phase = pledgepack_core::profile::phase("policy_checks");
     let (_, routes) = discover_routes(root)?;
     let graph = contract::pre_build_checks(config, policy, &routes)?;
+    drop(policy_phase);
 
     let out_dir = root.join(&config.out_dir);
     std::fs::create_dir_all(&out_dir)?;
@@ -183,6 +185,7 @@ pub fn build(b: V3Build<'_>) -> Result<V3Summary> {
             .with_bare_chunk_imports(policy.chunk_imports == ChunkImports::ImportMap);
         e.build_with_hooks(b.hooks)?;
         let entry_ids = e.entry_ids();
+        let optimize_phase = pledgepack_core::profile::phase("tree_shake");
         let mut optimizer = pledgepack_optimizer::Optimizer::new();
         {
             let g = e.graph();
@@ -192,10 +195,13 @@ pub fn build(b: V3Build<'_>) -> Result<V3Summary> {
             used: optimizer.used_exports().clone(),
             opaque: optimizer.export_opaque().clone(),
         };
+        drop(optimize_phase);
+        let plan_phase = pledgepack_core::profile::phase("chunk_plan");
         plan = match plan_client(&e, policy, optimizer.stubbed_modules()) {
             Ok(p) => p,
             Err(d) => return Err(fail_with(root, d, version)),
         };
+        drop(plan_phase);
         emit = e.emit_client_v3(&plan, Some(demand), b.hooks)?;
         module_paths = e.modules().values().map(|m| m.path.clone()).collect();
         engine = Some(e);
@@ -254,6 +260,7 @@ pub fn build(b: V3Build<'_>) -> Result<V3Summary> {
     }
 
     // ── Install scripts and native code (goal 172) ───────────────────
+    let _manifest_phase = pledgepack_core::profile::phase("manifest");
     let install_report = install_report(
         root,
         &module_paths,

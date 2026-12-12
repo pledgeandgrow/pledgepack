@@ -87,6 +87,7 @@ pub mod policy_graph;
 pub mod polyfills;
 pub mod postcss;
 pub mod prisma;
+pub mod profile;
 pub mod router;
 pub mod rtl;
 pub mod security;

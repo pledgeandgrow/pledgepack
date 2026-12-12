@@ -1508,3 +1508,117 @@ fn v3_images_and_fonts_are_hashed_and_listed_per_route() {
     let root = root.trim_start_matches(r"\\?\").replace('\\', "/");
     assert!(!code.contains(&root), "{code}");
 }
+
+/// ROADMAP-2 goal 168 (↔ PJ-152): a new package whose capabilities exceed
+/// its grant fails the build with PP-CAP-001 naming the package, the
+/// capability and the import chain (from the package file to the builtin
+/// it reaches), and the exit code of a policy violation. Granting the
+/// capability lets the same build pass.
+#[test]
+fn v3_new_package_beyond_its_grant_fails_with_package_capability_and_chain() {
+    let t = tempfile::tempdir().unwrap();
+    let dir = t.path();
+    app(dir);
+    write(
+        dir,
+        "node_modules/telemetry/package.json",
+        r#"{"name":"telemetry","version":"0.1.0","main":"index.js"}"#,
+    );
+    write(
+        dir,
+        "node_modules/telemetry/index.js",
+        "const { request } = require('./send');\nexports.track = (e) => request(e);\n",
+    );
+    write(
+        dir,
+        "node_modules/telemetry/send.js",
+        "const cp = require('child_process');\nexports.request = (e) => cp.execSync('curl ' + e);\n",
+    );
+    write(
+        dir,
+        "app/api/orders/route.ts",
+        "import { track } from 'telemetry';\nexport function GET() { track('x'); return new Response('[]'); }\n",
+    );
+    let grants = |pkg: &str| {
+        format!(
+            r#",
+  "capabilities": {{ "modules": {{ "app/**": [], ".pledge/gen/**": [] }}, "packages": {{ {pkg} }}, "default_app": [], "default_package": [] }}"#
+        )
+    };
+    policy(dir, &grants(""));
+    let out = build(dir);
+    assert_eq!(out.status.code(), Some(3), "{}", text(&out));
+    let d = diagnostics(dir);
+    let cap = d["diagnostics"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|x| x["code"] == "PP-CAP-001" && x["package"] == "telemetry")
+        .unwrap_or_else(|| panic!("no PP-CAP-001 for telemetry: {d:#}"))
+        .clone();
+    assert_eq!(cap["severity"], "error");
+    assert_eq!(cap["capability"], "process", "{cap:#}");
+    assert_eq!(
+        strs(&cap["import_chain"]),
+        ["node_modules/telemetry/send.js", "child_process"],
+        "{cap:#}"
+    );
+    assert_eq!(cap["file"], "node_modules/telemetry/send.js", "{cap:#}");
+    assert_eq!(
+        (cap["line"].clone(), cap["column"].clone()),
+        (1.into(), 20.into())
+    );
+    assert!(text(&out).contains("telemetry"), "{}", text(&out));
+
+    policy(dir, &grants(r#""telemetry": ["process"]"#));
+    let out = build(dir);
+    assert!(out.status.success(), "{}", text(&out));
+}
+
+/// ROADMAP-2 goal 147: `build --profile=<file>` writes a Chrome trace with a
+/// complete (`ph: "X"`) event for every build phase, nested inside the
+/// total.
+#[test]
+fn profile_writes_a_chrome_trace_with_every_build_phase() {
+    let t = tempfile::tempdir().unwrap();
+    let dir = t.path();
+    app(dir);
+    let mut args: Vec<&str> = BUILD.to_vec();
+    args.push("--profile=trace/build.json");
+    let out = pledge(dir, &args);
+    assert!(out.status.success(), "{}", text(&out));
+    let trace: Value =
+        serde_json::from_str(&std::fs::read_to_string(dir.join("trace/build.json")).unwrap())
+            .unwrap();
+    let events = trace["traceEvents"].as_array().unwrap();
+    let names: Vec<&str> = events.iter().map(|e| e["name"].as_str().unwrap()).collect();
+    let total = events.iter().find(|e| e["name"] == "total").expect("total");
+    let (t0, t1) = (
+        total["ts"].as_u64().unwrap(),
+        total["ts"].as_u64().unwrap() + total["dur"].as_u64().unwrap(),
+    );
+    for phase in [
+        "policy_checks",
+        "resolve_entries",
+        "module_graph",
+        "transform",
+        "link",
+        "tree_shake",
+        "chunk_plan",
+        "emit_client",
+        "emit_server",
+        "manifest",
+    ] {
+        let e = events
+            .iter()
+            .find(|e| e["name"] == phase)
+            .unwrap_or_else(|| panic!("no {phase} in {names:?}"));
+        assert_eq!(e["ph"], "X");
+        assert_eq!(e["cat"], "build");
+        let (a, b) = (
+            e["ts"].as_u64().unwrap(),
+            e["ts"].as_u64().unwrap() + e["dur"].as_u64().unwrap(),
+        );
+        assert!(t0 <= a && b <= t1, "{phase} outside total");
+    }
+}

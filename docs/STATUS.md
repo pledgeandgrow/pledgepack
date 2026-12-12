@@ -62,8 +62,11 @@ cite the fixing test in ROADMAP.md.
 - **`pledgepack test --visual`** needs a local Chrome/Chromium/Edge
   (`PLEDGE_CHROME`) and a server already running on `dev_server.port`.
 - **Resolved paths** are canonicalized (verbatim `\\?\` prefix on Windows)
-  and can appear in dev diagnostics. Production output is checked for
-  absolute paths (`production_output_has_no_source_maps_or_absolute_paths`).
+  inside the engine. Dev error messages (`pledge:error` and the legacy
+  `error` update) give project-relative paths
+  (`v3_dev_error_message_has_no_absolute_paths`). Other dev log lines may
+  still show absolute paths. Production output is checked for absolute
+  paths (`production_output_has_no_source_maps_or_absolute_paths`).
 
 ## Accepted dependency risks
 

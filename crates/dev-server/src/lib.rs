@@ -623,8 +623,64 @@ impl HmrUpdate {
     }
 }
 
+/// ROADMAP-2 goal 143: absolute paths of the project in dev error text
+/// become project-relative POSIX paths. Every spelling of the root is
+/// removed (`\\?\C:\app\`, `C:\app\`, `C:/app/`, any case of the drive),
+/// and backslashes in what follows are turned into `/`.
+pub fn project_relative(root: &std::path::Path, text: &str) -> String {
+    let mut roots: Vec<String> = Vec::new();
+    for r in [Some(root.to_path_buf()), root.canonicalize().ok()]
+        .into_iter()
+        .flatten()
+    {
+        let s = r.to_string_lossy().to_string();
+        let plain = s
+            .strip_prefix(r"\\?\UNC\")
+            .map(|u| format!(r"\\{u}"))
+            .or_else(|| s.strip_prefix(r"\\?\").map(str::to_string))
+            .unwrap_or_else(|| s.clone());
+        for v in [s.clone(), plain.clone(), format!(r"\\?\{plain}")] {
+            let v = v.trim_end_matches(['\\', '/']).to_string();
+            roots.push(v.replace('\\', "/"));
+            roots.push(v);
+        }
+    }
+    roots.sort_by_key(|r| std::cmp::Reverse(r.len()));
+    roots.dedup();
+    let lower = text.to_ascii_lowercase();
+    let mut out = String::with_capacity(text.len());
+    let mut i = 0;
+    'outer: while i < text.len() {
+        for r in &roots {
+            if !r.is_empty() && lower[i..].starts_with(&r.to_ascii_lowercase()) {
+                let mut j = i + r.len();
+                if text[j..].starts_with(['\\', '/']) {
+                    j += 1;
+                }
+                // The path that follows, up to whitespace, a quote or `:line`.
+                let end = text[j..]
+                    .find(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | '`' | ')' | ':'))
+                    .map(|k| j + k)
+                    .unwrap_or(text.len());
+                out.push_str(&text[j..end].replace('\\', "/"));
+                i = end;
+                continue 'outer;
+            }
+        }
+        let c = text[i..].chars().next().unwrap();
+        out.push(c);
+        i += c.len_utf8();
+    }
+    out
+}
+
 /// `pledge:error` payload (CONTRACT-V3 §6) for a failed transform.
-fn contract_error(message: &str, file: &str, location: Option<(usize, usize)>) -> HmrUpdate {
+fn contract_error(
+    message: &str,
+    file: &str,
+    rel_file: &str,
+    location: Option<(usize, usize)>,
+) -> HmrUpdate {
     let (line, column) = location.unwrap_or((0, 0));
     let frame = if line > 0 {
         std::fs::read_to_string(file)
@@ -638,7 +694,7 @@ fn contract_error(message: &str, file: &str, location: Option<(usize, usize)>) -
         "pledge:error",
         serde_json::json!({
             "message": message,
-            "file": file,
+            "file": rel_file,
             "line": line,
             "column": column,
             "frame": frame,
@@ -2654,15 +2710,16 @@ async fn module_handler(
             Ok(output) => output,
             Err(e) => {
                 // Send error to all HMR clients via WebSocket
-                let clean = format!("{:#}", e);
+                let clean = project_relative(&state.config.root, &format!("{:#}", e));
                 let location = pledge_diagnostics::parse_location(&clean);
+                let rel_file = project_relative(&state.config.root, file_path);
                 let error_update = HmrUpdate {
                     update_type: "error".to_string(),
                     path: path.clone(),
                     message: Some(clean.clone()),
-                    file: Some(file_path.to_string()),
+                    file: Some(rel_file.clone()),
                     css: None,
-                    stack: Some(clean),
+                    stack: Some(clean.clone()),
                     line: location.map(|l| l.0 as u32),
                     column: location.map(|l| l.1 as u32),
                     deps: Vec::new(),
@@ -2675,13 +2732,17 @@ async fn module_handler(
                 let _ = state.hmr_tx.send(error_update);
                 if state.config.dev_server.contract.is_some() {
                     let _ = state.hmr_tx.send(contract_error(
-                        &format!("{e:#}"),
+                        &clean,
                         file_path,
+                        &rel_file,
                         location.map(|l| (l.0, l.1)),
                     ));
                 }
                 // Also return an error response with proper content type
-                let error_body = transform_error_module(&path, &e.to_string());
+                let error_body = transform_error_module(
+                    &path,
+                    &project_relative(&state.config.root, &e.to_string()),
+                );
                 return (
                     [
                         (
@@ -2932,13 +2993,14 @@ fn plugin_hook_error_response(
     file_path: &str,
     e: &anyhow::Error,
 ) -> Response {
-    let message = format!("{e:#}");
+    let message = project_relative(&state.config.root, &format!("{e:#}"));
     let location = pledge_diagnostics::parse_location(&message);
+    let rel_file = project_relative(&state.config.root, file_path);
     let _ = state.hmr_tx.send(HmrUpdate {
         update_type: "error".to_string(),
         path: path.to_string(),
         message: Some(message.clone()),
-        file: Some(file_path.to_string()),
+        file: Some(rel_file.clone()),
         css: None,
         stack: Some(message.clone()),
         line: location.map(|l| l.0 as u32),
@@ -2954,6 +3016,7 @@ fn plugin_hook_error_response(
         let _ = state.hmr_tx.send(contract_error(
             &message,
             file_path,
+            &rel_file,
             location.map(|l| (l.0, l.1)),
         ));
     }

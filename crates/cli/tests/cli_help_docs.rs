@@ -777,3 +777,44 @@ fn every_diagnostic_code_has_a_docs_page() {
     }
     assert!(unknown.is_empty(), "codes without docs: {unknown:?}");
 }
+
+/// ROADMAP-2 goal 194: the exit-code table in docs/EXIT-CODES.md matches
+/// what `pledge` does — one command per documented code, and no code is
+/// missing from the table.
+#[test]
+fn exit_codes_match_the_documented_table() {
+    let root = repo_root();
+    let doc = std::fs::read_to_string(root.join("docs/EXIT-CODES.md")).unwrap();
+    let documented: Vec<i32> = doc
+        .lines()
+        .filter_map(|l| l.strip_prefix("| "))
+        .filter_map(|l| l.split(' ').next()?.parse().ok())
+        .collect();
+    assert_eq!(documented, [0, 1, 2, 3], "{doc}");
+    let t = tempfile::tempdir().unwrap();
+    let dir = t.path();
+    std::fs::write(dir.join("pledge.json"), r#"{"entry":["src/missing.ts"]}"#).unwrap();
+    std::fs::write(dir.join("p.json"), "{ not json").unwrap();
+    let run = |args: &[&str]| {
+        std::process::Command::new(env!("CARGO_BIN_EXE_pledge"))
+            .current_dir(dir)
+            .args(args)
+            .env("NO_COLOR", "1")
+            .output()
+            .unwrap()
+            .status
+            .code()
+    };
+    for (code, args) in [
+        (0, &["--version"][..]),
+        (1, &["build"][..]),
+        (2, &["--no-such-flag"][..]),
+        (3, &["--policy", "p.json", "build"][..]),
+    ] {
+        assert_eq!(run(args), Some(code), "pledge {args:?}");
+    }
+    assert!(
+        dir.join(".pledge/build-diagnostics.json").is_file(),
+        "code 3 writes the diagnostics file first"
+    );
+}

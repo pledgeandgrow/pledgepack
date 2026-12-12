@@ -365,3 +365,68 @@ async fn v3_dev_serves_only_resolved_node_modules_files() {
     assert_eq!(status("/node_modules/pkg/secret.js").await, 403);
     server.abort();
 }
+
+/// ROADMAP-2 goal 143: dev error text never shows the machine's absolute
+/// project path — not the verbatim `\\?\` form, not the plain one, not with
+/// forward slashes — only project-relative POSIX paths.
+#[test]
+fn dev_error_text_uses_project_relative_paths() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    std::fs::create_dir_all(root.join("src")).unwrap();
+    let canon = root.canonicalize().unwrap();
+    let plain = canon
+        .to_string_lossy()
+        .trim_start_matches(r"\\?\")
+        .to_string();
+    let text = format!(
+        "error in {}\\src\\Broken.tsx:1:5; see {}/src/x.ts and \"{}\\lib\\y.ts\"",
+        canon.display(),
+        plain.replace('\\', "/"),
+        plain.to_uppercase(),
+    );
+    let rel = pledgepack_dev_server::project_relative(root, &text);
+    assert_eq!(
+        rel,
+        "error in src/Broken.tsx:1:5; see src/x.ts and \"lib/y.ts\""
+    );
+    assert!(!rel.contains(r"\\?\"), "{rel}");
+}
+
+/// Goal 143 end to end: the `pledge:error` message of a failed transform
+/// names the file project-relative.
+#[tokio::test]
+async fn v3_dev_error_message_has_no_absolute_paths() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    project(root);
+    let (port, server) = start(root).await;
+    let mut ws = ws_connect(port, &format!("http://127.0.0.1:{port}"))
+        .await
+        .expect("connect");
+    let _ = get_with_host(port, "/src/Broken.tsx", "127.0.0.1").await;
+    let e = next_matching(&mut ws, Duration::from_secs(10), |v| {
+        v["type"] == "pledge:error"
+    })
+    .await
+    .expect("pledge:error");
+    assert_eq!(e["file"], "src/Broken.tsx", "{e}");
+    let all = e.to_string();
+    let canon = root.canonicalize().unwrap();
+    let plain = canon
+        .to_string_lossy()
+        .trim_start_matches(r"\\?\")
+        .to_string();
+    assert!(!all.contains(r"\\\\?\\"), "{all}");
+    assert!(
+        !all.to_lowercase()
+            .contains(&plain.to_lowercase().replace('\\', "\\\\")),
+        "{all}"
+    );
+    assert!(
+        !all.to_lowercase()
+            .contains(&plain.to_lowercase().replace('\\', "/")),
+        "{all}"
+    );
+    server.abort();
+}

@@ -797,6 +797,7 @@ document.addEventListener("click", function(e) {
             self.auto_entries = auto_entries.clone();
         }
 
+        let _phase = crate::profile::phase("resolve_entries");
         // Phase 1: Resolve entry points (lazy — only resolve entries first)
         let entries: Vec<String> = if !self.auto_entries.is_empty() {
             self.auto_entries.clone()
@@ -876,6 +877,8 @@ document.addEventListener("click", function(e) {
             self.previous_graph = Some(prev);
         }
 
+        drop(_phase);
+        let _phase = crate::profile::phase("module_graph");
         // Phase 3a: BFS Resolution — discover all modules using fast SIMD scanning.
         // Deps come from find_imports + extract_module_specifier, NOT from Oxc transform.
         // Uncached modules are collected for parallel transformation in Phase 3b.
@@ -1147,6 +1150,8 @@ document.addEventListener("click", function(e) {
             }
         }
 
+        drop(_phase);
+        let _phase = crate::profile::phase("transform");
         // Phase 3b: Transform all uncached modules in parallel
         if !pending_transforms.is_empty() {
             modules_built += pending_transforms.len();
@@ -1223,6 +1228,8 @@ document.addEventListener("click", function(e) {
             }
         }
 
+        drop(_phase);
+        let _phase = crate::profile::phase("link");
         // Phase 3d: Wire up dependency graph for all modules (cached + transformed)
         let is_production = self.config.mode == crate::config::BuildMode::Production;
         for (&module_id, module) in &self.modules {
@@ -1279,6 +1286,8 @@ document.addEventListener("click", function(e) {
         // warning in dev).
         self.validate_imports(&mut resolve_memo, runner)?;
 
+        drop(_phase);
+        let _phase = crate::profile::phase("cache_save");
         // Phase 4: Save module graph to disk for next incremental build
         if self.config.cache.enabled {
             let graph_path = self.config.cache.dir.join("module_graph.bin");
@@ -3089,6 +3098,7 @@ document.addEventListener("click", function(e) {
         export_demand: Option<ExportDemand>,
         hooks: Option<&dyn PluginHooks>,
     ) -> Result<ClientEmit> {
+        let _phase = crate::profile::phase("emit_client");
         self.emit_v3(plan, export_demand, hooks, false)
     }
 
@@ -3105,6 +3115,7 @@ document.addEventListener("click", function(e) {
         export_demand: Option<ExportDemand>,
         hooks: Option<&dyn PluginHooks>,
     ) -> Result<ClientEmit> {
+        let _phase = crate::profile::phase("emit_server");
         self.emit_v3(plan, export_demand, hooks, true)
     }
 
@@ -3399,6 +3410,7 @@ document.addEventListener("click", function(e) {
     /// plugin changed gets no source map (the module map no longer applies).
     #[allow(unreachable_code)]
     pub fn emit_with_hooks(&self, hooks: Option<&dyn PluginHooks>) -> Result<()> {
+        let _phase = crate::profile::phase("emit");
         // All emit paths funnel through the wrapped-chunk emitter: module
         // bodies are lowered to `__pp.def`/`__pp.req` calls so no raw
         // `import`/`export` specifiers survive into output. The legacy

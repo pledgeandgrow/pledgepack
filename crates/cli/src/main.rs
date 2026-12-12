@@ -300,9 +300,11 @@ enum Commands {
         #[arg(long)]
         no_sourcemap: bool,
 
-        /// Enable build profiling (timing per phase)
-        #[arg(long)]
-        profile: bool,
+        /// Enable build profiling (timing per phase). `--profile=<file>`
+        /// also writes a Chrome trace (chrome://tracing, Perfetto) of every
+        /// build phase to that file
+        #[arg(long, num_args = 0..=1, require_equals = true, value_name = "FILE")]
+        profile: Option<Option<PathBuf>>,
 
         /// Watch mode — rebuild on file change
         #[arg(long)]
@@ -717,11 +719,20 @@ fn validate_project_name(name: &str) -> anyhow::Result<()> {
 /// npm postinstall refuses binaries without a verified cosign signature.
 const SELF_UPDATE_ENV: &[(&str, &str)] = &[("PLEDGE_REQUIRE_SIGNATURE", "1")];
 
+/// `--profile` output path (goal 147).
+static PROFILE_OUT: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+
 #[tokio::main]
 async fn main() {
     // `run()`'s future is large (every subcommand's locals); keep it on the
     // heap so debug builds don't overflow Windows' 1 MiB main-thread stack.
-    if let Err(e) = Box::pin(run()).await {
+    let result = Box::pin(run()).await;
+    if let Some(p) = PROFILE_OUT.get()
+        && let Err(e) = pledgepack_core::profile::write(p)
+    {
+        eprintln!("warning: could not write the profile {}: {e}", p.display());
+    }
+    if let Err(e) = result {
         // CONTRACT §4: policy violations exit with code 3 after the
         // diagnostics file has been written.
         if let Some(v) = e.downcast_ref::<pledgepack_core::policy::PolicyViolation>() {
@@ -761,6 +772,16 @@ async fn run() -> Result<()> {
         .init();
 
     let cli = Cli::parse();
+    // Goal 147: `build --profile=<file>` records the build phases; the
+    // trace is written when the command ends, also when it fails.
+    if let Commands::Build {
+        profile: Some(Some(p)),
+        ..
+    } = &cli.command
+    {
+        pledgepack_core::profile::enable();
+        let _ = PROFILE_OUT.set(p.clone());
+    }
 
     // Fail fast on a bad `--root` instead of half-working (e.g. trying to
     // create a cache directory underneath a path that does not exist).
@@ -1006,7 +1027,7 @@ async fn run() -> Result<()> {
             if !config.source_maps_explicit {
                 config.source_maps = false;
             }
-            if profile {
+            if profile.is_some() {
                 config.profile = true;
             }
             if verify {
