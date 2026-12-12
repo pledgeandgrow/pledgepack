@@ -583,6 +583,50 @@ fn v3_client_entry_reaching_server_entry_is_bnd_002() {
     assert_eq!(x["file"], "app/api/orders/route.ts");
 }
 
+/// Goal 171 / CONTRACT-V3 §1 `integrity.node_modules`: with `"error"`, a
+/// bundled package modified after install fails the build with PP-INT-001
+/// (exit 3); with `"warn"` it is a warning.
+#[test]
+fn v3_modified_package_is_int_001() {
+    let t = tempfile::tempdir().unwrap();
+    let dir = t.path();
+    app(dir);
+    write(
+        dir,
+        "package-lock.json",
+        r#"{"name":"app","lockfileVersion":3,"packages":{"":{"name":"app"},"node_modules/tiny":{"version":"1.2.3","integrity":"sha512-TINY"}}}"#,
+    );
+    policy(dir, r#", "integrity": { "node_modules": "error" }"#);
+    let out = build(dir);
+    assert!(
+        out.status.success(),
+        "first build records the baseline: {}",
+        text(&out)
+    );
+    let src = std::fs::read_to_string(dir.join("node_modules/tiny/index.js")).unwrap();
+    write(
+        dir,
+        "node_modules/tiny/index.js",
+        &format!("{src}// tampered\n"),
+    );
+    let out = build(dir);
+    assert_eq!(out.status.code(), Some(3), "{}", text(&out));
+    let d = diagnostics(dir);
+    let int: Vec<_> = d["diagnostics"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|x| x["code"] == "PP-INT-001")
+        .collect();
+    assert_eq!(int.len(), 1, "{d}");
+    assert_eq!(int[0]["package"], "tiny");
+    assert_eq!(int[0]["severity"], "error");
+    policy(dir, r#", "integrity": { "node_modules": "warn" }"#);
+    let out = build(dir);
+    assert!(out.status.success(), "{}", text(&out));
+    assert!(text(&out).contains("PP-INT-001"), "{}", text(&out));
+}
+
 /// Goal 170 / CONTRACT-V3 §3 PP-SEC-003: a seeded key in client output
 /// fails the build with the file, line and column.
 #[test]

@@ -62,6 +62,7 @@ pub mod html;
 pub mod html_doc;
 pub mod i18n;
 pub mod image_pipeline;
+pub mod integrity;
 pub mod js_config;
 pub mod lsp_server;
 pub mod migrate;

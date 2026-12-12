@@ -230,6 +230,31 @@ pub fn build(b: V3Build<'_>) -> Result<V3Summary> {
         }
     }
 
+    // ── node_modules integrity (PP-INT-001, goal 171) ────────────────
+    if policy.integrity.node_modules != pledgepack_core::policy::IntegrityMode::Off {
+        let dirs: BTreeSet<PathBuf> = module_paths
+            .iter()
+            .filter_map(|p| pledgepack_core::client_v3::package_dir_of(p))
+            .filter_map(|d| {
+                // installed path relative to the project root, as the lockfile keys it
+                let c = canon(&d);
+                let r = canon(root);
+                c.strip_prefix(&r).ok().map(|rel| root.join(rel))
+            })
+            .collect();
+        let cache_dir = if config.cache.dir.is_absolute() {
+            config.cache.dir.clone()
+        } else {
+            root.join(&config.cache.dir)
+        };
+        diagnostics.extend(pledgepack_core::integrity::check_node_modules(
+            root,
+            &dirs,
+            policy.integrity.node_modules,
+            &cache_dir,
+        ));
+    }
+
     // ── Licences of bundled packages (goal 126) ──────────────────────
     let licenses_file = match &engine {
         Some(e) => write_licenses(&out_dir, e)?,

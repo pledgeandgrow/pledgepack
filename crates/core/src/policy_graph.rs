@@ -118,6 +118,33 @@ pub fn scan_source(source: &str, path: &Path) -> FileFacts {
         facts: FileFacts,
         process_env: Vec<Option<String>>,
         meta_env: Vec<Option<String>>,
+        /// ROADMAP-2 goal 169: hidden code execution. `(global name the
+        /// pattern relies on, description)`; counted only when that name is
+        /// not shadowed by a local binding.
+        hidden_eval: Vec<(&'static str, &'static str)>,
+    }
+    /// Global objects through which `eval`/`Function` can be reached.
+    const GLOBAL_OBJECTS: [&str; 4] = ["globalThis", "window", "self", "global"];
+    fn global_object(e: &Expression<'_>) -> Option<&'static str> {
+        match e {
+            Expression::Identifier(id) => GLOBAL_OBJECTS
+                .iter()
+                .find(|g| **g == id.name.as_str())
+                .copied(),
+            _ => None,
+        }
+    }
+    /// A string-like argument: literal, template or string concatenation.
+    fn stringish(e: &Expression<'_>) -> bool {
+        match e {
+            Expression::StringLiteral(_) | Expression::TemplateLiteral(_) => true,
+            Expression::BinaryExpression(b) => {
+                b.operator == oxc::ast::ast::BinaryOperator::Addition
+                    && (stringish(&b.left) || stringish(&b.right))
+            }
+            Expression::ParenthesizedExpression(p) => stringish(&p.expression),
+            _ => false,
+        }
     }
     fn lit(e: &Expression<'_>) -> Option<String> {
         match e {
@@ -168,6 +195,30 @@ pub fn scan_source(source: &str, path: &Path) -> FileFacts {
             oxc::ast_visit::walk::walk_import_expression(self, it);
         }
         fn visit_call_expression(&mut self, it: &CallExpression<'a>) {
+            // setTimeout("code") / setInterval(`code`) / window.setTimeout("...")
+            let timer = match &it.callee {
+                Expression::Identifier(c) => match c.name.as_str() {
+                    "setTimeout" => Some("setTimeout"),
+                    "setInterval" => Some("setInterval"),
+                    _ => None,
+                },
+                Expression::StaticMemberExpression(m)
+                    if global_object(&m.object).is_some()
+                        && matches!(m.property.name.as_str(), "setTimeout" | "setInterval") =>
+                {
+                    global_object(&m.object)
+                }
+                _ => None,
+            };
+            if let Some(g) = timer
+                && it
+                    .arguments
+                    .first()
+                    .and_then(|a| a.as_expression())
+                    .is_some_and(stringish)
+            {
+                self.hidden_eval.push((g, "timer with a string argument"));
+            }
             if let Expression::Identifier(c) = &it.callee
                 && c.name == "require"
                 && let Some(arg) = it.arguments.first()
@@ -179,6 +230,19 @@ pub fn scan_source(source: &str, path: &Path) -> FileFacts {
             oxc::ast_visit::walk::walk_call_expression(self, it);
         }
         fn visit_static_member_expression(&mut self, it: &StaticMemberExpression<'a>) {
+            // globalThis.eval / window.Function
+            if let Some(g) = global_object(&it.object)
+                && matches!(it.property.name.as_str(), "eval" | "Function")
+            {
+                self.hidden_eval
+                    .push((g, "eval/Function through the global object"));
+            }
+            // x.constructor.constructor("code") — Function via the prototype chain
+            if it.property.name == "constructor"
+                && matches!(&it.object, Expression::StaticMemberExpression(m) if m.property.name == "constructor")
+            {
+                self.hidden_eval.push(("", "constructor.constructor"));
+            }
             if is_process_env(&it.object) {
                 self.process_env.push(Some(it.property.name.to_string()));
             } else if is_meta_env(&it.object) {
@@ -187,6 +251,27 @@ pub fn scan_source(source: &str, path: &Path) -> FileFacts {
             oxc::ast_visit::walk::walk_static_member_expression(self, it);
         }
         fn visit_computed_member_expression(&mut self, it: &ComputedMemberExpression<'a>) {
+            // globalThis["ev" + "al"], window[atob("...")], self["eval"]:
+            // a global-object lookup by a computed or eval-like key.
+            if let Some(g) = global_object(&it.object) {
+                match lit(&it.expression) {
+                    Some(k) if k == "eval" || k == "Function" => {
+                        self.hidden_eval
+                            .push((g, "eval/Function through the global object"));
+                    }
+                    Some(_) => {}
+                    // A key built from strings or decoded at run time
+                    // (`atob(...)`, `String.fromCharCode(...)`); a plain
+                    // variable key (`window[name]`, common in polyfills)
+                    // is not flagged.
+                    None if stringish(&it.expression)
+                        || matches!(&it.expression, Expression::CallExpression(_)) =>
+                    {
+                        self.hidden_eval.push((g, "encoded global lookup"))
+                    }
+                    None => {}
+                }
+            }
             if is_process_env(&it.object) {
                 self.process_env.push(lit(&it.expression));
             } else if is_meta_env(&it.object) {
@@ -199,11 +284,18 @@ pub fn scan_source(source: &str, path: &Path) -> FileFacts {
         facts: FileFacts::default(),
         process_env: Vec::new(),
         meta_env: Vec::new(),
+        hidden_eval: Vec::new(),
     };
     v.visit_program(&ret.program);
     let mut facts = v.facts;
     facts.uses_net_global = unresolved.contains("fetch") || unresolved.contains("WebSocket");
-    facts.uses_eval = unresolved.contains("eval") || unresolved.contains("Function");
+    facts.uses_eval = unresolved.contains("eval")
+        || unresolved.contains("Function")
+        || v.hidden_eval.iter().any(|(g, _)| match *g {
+            "" => true,
+            "setTimeout" | "setInterval" => unresolved.contains(*g),
+            g => unresolved.contains(g),
+        });
     if unresolved.contains("process") {
         facts.env_refs.extend(v.process_env);
     }
@@ -1159,6 +1251,58 @@ new Function("return 1");
         assert_eq!(r.diagnostics[0].module.as_deref(), Some("leaky"));
         assert_eq!(r.capabilities_report["sharp"], ["fs"]);
         assert_eq!(r.capabilities_report["leaky"], ["process"]);
+    }
+
+    /// ROADMAP-2 goal 169: hidden code execution is the `eval` capability.
+    #[test]
+    fn hidden_code_execution_patterns_need_eval() {
+        let hits = [
+            "export const f = () => Function('return 1')();",
+            "export const f = () => new Function('a', 'return a');",
+            "export const f = () => setTimeout('alert(1)', 10);",
+            "export const f = (x: string) => setInterval(`run(${x})`, 10);",
+            "export const f = () => setTimeout('al' + 'ert(1)');",
+            "export const f = () => window.setTimeout('x()');",
+            "export const f = (n: string) => import(n);",
+            "export const f = () => globalThis['ev' + 'al']('1');",
+            "export const f = () => window[atob('ZXZhbA==')]('1');",
+            "export const f = () => self['eval']('1');",
+            "export const f = () => globalThis.eval('1');",
+            "export const f = () => (0, eval)('1');",
+            "export const f = () => [].constructor.constructor('return 1')();",
+        ];
+        for src in hits {
+            let t = tempfile::tempdir().unwrap();
+            write(t.path(), "app/page.ts", src);
+            let r = run(t.path(), &[]);
+            assert_eq!(codes_of(&r), ["PP-CAP-001"], "{src}: {:#?}", r.diagnostics);
+            assert_eq!(
+                r.diagnostics[0].capability.as_deref(),
+                Some("eval"),
+                "{src}"
+            );
+        }
+        let clean = [
+            "export const f = (cb: () => void) => setTimeout(cb, 10);",
+            "export const f = () => setTimeout(() => 1, 10);",
+            "export const f = () => window.location.href;",
+            "export const f = () => globalThis['fetchLater'];",
+            "export const f = (k: string) => (globalThis as any)[k];",
+            "const setTimeout = (s: string) => s; export const f = () => setTimeout('x');",
+            "const window = { eval: 1 }; export const f = () => window.eval;",
+        ];
+        for src in clean {
+            let t = tempfile::tempdir().unwrap();
+            write(t.path(), "app/page.ts", src);
+            let r = run(t.path(), &[]);
+            assert!(
+                !r.diagnostics
+                    .iter()
+                    .any(|d| d.capability.as_deref() == Some("eval")),
+                "{src}: {:#?}",
+                r.diagnostics
+            );
+        }
     }
 
     #[test]
