@@ -565,6 +565,9 @@ impl BuildEngine {
             // A server (Node) build and a client build of the same file, or
             // builds with and without source maps, must not share entries.
             h.update(format!("{:?}|{}", config.target, config.source_maps).as_bytes());
+            if config.build.strip_legal_comments {
+                h.update(b"|legal:none");
+            }
             h.update(&[0xfe]);
             for (k, v) in pairs {
                 h.update(k.as_bytes());
@@ -3056,6 +3059,9 @@ document.addEventListener("click", function(e) {
             std::fs::remove_dir_all(&client_dir)?;
         }
         std::fs::create_dir_all(&client_dir)?;
+        let map_dir = client_dir
+            .canonicalize()
+            .unwrap_or_else(|_| client_dir.clone());
 
         let alg = self
             .config
@@ -3205,6 +3211,9 @@ document.addEventListener("click", function(e) {
             } else {
                 merge_chunk_source_maps(&filename, &sections)
             };
+            // Goal 118: `sources` relative to the map, so maps are the same
+            // in every checkout and leak no absolute paths.
+            let chunk_map = chunk_map.map(|m| relative_map_sources(&m, &map_dir));
             let write_map = chunk_map.is_some() && self.config.build.source_map_mode != "hidden";
             if write_map {
                 write_output_file(
@@ -4593,6 +4602,59 @@ fn strip_source_mapping_url(code: &str) -> &str {
 /// (browsers, `source-map`) understands, so no VLQ re-encoding is needed and
 /// mappings stay exact. A single map starting at line 0 is returned as a
 /// plain map. Unparseable maps are skipped.
+/// Rewrite absolute `sources` of a source map (also inside `sections`)
+/// relative to `map_dir`, with `/` separators (ROADMAP-2 goal 118).
+fn relative_map_sources(map: &str, map_dir: &Path) -> String {
+    let Ok(mut v) = serde_json::from_str::<serde_json::Value>(map) else {
+        return map.to_string();
+    };
+    let base = crate::normalize_path(map_dir);
+    let fix = |v: &mut serde_json::Value| {
+        if let Some(list) = v.get_mut("sources").and_then(|s| s.as_array_mut()) {
+            for s in list.iter_mut() {
+                if let Some(src) = s.as_str()
+                    && (Path::new(src).is_absolute() || src.starts_with(r"\\?\"))
+                {
+                    *s = serde_json::Value::String(relative_to(
+                        &base,
+                        &crate::normalize_path_str(src),
+                    ));
+                }
+            }
+        }
+    };
+    fix(&mut v);
+    if let Some(sections) = v.get_mut("sections").and_then(|s| s.as_array_mut()) {
+        for sec in sections {
+            if let Some(m) = sec.get_mut("map") {
+                fix(m);
+            }
+        }
+    }
+    v.to_string()
+}
+
+/// `/`-separated path of `target` relative to the directory `base` (both
+/// absolute, `/`-separated). Windows drive letters compare case-insensitively.
+fn relative_to(base: &str, target: &str) -> String {
+    let b: Vec<&str> = base.split('/').filter(|s| !s.is_empty()).collect();
+    let t: Vec<&str> = target.split('/').filter(|s| !s.is_empty()).collect();
+    let same = |x: &str, y: &str| {
+        if cfg!(windows) {
+            x.eq_ignore_ascii_case(y)
+        } else {
+            x == y
+        }
+    };
+    let common = b.iter().zip(&t).take_while(|(x, y)| same(x, y)).count();
+    if common == 0 {
+        return target.to_string(); // different drive: keep as is
+    }
+    let mut out: Vec<&str> = vec![".."; b.len() - common];
+    out.extend(&t[common..]);
+    out.join("/")
+}
+
 fn merge_chunk_source_maps(file: &str, sections: &[(usize, String)]) -> Option<String> {
     let mut parsed: Vec<(usize, serde_json::Value)> = sections
         .iter()

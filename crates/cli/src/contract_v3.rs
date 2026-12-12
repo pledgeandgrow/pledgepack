@@ -16,8 +16,7 @@ use crate::contract::{self, discover_routes, fail_with, inputs_hash, sha256_b64}
 use anyhow::Result;
 use pledgepack_adapter_pledgestack::{
     AssetV3, BuildInfo, ClientAsset, CspHashes, EntryV3, InstallReportEntry, JsTransfer,
-    ManifestV2Extras,
-    ManifestV3Extras, RouteEntry, ServerEntryV3, ServerV3,
+    ManifestV2Extras, ManifestV3Extras, RouteEntry, ServerEntryV3, ServerV3,
 };
 use pledgepack_core::PledgeConfig;
 use pledgepack_core::client_v3::{self, ChunkPlan, PlanInput};
@@ -175,7 +174,10 @@ pub fn build(b: V3Build<'_>) -> Result<V3Summary> {
         }
         std::fs::create_dir_all(&client)?;
     } else {
-        let mut e = BuildEngine::new(Arc::new(config.clone())).without_router_generation();
+        // Goal 126: licence banners go to LICENSES.txt, not into chunks.
+        let mut cc = config.clone();
+        cc.build.strip_legal_comments = true;
+        let mut e = BuildEngine::new(Arc::new(cc)).without_router_generation();
         e.build_with_hooks(b.hooks)?;
         let entry_ids = e.entry_ids();
         let mut optimizer = pledgepack_optimizer::Optimizer::new();
@@ -204,31 +206,23 @@ pub fn build(b: V3Build<'_>) -> Result<V3Summary> {
     if let Some(sb) = &server {
         module_paths.extend(sb.module_paths.iter().cloned());
         // Goal 121: no server-only module is registered in a client chunk.
-        let client_keys: HashSet<String> = engine
-            .as_ref()
-            .map(|e| e.module_keys().into_values().collect())
-            .unwrap_or_default();
-        let server_only: BTreeSet<&String> = sb
+        // Client entry files are never server-only (PP-BND-002 rule).
+        let entry_files: HashSet<&str> = policy.entries.iter().map(|e| e.file.as_str()).collect();
+        let server_only: BTreeSet<String> = sb
             .server_only_keys
             .iter()
-            .filter(|k| !client_keys.contains(*k))
+            .filter(|k| !entry_files.contains(k.as_str()))
+            .cloned()
             .collect();
-        for c in &emit.chunks {
-            let code = std::fs::read_to_string(out_dir.join(&c.file)).unwrap_or_default();
-            for k in &server_only {
-                let needle = format!("__pp.def({}", serde_json::to_string(k).unwrap_or_default());
-                if code.contains(&needle) {
-                    let mut d = Diagnostic::new(
-                        codes::BOUNDARY,
-                        Severity::Error,
-                        format!("server-only module {k} is in client chunk {}", c.file),
-                    );
-                    d.module = Some((*k).clone());
-                    d.file = Some(c.file.clone());
-                    diagnostics.push(d);
-                }
-            }
-        }
+        let chunks: Vec<(String, String)> = emit
+            .chunks
+            .iter()
+            .map(|c| {
+                let code = std::fs::read_to_string(out_dir.join(&c.file)).unwrap_or_default();
+                (c.file.clone(), code)
+            })
+            .collect();
+        diagnostics.extend(server_keys_in_client_chunks(&chunks, &server_only));
     }
 
     // ── node_modules integrity (PP-INT-001, goal 171) ────────────────
@@ -260,13 +254,18 @@ pub fn build(b: V3Build<'_>) -> Result<V3Summary> {
     let install_report = install_report(
         root,
         &module_paths,
-        server.as_ref().map(|s| s.externals.as_slice()).unwrap_or(&[]),
+        server
+            .as_ref()
+            .map(|s| s.externals.as_slice())
+            .unwrap_or(&[]),
     );
 
     // ── Licences of bundled packages (goal 126) ──────────────────────
-    let licenses_file = match &engine {
-        Some(e) => write_licenses(&out_dir, e)?,
-        None => None,
+    // Client and server modules: both kinds of chunks lose their banners.
+    let licenses_file = if engine.is_some() {
+        write_licenses(&out_dir, &module_paths)?
+    } else {
+        None
     };
 
     // ── Sizes and integrity of every emitted chunk ───────────────────
@@ -513,6 +512,31 @@ pub fn build(b: V3Build<'_>) -> Result<V3Summary> {
     })
 }
 
+/// Goal 121: PP-BND-001 for every server-only module key registered
+/// (`__pp.def("<key>"`) in a client chunk. `chunks` is `(file, code)`.
+fn server_keys_in_client_chunks(
+    chunks: &[(String, String)],
+    server_only: &BTreeSet<String>,
+) -> Vec<Diagnostic> {
+    let mut out = Vec::new();
+    for (file, code) in chunks {
+        for k in server_only {
+            let needle = format!("__pp.def({}", serde_json::to_string(k).unwrap_or_default());
+            if code.contains(&needle) {
+                let mut d = Diagnostic::new(
+                    codes::BOUNDARY,
+                    Severity::Error,
+                    format!("server-only module {k} is in client chunk {file}"),
+                );
+                d.module = Some(k.clone());
+                d.file = Some(file.clone());
+                out.push(d);
+            }
+        }
+    }
+    out
+}
+
 /// Result of the server build.
 struct ServerBuild {
     entries: BTreeMap<String, ServerEntryV3>,
@@ -546,6 +570,7 @@ fn build_server(
     // Server maps are always written (for error reporting) — under
     // `server/`, which pledgejs never serves (goal 117).
     sc.source_maps = true;
+    sc.build.strip_legal_comments = true;
     let spec = pledgepack_core::client_v3::ExternalsSpec {
         auto: sp.externals.auto,
         always: sp.externals.always.clone(),
@@ -809,14 +834,16 @@ fn package_dir(path: &Path) -> Option<PathBuf> {
 /// Write `client/LICENSES.txt` listing every bundled npm package with its
 /// version and licence (ROADMAP-2 goal 126). `None` when nothing from
 /// `node_modules` was bundled.
-fn write_licenses(out_dir: &Path, engine: &BuildEngine) -> Result<Option<String>> {
+fn write_licenses(out_dir: &Path, module_paths: &[PathBuf]) -> Result<Option<String>> {
     let mut pkgs: BTreeMap<String, (String, String)> = BTreeMap::new();
-    let dirs: BTreeSet<PathBuf> = engine
-        .modules()
-        .values()
-        .filter_map(|m| package_dir(&m.path))
-        .collect();
-    for dir in dirs {
+    let mut banners: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    let mut files_of: BTreeMap<PathBuf, Vec<PathBuf>> = BTreeMap::new();
+    for p in module_paths {
+        if let Some(d) = package_dir(p) {
+            files_of.entry(d).or_default().push(p.clone());
+        }
+    }
+    for (dir, files) in files_of {
         let Ok(text) = std::fs::read_to_string(dir.join("package.json")) else {
             continue;
         };
@@ -837,7 +864,16 @@ fn write_licenses(out_dir: &Path, engine: &BuildEngine) -> Result<Option<String>
                 .to_string(),
             _ => "UNKNOWN".to_string(),
         };
-        pkgs.insert(format!("{name}@{version}"), (name, license));
+        let id = format!("{name}@{version}");
+        for f in files {
+            if let Ok(src) = std::fs::read_to_string(&f) {
+                banners
+                    .entry(id.clone())
+                    .or_default()
+                    .extend(legal_comments(&src));
+            }
+        }
+        pkgs.insert(id, (name, license));
     }
     if pkgs.is_empty() {
         return Ok(None);
@@ -846,13 +882,111 @@ fn write_licenses(out_dir: &Path, engine: &BuildEngine) -> Result<Option<String>
     for (id, (_, license)) in &pkgs {
         text.push_str(&format!("{id}: {license}\n"));
     }
+    // Legal comments stripped from the chunks (goal 126), per package.
+    for (id, list) in &banners {
+        for b in list {
+            text.push_str(&format!("\n--- {id} ---\n{b}\n"));
+        }
+    }
     std::fs::write(out_dir.join("client/LICENSES.txt"), text)?;
     Ok(Some("client/LICENSES.txt".to_string()))
+}
+
+/// Legal comments of a source file, as a bundler keeps them: block
+/// comments starting with `/*!` or containing `@license` / `@preserve`, and
+/// line comments starting with `//!` (ROADMAP-2 goal 126).
+fn legal_comments(src: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let b = src.as_bytes();
+    let mut i = 0;
+    let mut quote: Option<u8> = None;
+    while i + 1 < b.len() {
+        let c = b[i];
+        if let Some(q) = quote {
+            if c == b'\\' {
+                i += 2;
+                continue;
+            }
+            if c == q || (c == b'\n' && q != b'`') {
+                quote = None;
+            }
+            i += 1;
+            continue;
+        }
+        match (c, b[i + 1]) {
+            (b'/', b'*') => {
+                let end = src[i + 2..]
+                    .find("*/")
+                    .map(|e| i + 2 + e + 2)
+                    .unwrap_or(b.len());
+                let text = &src[i..end];
+                if text.starts_with("/*!")
+                    || text.contains("@license")
+                    || text.contains("@preserve")
+                {
+                    out.push(text.to_string());
+                }
+                i = end;
+            }
+            (b'/', b'/') => {
+                let end = src[i..].find('\n').map(|e| i + e).unwrap_or(b.len());
+                if src[i..end].starts_with("//!") {
+                    out.push(src[i..end].trim_end().to_string());
+                }
+                i = end;
+            }
+            (b'"' | b'\'' | b'`', _) => {
+                quote = Some(c);
+                i += 1;
+            }
+            _ => i += 1,
+        }
+    }
+    out
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Goal 121: a server-only module registered in a client chunk is
+    /// PP-BND-001 naming the module and the chunk; other keys are not.
+    #[test]
+    fn server_only_key_in_a_client_chunk_is_bnd_001() {
+        let chunks = vec![
+            (
+                "client/route-orders.abc.js".to_string(),
+                "__pp.def(\"app/orders/page.tsx\",function(){});\n__pp.def(\"app/db.server.ts\",function(){});".to_string(),
+            ),
+            (
+                "client/shared.def.js".to_string(),
+                "__pp.def(\"lib/fmt.ts\",function(){});".to_string(),
+            ),
+        ];
+        let server_only: BTreeSet<String> = ["app/db.server.ts", "app/api/orders/route.ts"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        let d = server_keys_in_client_chunks(&chunks, &server_only);
+        assert_eq!(d.len(), 1, "{d:#?}");
+        assert_eq!(d[0].code, codes::BOUNDARY);
+        assert_eq!(d[0].module.as_deref(), Some("app/db.server.ts"));
+        assert_eq!(d[0].file.as_deref(), Some("client/route-orders.abc.js"));
+        assert!(server_keys_in_client_chunks(&chunks[1..], &server_only).is_empty());
+    }
+
+    #[test]
+    fn legal_comments_are_found_outside_strings() {
+        let src = "/*! pkg v1 | MIT */\nvar s = '/*! not a comment */';\n/** @license Apache-2.0 */\n/* plain */\n//! line banner\n// normal\n";
+        assert_eq!(
+            legal_comments(src),
+            [
+                "/*! pkg v1 | MIT */",
+                "/** @license Apache-2.0 */",
+                "//! line banner"
+            ]
+        );
+    }
 
     #[test]
     fn package_dir_handles_scopes_and_nesting() {

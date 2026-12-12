@@ -889,8 +889,7 @@ impl PledgeStackAdapter {
             manifest.assets = Some(v3.assets);
             manifest.lazy = Some(v3.lazy);
             manifest.licenses_file = v3.licenses_file;
-            manifest.install_report =
-                (!v3.install_report.is_empty()).then_some(v3.install_report);
+            manifest.install_report = (!v3.install_report.is_empty()).then_some(v3.install_report);
         }
         let mut value = serde_json::to_value(&manifest)?;
         if let Some((signature, public_key)) =

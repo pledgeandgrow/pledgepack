@@ -183,3 +183,105 @@ fn cold_warm_and_relocated_builds_of_a_real_shaped_app_are_identical() {
     );
     assert!(!js.contains("someLongTopLevelName"), "vendor not mangled");
 }
+
+/// ROADMAP-2 goal 118: the same real-shaped app built through CONTRACT-V3
+/// (policy v2 with client entries and `server.entries`) is byte-identical —
+/// client chunks, server bundles, server source maps and the manifest —
+/// across a cold build, a warm-cache rebuild and a build in another
+/// directory.
+#[test]
+fn v3_client_and_server_output_of_a_real_shaped_app_is_identical() {
+    let setup = |d: &Path| {
+        real_app(d);
+        write(
+            d,
+            "app/page.tsx",
+            "import { createElement } from 'fake-react';\nimport { value3 } from 'pkg-03';\nimport { hello } from '@/lib/hello';\nexport default function Home() { return createElement('main') && hello() + value3(); }\n",
+        );
+        write(
+            d,
+            "app/api/hello/route.ts",
+            "import { value7 } from 'pkg-07';\nexport function GET() { return new Response(String(value7())); }\n",
+        );
+        write(
+            d,
+            ".pledge/build-policy.json",
+            r#"{
+  "schema_version": 2,
+  "mode": "strict",
+  "framework": "pledgestack",
+  "entries": [
+    { "id": "route:/", "kind": "route", "file": "app/entry.client.tsx", "routes": ["/"] }
+  ],
+  "server": { "entries": [
+    { "id": "server:route:/", "file": "app/page.tsx" },
+    { "id": "server:api:/api/hello", "file": "app/api/hello/route.ts" }
+  ] },
+  "sri": "sha384",
+  "reproducible": true
+}"#,
+        );
+    };
+    let a = tempfile::tempdir().unwrap();
+    let b = tempfile::tempdir().unwrap();
+    setup(a.path());
+    setup(b.path());
+    let build = |d: &Path| {
+        let out = pledge(
+            d,
+            &[
+                "--framework",
+                "pledgestack",
+                "--policy",
+                ".pledge/build-policy.json",
+                "build",
+                "--out-dir",
+                ".pledge",
+            ],
+        );
+        assert!(out.status.success(), "{}", text(&out));
+        let mut t = read_tree(&d.join(".pledge/client"));
+        for (p, _) in t.iter_mut() {
+            *p = format!("client/{p}");
+        }
+        for (p, x) in read_tree(&d.join(".pledge/server")) {
+            t.push((format!("server/{p}"), x));
+        }
+        t.push((
+            "__pledge_ps_manifest.json".into(),
+            std::fs::read(d.join(".pledge/__pledge_ps_manifest.json")).unwrap(),
+        ));
+        t
+    };
+    let cold = build(a.path());
+    let warm = build(a.path());
+    let moved = build(b.path());
+    let names = |t: &[(String, Vec<u8>)]| t.iter().map(|(p, _)| p.clone()).collect::<Vec<_>>();
+    assert!(
+        names(&cold).iter().any(|p| p == "server/api-api-hello.js")
+            && names(&cold)
+                .iter()
+                .any(|p| p.starts_with("server/") && p.ends_with(".js.map")),
+        "{:?}",
+        names(&cold)
+    );
+    assert_eq!(names(&cold), names(&warm), "cold vs warm file set");
+    assert_eq!(names(&cold), names(&moved), "relocated file set");
+    for ((p, x), (_, y)) in cold.iter().zip(&warm) {
+        assert!(x == y, "{p} differs between a cold and a warm-cache build");
+    }
+    for ((p, x), (_, y)) in cold.iter().zip(&moved) {
+        assert!(
+            x == y,
+            "{p} differs between builds in two directories:\n{}\n---\n{}",
+            String::from_utf8_lossy(x)
+                .chars()
+                .take(600)
+                .collect::<String>(),
+            String::from_utf8_lossy(y)
+                .chars()
+                .take(600)
+                .collect::<String>()
+        );
+    }
+}

@@ -1541,13 +1541,31 @@ new Function("return 1");
     #[test]
     fn url_target_reads_hosts_from_literal_urls() {
         use UrlTarget::*;
-        assert_eq!(url_target("https://api.stripe.com/v1", false), Host("api.stripe.com".into()));
-        assert_eq!(url_target("https://API.Stripe.com", true), Host("api.stripe.com".into()));
+        assert_eq!(
+            url_target("https://api.stripe.com/v1", false),
+            Host("api.stripe.com".into())
+        );
+        assert_eq!(
+            url_target("https://API.Stripe.com", true),
+            Host("api.stripe.com".into())
+        );
         assert_eq!(url_target("https://api.stripe.com", false), Unknown);
-        assert_eq!(url_target("https://api.stripe.com:443/x", true), Host("api.stripe.com".into()));
-        assert_eq!(url_target("http://localhost:5432/db", true), Host("localhost:5432".into()));
-        assert_eq!(url_target("wss://rt.example.com/ws", true), Host("rt.example.com".into()));
-        assert_eq!(url_target("https://user:pw@h.example.com/", true), Host("h.example.com".into()));
+        assert_eq!(
+            url_target("https://api.stripe.com:443/x", true),
+            Host("api.stripe.com".into())
+        );
+        assert_eq!(
+            url_target("http://localhost:5432/db", true),
+            Host("localhost:5432".into())
+        );
+        assert_eq!(
+            url_target("wss://rt.example.com/ws", true),
+            Host("rt.example.com".into())
+        );
+        assert_eq!(
+            url_target("https://user:pw@h.example.com/", true),
+            Host("h.example.com".into())
+        );
         assert_eq!(url_target("/api/orders", true), Relative);
         assert_eq!(url_target("/api/", false), Relative);
         assert_eq!(url_target("data:text/plain,x", true), Relative);

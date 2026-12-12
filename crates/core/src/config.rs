@@ -561,6 +561,12 @@ pub struct BuildConfig {
     #[serde(default = "default_true")]
     pub env_inline: bool,
 
+    /// Drop legal comments (`/*! … */`, `@license`, `@preserve`) from
+    /// production output. Set by CONTRACT-V3 builds, which collect them in
+    /// `client/LICENSES.txt` instead (ROADMAP-2 goal 126).
+    #[serde(default)]
+    pub strip_legal_comments: bool,
+
     /// Module preloading strategy for entry chunks (default: "lazy")
     /// "eager" — preload all entry + async chunks via <link rel="modulepreload">
     /// "lazy" — only preload entry chunks, async chunks loaded on demand
@@ -698,6 +704,7 @@ fn default_wasm_simd() -> String {
 impl Default for BuildConfig {
     fn default() -> Self {
         Self {
+            strip_legal_comments: false,
             manual_chunks: std::collections::HashMap::new(),
             inline_dynamic_imports: false,
             source_map_mode: "external".to_string(),

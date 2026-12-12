@@ -224,6 +224,16 @@ pub(super) fn transform_js(
     let codegen_result = Codegen::new()
         .with_options(CodegenOptions {
             minify: is_production,
+            comments: if is_production && config.build.strip_legal_comments {
+                // `/** @license */` is also a jsdoc comment.
+                oxc::codegen::CommentOptions {
+                    legal: oxc::codegen::LegalComment::None,
+                    jsdoc: false,
+                    ..Default::default()
+                }
+            } else {
+                oxc::codegen::CommentOptions::default()
+            },
             source_map_path: config
                 .source_maps
                 .then(|| Path::new(file_path).to_path_buf()),

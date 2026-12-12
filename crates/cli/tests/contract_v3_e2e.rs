@@ -1096,3 +1096,61 @@ fn v3_install_report_lists_install_script_and_native_packages() {
         "plain package listed"
     );
 }
+
+/// ROADMAP-2 goal 126: licence banners of bundled packages are stripped
+/// from client and server chunks and collected in `client/LICENSES.txt`,
+/// which lists every bundled package with its licence.
+#[test]
+fn v3_licence_banners_move_from_chunks_to_licenses_txt() {
+    let t = tempfile::tempdir().unwrap();
+    let dir = t.path();
+    app(dir);
+    write(
+        dir,
+        "node_modules/tiny/index.js",
+        &format!(
+            "/*! tiny v1.2.3 | (c) Tiny Authors | MIT License */\n/** @license tiny-extra BANNER_TWO */\nexports.tiny = function () {{ return 'tiny:{}'; }};\n",
+            "t".repeat(1500)
+        ),
+    );
+    write(
+        dir,
+        "node_modules/srvpkg/package.json",
+        r#"{"name":"srvpkg","version":"3.0.0","license":{"type":"Apache-2.0"},"main":"index.js"}"#,
+    );
+    write(
+        dir,
+        "node_modules/srvpkg/index.js",
+        "/*! srvpkg SERVER_BANNER | Apache-2.0 */\nexports.s = function () { return 's'; };\n",
+    );
+    write(
+        dir,
+        "app/api/orders/route.ts",
+        "import { s } from 'srvpkg';\nexport function GET() { return new Response(s()); }\n",
+    );
+    let out = build(dir);
+    assert!(out.status.success(), "{}", text(&out));
+    let mut code = String::new();
+    for sub in ["client", "server"] {
+        for e in std::fs::read_dir(dir.join(".pledge").join(sub)).unwrap() {
+            let p = e.unwrap().path();
+            if p.extension().is_some_and(|x| x == "js") {
+                code.push_str(&std::fs::read_to_string(&p).unwrap());
+            }
+        }
+    }
+    assert!(code.contains("tiny:"), "tiny not bundled");
+    for banner in ["Tiny Authors", "BANNER_TWO", "SERVER_BANNER"] {
+        assert!(!code.contains(banner), "{banner} left in a chunk");
+    }
+    let lic = std::fs::read_to_string(dir.join(".pledge/client/LICENSES.txt")).unwrap();
+    assert!(lic.contains("tiny@1.2.3: MIT"), "{lic}");
+    assert!(lic.contains("srvpkg@3.0.0: Apache-2.0"), "{lic}");
+    for banner in [
+        "/*! tiny v1.2.3 | (c) Tiny Authors | MIT License */",
+        "/** @license tiny-extra BANNER_TWO */",
+        "/*! srvpkg SERVER_BANNER | Apache-2.0 */",
+    ] {
+        assert!(lic.contains(banner), "{banner} missing from {lic}");
+    }
+}
