@@ -3325,10 +3325,10 @@ async fn handle_hmr_connection(socket: axum::extract::ws::WebSocket, state: Arc<
         && c.live_diagnostics
     {
         let doc = c.last_diagnostics.lock().ok().and_then(|d| d.clone());
-        if let Some(doc) = doc {
-            if let Ok(msg) = HmrUpdate::contract("pledge:diagnostics", doc).to_wire() {
-                let _ = socket_tx.send(Message::Text(msg.into())).await;
-            }
+        if let Some(doc) = doc
+            && let Ok(msg) = HmrUpdate::contract("pledge:diagnostics", doc).to_wire()
+        {
+            let _ = socket_tx.send(Message::Text(msg.into())).await;
         }
     }
 

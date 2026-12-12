@@ -468,6 +468,33 @@ pub fn compare_trees(a: &Path, b: &Path) -> Result<Vec<String>> {
     Ok(diff)
 }
 
+/// The policy checks `pledge dev` runs at startup and, with
+/// `dev.live_diagnostics`, after every change (CONTRACT-V3 §6): missing
+/// entry files (PP-ENT-001) and the §3–§4 graph checks, as a diagnostics
+/// document in the policy's diagnostics version.
+pub fn dev_diagnostics(
+    root: &Path,
+    out_dir: &Path,
+    policy: &BuildPolicy,
+) -> pledgepack_core::policy::DiagnosticsFile {
+    let mut diags = policy.missing_entry_files(root);
+    match discover_routes(root) {
+        Ok((_, routes)) => {
+            let report = pledgepack_core::policy_graph::analyze(
+                &pledgepack_core::policy_graph::GraphInput {
+                    root,
+                    policy,
+                    routes,
+                    exclude: vec![root.join(out_dir)],
+                },
+            );
+            diags.extend(report.diagnostics);
+        }
+        Err(e) => tracing::warn!("route discovery failed: {e}"),
+    }
+    pledgepack_core::policy::DiagnosticsFile::with_version(diags, policy.diagnostics_version())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -515,31 +542,4 @@ mod tests {
         assert!(pledgestack_mode(Some(FrameworkFlag::Pledgestack), None));
         assert!(pledgestack_mode(None, Some(&p)));
     }
-}
-
-/// The policy checks `pledge dev` runs at startup and, with
-/// `dev.live_diagnostics`, after every change (CONTRACT-V3 §6): missing
-/// entry files (PP-ENT-001) and the §3–§4 graph checks, as a diagnostics
-/// document in the policy's diagnostics version.
-pub fn dev_diagnostics(
-    root: &Path,
-    out_dir: &Path,
-    policy: &BuildPolicy,
-) -> pledgepack_core::policy::DiagnosticsFile {
-    let mut diags = policy.missing_entry_files(root);
-    match discover_routes(root) {
-        Ok((_, routes)) => {
-            let report = pledgepack_core::policy_graph::analyze(
-                &pledgepack_core::policy_graph::GraphInput {
-                    root,
-                    policy,
-                    routes,
-                    exclude: vec![root.join(out_dir)],
-                },
-            );
-            diags.extend(report.diagnostics);
-        }
-        Err(e) => tracing::warn!("route discovery failed: {e}"),
-    }
-    pledgepack_core::policy::DiagnosticsFile::with_version(diags, policy.diagnostics_version())
 }

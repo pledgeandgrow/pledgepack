@@ -195,7 +195,9 @@ pub fn plan(input: &PlanInput<'_>) -> ChunkPlan {
     }
 
     // ── Chunks in emit order ────────────────────────────────────────────
-    let mut shared: Vec<(&(Vec<usize>, bool), &Vec<ModuleId>)> = groups
+    /// (entry-point set, vendor?) of a shared group.
+    type GroupKey = (Vec<usize>, bool);
+    let mut shared: Vec<(&GroupKey, &Vec<ModuleId>)> = groups
         .iter()
         .filter(|((set, _), _)| set.len() > 1)
         .collect();

@@ -347,6 +347,9 @@ impl BuildPolicy {
 
     /// [`BuildPolicy::parse`] returning the failure as a diagnostic with
     /// the right code (PP-POL-001 or PP-ENT-001).
+    // The diagnostic is the error payload callers write out as is; it is
+    // built once per failed build, so its size does not matter.
+    #[allow(clippy::result_large_err)]
     pub fn parse_diagnostic(text: &str) -> Result<Self, Diagnostic> {
         let pol = |m: String| Diagnostic::new(codes::POLICY, Severity::Error, m);
         let value: serde_json::Value = serde_json::from_str(text)
