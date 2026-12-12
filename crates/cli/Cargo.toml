@@ -63,3 +63,4 @@ tikv-jemallocator = { workspace = true, optional = true }
 toml = { workspace = true }
 tempfile = { workspace = true }
 tower = { version = "0.5", features = ["util"] }
+tokio-tungstenite = { workspace = true }

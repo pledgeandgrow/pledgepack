@@ -1,0 +1,21 @@
+{
+  "schema_version": 2,
+  "diagnostics": [
+    {
+      "code": "PP-BND-002",
+      "severity": "error",
+      "message": "server entry app/api/orders/route.ts (server:api:/api/orders) is reachable from client entry .pledge/gen/client/routes/orders.tsx",
+      "module": "app/api/orders/route.ts",
+      "import_chain": [
+        ".pledge/gen/client/routes/orders.tsx",
+        "app/api/orders/route.ts"
+      ],
+      "route": "/orders",
+      "file": ".pledge/gen/client/routes/orders.tsx",
+      "line": 1,
+      "column": 20,
+      "frame": "> 1 | import { GET } from '../../../../app/api/orders/route';\n    |                    ^",
+      "docs": "PP-BND-002"
+    }
+  ]
+}

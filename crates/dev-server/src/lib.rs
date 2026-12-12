@@ -433,6 +433,73 @@ pub struct DevServerState {
     /// boot — Vite-style dep pre-bundling so CJS deps are served locally
     /// instead of via a CDN and bare imports get stable dep URLs.
     pub prebundled_deps: std::sync::Arc<std::collections::HashMap<String, String>>,
+    /// ROADMAP-2 goal 141 (CONTRACT-V3 §6): `node_modules/…` files a served
+    /// module imports. With a v2 policy only these, the import map's
+    /// targets and the pre-bundles are served from `node_modules`.
+    pub node_modules_imported: std::sync::RwLock<std::collections::HashSet<String>>,
+    /// `node_modules/…` targets of the import map (computed once).
+    pub import_map_targets: std::sync::OnceLock<std::collections::HashSet<String>>,
+}
+
+impl DevServerState {
+    /// Goal 141: remember the `node_modules` files `imports` (specifiers of
+    /// the served module `path`) point at.
+    fn record_node_modules_imports(&self, path: &str, imports: &[String]) {
+        if self.config.dev_server.contract.is_none() {
+            return;
+        }
+        if let Ok(mut seen) = self.node_modules_imported.write() {
+            for dep in imports {
+                let n = normalize_module_path(dep, path);
+                let n = n.split(['?', '#']).next().unwrap_or(&n);
+                if n.starts_with("node_modules/") && seen.len() < 200_000 {
+                    seen.insert(n.to_string());
+                }
+            }
+        }
+    }
+
+    /// Goal 141: may `path` (request path without the leading `/`) be read
+    /// from `node_modules`? Always outside `node_modules` and without a v2
+    /// policy; with one, only resolved modules: pre-bundles, import-map
+    /// targets and files a served module imports.
+    fn node_modules_allowed(&self, path: &str) -> bool {
+        if self.config.dev_server.contract.is_none() {
+            return true;
+        }
+        let lower = path.to_ascii_lowercase();
+        if !lower.starts_with("node_modules/") || lower.starts_with("node_modules/.pledge-deps/") {
+            return true;
+        }
+        let key = path.split(['?', '#']).next().unwrap_or(path);
+        if self
+            .node_modules_imported
+            .read()
+            .is_ok_and(|s| s.contains(key))
+        {
+            return true;
+        }
+        self.import_map_targets
+            .get_or_init(|| {
+                let json = generate_import_map(&self.config, &self.prebundled_deps)
+                    .replace("\\u003c", "<");
+                let mut out = std::collections::HashSet::new();
+                fn walk(v: &serde_json::Value, out: &mut std::collections::HashSet<String>) {
+                    match v {
+                        serde_json::Value::String(s) if s.starts_with("/node_modules/") => {
+                            out.insert(s.trim_start_matches('/').to_string());
+                        }
+                        serde_json::Value::Object(m) => m.values().for_each(|x| walk(x, out)),
+                        _ => {}
+                    }
+                }
+                if let Ok(v) = serde_json::from_str::<serde_json::Value>(&json) {
+                    walk(&v, &mut out);
+                }
+                out
+            })
+            .contains(key)
+    }
 }
 
 /// Run dependency pre-bundling for dev-server startup: scans the project's
@@ -635,6 +702,8 @@ pub fn try_create_app_with_plugin_hooks(
         entries: RwLock::new(entries),
         plugin_hooks,
         prebundled_deps: std::sync::Arc::new(prebundled_deps),
+        node_modules_imported: Default::default(),
+        import_map_targets: Default::default(),
     });
 
     let app = Router::new()
@@ -1098,6 +1167,8 @@ pub async fn serve(engine: BuildEngine, config: &PledgeConfig) -> Result<()> {
         entries: RwLock::new(entries),
         plugin_hooks: serve_plugin_hooks,
         prebundled_deps: std::sync::Arc::new(prebundled_deps),
+        node_modules_imported: Default::default(),
+        import_map_targets: Default::default(),
     });
 
     // Spawn HMR broadcast task
@@ -2408,6 +2479,15 @@ async fn module_handler(
         return (StatusCode::FORBIDDEN, "Path traversal denied").into_response();
     }
 
+    // Goal 141: with a v2 policy, node_modules files only when resolved.
+    if !state.node_modules_allowed(&path) {
+        return (
+            StatusCode::FORBIDDEN,
+            "Access denied: not a module this app imports",
+        )
+            .into_response();
+    }
+
     // If the exact file doesn't exist, try alternative extensions
     // (e.g., /src/utils.js → /src/utils.ts, /src/index.js → /src/index.tsx)
     let full_path = if full_path.exists() {
@@ -2482,6 +2562,7 @@ async fn module_handler(
     // a shared registry, or re-export shims): served as written, never
     // wrapped or transformed again.
     if path.starts_with("node_modules/.pledge-deps/") {
+        state.record_node_modules_imports(&path, &extract_imports(&source_str));
         return (
             [
                 (
@@ -2900,6 +2981,7 @@ async fn serve_js_module(
     // Bounded to MAX_IMPORT_GRAPH_SIZE entries — evicts an entry when full.
     {
         let imports = extract_imports(transformed);
+        state.record_node_modules_imports(path, &imports);
         if !imports.is_empty() {
             let mut graph = state.import_graph.write().await;
             for dep in &imports {

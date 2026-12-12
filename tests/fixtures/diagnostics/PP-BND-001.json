@@ -1,0 +1,21 @@
+{
+  "schema_version": 2,
+  "diagnostics": [
+    {
+      "code": "PP-BND-001",
+      "severity": "error",
+      "message": "server-only module lib/db.server.ts is reachable from client entry app/cart/cart.client.tsx",
+      "module": "lib/db.server.ts",
+      "import_chain": [
+        "app/cart/cart.client.tsx",
+        "lib/db.server.ts"
+      ],
+      "route": "/cart",
+      "file": "app/cart/cart.client.tsx",
+      "line": 2,
+      "column": 23,
+      "frame": "  1 | 'use client';\n> 2 | import { orders } from '../../lib/db.server';\n    |                       ^",
+      "docs": "PP-BND-001"
+    }
+  ]
+}

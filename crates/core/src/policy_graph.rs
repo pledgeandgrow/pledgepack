@@ -135,11 +135,14 @@ pub fn url_target(prefix: &str, complete: bool) -> UrlTarget {
         (r, "80")
     } else if lower.starts_with("//") {
         return UrlTarget::Unknown; // protocol-relative: scheme unknown, host may be
-    } else if lower.starts_with('/') || lower.starts_with("./") || lower.starts_with("../") {
-        return UrlTarget::Relative;
-    } else if lower.starts_with("data:") || lower.starts_with("blob:") {
-        return UrlTarget::Relative;
-    } else if complete && !lower.contains("://") && !lower.is_empty() {
+    } else if lower.starts_with('/')
+        || lower.starts_with("./")
+        || lower.starts_with("../")
+        || lower.starts_with("data:")
+        || lower.starts_with("blob:")
+        || (complete && !lower.contains("://") && !lower.is_empty())
+    {
+        // Same origin, inline data, or a relative path.
         return UrlTarget::Relative;
     } else {
         return UrlTarget::Unknown;
@@ -600,6 +603,49 @@ pub struct GraphInput<'a> {
     pub routes: Vec<(String, String)>,
     /// Directories to never scan (the build output dir).
     pub exclude: Vec<PathBuf>,
+    /// Facts of earlier runs (`pledge dev` live checks, goal 139): a file
+    /// whose bytes are unchanged is not parsed again.
+    pub cache: Option<&'a FactsCache>,
+}
+
+/// Content hash and facts of one file.
+type CachedFacts = ([u8; 32], std::sync::Arc<FileFacts>);
+
+/// Per-file [`FileFacts`] keyed by path and content hash, shared across
+/// [`analyze`] runs so a rerun after an edit parses only the files that
+/// changed (ROADMAP-2 goal 139).
+#[derive(Debug, Default)]
+pub struct FactsCache {
+    entries: std::sync::Mutex<HashMap<PathBuf, CachedFacts>>,
+    parsed: std::sync::atomic::AtomicUsize,
+}
+
+impl FactsCache {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// How many files this cache has parsed so far (misses).
+    pub fn parsed(&self) -> usize {
+        self.parsed.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    fn facts(&self, source: &str, path: &Path) -> std::sync::Arc<FileFacts> {
+        let hash = *blake3::hash(source.as_bytes()).as_bytes();
+        if let Ok(map) = self.entries.lock()
+            && let Some((h, f)) = map.get(path)
+            && *h == hash
+        {
+            return f.clone();
+        }
+        let f = std::sync::Arc::new(scan_source(source, path));
+        self.parsed
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        if let Ok(mut map) = self.entries.lock() {
+            map.insert(path.to_path_buf(), (hash, f.clone()));
+        }
+        f
+    }
 }
 
 /// Result of the policy graph analysis.
@@ -812,7 +858,10 @@ pub fn analyze(input: &GraphInput<'_>) -> GraphReport {
         if source.len() > 8 * 1024 * 1024 {
             continue; // generated blobs: not analysed
         }
-        let facts = scan_source(&source, &path);
+        let facts = match input.cache {
+            Some(c) => c.facts(&source, &path),
+            None => std::sync::Arc::new(scan_source(&source, &path)),
+        };
         if facts.uses_net_global {
             nodes[i].direct.insert("net", "fetch/WebSocket".into());
             nodes[i].hosts.extend(facts.net_hosts.iter().cloned());
@@ -1404,7 +1453,117 @@ pub fn analyze(input: &GraphInput<'_>) -> GraphReport {
             && d.capability.as_deref() == Some("env")
             && d.module.as_ref().is_some_and(|m| leaked.contains(m)))
     });
+    // ── Source positions and code frames (goal 138) ───────────────────
+    let mut sources: HashMap<String, Option<String>> = HashMap::new();
+    for d in &mut report.diagnostics {
+        locate(d, &nodes, &root, &mut sources);
+    }
     report
+}
+
+/// Point a graph diagnostic at the source text that causes it (ROADMAP-2
+/// goal 138): the import of the next module in its chain, the env read,
+/// or the call that uses the capability. Sets `file`, `line`, `column` and
+/// `frame` (dropped again in v1 documents); leaves the diagnostic alone
+/// when the text cannot be found.
+fn locate(
+    d: &mut Diagnostic,
+    nodes: &[Node],
+    root: &Path,
+    sources: &mut HashMap<String, Option<String>>,
+) {
+    let chain = &d.import_chain;
+    let (file, needles): (String, Vec<String>) = if d.code == codes::SECRET_ENV {
+        let Some(m) = d.module.clone() else { return };
+        let var = d
+            .message
+            .split("env var ")
+            .nth(1)
+            .and_then(|r| r.split(',').next())
+            .unwrap_or("");
+        let mut n = vec![format!("env.{var}"), format!("env[\"{var}\"]")];
+        n.extend(["process.env".to_string(), "import.meta.env".to_string()]);
+        (m, n)
+    } else if chain.is_empty() {
+        return;
+    } else {
+        let k = d
+            .module
+            .as_ref()
+            .and_then(|m| chain.iter().position(|c| c == m))
+            .unwrap_or(0);
+        let (from, to) = if k + 1 < chain.len() {
+            (k, k + 1)
+        } else if k > 0 {
+            (k - 1, k)
+        } else {
+            // Only the module itself: a direct use (fetch, eval, env).
+            let ev: &[&str] = match d.capability.as_deref().map(capability_name) {
+                Some("net") => &["fetch(", "WebSocket(", "fetch"],
+                Some("eval") => &["eval(", "Function("],
+                Some("env") => &["process.env", "import.meta.env"],
+                _ => &[],
+            };
+            let needles: Vec<String> = ev.iter().map(|s| s.to_string()).collect();
+            if needles.is_empty() {
+                return;
+            }
+            let file = chain[0].clone();
+            return place(d, &file, &needles, root, sources);
+        };
+        let file = chain[from].clone();
+        let target = &chain[to];
+        let mut needles = Vec::new();
+        if let Some(n) = nodes.iter().find(|n| n.key == file) {
+            for (e, spec) in &n.edges {
+                let hit = match e {
+                    Edge::Module(j) => nodes[*j].key == *target,
+                    Edge::Capability { spec: s, .. } => s == target,
+                    Edge::Marker { spec: s, .. } => s == target,
+                };
+                if hit && !needles.contains(spec) {
+                    needles.push(spec.clone());
+                }
+            }
+        }
+        if needles.is_empty() {
+            needles.push(target.clone());
+        }
+        let quoted: Vec<String> = needles
+            .iter()
+            .flat_map(|n| [format!("'{n}'"), format!("\"{n}\""), format!("`{n}`")])
+            .collect();
+        (file, quoted)
+    };
+    place(d, &file, &needles, root, sources);
+}
+
+/// Set `d`'s position to the first of `needles` found in `file`.
+fn place(
+    d: &mut Diagnostic,
+    file: &str,
+    needles: &[String],
+    root: &Path,
+    sources: &mut HashMap<String, Option<String>>,
+) {
+    let Some(src) = sources
+        .entry(file.to_string())
+        .or_insert_with(|| {
+            std::fs::read(root.join(file))
+                .ok()
+                .map(|b| String::from_utf8_lossy(&b).replace("\r\n", "\n"))
+        })
+        .as_ref()
+    else {
+        return;
+    };
+    let Some(at) = needles.iter().find_map(|n| src.find(n.as_str())) else {
+        return;
+    };
+    let before = &src[..at];
+    let line = before.matches('\n').count() as u32 + 1;
+    let column = before.rsplit('\n').next().unwrap_or("").chars().count() as u32 + 1;
+    *d = d.clone().with_location(file, src, line, column);
 }
 
 fn index_of(nodes: &[Node], root: &Path, p: &Path) -> Option<usize> {
@@ -1442,6 +1601,7 @@ mod tests {
                 .map(|(a, b)| (a.to_string(), b.to_string()))
                 .collect(),
             exclude: vec![],
+            cache: None,
         })
     }
 
@@ -1480,6 +1640,120 @@ new Function("return 1");
     }
 
     /// ROADMAP goal 31 / CONTRACT §4 example: page → lib → node:fs.
+    /// Goal 139: with a [`FactsCache`] a rerun parses only changed files,
+    /// and the result is the same as a full run.
+    #[test]
+    fn facts_cache_reparses_only_changed_files() {
+        let t = tempfile::tempdir().unwrap();
+        write(
+            t.path(),
+            "app/orders/page.ts",
+            "import { r } from '../../lib/report';\nexport default r;\n",
+        );
+        write(t.path(), "lib/report.ts", "export const r = 1;\n");
+        write(t.path(), "lib/other.ts", "export const o = 2;\n");
+        let p = policy();
+        let cache = FactsCache::new();
+        let go = |cache: Option<&FactsCache>| {
+            analyze(&GraphInput {
+                root: t.path(),
+                policy: &p,
+                routes: vec![("/orders".into(), "app/orders/page.ts".into())],
+                exclude: vec![],
+                cache,
+            })
+        };
+        assert!(go(Some(&cache)).diagnostics.is_empty());
+        let first = cache.parsed();
+        assert!(first >= 2, "{first}");
+        assert!(go(Some(&cache)).diagnostics.is_empty());
+        assert_eq!(cache.parsed(), first, "unchanged files were parsed again");
+        write(
+            t.path(),
+            "lib/report.ts",
+            "import fs from 'node:fs';\nexport const r = fs.readFileSync;\n",
+        );
+        let r = go(Some(&cache));
+        assert_eq!(cache.parsed(), first + 1, "only the edited file is parsed");
+        assert_eq!(codes_of(&r), ["PP-CAP-001"]);
+        assert_eq!(r.diagnostics, go(None).diagnostics);
+    }
+
+    /// Goal 138: graph diagnostics point at the line that causes them —
+    /// the import leading on in the chain, the env read, the direct call —
+    /// with a code frame.
+    #[test]
+    fn graph_diagnostics_carry_positions_and_code_frames() {
+        let t = tempfile::tempdir().unwrap();
+        write(
+            t.path(),
+            "app/orders/page.ts",
+            "// orders\nimport { r } from '../../lib/report';\nexport default r;\n",
+        );
+        write(
+            t.path(),
+            "lib/report.ts",
+            "import fs from 'node:fs';\nexport const r = fs.readFileSync;\n",
+        );
+        write(
+            t.path(),
+            "app/misc/page.ts",
+            "export default 1;\n  eval('1');\n",
+        );
+        write(
+            t.path(),
+            "app/shop/cart.client.tsx",
+            "import { q } from '../../lib/db.server';\nimport '@pledgestack/secret';\nconst k =\n  process.env.API_KEY;\nexport { q, k };\n",
+        );
+        write(t.path(), "lib/db.server.ts", "export const q = 1;\n");
+        let r = run(
+            t.path(),
+            &[
+                ("/orders", "app/orders/page.ts"),
+                ("/misc", "app/misc/page.ts"),
+            ],
+        );
+        let by = |code: &str, module: &str| {
+            r.diagnostics
+                .iter()
+                .find(|d| d.code == code && d.module.as_deref() == Some(module))
+                .unwrap_or_else(|| panic!("no {code} for {module}: {:#?}", r.diagnostics))
+                .clone()
+        };
+        let pos = |d: &Diagnostic| (d.file.clone().unwrap_or_default(), d.line, d.column);
+        let cap = by("PP-CAP-001", "app/orders/page.ts");
+        assert_eq!(pos(&cap), ("app/orders/page.ts".into(), Some(2), Some(19)));
+        assert_eq!(
+            cap.frame.as_deref(),
+            Some(
+                "  1 | // orders\n> 2 | import { r } from '../../lib/report';\n    |                   ^"
+            )
+        );
+        let eval = by("PP-CAP-001", "app/misc/page.ts");
+        assert_eq!(pos(&eval), ("app/misc/page.ts".into(), Some(2), Some(3)));
+        let bnd = by("PP-BND-001", "lib/db.server.ts");
+        assert_eq!(
+            pos(&bnd),
+            ("app/shop/cart.client.tsx".into(), Some(1), Some(19))
+        );
+        let sec = by("PP-SEC-001", "app/shop/cart.client.tsx");
+        assert_eq!(
+            pos(&sec),
+            ("app/shop/cart.client.tsx".into(), Some(2), Some(8))
+        );
+        let env = by("PP-SEC-002", "app/shop/cart.client.tsx");
+        assert_eq!(
+            pos(&env),
+            ("app/shop/cart.client.tsx".into(), Some(4), Some(11))
+        );
+        for d in &r.diagnostics {
+            assert!(
+                d.frame.as_deref().is_some_and(|f| f.contains('^')),
+                "{d:#?}"
+            );
+        }
+    }
+
     #[test]
     fn capability_check_reports_ungranted_fs_with_import_chain() {
         let t = tempfile::tempdir().unwrap();
@@ -1633,6 +1907,7 @@ new Function("return 1");
                 policy,
                 routes: vec![],
                 exclude: vec![],
+                cache: None,
             })
         };
         let r = run_with(&policy);
@@ -1862,6 +2137,7 @@ new Function("return 1");
             policy: &policy,
             routes: vec![],
             exclude: vec![root.join(".pledge")],
+            cache: None,
         });
         let bnd: Vec<_> = report
             .diagnostics

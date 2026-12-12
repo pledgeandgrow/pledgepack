@@ -1,0 +1,13 @@
+{
+  "schema_version": 2,
+  "diagnostics": [
+    {
+      "code": "PP-ENT-001",
+      "severity": "error",
+      "message": "entry \"island:Chart\": file .pledge/gen/client/islands/Chart.tsx does not exist",
+      "module": ".pledge/gen/client/islands/Chart.tsx",
+      "file": ".pledge/gen/client/islands/Chart.tsx",
+      "docs": "PP-ENT-001"
+    }
+  ]
+}

@@ -309,3 +309,59 @@ async fn v3_dev_pushes_pledge_update_error_and_diagnostics_messages() {
     );
     server.abort();
 }
+
+/// ROADMAP-2 goal 141 (CONTRACT-V3 §6): with a v2 policy `node_modules`
+/// files are served only when resolved — import-map targets, pre-bundles
+/// and files a served module imports. Other package files (sources nobody
+/// imports, `package.json`) are refused, also before their importer is
+/// served.
+#[tokio::test]
+async fn v3_dev_serves_only_resolved_node_modules_files() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    project(root);
+    let w = |rel: &str, body: &str| {
+        let p = root.join(rel);
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        std::fs::write(p, body).unwrap();
+    };
+    w(
+        "node_modules/pkg/package.json",
+        r#"{"name":"pkg","version":"1.0.0","type":"module","main":"index.js"}"#,
+    );
+    w(
+        "node_modules/pkg/index.js",
+        "import { x } from './lib.js';\nexport const y = x + 1;\n",
+    );
+    w("node_modules/pkg/lib.js", "export const x = 1;\n");
+    w(
+        "node_modules/pkg/secret.js",
+        "export const token = 'not imported';\n",
+    );
+    w(
+        "src/main.tsx",
+        "import { y } from 'pkg';\nimport { Button } from './Button';\nconsole.log(Button, y);\n",
+    );
+    let (port, server) = start(root).await;
+    let host = format!("127.0.0.1:{port}");
+    let status = |p: &'static str| {
+        let host = host.clone();
+        async move { get_with_host(port, p, &host).await.0 }
+    };
+    assert_eq!(status("/node_modules/pkg/secret.js").await, 403);
+    assert_eq!(
+        status("/node_modules/pkg/lib.js").await,
+        403,
+        "importer not served yet"
+    );
+    assert_eq!(status("/node_modules/pkg/package.json").await, 403);
+    // The page, the app module, the dependency (through the import map or
+    // its pre-bundle), then the file the dependency imports.
+    assert_eq!(status("/").await, 200);
+    assert_eq!(status("/src/main.tsx").await, 200);
+    assert_eq!(status("/node_modules/.pledge-deps/pkg.js").await, 200);
+    assert_eq!(status("/node_modules/pkg/index.js").await, 200);
+    assert_eq!(status("/node_modules/pkg/lib.js").await, 200);
+    assert_eq!(status("/node_modules/pkg/secret.js").await, 403);
+    server.abort();
+}

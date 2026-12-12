@@ -1,0 +1,15 @@
+{
+  "schema_version": 2,
+  "diagnostics": [
+    {
+      "code": "PP-SEC-003",
+      "severity": "error",
+      "message": "client/route-orders.3f9a1c2d.js contains a secret-looking token (Stripe secret key: sk_live_…4242)",
+      "module": "client/route-orders.3f9a1c2d.js",
+      "file": "client/route-orders.3f9a1c2d.js",
+      "line": 1,
+      "column": 120,
+      "docs": "PP-SEC-003"
+    }
+  ]
+}

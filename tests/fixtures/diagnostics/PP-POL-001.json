@@ -1,0 +1,11 @@
+{
+  "schema_version": 2,
+  "diagnostics": [
+    {
+      "code": "PP-POL-001",
+      "severity": "error",
+      "message": "build policy is not valid JSON: expected `,` or `}` at line 4 column 3",
+      "docs": "PP-POL-001"
+    }
+  ]
+}

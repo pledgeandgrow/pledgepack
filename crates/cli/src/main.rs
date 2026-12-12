@@ -934,7 +934,10 @@ async fn run() -> Result<()> {
             // and write the diagnostics file for the devtools security
             // panel, but keep serving — the build gate is `pledge build`.
             if let Some(ref pol) = policy {
-                let file = contract::dev_diagnostics(&config.root, &config.out_dir, pol);
+                // Goal 139: reruns parse only the files that changed.
+                let facts = Arc::new(pledgepack_core::policy_graph::FactsCache::new());
+                let file =
+                    contract::dev_diagnostics(&config.root, &config.out_dir, pol, Some(&facts));
                 if let Err(e) = file.write(&config.root) {
                     tracing::warn!("could not write build diagnostics: {e}");
                 }
@@ -947,7 +950,7 @@ async fn run() -> Result<()> {
                     let out_dir = config.out_dir.clone();
                     let pol2 = pol.clone();
                     let diagnose: pledgepack_core::config::DiagnoseFn = Arc::new(move || {
-                        let file = contract::dev_diagnostics(&root, &out_dir, &pol2);
+                        let file = contract::dev_diagnostics(&root, &out_dir, &pol2, Some(&facts));
                         if let Err(e) = file.write(&root) {
                             tracing::warn!("could not write build diagnostics: {e}");
                         }

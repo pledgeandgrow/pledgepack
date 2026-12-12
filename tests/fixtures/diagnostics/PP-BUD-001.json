@@ -1,0 +1,14 @@
+{
+  "schema_version": 2,
+  "diagnostics": [
+    {
+      "code": "PP-BUD-001",
+      "severity": "error",
+      "message": "route /orders ships 231004 bytes of JS (brotli; raw 812330, gzip 260118, brotli 231004), over its budget of 220000",
+      "module": "client/route-orders.3f9a1c2d.js",
+      "route": "/orders",
+      "file": "client/route-orders.3f9a1c2d.js",
+      "docs": "PP-BUD-001"
+    }
+  ]
+}

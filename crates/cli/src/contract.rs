@@ -127,6 +127,7 @@ pub fn pre_build_checks(
         policy,
         routes: routes.to_vec(),
         exclude: vec![out_dir],
+        cache: None,
     });
     tracing::info!(
         "policy graph: {} modules, {} diagnostics",
@@ -476,6 +477,7 @@ pub fn dev_diagnostics(
     root: &Path,
     out_dir: &Path,
     policy: &BuildPolicy,
+    cache: Option<&pledgepack_core::policy_graph::FactsCache>,
 ) -> pledgepack_core::policy::DiagnosticsFile {
     let mut diags = policy.missing_entry_files(root);
     match discover_routes(root) {
@@ -486,6 +488,7 @@ pub fn dev_diagnostics(
                     policy,
                     routes,
                     exclude: vec![root.join(out_dir)],
+                    cache,
                 },
             );
             diags.extend(report.diagnostics);

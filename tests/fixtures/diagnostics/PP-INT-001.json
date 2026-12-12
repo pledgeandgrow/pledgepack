@@ -1,0 +1,13 @@
+{
+  "schema_version": 2,
+  "diagnostics": [
+    {
+      "code": "PP-INT-001",
+      "severity": "warning",
+      "message": "package left-pad 1.3.0 does not match its lockfile integrity",
+      "module": "node_modules/left-pad",
+      "package": "left-pad",
+      "docs": "PP-INT-001"
+    }
+  ]
+}

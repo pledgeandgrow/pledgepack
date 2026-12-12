@@ -1,0 +1,22 @@
+{
+  "schema_version": 2,
+  "diagnostics": [
+    {
+      "code": "PP-SEC-001",
+      "severity": "error",
+      "message": "secret marker @pledgestack/secret is reachable from client entry app/cart/cart.client.tsx via lib/keys.ts",
+      "module": "lib/keys.ts",
+      "import_chain": [
+        "app/cart/cart.client.tsx",
+        "lib/keys.ts",
+        "@pledgestack/secret"
+      ],
+      "route": "/cart",
+      "file": "lib/keys.ts",
+      "line": 1,
+      "column": 8,
+      "frame": "> 1 | import '@pledgestack/secret';\n    |        ^",
+      "docs": "PP-SEC-001"
+    }
+  ]
+}

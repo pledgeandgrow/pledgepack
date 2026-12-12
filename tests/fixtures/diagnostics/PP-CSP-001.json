@@ -1,0 +1,13 @@
+{
+  "schema_version": 2,
+  "diagnostics": [
+    {
+      "code": "PP-CSP-001",
+      "severity": "error",
+      "message": "inline <script> emitted in client/index.html while the build policy forbids inline scripts",
+      "module": "client/index.html",
+      "file": "client/index.html",
+      "docs": "PP-CSP-001"
+    }
+  ]
+}

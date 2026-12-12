@@ -697,6 +697,48 @@ fn no_unproven_marketing_claims() {
     );
 }
 
+/// ROADMAP-2 goal 138: every diagnostic code has a diagnostics v2 JSON
+/// fixture (`tests/fixtures/diagnostics/<code>.json`) for the overlay. It
+/// parses as a diagnostics document, round-trips unchanged and points at
+/// its docs page, and any code frame matches `code_frame` for the line and
+/// column it gives.
+#[test]
+fn every_diagnostic_code_has_a_json_fixture() {
+    use pledgepack_core::policy::{DiagnosticsFile, code_frame};
+    let root = repo_root();
+    for code in pledgepack_core::policy::codes::ALL {
+        let p = root.join(format!("tests/fixtures/diagnostics/{code}.json"));
+        let text =
+            std::fs::read_to_string(&p).unwrap_or_else(|_| panic!("missing {}", p.display()));
+        let raw: serde_json::Value = serde_json::from_str(&text).unwrap();
+        let file: DiagnosticsFile = serde_json::from_value(raw.clone())
+            .unwrap_or_else(|e| panic!("{code}: not a diagnostics document: {e}"));
+        assert_eq!(file.schema_version, 2, "{code}");
+        assert_eq!(
+            serde_json::to_value(&file).unwrap(),
+            raw,
+            "{code}: round trip"
+        );
+        assert!(!file.diagnostics.is_empty(), "{code}");
+        for d in &file.diagnostics {
+            assert_eq!(d.code, *code);
+            assert_eq!(d.docs.as_deref(), Some(*code));
+            if let Some(frame) = &d.frame {
+                let (line, col) = (d.line.unwrap(), d.column.unwrap());
+                let lines: Vec<&str> = frame.lines().collect();
+                let first = line as usize + 1 - (lines.len() - 1);
+                let mut src = vec![String::new(); first - 1];
+                src.extend(
+                    lines[..lines.len() - 1]
+                        .iter()
+                        .map(|l| l.split_once(" | ").map(|x| x.1).unwrap_or("").to_string()),
+                );
+                assert_eq!(&code_frame(&src.join("\n"), line, col), frame, "{code}");
+            }
+        }
+    }
+}
+
 /// ROADMAP-2 goals 138 and 198: every diagnostic code pledgepack can emit
 /// has `docs/diagnostics/<code>.md` with cause, fix and example, and every
 /// `PP-XXX-NNN` code that appears in the sources is a known code.

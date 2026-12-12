@@ -1,0 +1,20 @@
+{
+  "schema_version": 2,
+  "diagnostics": [
+    {
+      "code": "PP-SEC-002",
+      "severity": "error",
+      "message": "client module app/cart/cart.client.tsx references env var STRIPE_KEY, which is not PUBLIC_-prefixed",
+      "module": "app/cart/cart.client.tsx",
+      "import_chain": [
+        "app/cart/cart.client.tsx"
+      ],
+      "route": "/cart",
+      "file": "app/cart/cart.client.tsx",
+      "line": 3,
+      "column": 23,
+      "frame": "  1 | 'use client';\n  2 | \n> 3 | const key = process.env.STRIPE_KEY;\n    |                       ^",
+      "docs": "PP-SEC-002"
+    }
+  ]
+}
