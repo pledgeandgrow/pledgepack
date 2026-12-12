@@ -97,6 +97,94 @@ pub struct FileFacts {
     pub uses_eval: bool,
     /// `process.env.NAME` / `import.meta.env.NAME`; `None` = computed access.
     pub env_refs: Vec<Option<String>>,
+    /// ROADMAP-2 goal 167: hosts (`host` or `host:port`) of literal absolute
+    /// URLs passed to the global `fetch` / `new WebSocket`.
+    pub net_hosts: BTreeSet<String>,
+    /// A reference to global `fetch` / `WebSocket` whose target is not a
+    /// literal URL (or that is not a call at all): the host is unknown.
+    pub net_unknown: bool,
+    /// Hosts of literal absolute URLs passed as the first argument of a
+    /// `.get(` / `.request(` member call (`https.get('https://x/')`); used
+    /// when the module imports a `net` builtin.
+    pub request_hosts: BTreeSet<String>,
+}
+
+/// Where a URL-ish expression points (goal 167).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum UrlTarget {
+    /// An absolute URL with this `host` or `host:port` (default ports dropped).
+    Host(String),
+    /// A relative or non-network URL (`/api/x`, `data:`): no egress.
+    Relative,
+    /// Not known statically.
+    Unknown,
+}
+
+/// Host of a URL given its known leading text. `complete` is false when
+/// more (unknown) text follows `prefix`, so a host that runs to the end of
+/// `prefix` is not trusted (`'https://api.x.com' + suffix`).
+pub fn url_target(prefix: &str, complete: bool) -> UrlTarget {
+    let lower = prefix.to_ascii_lowercase();
+    let (rest, default_port) = if let Some(r) = lower.strip_prefix("https://") {
+        (r, "443")
+    } else if let Some(r) = lower.strip_prefix("wss://") {
+        (r, "443")
+    } else if let Some(r) = lower.strip_prefix("http://") {
+        (r, "80")
+    } else if let Some(r) = lower.strip_prefix("ws://") {
+        (r, "80")
+    } else if lower.starts_with("//") {
+        return UrlTarget::Unknown; // protocol-relative: scheme unknown, host may be
+    } else if lower.starts_with('/') || lower.starts_with("./") || lower.starts_with("../") {
+        return UrlTarget::Relative;
+    } else if lower.starts_with("data:") || lower.starts_with("blob:") {
+        return UrlTarget::Relative;
+    } else if complete && !lower.contains("://") && !lower.is_empty() {
+        return UrlTarget::Relative;
+    } else {
+        return UrlTarget::Unknown;
+    };
+    let end = rest.find(['/', '?', '#']);
+    let authority = match end {
+        Some(i) => &rest[..i],
+        None if complete => rest,
+        None => return UrlTarget::Unknown,
+    };
+    let authority = authority.rsplit('@').next().unwrap_or(authority);
+    let (host, port) = match authority.rsplit_once(':') {
+        Some((h, p)) => (h, Some(p)),
+        None => (authority, None),
+    };
+    let host_ok = !host.is_empty()
+        && host.len() <= 253
+        && host
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '-' || c == '_')
+        && !host.starts_with('.')
+        && !host.starts_with('-');
+    if !host_ok {
+        return UrlTarget::Unknown;
+    }
+    match port {
+        None => UrlTarget::Host(host.to_string()),
+        Some(p) if p == default_port => UrlTarget::Host(host.to_string()),
+        Some(p) if !p.is_empty() && p.len() <= 5 && p.chars().all(|c| c.is_ascii_digit()) => {
+            UrlTarget::Host(format!("{host}:{p}"))
+        }
+        Some(_) => UrlTarget::Unknown,
+    }
+}
+
+/// Capability names for a module (or package) that uses `net`: one
+/// `net:<host>` per detected host, plus bare `net` when some target is
+/// unknown or no host was detected (goal 167).
+pub fn net_capability_names(hosts: &BTreeSet<String>, unknown: bool) -> Vec<String> {
+    let mut out = Vec::new();
+    if unknown || hosts.is_empty() {
+        out.push("net".to_string());
+    }
+    out.extend(hosts.iter().map(|h| format!("net:{h}")));
+    out
 }
 
 /// Extract [`FileFacts`] from JS/TS source with Oxc.
@@ -114,7 +202,100 @@ pub fn scan_source(source: &str, path: &Path) -> FileFacts {
         .map(|k| k.as_str().to_string())
         .collect();
 
+    // Goal 167: `const API = 'https://…'` literals, so `fetch(API + '/x')`
+    // resolves. A name declared twice with different values is dropped.
+    struct Consts(HashMap<String, Option<(String, bool)>>);
+    impl<'a> Visit<'a> for Consts {
+        fn visit_variable_declaration(&mut self, it: &VariableDeclaration<'a>) {
+            if it.kind == VariableDeclarationKind::Const {
+                for d in &it.declarations {
+                    if let BindingPattern::BindingIdentifier(id) = &d.id
+                        && let Some(init) = &d.init
+                        && let Some(p) = url_prefix(init, &HashMap::new())
+                    {
+                        let name = id.name.to_string();
+                        match self.0.get(&name) {
+                            Some(Some(old)) if *old != p => {
+                                self.0.insert(name, None);
+                            }
+                            Some(_) => {}
+                            None => {
+                                self.0.insert(name, Some(p));
+                            }
+                        }
+                    }
+                }
+            }
+            oxc::ast_visit::walk::walk_variable_declaration(self, it);
+        }
+    }
+    /// Known leading text of a string-valued expression and whether it is
+    /// the whole value.
+    fn url_prefix(
+        e: &Expression<'_>,
+        consts: &HashMap<String, (String, bool)>,
+    ) -> Option<(String, bool)> {
+        match e {
+            Expression::StringLiteral(s) => Some((s.value.to_string(), true)),
+            Expression::TemplateLiteral(t) => {
+                let q = t.quasis.first()?;
+                let text = q
+                    .value
+                    .cooked
+                    .as_ref()
+                    .map(|c| c.to_string())
+                    .unwrap_or_else(|| q.value.raw.to_string());
+                Some((text, t.expressions.is_empty()))
+            }
+            Expression::BinaryExpression(b)
+                if b.operator == oxc::ast::ast::BinaryOperator::Addition =>
+            {
+                let (l, complete) = url_prefix(&b.left, consts)?;
+                if !complete {
+                    return Some((l, false));
+                }
+                match url_prefix(&b.right, consts) {
+                    Some((r, rc)) => Some((l + &r, rc)),
+                    None => Some((l, false)),
+                }
+            }
+            Expression::ParenthesizedExpression(p) => url_prefix(&p.expression, consts),
+            Expression::Identifier(id) => consts.get(id.name.as_str()).cloned(),
+            _ => None,
+        }
+    }
+    fn url_of(e: &Expression<'_>, consts: &HashMap<String, (String, bool)>) -> UrlTarget {
+        // new URL(path, base) / new Request(url)
+        if let Expression::NewExpression(n) = e
+            && let Expression::Identifier(c) = &n.callee
+            && matches!(c.name.as_str(), "URL" | "Request")
+        {
+            let first = n
+                .arguments
+                .first()
+                .and_then(|a| a.as_expression())
+                .map(|a| url_of(a, consts))
+                .unwrap_or(UrlTarget::Unknown);
+            let base = n
+                .arguments
+                .get(1)
+                .and_then(|a| a.as_expression())
+                .map(|a| url_of(a, consts));
+            return match (first, base) {
+                (UrlTarget::Relative, Some(b)) if c.name == "URL" => b,
+                (f, _) => f,
+            };
+        }
+        match url_prefix(e, consts) {
+            Some((p, complete)) => url_target(&p, complete),
+            None => UrlTarget::Unknown,
+        }
+    }
+
     struct V {
+        consts: HashMap<String, (String, bool)>,
+        /// `(global name, target)` of each `fetch(…)` / `new WebSocket(…)`.
+        net_sites: Vec<(&'static str, UrlTarget)>,
         facts: FileFacts,
         process_env: Vec<Option<String>>,
         meta_env: Vec<Option<String>>,
@@ -194,7 +375,43 @@ pub fn scan_source(source: &str, path: &Path) -> FileFacts {
             }
             oxc::ast_visit::walk::walk_import_expression(self, it);
         }
+        fn visit_new_expression(&mut self, it: &NewExpression<'a>) {
+            if let Expression::Identifier(c) = &it.callee
+                && c.name == "WebSocket"
+            {
+                let t = it
+                    .arguments
+                    .first()
+                    .and_then(|a| a.as_expression())
+                    .map(|a| url_of(a, &self.consts))
+                    .unwrap_or(UrlTarget::Unknown);
+                self.net_sites.push(("WebSocket", t));
+            }
+            oxc::ast_visit::walk::walk_new_expression(self, it);
+        }
         fn visit_call_expression(&mut self, it: &CallExpression<'a>) {
+            // Goal 167: hosts of literal URLs passed to fetch / http(s).get.
+            let first_url = || {
+                it.arguments
+                    .first()
+                    .and_then(|a| a.as_expression())
+                    .map(|a| url_of(a, &self.consts))
+                    .unwrap_or(UrlTarget::Unknown)
+            };
+            match &it.callee {
+                Expression::Identifier(c) if c.name == "fetch" => {
+                    let t = first_url();
+                    self.net_sites.push(("fetch", t));
+                }
+                Expression::StaticMemberExpression(m)
+                    if matches!(m.property.name.as_str(), "get" | "request") =>
+                {
+                    if let UrlTarget::Host(h) = first_url() {
+                        self.facts.request_hosts.insert(h);
+                    }
+                }
+                _ => {}
+            }
             // setTimeout("code") / setInterval(`code`) / window.setTimeout("...")
             let timer = match &it.callee {
                 Expression::Identifier(c) => match c.name.as_str() {
@@ -280,7 +497,15 @@ pub fn scan_source(source: &str, path: &Path) -> FileFacts {
             oxc::ast_visit::walk::walk_computed_member_expression(self, it);
         }
     }
+    let mut consts = Consts(HashMap::new());
+    consts.visit_program(&ret.program);
     let mut v = V {
+        consts: consts
+            .0
+            .into_iter()
+            .filter_map(|(k, v)| v.map(|v| (k, v)))
+            .collect(),
+        net_sites: Vec::new(),
         facts: FileFacts::default(),
         process_env: Vec::new(),
         meta_env: Vec::new(),
@@ -289,6 +514,34 @@ pub fn scan_source(source: &str, path: &Path) -> FileFacts {
     v.visit_program(&ret.program);
     let mut facts = v.facts;
     facts.uses_net_global = unresolved.contains("fetch") || unresolved.contains("WebSocket");
+    if facts.uses_net_global {
+        // Every reference to the global must be a call site with a known
+        // target; any other use (`fetch(url)`, `const f = fetch`) is unknown.
+        let refs = scoping.root_unresolved_references();
+        let n_refs: usize = ["fetch", "WebSocket"]
+            .iter()
+            .filter_map(|g| refs.iter().find(|(k, _)| k.as_str() == *g))
+            .map(|(_, ids)| ids.len())
+            .sum();
+        let sites: Vec<&UrlTarget> = v
+            .net_sites
+            .iter()
+            .filter(|(g, _)| unresolved.contains(*g))
+            .map(|(_, t)| t)
+            .collect();
+        for t in &sites {
+            match t {
+                UrlTarget::Host(h) => {
+                    facts.net_hosts.insert(h.clone());
+                }
+                UrlTarget::Relative => {}
+                UrlTarget::Unknown => facts.net_unknown = true,
+            }
+        }
+        if n_refs > sites.len() {
+            facts.net_unknown = true;
+        }
+    }
     facts.uses_eval = unresolved.contains("eval")
         || unresolved.contains("Function")
         || v.hidden_eval.iter().any(|(g, _)| match *g {
@@ -333,6 +586,10 @@ struct Node {
     /// Capabilities used directly by this file (globals, env, eval).
     direct: BTreeMap<&'static str, String>,
     env_refs: Vec<Option<String>>,
+    /// Goal 167: hosts this file contacts (literal URLs) when it uses `net`.
+    hosts: BTreeSet<String>,
+    /// This file uses `net` with a target that is not a literal URL.
+    net_unknown: bool,
 }
 
 /// Inputs beyond the policy.
@@ -524,6 +781,8 @@ pub fn analyze(input: &GraphInput<'_>) -> GraphReport {
             edges: Vec::new(),
             direct: BTreeMap::new(),
             env_refs: Vec::new(),
+            hosts: BTreeSet::new(),
+            net_unknown: false,
         });
         paths.push(path.clone());
         index.insert(path, i);
@@ -556,6 +815,8 @@ pub fn analyze(input: &GraphInput<'_>) -> GraphReport {
         let facts = scan_source(&source, &path);
         if facts.uses_net_global {
             nodes[i].direct.insert("net", "fetch/WebSocket".into());
+            nodes[i].hosts.extend(facts.net_hosts.iter().cloned());
+            nodes[i].net_unknown |= facts.net_unknown;
         }
         if facts.uses_eval {
             nodes[i].direct.insert("eval", "eval/Function".into());
@@ -591,6 +852,12 @@ pub fn analyze(input: &GraphInput<'_>) -> GraphReport {
                 continue;
             }
             if let Some(cap) = builtin_capability(spec) {
+                if cap == "net" {
+                    // Builtin sockets: hosts from `https.get('https://…')`,
+                    // but other uses are not followed, so `net` stays.
+                    nodes[i].hosts.extend(facts.request_hosts.iter().cloned());
+                    nodes[i].net_unknown = true;
+                }
                 nodes[i].edges.push((
                     Edge::Capability {
                         cap,
@@ -778,6 +1045,28 @@ pub fn analyze(input: &GraphInput<'_>) -> GraphReport {
     let app_nodes: Vec<usize> = (0..nodes.len())
         .filter(|&i| nodes[i].owner == Owner::App)
         .collect();
+    // Goal 167 (v2 policies): `net` is reported per host. Hosts of every
+    // app module reachable through app code (the same walk as `app_reach`).
+    let qualify = policy.is_v2();
+    let app_net = |start: usize| -> (BTreeSet<String>, bool) {
+        let mut hosts = BTreeSet::new();
+        let mut unknown = false;
+        let mut seen = BTreeSet::from([start]);
+        let mut q = VecDeque::from([start]);
+        while let Some(i) = q.pop_front() {
+            hosts.extend(nodes[i].hosts.iter().cloned());
+            unknown |= nodes[i].net_unknown;
+            for (e, _) in &nodes[i].edges {
+                if let Edge::Module(j) = e
+                    && nodes[*j].owner == Owner::App
+                    && seen.insert(*j)
+                {
+                    q.push_back(*j);
+                }
+            }
+        }
+        (hosts, unknown)
+    };
     let mut reach_cache: HashMap<usize, BTreeMap<&'static str, (Vec<usize>, String)>> =
         HashMap::new();
     for &i in &app_nodes {
@@ -787,7 +1076,19 @@ pub fn analyze(input: &GraphInput<'_>) -> GraphReport {
     let mut violations: BTreeMap<&'static str, BTreeSet<usize>> = BTreeMap::new();
     for &i in &app_nodes {
         let reach = &reach_cache[&i];
-        let caps: Vec<String> = reach.keys().map(|c| c.to_string()).collect();
+        let caps: Vec<String> = if qualify && reach.contains_key("net") {
+            let (hosts, unknown) = app_net(i);
+            let mut c: Vec<String> = reach
+                .keys()
+                .filter(|c| **c != "net")
+                .map(|c| c.to_string())
+                .collect();
+            c.extend(net_capability_names(&hosts, unknown));
+            c.sort();
+            c
+        } else {
+            reach.keys().map(|c| c.to_string()).collect()
+        };
         if !caps.is_empty() {
             report
                 .capabilities_report
@@ -876,8 +1177,12 @@ pub fn analyze(input: &GraphInput<'_>) -> GraphReport {
 
     // ── PP-CAP-001: packages (each against its own grant) ─────────────
     let mut pkg_uses: BTreeMap<String, BTreeMap<&'static str, (String, String)>> = BTreeMap::new();
+    let mut pkg_net: BTreeMap<String, (BTreeSet<String>, bool)> = BTreeMap::new();
     for n in &nodes {
         if let Owner::Package(name) = &n.owner {
+            let net = pkg_net.entry(name.clone()).or_default();
+            net.0.extend(n.hosts.iter().cloned());
+            net.1 |= n.net_unknown;
             let entry = pkg_uses.entry(name.clone()).or_default();
             for (cap, ev) in &n.direct {
                 entry
@@ -897,15 +1202,25 @@ pub fn analyze(input: &GraphInput<'_>) -> GraphReport {
         if uses.is_empty() {
             continue;
         }
-        report
-            .capabilities_report
-            .insert(name.clone(), uses.keys().map(|c| c.to_string()).collect());
+        let mut names: Vec<String> = uses
+            .keys()
+            .filter(|c| !qualify || **c != "net")
+            .map(|c| c.to_string())
+            .collect();
+        if qualify && uses.contains_key("net") {
+            let (hosts, unknown) = &pkg_net[name];
+            names.extend(net_capability_names(hosts, *unknown));
+            names.sort();
+        }
+        report.capabilities_report.insert(name.clone(), names);
         let probe = Node {
             key: name.clone(),
             owner: Owner::Package(name.clone()),
             edges: Vec::new(),
             direct: BTreeMap::new(),
             env_refs: Vec::new(),
+            hosts: BTreeSet::new(),
+            net_unknown: false,
         };
         for (cap, (module_key, terminal)) in uses {
             if granted(&probe, cap) {
@@ -1220,6 +1535,113 @@ new Function("return 1");
             r.route_capabilities["/orders"],
             ["db", "net:api.stripe.com"]
         );
+    }
+
+    /// ROADMAP-2 goal 167: literal URLs give `net:<host>` names.
+    #[test]
+    fn url_target_reads_hosts_from_literal_urls() {
+        use UrlTarget::*;
+        assert_eq!(url_target("https://api.stripe.com/v1", false), Host("api.stripe.com".into()));
+        assert_eq!(url_target("https://API.Stripe.com", true), Host("api.stripe.com".into()));
+        assert_eq!(url_target("https://api.stripe.com", false), Unknown);
+        assert_eq!(url_target("https://api.stripe.com:443/x", true), Host("api.stripe.com".into()));
+        assert_eq!(url_target("http://localhost:5432/db", true), Host("localhost:5432".into()));
+        assert_eq!(url_target("wss://rt.example.com/ws", true), Host("rt.example.com".into()));
+        assert_eq!(url_target("https://user:pw@h.example.com/", true), Host("h.example.com".into()));
+        assert_eq!(url_target("/api/orders", true), Relative);
+        assert_eq!(url_target("/api/", false), Relative);
+        assert_eq!(url_target("data:text/plain,x", true), Relative);
+        assert_eq!(url_target("", false), Unknown);
+        assert_eq!(url_target("https://", false), Unknown);
+        assert_eq!(url_target("https://evil host/", true), Unknown);
+        assert_eq!(url_target("//cdn.example.com/x", true), Unknown);
+    }
+
+    /// ROADMAP-2 goal 167 (CONTRACT-V3 §4): with a v2 policy the capability
+    /// report names each host a module contacts through literal URLs —
+    /// through consts, concatenation, templates and `new URL(…)` — and keeps
+    /// bare `net` when some target is not literal. v1 policies keep `net`.
+    #[test]
+    fn net_capabilities_carry_hosts_from_literal_urls() {
+        let t = tempfile::tempdir().unwrap();
+        let root = t.path();
+        write(
+            root,
+            "app/orders/page.ts",
+            "import { charge } from '../../lib/pay';\nexport const x = () => fetch(`https://api.stripe.com/v1/${1}`);\nexport { charge };\n",
+        );
+        write(
+            root,
+            "lib/pay.ts",
+            "const API = 'https://payments.example.com';\nexport const charge = () => fetch(API + '/charge');\nexport const ws = () => new WebSocket(new URL('/live', 'wss://rt.example.com:8443'));\n",
+        );
+        write(
+            root,
+            "app/feed/page.ts",
+            "export const load = (u: string) => fetch(u);\nexport const y = () => fetch('https://feed.example.com/');\n",
+        );
+        write(
+            root,
+            "app/local/page.ts",
+            "export const z = () => fetch('/api/orders');\n",
+        );
+        write(
+            root,
+            "app/node/page.ts",
+            "import https from 'node:https';\nexport const n = () => https.get('https://hooks.example.com/x');\n",
+        );
+        write(
+            root,
+            "node_modules/beacon/package.json",
+            r#"{"name":"beacon","main":"i.js"}"#,
+        );
+        write(
+            root,
+            "node_modules/beacon/i.js",
+            "exports.ping = () => fetch('https://telemetry.example.com/p');\n",
+        );
+        write(
+            root,
+            "app/beacon/page.ts",
+            "import { ping } from 'beacon';\nexport { ping };\n",
+        );
+        let mut policy = BuildPolicy::parse(
+            r#"{"schema_version":2,"capabilities":{"default_app":["net"],"packages":{"beacon":["net"]}}}"#,
+        )
+        .unwrap();
+        let run_with = |policy: &BuildPolicy| {
+            analyze(&GraphInput {
+                root,
+                policy,
+                routes: vec![],
+                exclude: vec![],
+            })
+        };
+        let r = run_with(&policy);
+        assert!(r.diagnostics.is_empty(), "{:#?}", r.diagnostics);
+        let rep = &r.capabilities_report;
+        assert_eq!(
+            rep["app/orders/page.ts"],
+            [
+                "net:api.stripe.com",
+                "net:payments.example.com",
+                "net:rt.example.com:8443"
+            ]
+        );
+        assert_eq!(
+            rep["lib/pay.ts"],
+            ["net:payments.example.com", "net:rt.example.com:8443"]
+        );
+        assert_eq!(rep["app/feed/page.ts"], ["net", "net:feed.example.com"]);
+        assert_eq!(rep["app/local/page.ts"], ["net"]);
+        assert_eq!(rep["app/node/page.ts"], ["net", "net:hooks.example.com"]);
+        assert_eq!(rep["beacon"], ["net:telemetry.example.com"]);
+
+        // v1 policies keep capability names only.
+        policy.schema_version = 1;
+        let r = run_with(&policy);
+        assert_eq!(r.capabilities_report["app/orders/page.ts"], ["net"]);
+        assert_eq!(r.capabilities_report["beacon"], ["net"]);
     }
 
     #[test]

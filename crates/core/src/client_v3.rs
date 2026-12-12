@@ -340,54 +340,76 @@ pub fn package_dir_of(path: &std::path::Path) -> Option<std::path::PathBuf> {
     Some(comps[..take].iter().collect())
 }
 
-/// A package that must stay external on the server: it builds a native
-/// addon (`binding.gyp`, `"gypfile": true`, a `.node` file in the usual
-/// places) or runs an install script (`preinstall`, `install`,
-/// `postinstall`).
-pub fn package_needs_install(dir: &std::path::Path) -> bool {
-    if dir.join("binding.gyp").is_file() {
-        return true;
+/// Install-time facts of an npm package (ROADMAP-2 goals 114 and 172).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct InstallFacts {
+    /// Lifecycle scripts npm runs on install (`preinstall`, `install`,
+    /// `postinstall`), in that order.
+    pub scripts: Vec<String>,
+    /// Builds or ships a native addon: `binding.gyp`, `"gypfile": true`, or
+    /// a `.node` file in the package root, `build/`, `prebuilds/` or `lib/`.
+    pub native: bool,
+}
+
+impl InstallFacts {
+    /// Runs code or loads native code at install or load time.
+    pub fn any(&self) -> bool {
+        self.native || !self.scripts.is_empty()
     }
+}
+
+/// [`InstallFacts`] of the package installed in `dir`.
+pub fn package_install_facts(dir: &std::path::Path) -> InstallFacts {
+    let mut facts = InstallFacts {
+        native: dir.join("binding.gyp").is_file(),
+        ..Default::default()
+    };
     if let Ok(text) = std::fs::read_to_string(dir.join("package.json"))
         && let Ok(v) = serde_json::from_str::<serde_json::Value>(&text)
     {
         if v["gypfile"].as_bool() == Some(true) {
-            return true;
+            facts.native = true;
         }
-        if ["preinstall", "install", "postinstall"]
-            .iter()
-            .any(|k| v["scripts"][k].is_string())
-        {
-            return true;
+        for k in ["preinstall", "install", "postinstall"] {
+            if v["scripts"][k].is_string() {
+                facts.scripts.push(k.to_string());
+            }
         }
     }
-    let has_node_file = |d: &std::path::Path, depth: usize| -> bool {
-        fn walk(d: &std::path::Path, depth: usize) -> bool {
-            let Ok(rd) = std::fs::read_dir(d) else {
-                return false;
-            };
-            for e in rd.flatten() {
-                let p = e.path();
-                let Ok(ft) = e.file_type() else { continue };
-                if ft.is_file() && p.extension().is_some_and(|x| x == "node") {
-                    return true;
-                }
-                if ft.is_dir()
-                    && depth > 0
-                    && e.file_name() != "node_modules"
-                    && walk(&p, depth - 1)
-                {
-                    return true;
-                }
+    if facts.native {
+        return facts;
+    }
+    fn has_node_file(d: &std::path::Path, depth: usize) -> bool {
+        let Ok(rd) = std::fs::read_dir(d) else {
+            return false;
+        };
+        for e in rd.flatten() {
+            let p = e.path();
+            let Ok(ft) = e.file_type() else { continue };
+            if ft.is_file() && p.extension().is_some_and(|x| x == "node") {
+                return true;
             }
-            false
+            if ft.is_dir()
+                && depth > 0
+                && e.file_name() != "node_modules"
+                && has_node_file(&p, depth - 1)
+            {
+                return true;
+            }
         }
-        walk(d, depth)
-    };
-    has_node_file(dir, 0)
+        false
+    }
+    facts.native = has_node_file(dir, 0)
         || has_node_file(&dir.join("build"), 2)
         || has_node_file(&dir.join("prebuilds"), 2)
-        || has_node_file(&dir.join("lib"), 1)
+        || has_node_file(&dir.join("lib"), 1);
+    facts
+}
+
+/// A package that must stay external on the server: it builds a native
+/// addon or runs an install script ([`InstallFacts::any`]).
+pub fn package_needs_install(dir: &std::path::Path) -> bool {
+    package_install_facts(dir).any()
 }
 
 impl ExternalsSpec {

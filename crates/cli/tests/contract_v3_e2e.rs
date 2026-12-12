@@ -988,3 +988,111 @@ fn v3_server_bundles_run_in_node_with_externals_and_private_maps() {
         ])
     );
 }
+
+/// ROADMAP-2 goal 167 (CONTRACT-V3 §4, ↔ PJ-146): server entries and the
+/// capability report name the hosts a module contacts through literal URLs
+/// (`net:api.stripe.com`); a non-literal target keeps bare `net`.
+#[test]
+fn v3_capability_report_lists_contacted_hosts() {
+    let t = tempfile::tempdir().unwrap();
+    let dir = t.path();
+    app(dir);
+    write(
+        dir,
+        "app/api/orders/route.ts",
+        "const STRIPE = 'https://api.stripe.com';\nexport async function GET() { return fetch(STRIPE + '/v1/charges'); }\n",
+    );
+    write(
+        dir,
+        "app/orders/page.tsx",
+        "export default function Orders() { return 'orders-page'; }\nexport const live = (u: string) => [fetch('https://hooks.example.com:8443/x'), fetch(u)];\n",
+    );
+    policy(
+        dir,
+        r#",
+  "capabilities": { "modules": { "app/api/**": ["net:api.stripe.com"], "app/orders/**": ["net"], ".pledge/gen/**": ["net"] }, "packages": {}, "default_app": [], "default_package": [] }"#,
+    );
+    let out = build(dir);
+    assert!(out.status.success(), "{}", text(&out));
+    let m = manifest(dir);
+    let entries = &m["server"]["entries"];
+    assert_eq!(
+        strs(&entries["server:api:/api/orders"]["capabilities"]),
+        ["net:api.stripe.com"]
+    );
+    assert_eq!(
+        strs(&entries["server:route:/orders"]["capabilities"]),
+        ["net", "net:hooks.example.com:8443"]
+    );
+    assert_eq!(
+        strs(&m["capabilities_report"]["app/api/orders/route.ts"]),
+        ["net:api.stripe.com"]
+    );
+}
+
+/// ROADMAP-2 goal 172: manifest v3 `install_report` lists every package in
+/// the build — bundled into a client chunk or left external on the server —
+/// that runs install scripts or carries native code; plain packages are
+/// not listed.
+#[test]
+fn v3_install_report_lists_install_script_and_native_packages() {
+    let t = tempfile::tempdir().unwrap();
+    let dir = t.path();
+    app(dir);
+    write(
+        dir,
+        "node_modules/native-addon/package.json",
+        r#"{"name":"native-addon","version":"2.0.0","main":"index.js","gypfile":true,"scripts":{"install":"node-gyp rebuild"}}"#,
+    );
+    write(
+        dir,
+        "node_modules/native-addon/index.js",
+        "exports.native = () => 'n';\n",
+    );
+    write(
+        dir,
+        "node_modules/prebuilt/package.json",
+        r#"{"name":"prebuilt","version":"0.3.0","main":"index.js"}"#,
+    );
+    write(dir, "node_modules/prebuilt/prebuilds/win32-x64/p.node", "");
+    write(
+        dir,
+        "node_modules/prebuilt/index.js",
+        "exports.p = () => 'p';\n",
+    );
+    write(
+        dir,
+        "node_modules/hooky/package.json",
+        r#"{"name":"hooky","version":"1.0.1","main":"index.js","scripts":{"postinstall":"node setup.js","preinstall":"echo hi"}}"#,
+    );
+    write(
+        dir,
+        "node_modules/hooky/index.js",
+        "exports.hook = () => 'hook';\n",
+    );
+    write(
+        dir,
+        "app/api/orders/route.ts",
+        "import { native } from 'native-addon';\nimport { p } from 'prebuilt';\nexport function GET() { return native() + p(); }\n",
+    );
+    write(
+        dir,
+        ".pledge/gen/client/islands/OrdersTable.tsx",
+        "import { hook } from 'hooky';\n(globalThis as any).__log.push('table:' + hook());\n",
+    );
+    let out = build(dir);
+    assert!(out.status.success(), "{}", text(&out));
+    let m = manifest(dir);
+    assert_eq!(
+        m["install_report"],
+        serde_json::json!({
+            "hooky": { "version": "1.0.1", "install_scripts": ["preinstall", "postinstall"], "native": false, "external": false },
+            "native-addon": { "version": "2.0.0", "install_scripts": ["install"], "native": true, "external": true },
+            "prebuilt": { "version": "0.3.0", "install_scripts": [], "native": true, "external": true }
+        })
+    );
+    assert!(
+        m["install_report"].get("tiny").is_none(),
+        "plain package listed"
+    );
+}

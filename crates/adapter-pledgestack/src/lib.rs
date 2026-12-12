@@ -236,6 +236,25 @@ pub struct RouteManifest {
     /// Licences of every bundled package.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub licenses_file: Option<String>,
+    /// ROADMAP-2 goal 172: packages in the build (bundled or external)
+    /// that run install scripts or carry native code. Not part of
+    /// CONTRACT-V3 §4; additive (CONTRACT-NOTES 2026-12-12).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub install_report: Option<std::collections::BTreeMap<String, InstallReportEntry>>,
+}
+
+/// `install_report[package]` (ROADMAP-2 goal 172).
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct InstallReportEntry {
+    /// Installed version (`package.json` `version`).
+    pub version: String,
+    /// Lifecycle scripts npm runs on install: `preinstall`, `install`,
+    /// `postinstall`.
+    pub install_scripts: Vec<String>,
+    /// Builds or ships a native addon (`binding.gyp`, `gypfile`, `.node`).
+    pub native: bool,
+    /// Left in `node_modules` by the server build (`server.externals`).
+    pub external: bool,
 }
 
 /// `entries[id]` of manifest v3.
@@ -355,6 +374,7 @@ pub struct ManifestV3Extras {
     pub assets: Vec<AssetV3>,
     pub lazy: std::collections::BTreeMap<String, String>,
     pub licenses_file: Option<String>,
+    pub install_report: std::collections::BTreeMap<String, InstallReportEntry>,
 }
 
 impl RouteManifest {
@@ -812,6 +832,7 @@ impl PledgeStackAdapter {
             assets: None,
             lazy: None,
             licenses_file: None,
+            install_report: None,
         }
     }
 
@@ -868,6 +889,8 @@ impl PledgeStackAdapter {
             manifest.assets = Some(v3.assets);
             manifest.lazy = Some(v3.lazy);
             manifest.licenses_file = v3.licenses_file;
+            manifest.install_report =
+                (!v3.install_report.is_empty()).then_some(v3.install_report);
         }
         let mut value = serde_json::to_value(&manifest)?;
         if let Some((signature, public_key)) =

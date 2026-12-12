@@ -15,7 +15,8 @@
 use crate::contract::{self, discover_routes, fail_with, inputs_hash, sha256_b64};
 use anyhow::Result;
 use pledgepack_adapter_pledgestack::{
-    AssetV3, BuildInfo, ClientAsset, CspHashes, EntryV3, JsTransfer, ManifestV2Extras,
+    AssetV3, BuildInfo, ClientAsset, CspHashes, EntryV3, InstallReportEntry, JsTransfer,
+    ManifestV2Extras,
     ManifestV3Extras, RouteEntry, ServerEntryV3, ServerV3,
 };
 use pledgepack_core::PledgeConfig;
@@ -255,6 +256,13 @@ pub fn build(b: V3Build<'_>) -> Result<V3Summary> {
         ));
     }
 
+    // ── Install scripts and native code (goal 172) ───────────────────
+    let install_report = install_report(
+        root,
+        &module_paths,
+        server.as_ref().map(|s| s.externals.as_slice()).unwrap_or(&[]),
+    );
+
     // ── Licences of bundled packages (goal 126) ──────────────────────
     let licenses_file = match &engine {
         Some(e) => write_licenses(&out_dir, e)?,
@@ -485,6 +493,7 @@ pub fn build(b: V3Build<'_>) -> Result<V3Summary> {
         assets: Vec::<AssetV3>::new(),
         lazy,
         licenses_file,
+        install_report,
     };
     adapter.write_manifest_v3(&out_dir.join("__pledge_ps_manifest.json"), extras, Some(v3))?;
 
@@ -731,6 +740,52 @@ pub fn compress_client_dir(dir: &Path) -> Result<usize> {
         n += 1;
     }
     Ok(n)
+}
+
+/// ROADMAP-2 goal 172: every package in the build — bundled (from module
+/// paths) or left external by the server build — that has install scripts
+/// or native code, keyed by package name.
+fn install_report(
+    root: &Path,
+    module_paths: &[PathBuf],
+    externals: &[String],
+) -> BTreeMap<String, InstallReportEntry> {
+    let mut dirs: BTreeMap<PathBuf, bool> = BTreeMap::new();
+    for p in module_paths {
+        if let Some(d) = package_dir(p) {
+            dirs.entry(canon(&d)).or_insert(false);
+        }
+    }
+    for name in externals {
+        let d = root.join("node_modules").join(name);
+        if d.is_dir() {
+            dirs.insert(canon(&d), true);
+        }
+    }
+    let mut out = BTreeMap::new();
+    for (dir, external) in dirs {
+        let facts = client_v3::package_install_facts(&dir);
+        if !facts.any() {
+            continue;
+        }
+        let pkg: serde_json::Value = std::fs::read_to_string(dir.join("package.json"))
+            .ok()
+            .and_then(|t| serde_json::from_str(&t).ok())
+            .unwrap_or_default();
+        let Some(name) = pkg["name"].as_str().filter(|n| !n.is_empty()) else {
+            continue;
+        };
+        let e: &mut InstallReportEntry = out.entry(name.to_string()).or_default();
+        e.version = pkg["version"].as_str().unwrap_or_default().to_string();
+        for s in facts.scripts {
+            if !e.install_scripts.contains(&s) {
+                e.install_scripts.push(s);
+            }
+        }
+        e.native |= facts.native;
+        e.external |= external;
+    }
+    out
 }
 
 /// `node_modules/<pkg>` (or `@scope/pkg`) directory holding `path`.
