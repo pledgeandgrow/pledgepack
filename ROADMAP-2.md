@@ -1,0 +1,154 @@
+# PledgePack Roadmap 2: goals 101–200
+
+The next 100 goals after [ROADMAP.md](ROADMAP.md) (goals 1–100). That file
+still tracks its open and partial goals (cache hardening 56–60, output
+format 61–68, supply chain 79–90 and others); this one holds only new work.
+Cross-repo rules: [../CONTRACT.md](../CONTRACT.md).
+
+**Rules** (same as ROADMAP.md):
+- `[x]` only when a named test or command proves it in CI.
+- `[~]` when partly done: say what is left.
+- `↔ PJ-nnn` marks a goal that a pledgejs goal depends on
+  ([../pledgejs/ROADMAP-2.md](../pledgejs/ROADMAP-2.md)). Land both sides
+  together; interface changes need a CONTRACT bump (manifest v3, policy v2).
+
+**Where this list comes from** (2026-12-12): the open goals in ROADMAP.md,
+"Known limitations" in docs/STATUS.md, the CONTRACT-NOTES entries from
+2026-12-11 and 2026-12-12, and what PledgeStack needs next.
+
+**Biggest gaps today:**
+- PledgeStack's served client and server bundles are built by esbuild:
+  pledgepack's chunks, budgets, SRI and capability reports cover files the
+  browser does not load.
+- Production mangling and dead-`require` pruning only started working on
+  2026-12-12, and nothing measures output quality against other bundlers.
+- The dev server is not PledgeStack's default (Vite is, until 2027-06-30).
+
+---
+
+## A. Be PledgeStack's only client build (101–112)
+
+101. [ ] **Build the client PledgeStack serves.** Take the route map and hydration entry from pledgejs and emit the files the HTML loads. *Done when:* `contract-e2e.mjs` asserts every script a page loads is in the manifest. ↔ PJ-101
+102. [ ] **One entry chunk per route**, plus shared chunks, from the route list in the build policy. *Done when:* a 20-route fixture shows no route loads another route's code. ↔ PJ-102
+103. [ ] **Island entries.** Each interactive component marked by PledgeStack becomes its own lazily hydrated entry. *Done when:* a page with one island loads one island chunk plus the runtime. ↔ PJ-103
+104. [ ] **Manifest v3 with transfer sizes.** Gzip and brotli sizes per asset and per route, with precompressed `.br` and `.gz` files emitted. *Done when:* golden files for manifest v3 are shared with pledgejs. ↔ PJ-105
+105. [ ] **Preload graph.** For each route, the manifest lists the chunks to `modulepreload`, in order. *Done when:* the contract test checks that the graph covers every static import. ↔ PJ-108
+106. [ ] **Budgets on transfer size.** PP-BUD-001 compares brotli bytes and also reports raw bytes. *Done when:* `js_budget_*` tests use the compressed sizes.
+107. [ ] **CSS split by route and island**, ordered by import order, with no cascade change against a single bundle. *Done when:* a visual fixture renders the same in split and single modes.
+108. [ ] **A small runtime.** The `__pp` runtime is under 1 kB brotli and has no unused paths in production. *Done when:* a size test pins it.
+109. [ ] **Dynamic `import()` with SRI.** Lazily loaded chunks are integrity-checked (import map `integrity`, or a verified loader). *Done when:* a tampered lazy chunk fails to load in the browser test.
+110. [ ] **Trusted Types in the runtime.** Every DOM sink the runtime and HMR client use goes through the `pledge` policies. *Done when:* a browser test with `require-trusted-types-for 'script'` sees no violations.
+111. [ ] **Asset pipeline for apps.** Images and fonts hashed, sized and listed per route in the manifest. *Done when:* manifest tests cover image and font entries.
+112. [ ] **Remove the dead path.** Once PJ-101 lands, delete the code paths that only existed for builds PledgeStack no longer uses. *Done when:* the coverage report shows no unreachable emit modes.
+
+## B. Server bundles (113–122)
+
+113. [ ] **Emit server bundles for Node.** Route modules, API routes and server actions are built for Node with ESM output. *Done when:* the default template runs `pledge start` on pledgepack's server output. ↔ PJ-109
+114. [ ] **Externals policy.** Decide which packages stay in `node_modules` and which are bundled; native addons are always external. *Done when:* tests cover native, ESM-only and CJS-only packages.
+115. [ ] **Server/client split from one graph.** A server-only module reached from a client entry is PP-BND-001 in the same pass that builds the server output. *Done when:* the boundary tests run on combined builds.
+116. [ ] **Capability report for server code.** Capabilities of server modules (fs, net, process, env, db) are in the manifest, per route. *Done when:* the report matches a fixture's declared grants. ↔ PJ-146
+117. [ ] **Server source maps kept private.** Server maps are emitted for error reporting and never written to the public directory. *Done when:* a test checks the public tree has no maps.
+118. [ ] **Reproducible server output**, covered by `verify-dist` the same way as client output. *Done when:* the real-app reproducibility test includes server files.
+119. [ ] **Fast server rebuilds in dev.** A change to one route rebuilds only that route's server bundle. *Done when:* a dev test counts rebuilt modules.
+120. [ ] **Node target versions** from `engines.node`, with syntax lowered to match. *Done when:* tests build for the oldest supported Node and run the output.
+121. [ ] **Server code never shipped to the client**, proven by scanning every client chunk for server-only module keys. *Done when:* the contract test runs the scan.
+122. [ ] **Server bundle size and cold start.** Report server bundle size and module count per route; keep cold start for the default template under a threshold. *Done when:* both are CI metrics.
+
+## C. Output quality (123–132)
+
+123. [ ] **Stable chunk hashes.** Editing one module changes only the chunks that contain it and the manifest. *Done when:* a two-build test counts changed files. ↔ PJ-110
+124. [ ] **Tree-shaking across CommonJS.** Unused exports of CJS packages (the React and lodash pattern) are dropped where it is safe. *Done when:* a fixture shows the size drop with behaviour unchanged.
+125. [ ] **Measure against other bundlers.** Compare output size (raw and brotli) with esbuild and rolldown on the default template and two large npm apps. *Done when:* results are committed with machine details and a regression threshold.
+126. [ ] **Licence comments in one file.** Strip licence banners from chunks into `LICENSES.txt` with every package's licence. *Done when:* chunks have no banners and the file lists every bundled package.
+127. [ ] **Deduplicate packages.** Identical package versions reached through different paths are bundled once; different versions are reported. *Done when:* a pnpm fixture with a duplicated dependency bundles it once.
+128. [ ] **Downlevel per browserslist** with tests that the output parses in the oldest supported browser engine. *Done when:* the test runs the output in the oldest target.
+129. [ ] **CSS minify and dedupe** across chunks, with unused-selector removal kept opt-in and documented as risky. *Done when:* tests cover dedupe and that the opt-in removal is off by default.
+130. [ ] **Define and env folding** for `import.meta.env` and `process.env.*` with dead-branch removal before graph building. *Done when:* a fixture shows a disabled feature's modules are absent.
+131. [ ] **Mangling safety suite.** Property tests that mangled output behaves like unmangled output on a corpus (follows the 2026-12-12 fix). *Done when:* the corpus runs both and compares results.
+132. [ ] **Source maps that point to the right line.** Accuracy tests for TSX, minified and mangled output. *Done when:* the map-accuracy test passes at 100% for its samples.
+
+## D. Dev server (133–144)
+
+133. [ ] **Ready to be PledgeStack's default dev server**: the full pledgejs dev contract passes on pledgepack with no Vite fallback. *Done when:* pledgejs's dev-proxy and HMR tests pass against it. ↔ PJ-113
+134. [ ] **React Fast Refresh.** Component edits keep state; non-component edits fall back to a reload. *Done when:* a browser test keeps a counter's state across an edit. ↔ PJ-114
+135. [ ] **Per-module plugin hooks in dev** (`resolveId`, `load`, `transform`), finishing old goal 67 for PledgeStack's plugins. *Done when:* the plugin e2e tests run in dev and build.
+136. [ ] **Persistent dev cache.** Restarting the dev server reuses transforms safely (keyed as in the 2026-12-12 cache fix). *Done when:* a warm restart test shows cache hits and identical output.
+137. [ ] **Dev cold start under 1 s** for 1,000 modules on a CI runner. *Done when:* the startup metric has a failing threshold.
+138. [ ] **Diagnostics with code frames and docs links** for every PP code, as JSON for the PledgeStack overlay. *Done when:* each code has a docs page and a JSON fixture. ↔ PJ-118
+139. [ ] **Live policy checks in dev.** Capability, secret and boundary checks run incrementally on each change. *Done when:* a dev test introduces and fixes a violation and sees both events. ↔ PJ-119
+140. [ ] **Reliable watching on Windows**: renames, editor atomic saves, case-only renames and long paths. *Done when:* a Windows CI watcher suite covers each case.
+141. [ ] **The dev server serves only allowed paths.** No files outside the project root, `node_modules` reads limited to resolved modules, no dotfiles. *Done when:* path-escape tests (including `\\?\` and encoded separators) are refused.
+142. [ ] **Host and origin checks in dev** against DNS rebinding, and the HMR socket accepts only the dev origin. *Done when:* tests with a foreign Host and Origin are refused.
+143. [ ] **Remove `\\?\` paths from dev diagnostics** (STATUS known limitation). *Done when:* a Windows diagnostics test shows only project-relative paths.
+144. [ ] **Dev memory cap.** Memory stays flat over 1,000 edits. *Done when:* a scripted edit loop measures memory under a threshold.
+
+## E. Performance and footprint (145–154)
+
+145. [ ] **Incremental production builds.** Unchanged modules are reused from the cache, and output stays byte-identical to a cold build. *Done when:* the real-app reproducibility test also times the warm build.
+146. [ ] **Large-app benchmark.** A generated 1,000-route, 10,000-module dashboard fixture with a build-time threshold. *Done when:* the benchmark runs in CI with a threshold.
+147. [ ] **`--profile` trace output** (Chrome trace format) for every build phase. *Done when:* a test loads the trace and finds each phase.
+148. [ ] **Binary under 20 MB.** Today it is 42 MB; feature-gate wasmtime and QuickJS, and strip unused features. *Done when:* a size check in release CI enforces it.
+149. [ ] **Release build of pledgepack under 15 minutes** on CI (it took 20 to 37 minutes locally on 2026-12-11/12). *Done when:* the CI job duration is tracked against a threshold.
+150. [ ] **Fix the intermittent rustc crash.** `STATUS_STACK_BUFFER_OVERRUN` and "invalid metadata" failures under parallel builds on Windows: find the cause (memory, AV, linker) and document or fix it. *Done when:* 20 consecutive Windows CI builds pass with the default jobs setting.
+151. [ ] **Memory per module.** Peak memory per 10,000 modules is measured and capped. *Done when:* the metric has a threshold in CI.
+152. [ ] **Parallel graph walk measured.** Graph building scales with cores up to 8. *Done when:* a scaling benchmark is committed.
+153. [ ] **No quadratic paths.** Audit and benchmark chunk assembly, export-demand analysis and HTML injection on big inputs. *Done when:* each has a 10× input benchmark with linear growth.
+154. [ ] **Fewer workspace dependencies.** Cut workspace dependencies from 70 by removing unused ones. *Done when:* `cargo machete` (or equivalent) passes in CI and the count is lower.
+
+## F. Correctness (155–166)
+
+155. [ ] **Differential testing against esbuild.** Run the 200 most-downloaded browser packages through both bundlers and compare runtime behaviour. *Done when:* the corpus job runs weekly and failures are triaged.
+156. [ ] **CommonJS interop conformance**: `__esModule`, default and namespace interop, `module.exports` reassignment. *Done when:* a conformance suite matching Node's semantics passes.
+157. [ ] **Circular dependencies and top-level await** ordering matches ESM semantics. *Done when:* the spec-derived fixtures pass.
+158. [ ] **`exports` and `imports` conditions** conformance against Node's resolver tests. *Done when:* the ported conformance suite passes.
+159. [ ] **`browser` field and `sideEffects`** handling verified on real packages. *Done when:* fixtures from real packages pass.
+160. [ ] **Import attributes and JSON modules** (`with { type: 'json' }`). *Done when:* tests cover JSON, CSS and unknown types (refused).
+161. [ ] **Dynamic `import()` with template strings** limited to declared globs. *Done when:* tests cover allowed and refused patterns.
+162. [ ] **Workers** bundled with their own graph, SRI and CSP. *Done when:* a browser test loads a worker under strict CSP.
+163. [ ] **Unicode and long file paths** on Windows, macOS and Linux. *Done when:* the cross-OS fixture with such names builds identically.
+164. [ ] **The `require` pruning stays safe.** The 2026-12-12 dead-`require` pruning never drops a live dependency. *Done when:* property tests on generated CJS find no runtime "module not found".
+165. [ ] **Error recovery.** A syntax error in one module reports all errors in the build, not just the first, and never panics. *Done when:* a multi-error fixture shows every error.
+166. [ ] **No panics on any input.** Every parser and every public CLI path returns an error instead of panicking. *Done when:* a fuzz job over the CLI entry points runs in CI with no panics.
+
+## G. Security (167–180)
+
+167. [ ] **Host-level `net` capabilities.** Report which hosts each module contacts (from literal URLs) so PledgeStack can enforce egress at runtime. *Done when:* the capability report lists hosts for a fixture. ↔ PJ-146
+168. [ ] **New-package capability gate.** A package whose capabilities exceed its grant fails the build with the package, the capability and the import chain. *Done when:* the contract test adds such a package. ↔ PJ-152
+169. [ ] **Detect hidden code execution**: `Function(...)`, `setTimeout(string)`, `import(variable)` and encoded `eval`. *Done when:* each pattern triggers PP-CAP-001 `eval` in tests.
+170. [ ] **Scan output for secrets.** Look for high-entropy tokens and known key formats (AWS, Stripe, GitHub) in every emitted file. *Done when:* a seeded key fails the build with PP-SEC-003 (CONTRACT bump).
+171. [ ] **node_modules integrity.** Package contents are checked against the lockfile integrity hashes before bundling. *Done when:* a modified package fails the build in strict mode.
+172. [ ] **Install-script report.** List packages with install scripts and native binaries in the capabilities report. *Done when:* fixture packages show up in the report.
+173. [ ] **Plugin resource limits.** WASM and QuickJS plugins get memory, time and output-size limits. *Done when:* tests show a runaway plugin is stopped with a clear error.
+174. [ ] **Manifest signing-key rotation and revocation**, with a key ID in the signature envelope. *Done when:* tests verify with a rotated key and refuse a revoked one.
+175. [ ] **Transparency log for releases.** Release signatures are recorded in Rekor and `pledge update` checks inclusion. *Done when:* the update test checks an inclusion proof (mocked offline).
+176. [ ] **Fuzz the resolver and the `.env` parser** (beyond old goal 70). *Done when:* both targets run in the fuzz CI job.
+177. [ ] **`strict-dynamic` CSP support.** Nonce or hash bootstrapping that lets the preload graph load without listing every file. *Done when:* a browser test under `strict-dynamic` loads every route.
+178. [ ] **Supply-chain policy for the Zig toolchain and native code**: pinned versions, verified downloads, a documented build. *Done when:* CI verifies the Zig toolchain hash.
+179. [ ] **Security regression corpus.** Every fixed security bug has a named test in one corpus, listed in SECURITY.md. *Done when:* a checker links SECURITY.md entries to tests.
+180. [ ] **Threat model for the new surfaces**: server bundles, the dev server as default, and island loading. *Done when:* docs/SECURITY.md §8 covers each, with a mitigating test per threat.
+
+## H. Reproducibility and supply chain (181–190)
+
+181. [ ] **Identical output on Linux, macOS and Windows** for the same sources. *Done when:* the cross-OS CI job compares hashes and fails on any difference.
+182. [ ] **Reproducible pledgepack binaries.** Two builds of the same commit give the same binary on Linux. *Done when:* CI builds twice and compares.
+183. [ ] **`pledge verify` on a real app in CI.** The default template, cold and warm. *Done when:* the job runs on every pull request in both repos.
+184. [ ] **Plugin lockfile.** Installed plugins are pinned by hash in a lockfile checked at build time. *Done when:* a modified plugin fails the build.
+185. [ ] **`cargo vet` (or equivalent) audits** for all dependencies, with exemptions reviewed. *Done when:* the vet job is required in CI.
+186. [ ] **Replace unmaintained crates** (`bincode`, `paste`, `fxhash`) or record why each stays. *Done when:* `.cargo/audit.toml` has no ignore without a dated decision.
+187. [ ] **Get off the lightningcss alpha** once a stable release exists, or vendor-pin it with a review. *Done when:* the accepted-risk entry is removed or re-dated with a reason.
+188. [ ] **MSRV policy.** A minimum Rust version, tested in CI. *Done when:* the MSRV job passes.
+189. [ ] **Publish 0.6.0 with everything above that is done.** npm and crates.io releases with provenance, SBOM and signatures. *Done when:* a release exists and `pledge update` verifies it. (Needs a maintainer.)
+190. [ ] **pledgejs depends on the published version.** pledgejs bumps its `pledgepack` range to the published release, and `PLEDGEPACK_BINARY` is no longer needed in CI. *Done when:* pledgejs CI runs on the published binary.
+
+## I. Tooling and operations (191–200)
+
+191. [ ] **`pledge explain <module>`** shows why a module is in a chunk, with the import chain. *Done when:* tests cover a vendor and an island module.
+192. [ ] **Bundle analyzer.** A treemap HTML report built from manifest v3, raw and brotli. *Done when:* a golden test covers the report data.
+193. [ ] **JSON output for every command** with a documented schema. *Done when:* each command's `--json` output validates against its schema.
+194. [ ] **Stable exit codes**, documented, with tests per code. *Done when:* the exit-code table in docs matches the tests.
+195. [ ] **Crash reports with redaction.** Panics write a local report without paths, env values or source text. *Done when:* a forced panic yields a redacted report.
+196. [ ] **Contract v3 tests from both repos.** Manifest v3 and policy v2 golden files shared and checked byte for byte in both CIs. *Done when:* the cross-repo job is required in both repos.
+197. [ ] **Deprecation process.** Every removed flag or config key gets a warning release and a `migrate` rule first. *Done when:* `migrate` tests cover each removal since 0.5.0.
+198. [ ] **Docs for every PP diagnostic code** with cause, fix and example. *Done when:* a test checks every code in the source has a docs entry.
+199. [ ] **Single-command contributor setup.** `scripts/setup` installs Zig, Rust and the test tools and checks versions. *Done when:* a clean-container CI job runs setup and the tests.
+200. [ ] **1.0 readiness review**, together with pledgejs goal 200: every goal in both roadmaps done or decided, and STATUS.md matches reality. *Done when:* the review is recorded with sign-off.
