@@ -3123,7 +3123,16 @@ document.addEventListener("click", function(e) {
                 content.push_str(SERVER_CHUNK_HEADER);
             }
             let header_lines = content.matches('\n').count();
-            content.push_str(&rendered.content);
+            if server {
+                // Server modules see the chunk's own URL as `import.meta.url`
+                // (like other bundlers' ESM output) and `import.meta.env.SSR`.
+                content.push_str(&rendered.content.replace(
+                    "var __pp_meta={url:\"\",env:{MODE:\"production\",DEV:!1,PROD:!0,SSR:!1,",
+                    "var __pp_meta={url:import.meta.url,env:{MODE:\"production\",DEV:!1,PROD:!0,SSR:!0,",
+                ));
+            } else {
+                content.push_str(&rendered.content);
+            }
             if let Some(e) = policy_entry
                 && let Some(key) = module_keys.get(&plan.entry_points[e].module)
             {

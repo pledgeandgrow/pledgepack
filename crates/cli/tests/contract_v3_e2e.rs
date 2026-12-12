@@ -770,7 +770,12 @@ fn v3_server_bundles_run_in_node_with_externals_and_private_maps() {
     write(
         dir,
         "app/api/orders/route.ts",
-        "import { native } from 'native-addon';\nimport { esm } from 'esm-only';\nimport { cjs } from 'cjs-only';\nexport async function GET() { return [native(), esm(), cjs()].join(','); }\nexport const dynamic = 'force';\n",
+        "import { native } from 'native-addon';\nimport { esm } from 'esm-only';\nimport { cjs } from 'cjs-only';\nexport async function GET() { return [native(), esm(), cjs()].join(','); }\nexport const dynamic = 'force';\nexport const meta = () => [typeof import.meta.url === 'string' && import.meta.url.startsWith('file:'), import.meta.env.SSR, process.env.PP_SERVER_RUNTIME_VAR ?? null];\n",
+    );
+    policy(
+        dir,
+        r#",
+  "capabilities": { "modules": { "app/api/**": ["env"] }, "packages": {}, "default_app": [], "default_package": [] }"#,
     );
     let out = build(dir);
     assert!(out.status.success(), "{}", text(&out));
@@ -818,10 +823,11 @@ fn v3_server_bundles_run_in_node_with_externals_and_private_maps() {
     write(
         dir,
         "srv.mjs",
-        "const api = await import('./.pledge/server/api-api-orders.js');\nconst page = await import('./.pledge/server/route-orders.js');\nconsole.log(JSON.stringify([await api.GET(), api.dynamic, page.default(), Object.keys(api).sort()]));\n",
+        "const api = await import('./.pledge/server/api-api-orders.js');\nconst page = await import('./.pledge/server/route-orders.js');\nconsole.log(JSON.stringify([await api.GET(), api.dynamic, page.default(), Object.keys(api).sort(), api.meta()]));\n",
     );
     let o = Command::new("node")
         .arg("srv.mjs")
+        .env("PP_SERVER_RUNTIME_VAR", "at-runtime")
         .current_dir(dir)
         .output()
         .unwrap();
@@ -833,7 +839,8 @@ fn v3_server_bundles_run_in_node_with_externals_and_private_maps() {
             "NATIVE_ADDON_CODE,esm,cjs",
             "force",
             "orders-page",
-            ["GET", "default", "dynamic"]
+            ["GET", "default", "dynamic", "meta"],
+            [true, true, "at-runtime"]
         ])
     );
 }

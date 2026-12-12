@@ -305,7 +305,7 @@ interface ImportMeta {{
 /// `import.meta.env.FOO` would corrupt `import.meta.env.FOO_BAR` into
 /// `"value"_BAR` — emitting broken JS and potentially injecting a *different*
 /// variable's value into a place the developer never asked for it.
-fn replace_member_access(code: &str, pattern: &str, replacement: &str) -> String {
+pub(crate) fn replace_member_access(code: &str, pattern: &str, replacement: &str) -> String {
     let mut out = String::with_capacity(code.len());
     let mut rest = code;
     while let Some(pos) = rest.find(pattern) {

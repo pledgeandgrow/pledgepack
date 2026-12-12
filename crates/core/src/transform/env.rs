@@ -23,6 +23,15 @@ pub(super) fn replace_env_vars(code: &str, config: &PledgeConfig) -> String {
     };
 
     let env = EnvVars::load(&config.root, mode, &config.env_prefix);
+    // A Node (server) build is SSR; the built-in default is `false`.
+    let server = matches!(
+        config.target,
+        crate::config::TargetConfig::Single(crate::config::Target::Node)
+    );
+    if server && code.contains("import.meta.env.SSR") {
+        let code = crate::env::replace_member_access(code, "import.meta.env.SSR", "true");
+        return env.inject_into_code(&code, &config.env_prefix);
+    }
     env.inject_into_code(code, &config.env_prefix)
 }
 
