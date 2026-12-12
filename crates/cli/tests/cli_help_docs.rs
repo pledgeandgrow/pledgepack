@@ -639,8 +639,8 @@ fn cites_proof(text: &str, fns: &std::collections::HashSet<String>) -> bool {
     })
 }
 
-/// ROADMAP goal 96 / SECURITY-100 #97: every `[x]` goal in ROADMAP.md and
-/// SECURITY-100.md names the test (or CI command) that proves it, and that
+/// ROADMAP goal 96 / SECURITY-100 #97: every `[x]` goal in ROADMAP.md,
+/// ROADMAP-2.md and SECURITY-100.md names the test (or CI command) that proves it, and that
 /// test exists. Like pledgejs's check-security-tests.mjs.
 #[test]
 fn every_done_goal_names_an_existing_test() {
@@ -653,6 +653,7 @@ fn every_done_goal_names_an_existing_test() {
     let mut missing = Vec::new();
     for (file, label) in [
         ("ROADMAP.md", "ROADMAP"),
+        ("ROADMAP-2.md", "ROADMAP-2"),
         ("docs/SECURITY-100.md", "SECURITY-100"),
     ] {
         let doc = std::fs::read_to_string(root.join(file)).unwrap();

@@ -699,11 +699,7 @@ fn built_manifest_has_golden_shape() {
     assert!(out.status.success(), "{}", text(&out));
     let m = manifest(dir);
     let keys = |v: &Value| -> BTreeSet<String> { v.as_object().unwrap().keys().cloned().collect() };
-    let missing: Vec<_> = keys(&golden)
-        .difference(&keys(&m))
-        .filter(|k| *k != "server")
-        .cloned()
-        .collect();
+    let missing: Vec<_> = keys(&golden).difference(&keys(&m)).cloned().collect();
     assert!(missing.is_empty(), "top-level keys missing: {missing:?}");
     let ge = golden["entries"]
         .as_object()
@@ -719,5 +715,125 @@ fn built_manifest_has_golden_shape() {
     assert_eq!(
         keys(&route(&m, "/orders")["js_transfer"]),
         keys(&gr["js_transfer"])
+    );
+    assert_eq!(keys(&m["server"]), keys(&golden["server"]));
+    let gs = golden["server"]["entries"]
+        .as_object()
+        .unwrap()
+        .values()
+        .next()
+        .unwrap();
+    for e in m["server"]["entries"].as_object().unwrap().values() {
+        assert_eq!(keys(e), keys(gs));
+    }
+}
+
+/// Goals 113, 114, 117 / CONTRACT-V3 §2 `server`, §4 `server`: server
+/// entries are built for Node under `server/`, re-export their module's
+/// exports, keep native-addon packages external (bundling ESM-only and
+/// CJS-only ones), and write source maps only under `server/`.
+#[test]
+fn v3_server_bundles_run_in_node_with_externals_and_private_maps() {
+    let t = tempfile::tempdir().unwrap();
+    let dir = t.path();
+    app(dir);
+    write(
+        dir,
+        "node_modules/native-addon/package.json",
+        r#"{"name":"native-addon","version":"2.0.0","main":"index.js","gypfile":true}"#,
+    );
+    write(
+        dir,
+        "node_modules/native-addon/index.js",
+        "exports.native = () => 'NATIVE_ADDON_CODE';\n",
+    );
+    write(
+        dir,
+        "node_modules/esm-only/package.json",
+        r#"{"name":"esm-only","version":"1.0.0","type":"module","exports":{".":{"import":"./index.js"}}}"#,
+    );
+    write(
+        dir,
+        "node_modules/esm-only/index.js",
+        "export const esm = () => 'esm';\n",
+    );
+    write(
+        dir,
+        "node_modules/cjs-only/package.json",
+        r#"{"name":"cjs-only","version":"1.0.0","main":"index.js"}"#,
+    );
+    write(
+        dir,
+        "node_modules/cjs-only/index.js",
+        "module.exports = { cjs: function () { return 'cjs'; } };\n",
+    );
+    write(
+        dir,
+        "app/api/orders/route.ts",
+        "import { native } from 'native-addon';\nimport { esm } from 'esm-only';\nimport { cjs } from 'cjs-only';\nexport async function GET() { return [native(), esm(), cjs()].join(','); }\nexport const dynamic = 'force';\n",
+    );
+    let out = build(dir);
+    assert!(out.status.success(), "{}", text(&out));
+    let m = manifest(dir);
+    let server = &m["server"];
+    assert_eq!(strs(&server["externals"]), ["native-addon"]);
+    assert_eq!(
+        server["entries"]["server:api:/api/orders"]["file"],
+        "server/api-api-orders.js"
+    );
+    assert_eq!(
+        server["entries"]["server:route:/orders"]["file"],
+        "server/route-orders.js"
+    );
+    let names = |sub: &str| -> Vec<String> {
+        std::fs::read_dir(dir.join(".pledge").join(sub))
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().to_string())
+            .collect()
+    };
+    assert!(
+        names("client").iter().all(|n| !n.ends_with(".map")),
+        "{:?}",
+        names("client")
+    );
+    assert!(
+        names("server").iter().any(|n| n.ends_with(".js.map")),
+        "{:?}",
+        names("server")
+    );
+    let server_code: String = names("server")
+        .iter()
+        .filter(|n| n.ends_with(".js"))
+        .map(|n| std::fs::read_to_string(dir.join(".pledge/server").join(n)).unwrap())
+        .collect();
+    assert!(
+        !server_code.contains("NATIVE_ADDON_CODE"),
+        "native package bundled"
+    );
+    assert!(server_code.contains("cjs-only") && server_code.contains("esm-only"));
+    if Command::new("node").arg("--version").output().is_err() {
+        eprintln!("node not installed; skipping the run");
+        return;
+    }
+    write(
+        dir,
+        "srv.mjs",
+        "const api = await import('./.pledge/server/api-api-orders.js');\nconst page = await import('./.pledge/server/route-orders.js');\nconsole.log(JSON.stringify([await api.GET(), api.dynamic, page.default(), Object.keys(api).sort()]));\n",
+    );
+    let o = Command::new("node")
+        .arg("srv.mjs")
+        .current_dir(dir)
+        .output()
+        .unwrap();
+    assert!(o.status.success(), "{}", text(&o));
+    let v: Value = serde_json::from_str(String::from_utf8_lossy(&o.stdout).trim()).unwrap();
+    assert_eq!(
+        v,
+        serde_json::json!([
+            "NATIVE_ADDON_CODE,esm,cjs",
+            "force",
+            "orders-page",
+            ["GET", "default", "dynamic"]
+        ])
     );
 }

@@ -284,6 +284,121 @@ fn split_stubs(mods: &[ModuleId], stubbed: &HashSet<ModuleId>) -> (Vec<ModuleId>
     mods.iter().partition(|m| !stubbed.contains(m))
 }
 
+/// Which packages a server build leaves in `node_modules` (CONTRACT-V3 §2
+/// `server.externals`, ROADMAP-2 goal 114).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ExternalsSpec {
+    /// Keep packages with native addons or install scripts external.
+    pub auto: bool,
+    /// Packages that are always external.
+    pub always: Vec<String>,
+}
+
+/// `@scope/name/sub` → `@scope/name`, `name/sub` → `name`; `None` for a
+/// relative, absolute, builtin or aliased (`@/x`, `~/x`, `#x`) specifier.
+pub fn bare_package_name(spec: &str) -> Option<String> {
+    if spec.is_empty()
+        || spec.starts_with('.')
+        || spec.starts_with('/')
+        || spec.starts_with('#')
+        || spec.starts_with('~')
+        || spec.starts_with("@/")
+        || spec.starts_with("node:")
+        || spec.contains(':')
+        || std::path::Path::new(spec).is_absolute()
+    {
+        return None;
+    }
+    let mut parts = spec.split('/');
+    let first = parts.next()?;
+    if first.starts_with('@') {
+        let second = parts.next().filter(|s| !s.is_empty())?;
+        Some(format!("{first}/{second}"))
+    } else {
+        Some(first.to_string())
+    }
+}
+
+/// Directory of the npm package that holds `path` (`…/node_modules/<pkg>`
+/// or `…/node_modules/@scope/pkg`).
+pub fn package_dir_of(path: &std::path::Path) -> Option<std::path::PathBuf> {
+    let comps: Vec<_> = path.components().collect();
+    let idx = comps
+        .iter()
+        .rposition(|c| c.as_os_str() == "node_modules")?;
+    let first = comps.get(idx + 1)?.as_os_str().to_string_lossy();
+    let take = if first.starts_with('@') {
+        idx + 3
+    } else {
+        idx + 2
+    };
+    if comps.len() < take {
+        return None;
+    }
+    Some(comps[..take].iter().collect())
+}
+
+/// A package that must stay external on the server: it builds a native
+/// addon (`binding.gyp`, `"gypfile": true`, a `.node` file in the usual
+/// places) or runs an install script (`preinstall`, `install`,
+/// `postinstall`).
+pub fn package_needs_install(dir: &std::path::Path) -> bool {
+    if dir.join("binding.gyp").is_file() {
+        return true;
+    }
+    if let Ok(text) = std::fs::read_to_string(dir.join("package.json"))
+        && let Ok(v) = serde_json::from_str::<serde_json::Value>(&text)
+    {
+        if v["gypfile"].as_bool() == Some(true) {
+            return true;
+        }
+        if ["preinstall", "install", "postinstall"]
+            .iter()
+            .any(|k| v["scripts"][k].is_string())
+        {
+            return true;
+        }
+    }
+    let has_node_file = |d: &std::path::Path, depth: usize| -> bool {
+        fn walk(d: &std::path::Path, depth: usize) -> bool {
+            let Ok(rd) = std::fs::read_dir(d) else {
+                return false;
+            };
+            for e in rd.flatten() {
+                let p = e.path();
+                let Ok(ft) = e.file_type() else { continue };
+                if ft.is_file() && p.extension().is_some_and(|x| x == "node") {
+                    return true;
+                }
+                if ft.is_dir()
+                    && depth > 0
+                    && e.file_name() != "node_modules"
+                    && walk(&p, depth - 1)
+                {
+                    return true;
+                }
+            }
+            false
+        }
+        walk(d, depth)
+    };
+    has_node_file(dir, 0)
+        || has_node_file(&dir.join("build"), 2)
+        || has_node_file(&dir.join("prebuilds"), 2)
+        || has_node_file(&dir.join("lib"), 1)
+}
+
+impl ExternalsSpec {
+    /// Should the package `name` (installed in `dir`, when known) stay
+    /// external?
+    pub fn is_external(&self, name: &str, dir: Option<&std::path::Path>) -> bool {
+        if self.always.iter().any(|a| a == name) {
+            return true;
+        }
+        self.auto && dir.is_some_and(package_needs_install)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -330,6 +445,87 @@ mod tests {
             .chain(std::iter::once(&p.own_chunk[e]))
             .flat_map(|&c| p.chunks[c].modules.iter().copied())
             .collect()
+    }
+
+    #[test]
+    fn bare_package_names() {
+        assert_eq!(bare_package_name("react").as_deref(), Some("react"));
+        assert_eq!(
+            bare_package_name("react-dom/client").as_deref(),
+            Some("react-dom")
+        );
+        assert_eq!(
+            bare_package_name("@scope/pkg/x").as_deref(),
+            Some("@scope/pkg")
+        );
+        for s in [
+            "./x",
+            "../x",
+            "/x",
+            "node:fs",
+            "@/x",
+            "~/x",
+            "#internal",
+            "@scope",
+            "C:/x",
+        ] {
+            assert_eq!(bare_package_name(s), None, "{s}");
+        }
+    }
+
+    /// Goal 114: native addons and install scripts are external; plain
+    /// ESM-only and CJS-only packages are not; `always` wins.
+    #[test]
+    fn externals_policy_detects_native_and_install_script_packages() {
+        let t = tempfile::tempdir().unwrap();
+        let nm = t.path().join("node_modules");
+        let mk = |name: &str, pkg: &str, files: &[&str]| {
+            let d = nm.join(name);
+            std::fs::create_dir_all(&d).unwrap();
+            std::fs::write(d.join("package.json"), pkg).unwrap();
+            for f in files {
+                let p = d.join(f);
+                std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+                std::fs::write(p, "").unwrap();
+            }
+            d
+        };
+        let gyp = mk("gyp", r#"{"name":"gyp"}"#, &["binding.gyp"]);
+        let prebuilt = mk(
+            "prebuilt",
+            r#"{"name":"prebuilt"}"#,
+            &["build/Release/x.node"],
+        );
+        let script = mk(
+            "script",
+            r#"{"name":"script","scripts":{"install":"node-gyp rebuild"}}"#,
+            &[],
+        );
+        let esm = mk(
+            "esm-only",
+            r#"{"name":"esm-only","type":"module","exports":"./i.js"}"#,
+            &["i.js"],
+        );
+        let cjs = mk(
+            "cjs-only",
+            r#"{"name":"cjs-only","main":"i.js"}"#,
+            &["i.js"],
+        );
+        let spec = ExternalsSpec {
+            auto: true,
+            always: vec!["cjs-only".into()],
+        };
+        assert!(spec.is_external("gyp", Some(&gyp)));
+        assert!(spec.is_external("prebuilt", Some(&prebuilt)));
+        assert!(spec.is_external("script", Some(&script)));
+        assert!(!spec.is_external("esm-only", Some(&esm)));
+        assert!(spec.is_external("cjs-only", Some(&cjs)), "always list");
+        let off = ExternalsSpec {
+            auto: false,
+            always: vec![],
+        };
+        assert!(!off.is_external("gyp", Some(&gyp)));
+        assert_eq!(package_dir_of(&gyp.join("lib/index.js")).unwrap(), gyp);
     }
 
     #[test]

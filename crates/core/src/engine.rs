@@ -217,6 +217,44 @@ impl ExportDemand {
     }
 }
 
+/// Top of every CONTRACT-V3 server chunk (after its static imports): a
+/// module-scope `require` for externals and Node builtins.
+const SERVER_CHUNK_HEADER: &str = "import { createRequire as __ppCreateRequire } from \"node:module\";\nvar require = __ppCreateRequire(import.meta.url);\n";
+
+/// Tail of a server entry chunk: run the entry module and re-export its
+/// exports as real ES exports.
+fn server_entry_exports(key: &str, names: &[String]) -> String {
+    let mut s = format!(
+        "var __pp_e = __pp.req({});\n",
+        crate::bundle::js_str_pub(key)
+    );
+    let mut specs = Vec::new();
+    for (i, n) in names.iter().filter(|n| n.as_str() != "default").enumerate() {
+        s.push_str(&format!(
+            "var __pp_x{i} = __pp_e[{}];\n",
+            crate::bundle::js_str_pub(n)
+        ));
+        let simple = n
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '$')
+            && !n.starts_with(|c: char| c.is_ascii_digit());
+        if simple {
+            specs.push(format!("__pp_x{i} as {n}"));
+        } else {
+            specs.push(format!("__pp_x{i} as {}", crate::bundle::js_str_pub(n)));
+        }
+    }
+    if names.iter().any(|n| n == "default") {
+        s.push_str("export default __pp_e.default;\n");
+    } else {
+        s.push_str("export default __pp_e;\n");
+    }
+    if !specs.is_empty() {
+        s.push_str(&format!("export {{ {} }};\n", specs.join(", ")));
+    }
+    s
+}
+
 /// One emitted CONTRACT-V3 client chunk (paths relative to the out dir).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ClientChunkOut {
@@ -288,6 +326,10 @@ pub struct BuildEngine {
     /// Write `.pledge/gen/__pledge_router.tsx` when the project has an app
     /// dir (off for CONTRACT-V3 builds: pledgejs generates its entries).
     generate_router: bool,
+    /// Server builds: packages left in `node_modules` (CONTRACT-V3 §2).
+    externals: Option<crate::client_v3::ExternalsSpec>,
+    /// Packages actually left external by [`Self::externals`].
+    externals_used: Mutex<std::collections::BTreeSet<String>>,
     /// Accumulated i18n translation catalog from all modules (#13)
     i18n_catalog: crate::i18n::TranslationCatalog,
     /// Task-graph engine driving the read/parse/transform pipeline.
@@ -519,6 +561,9 @@ impl BuildEngine {
             h.update(env!("CARGO_PKG_VERSION").as_bytes());
             h.update(&TRANSFORM_REVISION.to_le_bytes());
             h.update(format!("{:?}", config.mode).as_bytes());
+            // A server (Node) build and a client build of the same file, or
+            // builds with and without source maps, must not share entries.
+            h.update(format!("{:?}|{}", config.target, config.source_maps).as_bytes());
             h.update(&[0xfe]);
             for (k, v) in pairs {
                 h.update(k.as_bytes());
@@ -548,6 +593,8 @@ impl BuildEngine {
             auto_entries: Vec::new(),
             entry_module_ids: Vec::new(),
             generate_router: true,
+            externals: None,
+            externals_used: Mutex::new(Default::default()),
             worker_modules: HashSet::new(),
             i18n_catalog: crate::i18n::TranslationCatalog::default(),
             env_fingerprint,
@@ -1456,6 +1503,23 @@ document.addEventListener("click", function(e) {
         if crate::polyfills::is_node_builtin(specifier) {
             return Ok(Resolution::External);
         }
+        if let Some(spec) = &self.externals
+            && let Some(name) = crate::client_v3::bare_package_name(specifier)
+        {
+            let resolved = self.resolve(specifier, importer).ok();
+            let dir = resolved
+                .as_deref()
+                .and_then(crate::client_v3::package_dir_of);
+            if spec.is_external(&name, dir.as_deref()) {
+                if let Ok(mut used) = self.externals_used.lock() {
+                    used.insert(name);
+                }
+                return Ok(Resolution::External);
+            }
+            if let Some(p) = resolved {
+                return Ok(Resolution::File(p));
+            }
+        }
         self.resolve(specifier, importer).map(Resolution::File)
     }
 
@@ -2047,6 +2111,115 @@ document.addEventListener("click", function(e) {
     pub fn without_router_generation(mut self) -> Self {
         self.generate_router = false;
         self
+    }
+
+    /// Server build: leave packages matched by `spec` (and Node builtins)
+    /// in `node_modules`; they are loaded with `require` at run time.
+    pub fn with_externals(mut self, spec: crate::client_v3::ExternalsSpec) -> Self {
+        self.externals = Some(spec);
+        self
+    }
+
+    /// Package names the build left external, sorted.
+    pub fn externals_used(&self) -> Vec<String> {
+        self.externals_used
+            .lock()
+            .map(|s| s.iter().cloned().collect())
+            .unwrap_or_default()
+    }
+
+    /// Export names of a module's source (`default` included), sorted.
+    /// ESM syntax only: a CommonJS module reports none. `export * from`
+    /// is followed through modules of this build.
+    pub fn export_names(&self, id: ModuleId) -> Vec<String> {
+        let mut out = std::collections::BTreeSet::new();
+        let mut seen = HashSet::new();
+        self.collect_export_names(id, &mut out, &mut seen, true);
+        out.into_iter().collect()
+    }
+
+    fn collect_export_names(
+        &self,
+        id: ModuleId,
+        out: &mut std::collections::BTreeSet<String>,
+        seen: &mut HashSet<ModuleId>,
+        include_default: bool,
+    ) {
+        use oxc::ast::ast::{Declaration, ModuleDeclaration};
+        if !seen.insert(id) {
+            return;
+        }
+        let Some(module) = self.modules.get(&id) else {
+            return;
+        };
+        let source = String::from_utf8_lossy(&module.source).into_owned();
+        let allocator = oxc::allocator::Allocator::default();
+        let st = oxc::span::SourceType::from_path(&module.path)
+            .unwrap_or_else(|_| oxc::span::SourceType::tsx());
+        let ret = oxc::parser::Parser::new(&allocator, &source, st).parse();
+        let mut stars: Vec<String> = Vec::new();
+        for stmt in &ret.program.body {
+            let Some(decl) = stmt.as_module_declaration() else {
+                continue;
+            };
+            match decl {
+                ModuleDeclaration::ExportDefaultDeclaration(_) => {
+                    if include_default {
+                        out.insert("default".into());
+                    }
+                }
+                ModuleDeclaration::ExportNamedDeclaration(n) => {
+                    if n.export_kind.is_type() {
+                        continue;
+                    }
+                    for sp in &n.specifiers {
+                        if sp.export_kind.is_type() {
+                            continue;
+                        }
+                        let name = sp.exported.name().to_string();
+                        if name != "default" || include_default {
+                            out.insert(name);
+                        }
+                    }
+                    if let Some(d) = &n.declaration {
+                        match d {
+                            Declaration::VariableDeclaration(v) => {
+                                for dcl in &v.declarations {
+                                    for b in dcl.id.get_binding_identifiers() {
+                                        out.insert(b.name.to_string());
+                                    }
+                                }
+                            }
+                            Declaration::FunctionDeclaration(f) => {
+                                if let Some(i) = &f.id {
+                                    out.insert(i.name.to_string());
+                                }
+                            }
+                            Declaration::ClassDeclaration(c) => {
+                                if let Some(i) = &c.id {
+                                    out.insert(i.name.to_string());
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                ModuleDeclaration::ExportAllDeclaration(a) => match &a.exported {
+                    Some(e) => {
+                        out.insert(e.name().to_string());
+                    }
+                    None => stars.push(a.source.value.to_string()),
+                },
+                _ => {}
+            }
+        }
+        for spec in stars {
+            if let Ok(p) = self.resolve(&spec, Some(&module.path))
+                && let Some(&dep) = self.path_to_id.get(&p)
+            {
+                self.collect_export_names(dep, out, seen, false);
+            }
+        }
     }
 
     /// The config this engine builds with.
@@ -2809,13 +2982,40 @@ document.addEventListener("click", function(e) {
         export_demand: Option<ExportDemand>,
         hooks: Option<&dyn PluginHooks>,
     ) -> Result<ClientEmit> {
+        self.emit_v3(plan, export_demand, hooks, false)
+    }
+
+    /// CONTRACT-V3 server emit (ROADMAP-2 goal 113): the same chunking as
+    /// [`emit_client_v3`](Self::emit_client_v3), written for Node under
+    /// `<out>/server/`. Every chunk gets a module-scope `require` from
+    /// `createRequire(import.meta.url)` (externals and builtins load through
+    /// it); an entry's own chunk is `<name>.js` (no hash) and re-exports the
+    /// entry module's exports, so `import("server/route-orders.js")` behaves
+    /// like importing the source module.
+    pub fn emit_server_v3(
+        &self,
+        plan: &crate::client_v3::ChunkPlan,
+        export_demand: Option<ExportDemand>,
+        hooks: Option<&dyn PluginHooks>,
+    ) -> Result<ClientEmit> {
+        self.emit_v3(plan, export_demand, hooks, true)
+    }
+
+    fn emit_v3(
+        &self,
+        plan: &crate::client_v3::ChunkPlan,
+        export_demand: Option<ExportDemand>,
+        hooks: Option<&dyn PluginHooks>,
+        server: bool,
+    ) -> Result<ClientEmit> {
         let runner = hooks.map(HookRunner::new);
         let runner = runner.as_ref();
         let out_dir = &self.config.out_dir;
         if out_dir == &self.config.root {
             anyhow::bail!("Output directory cannot be the same as project root");
         }
-        let client_dir = out_dir.join("client");
+        let sub = if server { "server" } else { "client" };
+        let client_dir = out_dir.join(sub);
         ensure_safe_out_dir(&client_dir, &self.config.root, &self.config.entry)?;
         std::fs::create_dir_all(out_dir)?;
         let _output_lock = OutputLock::acquire(&client_dir)?;
@@ -2891,7 +3091,7 @@ document.addEventListener("click", function(e) {
                     &blake3::hash(code.as_bytes()).to_hex()[..8]
                 );
                 write_output_file(&client_dir.join(&name), &code)?;
-                result.lazy_map = Some(format!("client/{name}"));
+                result.lazy_map = Some(format!("{sub}/{name}"));
             }
 
             let rendered = self.render_chunk_with(
@@ -2910,7 +3110,7 @@ document.addEventListener("click", function(e) {
                 && plan.needs_lazy_map.get(e).copied().unwrap_or(true)
                 && let Some(m) = &result.lazy_map
             {
-                imports.push(m.trim_start_matches("client/").to_string());
+                imports.push(m[sub.len() + 1..].to_string());
             }
             let mut content = String::new();
             for f in &imports {
@@ -2919,12 +3119,20 @@ document.addEventListener("click", function(e) {
                     crate::bundle::js_str_pub(&format!("./{f}"))
                 ));
             }
-            let header_lines = imports.len();
+            if server {
+                content.push_str(SERVER_CHUNK_HEADER);
+            }
+            let header_lines = content.matches('\n').count();
             content.push_str(&rendered.content);
             if let Some(e) = policy_entry
                 && let Some(key) = module_keys.get(&plan.entry_points[e].module)
             {
-                content.push_str(&format!("__pp.req({});\n", crate::bundle::js_str_pub(key)));
+                if server {
+                    let names = self.export_names(plan.entry_points[e].module);
+                    content.push_str(&server_entry_exports(key, &names));
+                } else {
+                    content.push_str(&format!("__pp.req({});\n", crate::bundle::js_str_pub(key)));
+                }
             }
 
             let mut plugin_map: Option<String> = None;
@@ -2940,7 +3148,11 @@ document.addEventListener("click", function(e) {
                 }
             }
             let hash = blake3::hash(content.as_bytes());
-            let filename = format!("{}.{}.js", pc.name, &hash.to_hex()[..8]);
+            let filename = if server && policy_entry.is_some() {
+                format!("{}.js", pc.name)
+            } else {
+                format!("{}.{}.js", pc.name, &hash.to_hex()[..8])
+            };
             let sections: Vec<(usize, String)> = rendered
                 .map_sections
                 .into_iter()
@@ -2972,12 +3184,12 @@ document.addEventListener("click", function(e) {
                     &blake3::hash(rendered.css.as_bytes()).to_hex()[..8]
                 );
                 std::fs::write(client_dir.join(&css_name), &rendered.css)?;
-                Some(format!("client/{css_name}"))
+                Some(format!("{sub}/{css_name}"))
             };
             result.chunks.push(ClientChunkOut {
-                file: format!("client/{filename}"),
+                file: format!("{sub}/{filename}"),
                 css,
-                imports: imports.iter().map(|f| format!("client/{f}")).collect(),
+                imports: imports.iter().map(|f| format!("{sub}/{f}")).collect(),
             });
             files.push(filename);
         }

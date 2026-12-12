@@ -16,7 +16,7 @@ use crate::contract::{self, discover_routes, fail_with, inputs_hash, sha256_b64}
 use anyhow::Result;
 use pledgepack_adapter_pledgestack::{
     AssetV3, BuildInfo, ClientAsset, CspHashes, EntryV3, JsTransfer, ManifestV2Extras,
-    ManifestV3Extras, RouteEntry,
+    ManifestV3Extras, RouteEntry, ServerEntryV3, ServerV3,
 };
 use pledgepack_core::PledgeConfig;
 use pledgepack_core::client_v3::{self, ChunkPlan, PlanInput};
@@ -162,6 +162,7 @@ pub fn build(b: V3Build<'_>) -> Result<V3Summary> {
     let alg = policy.sri.as_str();
 
     let mut module_paths: Vec<PathBuf> = Vec::new();
+    let mut diagnostics: Vec<Diagnostic> = Vec::new();
     let mut plan = ChunkPlan::default();
     let mut emit = ClientEmit::default();
     let mut engine: Option<BuildEngine> = None;
@@ -192,6 +193,41 @@ pub fn build(b: V3Build<'_>) -> Result<V3Summary> {
         emit = e.emit_client_v3(&plan, Some(demand), b.hooks)?;
         module_paths = e.modules().values().map(|m| m.path.clone()).collect();
         engine = Some(e);
+    }
+
+    // ── Server bundles (§2 `server`, §4 `server`) ────────────────────
+    let server = match policy.server.as_ref().filter(|s| !s.entries.is_empty()) {
+        Some(sp) => Some(build_server(config, policy, sp, &graph, b.hooks)?),
+        None => None,
+    };
+    if let Some(sb) = &server {
+        module_paths.extend(sb.module_paths.iter().cloned());
+        // Goal 121: no server-only module is registered in a client chunk.
+        let client_keys: HashSet<String> = engine
+            .as_ref()
+            .map(|e| e.module_keys().into_values().collect())
+            .unwrap_or_default();
+        let server_only: BTreeSet<&String> = sb
+            .server_only_keys
+            .iter()
+            .filter(|k| !client_keys.contains(*k))
+            .collect();
+        for c in &emit.chunks {
+            let code = std::fs::read_to_string(out_dir.join(&c.file)).unwrap_or_default();
+            for k in &server_only {
+                let needle = format!("__pp.def({}", serde_json::to_string(k).unwrap_or_default());
+                if code.contains(&needle) {
+                    let mut d = Diagnostic::new(
+                        codes::BOUNDARY,
+                        Severity::Error,
+                        format!("server-only module {k} is in client chunk {}", c.file),
+                    );
+                    d.module = Some((*k).clone());
+                    d.file = Some(c.file.clone());
+                    diagnostics.push(d);
+                }
+            }
+        }
     }
 
     // ── Licences of bundled packages (goal 126) ──────────────────────
@@ -283,7 +319,6 @@ pub fn build(b: V3Build<'_>) -> Result<V3Summary> {
         .filter(|e| e.kind == EntryKind::Runtime)
         .map(|e| e.id.as_str())
         .collect();
-    let mut diagnostics: Vec<Diagnostic> = Vec::new();
     let mut route_entries: Vec<RouteEntry> = Vec::new();
     let mut preloaded: BTreeSet<String> = BTreeSet::new();
     for (path, file) in &route_list {
@@ -418,7 +453,10 @@ pub fn build(b: V3Build<'_>) -> Result<V3Summary> {
     };
     let v3 = ManifestV3Extras {
         entries: entries_v3,
-        server: None,
+        server: server.map(|s| ServerV3 {
+            entries: s.entries,
+            externals: s.externals,
+        }),
         assets: Vec::<AssetV3>::new(),
         lazy,
         licenses_file,
@@ -438,6 +476,158 @@ pub fn build(b: V3Build<'_>) -> Result<V3Summary> {
         modules: module_paths.len(),
         chunks: emit.chunks.len(),
         warnings: file.diagnostics,
+    })
+}
+
+/// Result of the server build.
+struct ServerBuild {
+    entries: BTreeMap<String, ServerEntryV3>,
+    externals: Vec<String>,
+    module_paths: Vec<PathBuf>,
+    /// Module keys of the server build that are server-only by policy
+    /// (`server_only.patterns`, non-route server entries).
+    server_only_keys: Vec<String>,
+}
+
+/// Build `server.entries` for Node into `<out>/server/` (goal 113).
+fn build_server(
+    config: &PledgeConfig,
+    policy: &BuildPolicy,
+    sp: &pledgepack_core::policy::ServerPolicy,
+    graph: &pledgepack_core::policy_graph::GraphReport,
+    hooks: Option<&dyn PluginHooks>,
+) -> Result<ServerBuild> {
+    let root = &config.root;
+    let version = policy.diagnostics_version();
+    let mut sc = config.clone();
+    let mut files: Vec<String> = Vec::new();
+    for e in &sp.entries {
+        if !files.contains(&e.file) {
+            files.push(e.file.clone());
+        }
+    }
+    sc.entry = files;
+    sc.target =
+        pledgepack_core::config::TargetConfig::Single(pledgepack_core::config::Target::Node);
+    // Server maps are always written (for error reporting) — under
+    // `server/`, which pledgejs never serves (goal 117).
+    sc.source_maps = true;
+    let spec = pledgepack_core::client_v3::ExternalsSpec {
+        auto: sp.externals.auto,
+        always: sp.externals.always.clone(),
+    };
+    let mut e = BuildEngine::new(Arc::new(sc.clone()))
+        .without_router_generation()
+        .with_externals(spec);
+    e.build_with_hooks(hooks)?;
+    let entry_ids = e.entry_ids();
+    let mut optimizer = pledgepack_optimizer::Optimizer::new();
+    {
+        let g = e.graph();
+        optimizer.optimize_with_config(&entry_ids, e.modules(), &g, &sc.build)?;
+    }
+    let demand = ExportDemand {
+        used: optimizer.used_exports().clone(),
+        opaque: optimizer.export_opaque().clone(),
+    };
+    let by_path: HashMap<PathBuf, ModuleId> = e
+        .modules()
+        .iter()
+        .map(|(id, m)| (canon(&m.path), *id))
+        .collect();
+    let plan_id = |id: &str| id.strip_prefix("server:").unwrap_or(id).to_string();
+    let mut entries = Vec::new();
+    let mut missing = Vec::new();
+    for se in &sp.entries {
+        match by_path.get(&canon(&root.join(&se.file))) {
+            Some(m) => entries.push((plan_id(&se.id), *m)),
+            None => {
+                let mut d = Diagnostic::new(
+                    codes::ENTRY,
+                    Severity::Error,
+                    format!(
+                        "server entry {:?}: {} was not part of the build",
+                        se.id, se.file
+                    ),
+                );
+                d.module = Some(se.file.clone());
+                missing.push(d);
+            }
+        }
+    }
+    if !missing.is_empty() {
+        return Err(fail_with(root, missing, version));
+    }
+    let deps: HashMap<ModuleId, (Vec<ModuleId>, Vec<ModuleId>)> = e
+        .module_graph()
+        .modules
+        .iter()
+        .map(|(id, n)| {
+            (
+                *id,
+                (n.dependencies.clone(), n.dynamic_dependencies.clone()),
+            )
+        })
+        .collect();
+    let keys = e.module_keys();
+    let vendor: HashSet<ModuleId> = e
+        .modules()
+        .iter()
+        .filter(|(_, m)| in_node_modules(&m.path))
+        .map(|(id, _)| *id)
+        .collect();
+    let stubbed: HashSet<ModuleId> = optimizer.stubbed_modules().iter().copied().collect();
+    let plan = client_v3::plan(&PlanInput {
+        entries,
+        deps: &deps,
+        keys: &keys,
+        stubbed: &stubbed,
+        vendor: &vendor,
+    });
+    let emit = e.emit_server_v3(&plan, Some(demand), hooks)?;
+    let mut out = BTreeMap::new();
+    for se in &sp.entries {
+        let pid = plan_id(&se.id);
+        let Some(ep) = plan
+            .entry_points
+            .iter()
+            .position(|x| !x.lazy && x.id == pid)
+        else {
+            continue;
+        };
+        let file = emit.chunks[plan.own_chunk[ep]].file.clone();
+        let capabilities = graph
+            .capabilities_report
+            .get(&se.file)
+            .cloned()
+            .unwrap_or_default();
+        out.insert(se.id.clone(), ServerEntryV3 { file, capabilities });
+    }
+    let patterns = {
+        let mut b = globset::GlobSetBuilder::new();
+        for p in &policy.server_only.patterns {
+            if let Ok(g) = globset::Glob::new(p) {
+                b.add(g);
+            }
+        }
+        b.build().unwrap_or_else(|_| globset::GlobSet::empty())
+    };
+    let non_route: BTreeSet<&str> = sp
+        .entries
+        .iter()
+        .filter(|x| !x.id.starts_with("server:route:"))
+        .map(|x| x.file.as_str())
+        .collect();
+    let server_only_keys = keys
+        .values()
+        .filter(|k| patterns.is_match(k.as_str()) || non_route.contains(k.as_str()))
+        .cloned()
+        .collect();
+    Ok(ServerBuild {
+        entries: out,
+        externals: e.externals_used(),
+        module_paths: e.modules().values().map(|m| m.path.clone()).collect(),
+        server_only_keys,
     })
 }
 
