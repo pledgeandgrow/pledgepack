@@ -934,20 +934,35 @@ async fn run() -> Result<()> {
             // and write the diagnostics file for the devtools security
             // panel, but keep serving — the build gate is `pledge build`.
             if let Some(ref pol) = policy {
-                let (_, routes) = contract::discover_routes(&config.root)?;
-                let report = pledgepack_core::policy_graph::analyze(
-                    &pledgepack_core::policy_graph::GraphInput {
-                        root: &config.root,
-                        policy: pol,
-                        routes,
-                        exclude: vec![config.root.join(&config.out_dir)],
-                    },
-                );
-                let file = pledgepack_core::policy::DiagnosticsFile::new(report.diagnostics);
+                let file = contract::dev_diagnostics(&config.root, &config.out_dir, pol);
                 if let Err(e) = file.write(&config.root) {
                     tracing::warn!("could not write build diagnostics: {e}");
                 }
                 eprint!("{}", file.render());
+                // CONTRACT-V3 §6: a v2 policy's `dev` block drives the dev
+                // server (allowed hosts, pledge:* messages, Fast Refresh,
+                // live diagnostics, schema header 3).
+                if pol.is_v2() {
+                    let root = config.root.clone();
+                    let out_dir = config.out_dir.clone();
+                    let pol2 = pol.clone();
+                    let diagnose: pledgepack_core::config::DiagnoseFn = Arc::new(move || {
+                        let file = contract::dev_diagnostics(&root, &out_dir, &pol2);
+                        if let Err(e) = file.write(&root) {
+                            tracing::warn!("could not write build diagnostics: {e}");
+                        }
+                        serde_json::to_value(&file).unwrap_or_default()
+                    });
+                    config.dev_server.contract = Some(pledgepack_core::config::DevContract {
+                        allowed_hosts: pol.dev.allowed_hosts.clone(),
+                        live_diagnostics: pol.dev.live_diagnostics,
+                        fast_refresh: pol.dev.fast_refresh,
+                        diagnose: Some(diagnose),
+                        last_diagnostics: Arc::new(std::sync::Mutex::new(Some(
+                            serde_json::to_value(&file).unwrap_or_default(),
+                        ))),
+                    });
+                }
             }
 
             let protocol = if config.https.is_some() {

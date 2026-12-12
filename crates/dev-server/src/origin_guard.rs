@@ -33,6 +33,10 @@ pub struct OriginPolicy {
     cors_any: bool,
     extra_origins: Vec<String>,
     extra_hosts: Vec<String>,
+    /// CONTRACT-V3 §6 `dev.allowed_hosts` (lowercased host names, no
+    /// port). When set, `Host` must be one of them on every bind, and an
+    /// HMR WebSocket `Origin` must name one of them.
+    contract_hosts: Option<Vec<String>>,
 }
 
 fn env_list(name: &str) -> Vec<String> {
@@ -79,10 +83,39 @@ impl OriginPolicy {
             cors_any,
             extra_origins: env_list(ALLOWED_ORIGINS_ENV),
             extra_hosts: env_list(ALLOWED_HOSTS_ENV),
+            contract_hosts: None,
         }
     }
 
+    /// Enforce a v2 policy's `dev.allowed_hosts` (CONTRACT-V3 §6).
+    pub fn with_allowed_hosts(mut self, hosts: &[String]) -> Self {
+        self.contract_hosts = Some(
+            hosts
+                .iter()
+                .map(|h| {
+                    let h = h.trim().to_ascii_lowercase();
+                    if h.parse::<std::net::Ipv6Addr>().is_ok() {
+                        format!("[{h}]")
+                    } else {
+                        h
+                    }
+                })
+                .collect(),
+        );
+        self
+    }
+
+    fn contract_host_listed(&self, host: &str) -> bool {
+        self.contract_hosts
+            .as_ref()
+            .is_some_and(|l| l.iter().any(|h| h == host))
+    }
+
     fn host_allowed(&self, host_header: &str) -> bool {
+        if self.contract_hosts.is_some() {
+            let (host, _) = split_authority(host_header);
+            return self.contract_host_listed(&host);
+        }
         if !self.loopback_bind {
             return true;
         }
@@ -118,7 +151,23 @@ impl OriginPolicy {
         {
             return Err("Host header not allowed");
         }
+        if self.contract_hosts.is_some() && host.is_none() {
+            return Err("Host header not allowed");
+        }
         if let Some(origin) = headers.get(header::ORIGIN) {
+            if self.contract_hosts.is_some() && is_websocket {
+                let ok = origin
+                    .to_str()
+                    .ok()
+                    .and_then(|o| o.trim().split_once("://").map(|(_, a)| a.to_string()))
+                    .map(|a| split_authority(a.trim_end_matches('/')).0)
+                    .is_some_and(|h| self.contract_host_listed(&h));
+                return if ok {
+                    Ok(())
+                } else {
+                    Err("Origin not allowed")
+                };
+            }
             if self.cors_any && !is_websocket {
                 return Ok(());
             }
@@ -168,6 +217,33 @@ mod tests {
             h.insert(*k, HeaderValue::from_str(v).unwrap());
         }
         h
+    }
+
+    /// Goal 142 / CONTRACT-V3 §6: with a v2 policy, `Host` must be in
+    /// `dev.allowed_hosts` (any bind, any port) and so must the HMR
+    /// socket's `Origin`.
+    #[test]
+    fn contract_allowed_hosts_gate_host_and_websocket_origin() {
+        let p = OriginPolicy::new("0.0.0.0", false).with_allowed_hosts(&[
+            "localhost".into(),
+            "127.0.0.1".into(),
+            "app.test".into(),
+        ]);
+        assert!(p.check(&hm(&[("host", "localhost:3000")]), false).is_ok());
+        assert!(p.check(&hm(&[("host", "app.test:5173")]), false).is_ok());
+        assert!(p.check(&hm(&[("host", "evil.example")]), false).is_err());
+        assert!(
+            p.check(&hm(&[("host", "192.168.1.4:3000")]), false)
+                .is_err()
+        );
+        assert!(p.check(&hm(&[]), false).is_err(), "no Host");
+        let ws =
+            |origin: &str| p.check(&hm(&[("host", "localhost:3000"), ("origin", origin)]), true);
+        assert!(ws("http://app.test:3000").is_ok());
+        assert!(ws("http://evil.example").is_err());
+        assert!(ws("null").is_err());
+        let v6 = OriginPolicy::new("::1", false).with_allowed_hosts(&["::1".into()]);
+        assert!(v6.check(&hm(&[("host", "[::1]:3000")]), false).is_ok());
     }
 
     #[test]

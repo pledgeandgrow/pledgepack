@@ -68,6 +68,7 @@ pub mod migrate;
 pub mod module;
 pub mod module_graph;
 pub mod output_distribution;
+pub mod refresh;
 // `package_map` lives in `pledgepack-resolver` (the single resolution
 // implementation); re-exported so `pledgepack_core::package_map` keeps working.
 pub use pledgepack_resolver::package_map;

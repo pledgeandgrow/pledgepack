@@ -124,10 +124,16 @@ fn component_denied(name: &str, parent: Option<&str>) -> bool {
 /// the deny-list. Case-insensitive on every platform.
 pub fn path_is_denied(path: &Path) -> bool {
     let mut parent: Option<String> = None;
-    for comp in path.components() {
+    let comps: Vec<_> = path.components().collect();
+    for (i, comp) in comps.iter().enumerate() {
         if let Component::Normal(name) = comp {
             let name = name.to_string_lossy();
-            if component_denied(&name, parent.as_deref()) {
+            // CONTRACT-V3 §2: pledgejs generates the client entries under
+            // `.pledge/gen/`; that subtree (and only it) is servable. The
+            // policy, diagnostics and build output in `.pledge/` stay denied.
+            let gen_dir = name.eq_ignore_ascii_case(".pledge")
+                && matches!(comps.get(i + 1), Some(Component::Normal(n)) if n.to_string_lossy().eq_ignore_ascii_case("gen"));
+            if !gen_dir && component_denied(&name, parent.as_deref()) {
                 return true;
             }
             parent = Some(name.into_owned());
@@ -305,6 +311,18 @@ fn resolve_servable_with(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pledge_gen_is_servable_but_the_rest_of_dot_pledge_is_not() {
+        assert!(!path_is_denied(Path::new(".pledge/gen/client/runtime.tsx")));
+        assert!(!path_is_denied(Path::new(
+            "/p/.pledge/gen/client/routes/a.tsx"
+        )));
+        assert!(path_is_denied(Path::new(".pledge/build-policy.json")));
+        assert!(path_is_denied(Path::new(".pledge/client/runtime.abc.js")));
+        assert!(path_is_denied(Path::new(".pledge/gen/.env")));
+        assert!(path_is_denied(Path::new(".git/gen/x.js")));
+    }
 
     #[test]
     fn denies_dotfiles_and_secrets() {

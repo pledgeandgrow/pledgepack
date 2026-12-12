@@ -790,6 +790,12 @@ fn v3_server_bundles_run_in_node_with_externals_and_private_maps() {
         server["entries"]["server:route:/orders"]["file"],
         "server/route-orders.js"
     );
+    // Goal 116: per-entry capabilities match the policy's grants.
+    assert_eq!(
+        strs(&server["entries"]["server:api:/api/orders"]["capabilities"]),
+        ["env"]
+    );
+    assert!(strs(&server["entries"]["server:route:/orders"]["capabilities"]).is_empty());
     let names = |sub: &str| -> Vec<String> {
         std::fs::read_dir(dir.join(".pledge").join(sub))
             .unwrap()

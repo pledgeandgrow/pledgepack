@@ -486,7 +486,7 @@ pub struct EntryConfig {
 /// payload stays small. The `update_type` discriminant (e.g.
 /// `"js-update"`, `"css-update"`, `"error"`, `"full-reload"`) tells the
 /// client runtime how to apply the update.
-#[derive(Debug, Clone, serde::Serialize)]
+#[derive(Debug, Clone, Default, serde::Serialize)]
 pub struct HmrUpdate {
     /// Update kind discriminator (serialized as `"type"`).
     #[serde(rename = "type")]
@@ -526,6 +526,57 @@ pub struct HmrUpdate {
     /// CSS Modules class name mappings (original → scoped) for HMR remapping
     #[serde(skip_serializing_if = "Option::is_none", rename = "moduleMap")]
     pub module_map: Option<serde_json::Value>,
+    /// CONTRACT-V3 §6 message (`pledge:diagnostics`, `pledge:update`,
+    /// `pledge:error`): sent as-is instead of the fields above.
+    #[serde(skip)]
+    pub raw: Option<serde_json::Value>,
+}
+
+impl HmrUpdate {
+    /// A CONTRACT-V3 §6 message: `{"type": kind, ...payload}`.
+    pub fn contract(kind: &str, payload: serde_json::Value) -> Self {
+        let mut obj = serde_json::Map::new();
+        obj.insert("type".into(), serde_json::Value::String(kind.into()));
+        if let serde_json::Value::Object(m) = payload {
+            obj.extend(m);
+        }
+        Self {
+            update_type: kind.to_string(),
+            raw: Some(serde_json::Value::Object(obj)),
+            ..Default::default()
+        }
+    }
+
+    /// The JSON text sent on the socket.
+    pub fn to_wire(&self) -> serde_json::Result<String> {
+        match &self.raw {
+            Some(v) => serde_json::to_string(v),
+            None => serde_json::to_string(self),
+        }
+    }
+}
+
+/// `pledge:error` payload (CONTRACT-V3 §6) for a failed transform.
+fn contract_error(message: &str, file: &str, location: Option<(usize, usize)>) -> HmrUpdate {
+    let (line, column) = location.unwrap_or((0, 0));
+    let frame = if line > 0 {
+        std::fs::read_to_string(file)
+            .ok()
+            .map(|src| pledgepack_core::policy::code_frame(&src, line as u32, column.max(1) as u32))
+            .unwrap_or_default()
+    } else {
+        String::new()
+    };
+    HmrUpdate::contract(
+        "pledge:error",
+        serde_json::json!({
+            "message": message,
+            "file": file,
+            "line": line,
+            "column": column,
+            "frame": frame,
+        }),
+    )
 }
 
 /// Install the ring crypto provider once for rustls/reqwest.
@@ -590,6 +641,7 @@ pub fn try_create_app_with_plugin_hooks(
         .route("/", get(index_handler))
         .route("/__pledge_hmr", get(hmr_websocket_handler))
         .route("/__pledge_hmr_client.js", get(hmr_client_handler))
+        .route("/__pledge_refresh_runtime.js", get(refresh_runtime_handler))
         .route("/__pledge_error", get(error_overlay_handler))
         .route("/__pledge_router", get(router_handler))
         .route("/__pledge_entry", get(entry_module_handler))
@@ -750,8 +802,14 @@ fn apply_dev_guard_stack(
                 // `pledgepack_core::PLEDGESTACK_MANIFEST_SCHEMA_VERSION`
                 // constant `RouteManifest::SCHEMA_VERSION` re-exports, so the
                 // two surfaces can't drift apart.
+                // CONTRACT-V3 §6: `3` when serving with a v2 policy.
                 HeaderValue::from_str(
-                    &pledgepack_core::PLEDGESTACK_MANIFEST_SCHEMA_VERSION.to_string(),
+                    &if config.dev_server.contract.is_some() {
+                        pledgepack_core::PLEDGESTACK_MANIFEST_SCHEMA_VERSION_V3
+                    } else {
+                        pledgepack_core::PLEDGESTACK_MANIFEST_SCHEMA_VERSION
+                    }
+                    .to_string(),
                 )
                 .unwrap_or_else(|_| HeaderValue::from_static("0")),
             ),
@@ -876,13 +934,17 @@ fn apply_response_headers(app: Router, headers: Vec<(HeaderName, HeaderValue)>) 
 /// Origin/Host validation (cross-site WebSocket hijacking and DNS-rebinding
 /// protection) for every route — see `origin_guard.rs`.
 fn apply_origin_guard(app: Router, config: &PledgeConfig) -> Router {
-    let policy = Arc::new(origin_guard::OriginPolicy::new(
+    let mut policy = origin_guard::OriginPolicy::new(
         &config.dev_server.host,
         matches!(
             config.dev_server.cors,
             pledgepack_core::config::DevServerCors::Any
         ),
-    ));
+    );
+    if let Some(c) = &config.dev_server.contract {
+        policy = policy.with_allowed_hosts(&c.allowed_hosts);
+    }
+    let policy = Arc::new(policy);
     app.layer(axum::middleware::from_fn(move |req, next| {
         let policy = policy.clone();
         async move { origin_guard::enforce(policy, req, next).await }
@@ -1049,6 +1111,7 @@ pub async fn serve(engine: BuildEngine, config: &PledgeConfig) -> Result<()> {
         .route("/", get(index_handler))
         .route("/__pledge_hmr", get(hmr_websocket_handler))
         .route("/__pledge_hmr_client.js", get(hmr_client_handler))
+        .route("/__pledge_refresh_runtime.js", get(refresh_runtime_handler))
         .route("/__pledge_error", get(error_overlay_handler))
         .route("/__pledge_router", get(router_handler))
         .route("/__pledge_entry", get(entry_module_handler))
@@ -1634,6 +1697,61 @@ fn inject_hmr_client(html: &mut String) {
     *html = pledgepack_core::html_doc::inject_body_end(html, HMR_CLIENT_TAG);
 }
 
+/// CONTRACT-V3 §6 / goal 134: with `dev.fast_refresh`, load the React
+/// Refresh runtime first in `<head>` so it hooks React before React DOM
+/// loads.
+fn inject_refresh_runtime(html: &mut String, config: &PledgeConfig) {
+    if config
+        .dev_server
+        .contract
+        .as_ref()
+        .is_some_and(|c| c.fast_refresh)
+    {
+        *html = pledgepack_core::html_doc::inject_head_start(html, REFRESH_RUNTIME_TAG);
+    }
+}
+
+const REFRESH_RUNTIME_TAG: &str =
+    r#"<script type="module" src="/__pledge_refresh_runtime.js"></script>"#;
+
+/// The React Refresh runtime module (`react-refresh/runtime` from the
+/// project's `node_modules`), exposed as `window.__pledge_refresh`.
+const REFRESH_RUNTIME_JS: &str = r#"import RefreshRuntime from "react-refresh/runtime";
+RefreshRuntime.injectIntoGlobalHook(window);
+window.$RefreshReg$ = () => {};
+window.$RefreshSig$ = () => (type) => type;
+let pending = null;
+window.__pledge_refresh = {
+  register(type, id) { RefreshRuntime.register(type, id); },
+  perform() {
+    if (pending) return pending;
+    pending = Promise.resolve().then(() => { pending = null; RefreshRuntime.performReactRefresh(); });
+    return pending;
+  },
+};
+"#;
+
+async fn refresh_runtime_handler(State(state): State<Arc<DevServerState>>) -> Response {
+    let code = rewrite_imports(
+        REFRESH_RUNTIME_JS,
+        "__pledge_refresh_runtime.js",
+        &state.config.resolve_alias,
+        &state.prebundled_deps,
+        &state.config.root,
+    );
+    (
+        [
+            (
+                header::CONTENT_TYPE,
+                "application/javascript; charset=utf-8",
+            ),
+            (header::CACHE_CONTROL, "no-cache"),
+        ],
+        code,
+    )
+        .into_response()
+}
+
 /// Serve the index.html shell
 async fn index_handler(State(state): State<Arc<DevServerState>>) -> impl IntoResponse {
     // Convention: auto-detect project structure
@@ -1720,6 +1838,7 @@ async fn index_handler(State(state): State<Arc<DevServerState>>) -> impl IntoRes
     }
 
     inject_hmr_client(&mut html);
+    inject_refresh_runtime(&mut html, &state.config);
 
     Html(html)
 }
@@ -1804,6 +1923,7 @@ async fn app_route_handler(
 
     // Inject HMR client script before </body>
     inject_hmr_client(&mut html);
+    inject_refresh_runtime(&mut html, &state.config);
 
     Html(html).into_response()
 }
@@ -2439,8 +2559,16 @@ async fn module_handler(
                     diff: None,
                     full_code: None,
                     module_map: None,
+                    raw: None,
                 };
                 let _ = state.hmr_tx.send(error_update);
+                if state.config.dev_server.contract.is_some() {
+                    let _ = state.hmr_tx.send(contract_error(
+                        &format!("{e:#}"),
+                        file_path,
+                        location.map(|l| (l.0, l.1)),
+                    ));
+                }
                 // Also return an error response with proper content type
                 let error_body = transform_error_module(&path, &e.to_string());
                 return (
@@ -2709,7 +2837,15 @@ fn plugin_hook_error_response(
         diff: None,
         full_code: None,
         module_map: None,
+        raw: None,
     });
+    if state.config.dev_server.contract.is_some() {
+        let _ = state.hmr_tx.send(contract_error(
+            &message,
+            file_path,
+            location.map(|l| (l.0, l.1)),
+        ));
+    }
     (
         [
             (
@@ -2810,6 +2946,24 @@ if (!import.meta.hot) {{
     } else {
         format!("{}\n{}", hmr_polyfill, transformed)
     };
+
+    // CONTRACT-V3 §6 / goal 134: React Refresh registration for modules
+    // that export only components.
+    if state
+        .config
+        .dev_server
+        .contract
+        .as_ref()
+        .is_some_and(|c| c.fast_refresh)
+        && (path.ends_with(".tsx") || path.ends_with(".jsx"))
+        && !path.contains("node_modules")
+        && let Some(exports) = pledgepack_core::refresh::component_exports(transformed, "m.js")
+    {
+        module_with_hmr.push_str(&pledgepack_core::refresh::registration_code(
+            path.trim_start_matches('/'),
+            &exports,
+        ));
+    }
 
     // Append sourceMappingURL comment for debuggable stack traces
     if let Some(sm) = source_map
@@ -3166,6 +3320,18 @@ async fn handle_hmr_connection(socket: axum::extract::ws::WebSocket, state: Arc<
         return;
     }
 
+    // CONTRACT-V3 §6: a new client gets the current diagnostics document.
+    if let Some(c) = state.config.dev_server.contract.as_ref()
+        && c.live_diagnostics
+    {
+        let doc = c.last_diagnostics.lock().ok().and_then(|d| d.clone());
+        if let Some(doc) = doc {
+            if let Ok(msg) = HmrUpdate::contract("pledge:diagnostics", doc).to_wire() {
+                let _ = socket_tx.send(Message::Text(msg.into())).await;
+            }
+        }
+    }
+
     // Register this client to receive HMR updates
     let (client_tx, mut client_rx) = mpsc::unbounded_channel::<HmrUpdate>();
     {
@@ -3182,7 +3348,7 @@ async fn handle_hmr_connection(socket: axum::extract::ws::WebSocket, state: Arc<
     // Uses binary messages for larger payloads (compression benefit)
     let send_task = tokio::spawn(async move {
         while let Some(update) = client_rx.recv().await {
-            let json = match serde_json::to_string(&update) {
+            let json = match update.to_wire() {
                 Ok(s) => s,
                 Err(e) => {
                     tracing::error!("Failed to serialize HMR update: {}", e);
@@ -3370,6 +3536,7 @@ fn start_native_file_watcher(
                 diff: None,
                 full_code: None,
                 module_map: None,
+                raw: None,
             };
             let _ = tx.send(reload_start);
 
@@ -3391,6 +3558,7 @@ fn start_native_file_watcher(
                 diff: None,
                 full_code: None,
                 module_map: None,
+                raw: None,
             };
             let _ = tx.send(reload_done);
             continue;
@@ -3416,7 +3584,27 @@ fn start_native_file_watcher(
             HotUpdatePlan::Modules(ids) => ids,
         };
 
+        let contract = dev_config.dev_server.contract.as_ref();
         for target in targets {
+            if let Some(c) = contract {
+                // CONTRACT-V3 §6: `pledge:update` replaces the legacy JS
+                // update; CSS keeps the legacy message (it carries the CSS)
+                // and gets a `pledge:update` with `kind: "css"` too.
+                let module = target
+                    .split(['?', '#'])
+                    .next()
+                    .unwrap_or(&target)
+                    .trim_start_matches('/')
+                    .to_string();
+                let kind = contract_update_kind(&root, &module, c.fast_refresh);
+                let _ = tx.send(HmrUpdate::contract(
+                    "pledge:update",
+                    serde_json::json!({ "modules": [module], "kind": kind }),
+                ));
+                if kind != "css" {
+                    continue;
+                }
+            }
             // Read the new file content for diff computation. Plugin-returned
             // module ids must not be able to reach files outside the project
             // root (or deny-listed secrets) — a plugin's `handleHotUpdate`
@@ -3470,10 +3658,58 @@ fn start_native_file_watcher(
                 diff: None,
                 full_code: new_content,
                 module_map: None,
+                raw: None,
             };
             let _ = tx.send(update);
         }
+        if let Some(c) = contract {
+            push_live_diagnostics(c, &tx);
+        }
     }
+}
+
+/// `pledge:update` kind for a changed module (CONTRACT-V3 §6).
+fn contract_update_kind(root: &std::path::Path, module: &str, fast_refresh: bool) -> &'static str {
+    let lower = module.to_ascii_lowercase();
+    if lower.ends_with(".css") || lower.ends_with(".scss") || lower.ends_with(".sass") {
+        return "css";
+    }
+    if fast_refresh
+        && (lower.ends_with(".tsx") || lower.ends_with(".jsx"))
+        && std::fs::read_to_string(root.join(module))
+            .ok()
+            .and_then(|src| pledgepack_core::refresh::component_exports(&src, module))
+            .is_some()
+    {
+        return "refresh";
+    }
+    "reload"
+}
+
+/// CONTRACT-V3 §6 `dev.live_diagnostics`: rerun the policy checks and push
+/// the document when the set of diagnostics changed.
+fn push_live_diagnostics(
+    c: &pledgepack_core::config::DevContract,
+    tx: &mpsc::UnboundedSender<HmrUpdate>,
+) {
+    if !c.live_diagnostics {
+        return;
+    }
+    let Some(diagnose) = &c.diagnose else {
+        return;
+    };
+    let doc = diagnose();
+    let Ok(mut last) = c.last_diagnostics.lock() else {
+        return;
+    };
+    let same = last
+        .as_ref()
+        .is_some_and(|l| l.get("diagnostics") == doc.get("diagnostics"));
+    if same {
+        return;
+    }
+    *last = Some(doc.clone());
+    let _ = tx.send(HmrUpdate::contract("pledge:diagnostics", doc));
 }
 
 /// Compute server-only directories from the server_entry config
@@ -3658,6 +3894,7 @@ async fn entry_index_handler(
     }
 
     inject_hmr_client(&mut html);
+    inject_refresh_runtime(&mut html, &state.config);
 
     Html(html).into_response()
 }

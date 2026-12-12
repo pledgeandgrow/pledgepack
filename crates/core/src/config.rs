@@ -906,6 +906,40 @@ pub struct DevServerConfig {
     /// token regardless of this setting). See goal 18.
     #[serde(default)]
     pub access_token: Option<String>,
+    /// CONTRACT-V3 §6: set by `pledge dev` when the build policy is v2.
+    /// Never read from a config file.
+    #[serde(skip)]
+    #[schemars(skip)]
+    pub contract: Option<DevContract>,
+}
+
+/// Produces the current diagnostics v2 document (`pledge:diagnostics`).
+pub type DiagnoseFn = std::sync::Arc<dyn Fn() -> serde_json::Value + Send + Sync>;
+
+/// CONTRACT-V3 §6 dev-server behaviour, from a v2 build policy's `dev` block.
+#[derive(Clone)]
+pub struct DevContract {
+    /// `Host` names (port ignored) the server answers, and `Origin` hosts
+    /// allowed to open the HMR socket.
+    pub allowed_hosts: Vec<String>,
+    /// Rerun the policy checks on each change and push `pledge:diagnostics`.
+    pub live_diagnostics: bool,
+    /// Inject the React Refresh runtime and registration calls.
+    pub fast_refresh: bool,
+    /// Runs the policy checks (live diagnostics).
+    pub diagnose: Option<DiagnoseFn>,
+    /// The last diagnostics document pushed (sent to new HMR clients).
+    pub last_diagnostics: std::sync::Arc<std::sync::Mutex<Option<serde_json::Value>>>,
+}
+
+impl std::fmt::Debug for DevContract {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DevContract")
+            .field("allowed_hosts", &self.allowed_hosts)
+            .field("live_diagnostics", &self.live_diagnostics)
+            .field("fast_refresh", &self.fast_refresh)
+            .finish_non_exhaustive()
+    }
 }
 
 /// CORS policy for the dev server. See [`DevServerConfig::cors`].
@@ -963,6 +997,7 @@ impl Default for DevServerConfig {
             unix_socket: None,
             cors: DevServerCors::default(),
             access_token: None,
+            contract: None,
         }
     }
 }

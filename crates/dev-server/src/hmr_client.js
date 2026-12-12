@@ -48,6 +48,13 @@ function __pledge_connect_ws() {
 
     ws.onmessage = (event) => {
         const data = JSON.parse(event.data);
+        if (typeof data.type === 'string' && data.type.indexOf('pledge:') === 0) {
+            // CONTRACT-V3 §6 messages: re-dispatched on window for devtools
+            // (`addEventListener('pledge:diagnostics', e => e.detail)`).
+            window.dispatchEvent(new CustomEvent(data.type, { detail: data }));
+            if (data.type === 'pledge:update') __pledge_contract_update(data);
+            return;
+        }
         if (data.type === 'update') {
             console.log('[pledge] HMR update:', data.path, data.deps && data.deps.length ? '(cascading to: ' + data.deps.join(', ') + ')' : '');
             clearPledgeError();
@@ -152,6 +159,32 @@ function __pledge_connect_ws() {
     ws.onerror = () => {
         // onclose will handle reconnection
     };
+}
+
+// CONTRACT-V3 §6 `pledge:update`: "refresh" re-imports the modules (their
+// React Refresh registrations run again) and performs a refresh; "reload"
+// reloads the page; "css" is applied by the accompanying legacy message.
+function __pledge_contract_update(data) {
+    const modules = data.modules || [];
+    if (data.kind === 'reload') {
+        location.reload();
+        return;
+    }
+    if (data.kind !== 'refresh') return;
+    const t = Date.now();
+    Promise.all(modules.map((m) => import('/' + m.replace(/^\/+/, '') + '?t=' + t)))
+        .then(() => {
+            if (!window.__pledge_refresh) throw new Error('React Refresh runtime not loaded');
+            return window.__pledge_refresh.perform();
+        })
+        .then(() => {
+            clearPledgeError();
+            window.dispatchEvent(new CustomEvent('pledge:hmr-success'));
+        })
+        .catch((err) => {
+            console.error('[pledge] Fast Refresh failed, reloading:', err);
+            location.reload();
+        });
 }
 
 __pledge_connect_ws();
