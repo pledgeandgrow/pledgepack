@@ -55,7 +55,8 @@ fn remove_entry_script_tags(html: &str, entries: &[String]) -> String {
 /// cache key, so stale outputs are never reused across such changes.
 /// 1: production mangles top-level names of wrapped script/CJS modules.
 /// 2: mangled names reach codegen (scoping from `Minifier::minify`).
-pub(crate) const TRANSFORM_REVISION: u32 = 2;
+/// 3: deps include the JSX runtime import the transform adds.
+pub(crate) const TRANSFORM_REVISION: u32 = 3;
 
 const MAX_MODULES: usize = 50_000;
 
@@ -872,6 +873,10 @@ document.addEventListener("click", function(e) {
             // Phase A: process this level's modules (sources already in
             // memory — no file I/O), collecting dep specifiers.
             let mut dep_specs: Vec<(String, PathBuf)> = Vec::new();
+            // Specifiers added for the JSX runtime rather than read from
+            // the source: one that doesn't resolve is skipped, not an error.
+            let mut implicit_specs: HashSet<(String, PathBuf)> = HashSet::new();
+            let is_production = self.config.mode == crate::config::BuildMode::Production;
             for module_id in frontier.drain(..) {
                 if !processed.insert(module_id) {
                     continue;
@@ -1000,6 +1005,18 @@ document.addEventListener("click", function(e) {
                 for dep in crate::task_transform::scan_worker_specifiers(&source_str) {
                     dep_specs.push((format!("{dep}?worker"), module.path.clone()));
                 }
+                // The JSX transform will add a runtime import
+                // (`react/jsx-runtime`) that is not in the source.
+                if let Some(dep) = crate::transform::jsx_runtime_import(
+                    module.kind,
+                    &source_str,
+                    None,
+                    &self.config,
+                    is_production,
+                ) {
+                    implicit_specs.insert((dep.clone(), module.path.clone()));
+                    dep_specs.push((dep, module.path.clone()));
+                }
                 pending_transforms.push((module_id, module));
             }
 
@@ -1021,6 +1038,12 @@ document.addEventListener("click", function(e) {
                         // A specifier that fails to resolve *and* only ever
                         // appears inside strings/comments is a false positive —
                         // skip it. Real missing imports still fail the build.
+                        // An implicit JSX runtime import of a file that
+                        // turns out to hold no JSX (e.g. `<T>` generics in a
+                        // .tsx file) is not a missing dependency.
+                        if implicit_specs.contains(&(spec.clone(), importer.clone())) {
+                            continue;
+                        }
                         let rescued = self
                             .path_to_id
                             .get(&importer)
@@ -1787,6 +1810,16 @@ document.addEventListener("click", function(e) {
                     )?;
 
                     // i18n-aware bundling: transform locale imports (#106)
+                    // The JSX transform adds a runtime import the source
+                    // scan above can't see.
+                    deps.extend(crate::transform::jsx_runtime_import(
+                        module.kind,
+                        &source_str,
+                        Some(&transform_output.code),
+                        &config,
+                        is_production,
+                    ));
+
                     let code = if config.i18n.enabled {
                         crate::i18n::transform_i18n_imports(&transform_output.code, &config.i18n)
                     } else {

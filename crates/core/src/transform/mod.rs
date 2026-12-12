@@ -23,6 +23,7 @@ use anyhow::Result;
 
 pub use env::generate_env_dts;
 pub use js::detect_dynamic_imports_from_program;
+pub use js::{jsx_import_source, jsx_runtime_import};
 
 /// Output of transforming a single module
 pub struct TransformOutput {

@@ -157,28 +157,9 @@ pub(super) fn transform_js(
             config.build.emit_decorator_metadata || settings.emit_decorator_metadata;
     }
 
-    match config.framework {
-        Framework::Solid => {
-            options.jsx.runtime = JsxRuntime::Automatic;
-            options.jsx.development = !is_production;
-            options.jsx.import_source = Some("solid-js".to_string());
-        }
-        Framework::Vue => {
-            options.jsx.runtime = JsxRuntime::Automatic;
-            options.jsx.development = !is_production;
-            options.jsx.import_source = Some("vue".to_string());
-        }
-        Framework::Next | Framework::TanStack | Framework::Pledge => {
-            options.jsx.runtime = JsxRuntime::Automatic;
-            options.jsx.development = !is_production;
-            options.jsx.import_source = Some("react".to_string());
-        }
-        _ => {
-            options.jsx.runtime = JsxRuntime::Automatic;
-            options.jsx.development = !is_production;
-            options.jsx.import_source = Some("react".to_string());
-        }
-    }
+    options.jsx.runtime = JsxRuntime::Automatic;
+    options.jsx.development = !is_production;
+    options.jsx.import_source = Some(jsx_import_source(config).to_string());
 
     let semantic_result = oxc::semantic::SemanticBuilder::new()
         .with_check_syntax_error(false)
@@ -486,6 +467,46 @@ fn extract_component_name(code: &str) -> Option<String> {
 /// Detect dynamic import() specifiers from a pre-parsed Oxc AST Program.
 /// This is used by the AstPool and task_transform modules to extract
 /// dynamic imports from cached ASTs without re-parsing.
+/// The package the automatic JSX runtime is imported from.
+pub fn jsx_import_source(config: &PledgeConfig) -> &'static str {
+    match config.framework {
+        Framework::Solid => "solid-js",
+        Framework::Vue => "vue",
+        _ => "react",
+    }
+}
+
+/// The import the JSX transform adds to a module (`react/jsx-runtime`, or
+/// `react/jsx-dev-runtime` in development), when it adds one.
+///
+/// Dependency scans read a module's *source*, where this import does not
+/// exist: without it the runtime never enters the graph and the browser
+/// fails with "cannot find module: react/jsx-runtime". `transformed` is the
+/// transform output when known: the import is reported only if it is there.
+/// Without it (discovery, before transforming) any JSX/TSX file that could
+/// contain JSX counts.
+pub fn jsx_runtime_import(
+    kind: ModuleKind,
+    source: &str,
+    transformed: Option<&str>,
+    config: &PledgeConfig,
+    is_production: bool,
+) -> Option<String> {
+    if !kind.is_jsx() || !source.contains('<') {
+        return None;
+    }
+    let file = if is_production {
+        "jsx-runtime"
+    } else {
+        "jsx-dev-runtime"
+    };
+    let spec = format!("{}/{file}", jsx_import_source(config));
+    match transformed {
+        Some(code) if !code.contains(spec.as_str()) => None,
+        _ => Some(spec),
+    }
+}
+
 pub fn detect_dynamic_imports_from_program(program: &oxc::ast::ast::Program) -> Vec<String> {
     use oxc::ast_visit::Visit;
 

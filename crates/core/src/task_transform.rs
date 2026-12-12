@@ -585,6 +585,15 @@ impl TaskTransformEngine {
                         .into_iter()
                         .map(|s| format!("{s}?worker")),
                 );
+                // The JSX transform adds a runtime import the source scan
+                // above can't see.
+                deps.extend(transform::jsx_runtime_import(
+                    kind,
+                    &source_clone,
+                    Some(&task_output.code),
+                    &config_clone,
+                    is_production,
+                ));
                 task_output.deps = deps;
 
                 Ok(StoredOutput::new(
@@ -676,6 +685,15 @@ impl TaskTransformEngine {
                         .into_iter()
                         .map(|s| format!("{s}?worker")),
                 );
+                // The JSX transform adds a runtime import the source scan
+                // above can't see.
+                deps.extend(transform::jsx_runtime_import(
+                    kind,
+                    &source_clone,
+                    Some(&task_output.code),
+                    &config_clone,
+                    is_production,
+                ));
                 task_output.deps = deps;
 
                 Ok(StoredOutput::new(
@@ -779,6 +797,15 @@ impl TaskTransformEngine {
                         .into_iter()
                         .map(|s| format!("{s}?worker")),
                 );
+                // The JSX transform adds a runtime import the source scan
+                // above can't see.
+                deps.extend(transform::jsx_runtime_import(
+                    kind,
+                    &source_clone,
+                    Some(&task_output.code),
+                    &config_clone,
+                    is_production,
+                ));
                 task_output.deps = deps;
 
                 Ok(StoredOutput::new(

@@ -390,6 +390,100 @@ fn v3_chunks_execute_in_node() {
     assert_eq!(log.len(), 4);
 }
 
+/// A page written in JSX: the transform adds `import … from "react/jsx-runtime"`,
+/// which is not in the source. The runtime must still be bundled, and the
+/// chunks must run with no `process` global, as in a browser.
+#[test]
+fn v3_jsx_pages_bundle_the_jsx_runtime_and_run_without_process() {
+    if Command::new("node").arg("--version").output().is_err() {
+        eprintln!("node not installed; skipping");
+        return;
+    }
+    let t = tempfile::tempdir().unwrap();
+    let dir = t.path();
+    app(dir);
+    write(
+        dir,
+        "node_modules/react/package.json",
+        r#"{"name":"react","version":"19.0.0","license":"MIT","main":"index.js"}"#,
+    );
+    write(
+        dir,
+        "node_modules/react/index.js",
+        "exports.version = '19';\n",
+    );
+    write(
+        dir,
+        "node_modules/react/jsx-runtime.js",
+        "exports.jsx = function (type, props) { return { type: type, props: props }; };\nexports.jsxs = exports.jsx;\nexports.Fragment = 'fragment';\n",
+    );
+    write(
+        dir,
+        "app/orders/page.tsx",
+        "export default function Orders() { return <b id=\"o\">orders-jsx</b>; }\n",
+    );
+    write(
+        dir,
+        ".pledge/gen/client/routes/orders.tsx",
+        "import Orders from '../../../../app/orders/page';\nconst el = Orders() as any;\n(globalThis as any).__log.push(el.type + ':' + el.props.children);\n",
+    );
+    let out = build(dir);
+    assert!(out.status.success(), "{}", text(&out));
+
+    // Every module the client chunks require is defined in some client chunk.
+    let client = dir.join(".pledge/client");
+    let mut code = String::new();
+    for e in std::fs::read_dir(&client).unwrap() {
+        let p = e.unwrap().path();
+        if p.extension().is_some_and(|x| x == "js") {
+            code.push_str(&std::fs::read_to_string(&p).unwrap());
+        }
+    }
+    let keys = |prefix: &str| -> std::collections::BTreeSet<String> {
+        code.match_indices(prefix)
+            .filter_map(|(i, _)| {
+                let rest = &code[i + prefix.len()..];
+                rest.find('"').map(|end| rest[..end].to_string())
+            })
+            .collect()
+    };
+    let defined = keys("__pp.def(\"");
+    let missing: Vec<String> = keys("__pp.req(\"")
+        .into_iter()
+        .filter(|k| !defined.contains(k))
+        .collect();
+    assert!(
+        missing.is_empty(),
+        "required but never defined: {missing:?}"
+    );
+
+    let m = manifest(dir);
+    let files: Vec<String> = strs(&route(&m, "/orders")["entries"])
+        .iter()
+        .map(|id| m["entries"][id]["file"].as_str().unwrap().to_string())
+        .collect();
+    let script = format!(
+        "const out = globalThis.process.stdout;\ndelete globalThis.process;\nconst base = {:?};\nfor (const f of {:?}) await import(new URL(f, base).href);\nout.write(JSON.stringify(globalThis.__log));\n",
+        format!(
+            "file:///{}/",
+            dir.join(".pledge")
+                .to_string_lossy()
+                .replace('\\', "/")
+                .trim_start_matches('/')
+        ),
+        files
+    );
+    write(dir, "run.mjs", &script);
+    let o = Command::new("node")
+        .arg("run.mjs")
+        .current_dir(dir)
+        .output()
+        .unwrap();
+    assert!(o.status.success(), "{}", text(&o));
+    let log: Vec<String> = serde_json::from_str(String::from_utf8_lossy(&o.stdout).trim()).unwrap();
+    assert!(log.contains(&"b:orders-jsx".to_string()), "{log:?}");
+}
+
 /// Goal 102: twenty routes, each with its own module, sharing a library.
 /// No route's preload contains another route's code.
 #[test]
