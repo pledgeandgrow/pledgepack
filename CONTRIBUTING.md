@@ -17,6 +17,13 @@ Thank you for your interest in contributing to PledgePack! This document outline
 git clone https://github.com/pledgeandgrow/pledgepack.git
 cd pledgepack
 
+# One command: installs Rust (rustup + the toolchain, clippy, rustfmt,
+# wasm32-wasip2) and the pinned, sha256-verified Zig when missing, then
+# checks every version. `--check` only checks; `--tools` adds cargo-deny
+# and cargo-audit. CI runs it in a bare container (job
+# `setup-clean-container`).
+bash scripts/setup
+
 # Build the Zig native library first (required by native-sys), then Rust
 zig build -Doptimize=ReleaseFast
 cargo build --release
@@ -39,6 +46,47 @@ cargo bench -p pledgepack-core  # criterion benchmarks for the transform pipelin
 > string in `rust-toolchain.toml` — it applies on every OS and breaks
 > non-Windows contributors and CI. `pledgepack doctor` detects this
 > misconfiguration and prints the same guidance.
+
+### Windows: rustc crashes under parallel builds (ROADMAP-2 goal 150)
+
+Symptoms: a crate fails with `exit code: 0xc0000409,
+STATUS_STACK_BUFFER_OVERRUN`, `os error 1455` ("the paging file is too
+small"), or a later build fails with `error[E0786]: found invalid metadata
+files` for a crate that compiled before.
+
+Cause (measured on the development machine, 2026-12-13): the Windows
+**commit limit** (RAM + page file) runs out. rustc is not crashing on its
+own: an allocation fails (`memory allocation of 2097152 bytes failed` while
+encoding crate metadata, `rustc_metadata::rmeta::encoder::encode_metadata`),
+Rust's allocation-error handler aborts, and on Windows an abort is a
+fail-fast exception that reports as `STATUS_STACK_BUFFER_OVERRUN`. When the
+abort hits while a `.rmeta` file is being written, the truncated file stays
+in `target/` and the next build reports "invalid metadata". The System log
+shows a `Resource-Exhaustion-Detector` event (event 2004, "insuffisance en
+mémoire virtuelle" / "low on virtual memory") at the same minute. That
+machine logged 1,470 such events in 30 days; the largest consumers named
+were zig.exe (up to 12 GB), the WSL VM (`vmmemWSL`, 2.4–6.6 GB) and, in
+25 of them, rustc.exe or link.exe. A fixed
+16 GB page file on 32 GB of RAM gives a 48 GB commit limit, shared with
+every other process. Ruled out as the cause: the linker (the failing
+process is rustc, during metadata encoding, before any link) and
+stale incremental state (the crash happened in a new, empty `target/`). Antivirus could not be checked without administrator rights
+(Defender exclusions); nothing in the crash points to it.
+
+What to do:
+
+- Keep `jobs = 4` (`.cargo/config.toml`) on a machine with nothing else
+  heavy running. With other builds, a WSL VM or IDEs open, use
+  `cargo build -j 2` (or `CARGO_BUILD_JOBS=2`). `bash scripts/setup --check`
+  prints the commit limit.
+- Let Windows manage the page file size, or make it larger: System →
+  Advanced system settings → Performance → Virtual memory.
+- Cap the WSL VM in `%UserProfile%\.wslconfig` (`[wsl2]` `memory=4GB`).
+- After a crash, delete the half-written metadata before rebuilding:
+  `cargo clean -p <crate named in the error>` (or the whole `target/`).
+
+CI's hosted Windows runners build with the same `jobs = 4`; goal 150 is
+done when 20 consecutive Windows CI builds pass with it.
 
 ## Distribution & Publish Policy
 
