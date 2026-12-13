@@ -99,7 +99,9 @@ pub(super) fn transform_worker_imports(code: &str, file_path: &str, root: &Path)
                 from = start + 1;
                 continue;
             };
-            let Some(end) = after[1..].find(quote_char) else { break };
+            let Some(end) = after[1..].find(quote_char) else {
+                break;
+            };
             let specifier = &after[1..1 + end];
             if quote_char == '`' && specifier.contains("${") {
                 from = start + 1;
@@ -109,7 +111,9 @@ pub(super) fn transform_worker_imports(code: &str, file_path: &str, root: &Path)
             // (the base has no parentheses); any options argument after it
             // (`{ type: 'module' }`) is kept.
             let rest_at = start + worker_pattern.len() + 1 + end + 1;
-            let Some(close) = result[rest_at..].find(')') else { break };
+            let Some(close) = result[rest_at..].find(')') else {
+                break;
+            };
             if !result[rest_at..rest_at + close].contains("import.meta.url") {
                 from = start + 1;
                 continue;
@@ -225,7 +229,10 @@ mod tests {
         let root = Path::new("/proj");
         let code = r#"const w = new Worker(new URL("./worker.ts", import.meta.url));"#;
         let out = transform_worker_imports(code, "/proj/src/app.tsx", root);
-        assert!(out.starts_with("const w = new Worker((function(u){"), "{out}");
+        assert!(
+            out.starts_with("const w = new Worker((function(u){"),
+            "{out}"
+        );
         assert!(out.ends_with(r#"})("/src/worker.js"));"#), "{out}");
 
         let code = r#"const w = new Worker(new URL("../lib/w.js", import.meta.url));"#;
@@ -238,12 +245,25 @@ mod tests {
         let root = Path::new("/proj");
         let code = r#"new Worker(new URL('./job.worker.ts', import.meta.url), { type: "module" }); new SharedWorker(new URL(`./s.ts`,import.meta.url));"#;
         let out = transform_worker_imports(code, "/proj/src/app.ts", root);
-        assert!(out.contains(r#"})("/src/job.worker.js"), { type: "module" });"#), "{out}");
-        assert!(out.contains(r#"new SharedWorker((function(u){"#) && out.contains(r#"})("/src/s.js"));"#), "{out}");
-        assert!(out.contains("pledge#worker") && out.contains("if(x!==u)throw"), "{out}");
+        assert!(
+            out.contains(r#"})("/src/job.worker.js"), { type: "module" });"#),
+            "{out}"
+        );
+        assert!(
+            out.contains(r#"new SharedWorker((function(u){"#)
+                && out.contains(r#"})("/src/s.js"));"#),
+            "{out}"
+        );
+        assert!(
+            out.contains("pledge#worker") && out.contains("if(x!==u)throw"),
+            "{out}"
+        );
         assert!(!out.contains("import.meta.url"), "{out}");
         // A `new URL` without `import.meta.url` is not a bundled worker.
         let code = r#"new Worker(new URL("./w.js", location.href));"#;
-        assert_eq!(transform_worker_imports(code, "/proj/src/app.ts", root), code);
+        assert_eq!(
+            transform_worker_imports(code, "/proj/src/app.ts", root),
+            code
+        );
     }
 }

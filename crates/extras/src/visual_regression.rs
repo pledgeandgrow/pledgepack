@@ -277,7 +277,10 @@ fn capture_screenshot(url: &str, width: u32, height: u32) -> Result<Vec<u8>> {
         .output()
         .map_err(|e| {
             let _ = std::fs::remove_dir_all(&workdir);
-            anyhow::anyhow!("failed to launch {}: {e}", pledgepack_core::display_path(&chrome))
+            anyhow::anyhow!(
+                "failed to launch {}: {e}",
+                pledgepack_core::display_path(&chrome)
+            )
         })?;
 
     let shot = std::fs::read(&out);

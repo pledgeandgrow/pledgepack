@@ -882,7 +882,14 @@ pub fn bundle_css_imports(css: &str, file_path: &str, root: &Path) -> (String, V
     if let Ok(c) = std::fs::canonicalize(file_path) {
         stack.push(c);
     }
-    let out = bundle_rec(css, Path::new(file_path), root, &canonical_root, &mut stack, &mut read);
+    let out = bundle_rec(
+        css,
+        Path::new(file_path),
+        root,
+        &canonical_root,
+        &mut stack,
+        &mut read,
+    );
     (out, read)
 }
 
@@ -901,9 +908,10 @@ fn bundle_rec(
     let mut out = String::with_capacity(css.len());
     for line in css.split_inclusive('\n') {
         let t = line.trim();
-        let spec = t.starts_with("@import").then(|| {
-            extract_import_path(t).or_else(|| extract_import_url(t))
-        }).flatten();
+        let spec = t
+            .starts_with("@import")
+            .then(|| extract_import_path(t).or_else(|| extract_import_url(t)))
+            .flatten();
         let Some(spec) = spec.filter(|s| !s.contains("://") && !s.starts_with("//")) else {
             out.push_str(line);
             continue;
@@ -1600,14 +1608,25 @@ mod bundle_imports_tests {
         let src = "@import './a.css';\n@import url(p.css) print;\n@import 'https://cdn/x.css';\n@import './p.css' layer(base);\n.m{x:4}\n";
         std::fs::write(&main, src).unwrap();
         let (out, read) = bundle_css_imports(src, main.to_str().unwrap(), &r.join("s"));
-        assert!(out.find(".b{x:2}").unwrap() < out.find(".a{x:1}").unwrap(), "{out}");
+        assert!(
+            out.find(".b{x:2}").unwrap() < out.find(".a{x:1}").unwrap(),
+            "{out}"
+        );
         assert!(out.contains("@media print {\n.p{x:3}"), "{out}");
         assert!(out.contains("@import 'https://cdn/x.css'"), "{out}");
         assert!(out.contains("layer(base)"), "{out}");
-        assert_eq!(out.matches(".a{x:1}").count(), 1, "cycle repeated a.css: {out}");
+        assert_eq!(
+            out.matches(".a{x:1}").count(),
+            1,
+            "cycle repeated a.css: {out}"
+        );
         assert_eq!(read.len(), 3, "{read:?}");
         // A file outside the root is never read.
-        let (out, _) = bundle_css_imports("@import '../outside.css';\n", main.to_str().unwrap(), &r.join("s"));
+        let (out, _) = bundle_css_imports(
+            "@import '../outside.css';\n",
+            main.to_str().unwrap(),
+            &r.join("s"),
+        );
         assert!(!out.contains(".leak"), "{out}");
     }
 }

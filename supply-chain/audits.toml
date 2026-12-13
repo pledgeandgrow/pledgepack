@@ -1,0 +1,14 @@
+
+# cargo-vet audits file
+#
+# ROADMAP-2 goal 185: reviews of third-party crates done for this project.
+# An entry certifies one version (`version = "x.y.z"`) or the change between
+# two (`delta = "x.y.z -> x.y.w"`, which certifies x.y.w when x.y.z is
+# certified). Each needs `who`, `criteria` (safe-to-deploy or safe-to-run)
+# and `notes` saying what was read. The in-repo gate
+# (`every_locked_crate_is_audited_or_exempted`) accepts these in place of an
+# exemption in config.toml.
+#
+# No audits yet: every locked crate is covered by a baseline exemption.
+
+[audits]

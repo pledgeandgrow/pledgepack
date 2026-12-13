@@ -1209,7 +1209,11 @@ mod fs_tests {
         let deadline = Instant::now() + WAIT;
         while let Some(left) = deadline.checked_duration_since(Instant::now()) {
             // Once one event arrived, a quiet second means the save is over.
-            let wait = if last.is_some() { left.min(Duration::from_secs(1)) } else { left };
+            let wait = if last.is_some() {
+                left.min(Duration::from_secs(1))
+            } else {
+                left
+            };
             match rx.recv_timeout(wait) {
                 Ok(e) if same_file(&e.path, file) || e.path == file => last = Some(e.kind),
                 Ok(_) => {}
@@ -1231,7 +1235,11 @@ mod fs_tests {
         fs::write(&tmp, "b").unwrap();
         fs::rename(&tmp, &file).unwrap();
         let kind = settled_kind(&rx, &file).expect("no event for the atomically saved file");
-        assert_ne!(kind, EventKind::Remove, "the saved file must not end up reported removed");
+        assert_ne!(
+            kind,
+            EventKind::Remove,
+            "the saved file must not end up reported removed"
+        );
         assert_eq!(fs::read_to_string(&file).unwrap(), "b");
     }
 
@@ -1248,7 +1256,11 @@ mod fs_tests {
         fs::write(&file, "b").unwrap();
         fs::remove_file(&backup).unwrap();
         let kind = settled_kind(&rx, &file).expect("no event for the rewritten file");
-        assert_ne!(kind, EventKind::Remove, "the rewritten file must not end up reported removed");
+        assert_ne!(
+            kind,
+            EventKind::Remove,
+            "the rewritten file must not end up reported removed"
+        );
     }
 
     /// `git mv a.ts A.ts` on a case-insensitive file system: the new
@@ -1265,7 +1277,10 @@ mod fs_tests {
             .unwrap()
             .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
             .collect();
-        assert!(names.contains(&"Button.ts".to_string()), "rename did not change the case: {names:?}");
+        assert!(
+            names.contains(&"Button.ts".to_string()),
+            "rename did not change the case: {names:?}"
+        );
         let ev = wait_for(&rx, |e| {
             e.path.file_name().is_some_and(|n| n == "Button.ts") && e.kind != EventKind::Remove
         })
@@ -1283,7 +1298,10 @@ mod fs_tests {
         }
         fs::create_dir_all(&deep).unwrap();
         let file = deep.join("long-path-module.ts");
-        assert!(file.to_string_lossy().len() > 260, "fixture path not past MAX_PATH");
+        assert!(
+            file.to_string_lossy().len() > 260,
+            "fixture path not past MAX_PATH"
+        );
         fs::write(&file, "a").unwrap();
         let rx = start(dir.path());
         fs::write(&file, "b").unwrap();

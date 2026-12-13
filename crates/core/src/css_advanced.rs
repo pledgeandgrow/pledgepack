@@ -629,8 +629,11 @@ pub fn polyfill_nesting(css: &str) -> String {
 pub fn dedupe_css_rules(css: &str) -> String {
     let items = parse_css_items(css);
     let key = |prelude: &str, body: &str| {
-        format!("{}{{{}}}", prelude.split_whitespace().collect::<Vec<_>>().join(" "),
-            body.split_whitespace().collect::<Vec<_>>().join(" "))
+        format!(
+            "{}{{{}}}",
+            prelude.split_whitespace().collect::<Vec<_>>().join(" "),
+            body.split_whitespace().collect::<Vec<_>>().join(" ")
+        )
     };
     let mut last: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
     for (i, it) in items.iter().enumerate() {
@@ -685,17 +688,25 @@ pub fn remove_unused_selectors(css: &str, used: &std::collections::HashSet<Strin
                 b'\\' => i += 2,
                 b'[' => {
                     // attribute selectors may contain dots in values
-                    while i < b.len() && b[i] != b']' { i += 1; }
+                    while i < b.len() && b[i] != b']' {
+                        i += 1;
+                    }
                 }
                 b'.' => {
                     let start = i + 1;
                     let mut j = start;
-                    while j < b.len() && (b[j].is_ascii_alphanumeric() || b[j] == b'_' || b[j] == b'-') { j += 1; }
+                    while j < b.len()
+                        && (b[j].is_ascii_alphanumeric() || b[j] == b'_' || b[j] == b'-')
+                    {
+                        j += 1;
+                    }
                     if j < b.len() && b[j] == b'\\' {
                         // escaped class (Tailwind `md\:flex`): never judged unused
                         return Vec::new();
                     }
-                    if j > start { out.push(sel[start..j].to_string()); }
+                    if j > start {
+                        out.push(sel[start..j].to_string());
+                    }
                     i = j;
                     continue;
                 }
@@ -711,7 +722,10 @@ pub fn remove_unused_selectors(css: &str, used: &std::collections::HashSet<Strin
             match c {
                 '(' | '[' => depth += 1,
                 ')' | ']' => depth -= 1,
-                ',' if depth == 0 => { out.push(&p[start..i]); start = i + 1; }
+                ',' if depth == 0 => {
+                    out.push(&p[start..i]);
+                    start = i + 1;
+                }
                 _ => {}
             }
         }
@@ -729,22 +743,34 @@ pub fn remove_unused_selectors(css: &str, used: &std::collections::HashSet<Strin
                     let inner = remove_unused_selectors(&b, used);
                     changed |= inner != b;
                     if !inner.trim().is_empty() {
-                        out.push_str(pt); out.push('{'); out.push_str(&inner); out.push('}');
+                        out.push_str(pt);
+                        out.push('{');
+                        out.push_str(&inner);
+                        out.push('}');
                     }
                     continue;
                 }
                 if pt.starts_with('@') {
-                    out.push_str(pt); out.push('{'); out.push_str(&b); out.push('}');
+                    out.push_str(pt);
+                    out.push('{');
+                    out.push_str(&b);
+                    out.push('}');
                     continue;
                 }
                 let kept: Vec<&str> = split_top_commas(pt)
                     .into_iter()
                     .filter(|sel| classes(sel).iter().all(|c| used.contains(c)))
                     .collect();
-                if kept.len() != split_top_commas(pt).len() { changed = true; }
-                if kept.is_empty() { continue; }
+                if kept.len() != split_top_commas(pt).len() {
+                    changed = true;
+                }
+                if kept.is_empty() {
+                    continue;
+                }
                 out.push_str(&kept.iter().map(|s| s.trim()).collect::<Vec<_>>().join(","));
-                out.push('{'); out.push_str(&b); out.push('}');
+                out.push('{');
+                out.push_str(&b);
+                out.push('}');
             }
         }
     }
@@ -1078,8 +1104,14 @@ mod tests {
         let out = remove_unused_selectors(css, &used);
         assert!(out.contains(".card{a:1}"), "{out}");
         assert!(!out.contains(".ghost{b:2}"), "{out}");
-        assert!(out.contains(".card .active{c:3}") && !out.contains(".card.ghost"), "{out}");
-        assert!(out.contains("h1{d:4}") && out.contains(".card{f:6}") && !out.contains("e:5"), "{out}");
+        assert!(
+            out.contains(".card .active{c:3}") && !out.contains(".card.ghost"),
+            "{out}"
+        );
+        assert!(
+            out.contains("h1{d:4}") && out.contains(".card{f:6}") && !out.contains("e:5"),
+            "{out}"
+        );
         assert!(out.contains("flex{g:7}"), "escaped classes are kept: {out}");
     }
 

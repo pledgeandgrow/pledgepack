@@ -21,11 +21,19 @@ pub fn validate_i18n_config(config: &I18nConfig) -> anyhow::Result<()> {
         let first = parts.next().unwrap_or("");
         (2..=8).contains(&first.len())
             && first.chars().all(|c| c.is_ascii_alphabetic())
-            && parts.all(|p| (1..=8).contains(&p.len()) && p.chars().all(|c| c.is_ascii_alphanumeric()))
+            && parts
+                .all(|p| (1..=8).contains(&p.len()) && p.chars().all(|c| c.is_ascii_alphanumeric()))
     }
-    for locale in config.locales.iter().chain(std::iter::once(&config.default_locale)) {
+    for locale in config
+        .locales
+        .iter()
+        .chain(std::iter::once(&config.default_locale))
+    {
         if !is_locale_tag(locale) {
-            anyhow::bail!("i18n locale `{}` is not a locale tag like `en` or `pt-BR`", locale.escape_debug());
+            anyhow::bail!(
+                "i18n locale `{}` is not a locale tag like `en` or `pt-BR`",
+                locale.escape_debug()
+            );
         }
     }
     let p = &config.message_pattern;
@@ -37,7 +45,10 @@ pub fn validate_i18n_config(config: &I18nConfig) -> anyhow::Result<()> {
     }
     let rest = p.replace("${locale}", "");
     if rest.contains("${") || rest.contains(['"', '\'', '`', '\\', '\n', '\r', '\0']) {
-        anyhow::bail!("i18n.messagePattern `{}` contains a character that is not allowed", p.escape_debug());
+        anyhow::bail!(
+            "i18n.messagePattern `{}` contains a character that is not allowed",
+            p.escape_debug()
+        );
     }
     if p.split('/').any(|seg| seg == "..") {
         anyhow::bail!("i18n.messagePattern `{p}` may not contain `..` segments");
@@ -64,7 +75,10 @@ pub fn resolve_locale_file(pattern: &str, locale: &str, root: &Path) -> anyhow::
     if let (Ok(real), Ok(real_root)) = (std::fs::canonicalize(&full), std::fs::canonicalize(root))
         && !real.starts_with(&real_root)
     {
-        anyhow::bail!("i18n message file {} resolves outside the project", full.display());
+        anyhow::bail!(
+            "i18n message file {} resolves outside the project",
+            full.display()
+        );
     }
     Ok(full)
 }
@@ -463,8 +477,18 @@ mod containment_tests {
         let root = std::env::temp_dir().join(format!("pp_i18n_{}", std::process::id()));
         std::fs::create_dir_all(&root).unwrap();
         let ok = resolve_locale_file("./locales/${locale}.json", "pt-BR", &root).unwrap();
-        assert!(ok.starts_with(&root) && ok.ends_with("locales/pt-BR.json"), "{ok:?}");
-        for locale in ["../../etc/passwd", "en/../../x", "", "e\"n", "a", "toolonglocale"] {
+        assert!(
+            ok.starts_with(&root) && ok.ends_with("locales/pt-BR.json"),
+            "{ok:?}"
+        );
+        for locale in [
+            "../../etc/passwd",
+            "en/../../x",
+            "",
+            "e\"n",
+            "a",
+            "toolonglocale",
+        ] {
             assert!(
                 resolve_locale_file("./locales/${locale}.json", locale, &root).is_err(),
                 "locale {locale:?} accepted"
@@ -479,7 +503,10 @@ mod containment_tests {
             "./messages.json",
             "./`${locale}`.json",
         ] {
-            assert!(resolve_locale_file(pattern, "en", &root).is_err(), "{pattern} accepted");
+            assert!(
+                resolve_locale_file(pattern, "en", &root).is_err(),
+                "{pattern} accepted"
+            );
         }
         let mut cfg = I18nConfig {
             locales: vec!["en".into(), "fr".into()],

@@ -25,11 +25,17 @@ Legend: `[ ]` open · `[~]` partial · `[x]` done.
 
 ## A. Output integrity & browser-side defenses
 
-1. [~] **CSP nonce mode.** Covered framework-side: the PledgeStack handler
+1. [x] **CSP nonce mode.** Covered framework-side: the PledgeStack handler
    generates a per-request nonce (`generateCspNonce`) and stamps it on every
    emitted `<script>` via `applyScriptSecurity`. Pledgepack's static output
    keeps hash-based CSP (nonces are meaningless without a per-request
-   server). Remaining: `script-src 'strict-dynamic'` evaluation.
+   server). Done: `script-src 'strict-dynamic'` was evaluated and shipped
+   as `csp: 'strict-dynamic'` (ROADMAP-2 goal 177): one hashed bootstrap
+   instead of a file allowlist; every route's lazy chunk loads under it in
+   Chromium, as `<meta>` and as a header, with SRI and Trusted Types still
+   enforced, and a plain build under the same header is blocked
+   (`strict_dynamic_csp_loads_every_route_in_the_browser`, ran locally
+   2026-12-13 in Chrome).
 2. [x] **CSP violation reporting.** `security.reportUri` emits a
    `report-uri` directive in the generated CSP; the dev server exposes
    `POST /__pledge_csp_report` (body-capped, logs to dev console). The
@@ -440,9 +446,18 @@ Legend: `[ ]` open · `[~]` partial · `[x]` done.
     the first-run security setup, so pledgepack ships no `security init`
     subcommand. Proof: `docs_only_reference_real_commands` (no doc names a
     command that does not exist).
-93. [ ] **Browser e2e for controls.** Headless tests proving CSP blocks,
+93. [x] **Browser e2e for controls.** Headless tests proving CSP blocks,
     SRI blocks, and the token gate denies — controls verified end-to-end,
     not just by unit test.
+    Done: in Chromium (Playwright with the installed Chrome or Edge, no
+    browser download), an injected inline script is blocked by the built
+    CSP and reported, a changed bundle is refused by SRI and Trusted Types
+    refuse a raw `innerHTML` (`built_csp_sri_and_trusted_types_hold_in_the_browser`);
+    `pledge dev` with an access token answers 401 without it or with a wrong
+    one (the page's code never runs), serves the page with `?token=`, keeps
+    working through the HttpOnly cookie it sets, and still refuses another
+    browser profile (`dev_token_gate_denies_the_browser_without_the_token`).
+    Ran locally 2026-12-13 (Windows, Chrome). Skips where no browser exists.
 94. [x] **Adversarial fixture corpus.** Committed directory of hostile
     filenames/configs (`[a";evil()//]/`, `x</script>.ts`) exercised by every
     escaping test — regressions can't slip.

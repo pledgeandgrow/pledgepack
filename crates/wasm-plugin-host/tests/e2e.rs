@@ -911,6 +911,9 @@ fn runaway_wasm_plugins_are_stopped_with_a_clear_error() {
         .to_string();
     assert!(err.contains("output limit"), "{err}");
     // The instance is still usable for normal work afterwards.
-    let ok = plugin.transform("const a = 1;", "a.js", None).unwrap().unwrap();
+    let ok = plugin
+        .transform("const a = 1;", "a.js", None)
+        .unwrap()
+        .unwrap();
     assert!(ok.code.contains("transformed by test-plugin"));
 }

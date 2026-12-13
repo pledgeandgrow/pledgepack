@@ -57,7 +57,11 @@ pub struct BundleReport {
 
 fn strings(v: &Value) -> Vec<String> {
     v.as_array()
-        .map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect())
+        .map(|a| {
+            a.iter()
+                .filter_map(|x| x.as_str().map(String::from))
+                .collect()
+        })
         .unwrap_or_default()
 }
 
@@ -81,7 +85,9 @@ pub fn report_from_manifest(manifest_path: &Path) -> Result<BundleReport> {
     let mut entry_files: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
     if let Some(entries) = m["entries"].as_object() {
         for (id, e) in entries {
-            let Some(own) = e["file"].as_str() else { continue };
+            let Some(own) = e["file"].as_str() else {
+                continue;
+            };
             kinds.insert(own.to_string(), "entry".into());
             let mut closure: Vec<String> = strings(&e["imports"]);
             closure.push(own.to_string());
@@ -118,7 +124,9 @@ pub fn report_from_manifest(manifest_path: &Path) -> Result<BundleReport> {
         Ok(s)
     };
     for r in m["routes"].as_array().into_iter().flatten() {
-        let Some(path) = r["path"].as_str() else { continue };
+        let Some(path) = r["path"].as_str() else {
+            continue;
+        };
         let mut files: Vec<String> = strings(&r["preload"]);
         for a in r["client_assets"].as_array().into_iter().flatten() {
             if a["kind"] == "style"
@@ -135,7 +143,10 @@ pub fn report_from_manifest(manifest_path: &Path) -> Result<BundleReport> {
             let s = size_of(f)?;
             total.raw += s.raw;
             total.brotli += s.brotli;
-            route_files.entry(f.clone()).or_default().insert(path.to_string());
+            route_files
+                .entry(f.clone())
+                .or_default()
+                .insert(path.to_string());
         }
         routes.push(ReportRoute {
             path: path.to_string(),
@@ -293,7 +304,10 @@ mod tests {
 
         let html = render_html(&report);
         assert!(html.contains("\"schema_version\":1"));
-        assert!(!html.contains("src=\"http"), "the page must be self-contained");
+        assert!(
+            !html.contains("src=\"http"),
+            "the page must be self-contained"
+        );
     }
 
     #[test]

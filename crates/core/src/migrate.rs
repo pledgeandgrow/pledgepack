@@ -30,7 +30,11 @@ pub struct MigrationResult {
 /// `pledge migrate`; [`retire_keys`] removes them.
 pub const RETIRED_KEYS: &[(&str, &str, &str)] = &[
     ("federation", "0.6.0", "module federation"),
-    ("graphql", "0.6.0", "GraphQL type generation (`build --codegen`)"),
+    (
+        "graphql",
+        "0.6.0",
+        "GraphQL type generation (`build --codegen`)",
+    ),
 ];
 
 /// Remove [`RETIRED_KEYS`] from the project's JSON config file
@@ -72,7 +76,9 @@ pub fn retire_keys(root: &Path, dry_run: bool) -> Result<Vec<String>> {
     let mut removed = Vec::new();
     for (key, version, what) in RETIRED_KEYS {
         if obj.remove(*key).is_some() {
-            removed.push(format!("removed `{key}` from {name} ({what}, removed in {version})"));
+            removed.push(format!(
+                "removed `{key}` from {name} ({what}, removed in {version})"
+            ));
         }
     }
     if !removed.is_empty() && !dry_run {
@@ -82,6 +88,115 @@ pub fn retire_keys(root: &Path, dry_run: bool) -> Result<Vec<String>> {
         pledgepack_cache::atomic_write(&path, out.as_bytes())?;
     }
     Ok(removed)
+}
+
+/// CLI flags removed since 0.5.0 (ROADMAP-2 goal 197):
+/// `(command, flag, version, what)`. Passing one is an error naming
+/// `pledge migrate` ([`retired_flag_error`]); `migrate` removes it from
+/// `package.json` scripts ([`retire_flags`]).
+pub const RETIRED_FLAGS: &[(&str, &str, &str, &str)] =
+    &[("build", "--codegen", "0.6.0", "GraphQL type generation")];
+
+/// The error for a command line that passes a [`RETIRED_FLAGS`] flag to its
+/// command, or `None`. `args` excludes the program name.
+pub fn retired_flag_error(args: &[String]) -> Option<String> {
+    for (command, flag, version, what) in RETIRED_FLAGS {
+        let Some(at) = args.iter().position(|a| a == command) else {
+            continue;
+        };
+        if args[at + 1..]
+            .iter()
+            .any(|a| a == flag || a.starts_with(&format!("{flag}=")))
+        {
+            return Some(format!(
+                "`{command} {flag}` was removed in {version} ({what}). \
+                 Run `pledge migrate` to remove it from package.json scripts."
+            ));
+        }
+    }
+    None
+}
+
+/// `script` with every [`RETIRED_FLAGS`] flag removed from the `pledge` /
+/// `pledgepack` commands it runs, or `None` when there is nothing to remove.
+fn strip_retired_flags(script: &str) -> Option<String> {
+    let tokens: Vec<&str> = script.split_whitespace().collect();
+    let runs_pledge = tokens.iter().any(|t| {
+        let t = t.trim_end_matches(".exe");
+        t == "pledge" || t == "pledgepack" || t.ends_with("/pledge") || t.ends_with("/pledgepack")
+    });
+    if !runs_pledge {
+        return None;
+    }
+    let mut out = script.to_string();
+    let mut changed = false;
+    for (command, flag, _, _) in RETIRED_FLAGS {
+        if !tokens.contains(command) {
+            continue;
+        }
+        // Remove `<ws>flag` and `<ws>flag=value` where the token ends at
+        // whitespace or the end of the script.
+        loop {
+            let found = out.match_indices(flag).find(|(i, _)| {
+                let before_ok = *i > 0 && out[..*i].ends_with(char::is_whitespace);
+                let rest = &out[i + flag.len()..];
+                before_ok
+                    && (rest.is_empty()
+                        || rest.starts_with(char::is_whitespace)
+                        || rest.starts_with('='))
+            });
+            let Some((i, _)) = found else { break };
+            let mut end = i + flag.len();
+            if out[end..].starts_with('=') {
+                end += out[end..]
+                    .find(char::is_whitespace)
+                    .unwrap_or(out.len() - end);
+            }
+            let start = out[..i].trim_end_matches(char::is_whitespace).len();
+            out.replace_range(start..end, "");
+            changed = true;
+        }
+    }
+    changed.then_some(out)
+}
+
+/// Remove [`RETIRED_FLAGS`] from the `pledge`/`pledgepack` commands in
+/// `package.json` scripts (ROADMAP-2 goal 197), keeping a `.bak` copy.
+/// Only the changed script strings are rewritten; the rest of the file is
+/// left byte for byte. Returns one line per changed script.
+pub fn retire_flags(root: &Path, dry_run: bool) -> Result<Vec<String>> {
+    let path = root.join("package.json");
+    let Ok(content) = std::fs::read_to_string(&path) else {
+        return Ok(Vec::new());
+    };
+    let Ok(Value::Object(pkg)) = serde_json::from_str::<Value>(&content) else {
+        return Ok(Vec::new());
+    };
+    let Some(Value::Object(scripts)) = pkg.get("scripts") else {
+        return Ok(Vec::new());
+    };
+    let mut out = content.clone();
+    let mut lines = Vec::new();
+    for (name, script) in scripts {
+        let Some(old) = script.as_str() else { continue };
+        let Some(new) = strip_retired_flags(old) else {
+            continue;
+        };
+        let (old_json, new_json) = (serde_json::to_string(old)?, serde_json::to_string(&new)?);
+        if out.matches(&old_json).count() != 1 {
+            lines.push(format!(
+                "package.json script `{name}` uses a removed flag; edit it by hand: {new}"
+            ));
+            continue;
+        }
+        out = out.replacen(&old_json, &new_json, 1);
+        lines.push(format!("package.json script `{name}`: `{old}` → `{new}`"));
+    }
+    if out != content && !dry_run {
+        std::fs::copy(&path, root.join("package.json.bak"))?;
+        pledgepack_cache::atomic_write(&path, out.as_bytes())?;
+    }
+    Ok(lines)
 }
 
 /// Rename a legacy config file to its supported name (ROADMAP goal 30):
@@ -97,7 +212,9 @@ pub fn rename_legacy_config(root: &Path, dry_run: bool) -> Result<Vec<String>> {
             continue;
         }
         if to.exists() {
-            lines.push(format!("kept {old}: {new} already exists — merge them by hand"));
+            lines.push(format!(
+                "kept {old}: {new} already exists — merge them by hand"
+            ));
             continue;
         }
         if !dry_run {
@@ -1095,6 +1212,46 @@ module.exports = {
         assert!(migrate_config(dir.path()).is_err());
     }
 
+    /// ROADMAP-2 goal 197: every CLI flag removed since 0.5.0 is refused
+    /// with a pointer to `migrate`, and `migrate` removes it from
+    /// package.json scripts without touching anything else in the file.
+    #[test]
+    fn migrate_removes_every_retired_flag_from_package_scripts() {
+        let args = |s: &str| s.split(' ').map(String::from).collect::<Vec<_>>();
+        for (command, flag, version, _) in RETIRED_FLAGS {
+            let err = retired_flag_error(&args(&format!("--policy p.json {command} {flag}")))
+                .expect("refused");
+            assert!(err.contains(flag) && err.contains(version), "{err}");
+            assert!(err.contains("pledge migrate"), "{err}");
+            assert!(retired_flag_error(&args(&format!("{command} {flag}=x"))).is_some());
+            // The same word elsewhere is not the flag.
+            assert!(retired_flag_error(&args(&format!("{flag} {command}"))).is_none());
+
+            let pkg = format!(
+                "{{\n  \"name\": \"app\",\n  \"scripts\": {{\n    \"build\": \"pledge {command} {flag} --minify\",\n    \"ci\": \"tsc && pledgepack {command} {flag}\",\n    \"other\": \"tool {flag}\"\n  }}\n}}\n"
+            );
+            let dir = project(&[("package.json", &pkg)]);
+            let lines = retire_flags(dir.path(), true).unwrap();
+            assert_eq!(lines.len(), 2, "{lines:?}");
+            assert_eq!(
+                std::fs::read_to_string(dir.path().join("package.json")).unwrap(),
+                pkg,
+                "dry run wrote"
+            );
+            retire_flags(dir.path(), false).unwrap();
+            let after = std::fs::read_to_string(dir.path().join("package.json")).unwrap();
+            assert_eq!(
+                after,
+                pkg.replace(&format!(" {flag} --minify"), " --minify")
+                    .replace(&format!("{command} {flag}\""), &format!("{command}\""))
+            );
+            // A script that does not run pledge keeps the word.
+            assert!(after.contains(&format!("tool {flag}")), "{after}");
+            assert!(dir.path().join("package.json.bak").exists());
+            assert!(retire_flags(dir.path(), false).unwrap().is_empty());
+        }
+    }
+
     /// ROADMAP goals 26, 197: every key removed since 0.5.0 makes the config
     /// fail to load with a pointer to `migrate`, and `migrate` removes it.
     #[test]
@@ -1104,7 +1261,9 @@ module.exports = {
                 "pledge.json",
                 &format!(r#"{{ "entry": ["src/main.ts"], "{key}": {{ "x": 1 }} }}"#),
             )]);
-            let err = crate::config::PledgeConfig::load(dir.path()).unwrap_err().to_string();
+            let err = crate::config::PledgeConfig::load(dir.path())
+                .unwrap_err()
+                .to_string();
             assert!(err.contains(key) && err.contains("pledge migrate"), "{err}");
             assert!(err.contains(version), "{err}");
             // Dry run reports and writes nothing.
@@ -1118,7 +1277,10 @@ module.exports = {
             assert!(dir.path().join("pledge.json.bak").exists());
         }
         // A TS config is not rewritten; the user is told to edit it.
-        let dir = project(&[("pledge.config.ts", "export default { graphql: { schema: 'x' } }")]);
+        let dir = project(&[(
+            "pledge.config.ts",
+            "export default { graphql: { schema: 'x' } }",
+        )]);
         let err = retire_keys(dir.path(), false).unwrap_err().to_string();
         assert!(err.contains("graphql") && err.contains("by hand"), "{err}");
     }

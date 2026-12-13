@@ -60,8 +60,7 @@ fn strip_quoted(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     let mut chars = s.chars().peekable();
     while let Some(c) = chars.next() {
-        if matches!(c, '"' | '`') || (c == '\'' && !out.ends_with(|p: char| p.is_alphanumeric()))
-        {
+        if matches!(c, '"' | '`') || (c == '\'' && !out.ends_with(|p: char| p.is_alphanumeric())) {
             out.push(c);
             out.push_str("<text>");
             for d in chars.by_ref() {
@@ -86,7 +85,8 @@ fn strip_quoted(s: &str) -> String {
 fn scrub_paths(line: &str) -> String {
     line.split(' ')
         .map(|tok| {
-            let t = tok.trim_matches(|c: char| matches!(c, '(' | ')' | ',' | ':' | ';' | '[' | ']'));
+            let t =
+                tok.trim_matches(|c: char| matches!(c, '(' | ')' | ',' | ':' | ';' | '[' | ']'));
             let b = t.as_bytes();
             let absolute = t.starts_with('/')
                 || t.starts_with("\\\\")
@@ -220,13 +220,28 @@ mod tests {
         let env = vec!["s3cr3t-token-value".to_string(), "1".to_string()];
         let msg = "failed at C:\\Users\\me\\app\\src\\a.ts and /home/me/app/b.ts: \
                    `let password = 'hunter2';` token s3cr3t-token-value, \"quoted\" 1 ok";
-        let r = report(msg, Some(("crates/core/src/engine.rs", 10, 5)), "build", &env);
-        for leak in ["Users", "/home/me", "hunter2", "s3cr3t", "let password", "quoted"] {
+        let r = report(
+            msg,
+            Some(("crates/core/src/engine.rs", 10, 5)),
+            "build",
+            &env,
+        );
+        for leak in [
+            "Users",
+            "/home/me",
+            "hunter2",
+            "s3cr3t",
+            "let password",
+            "quoted",
+        ] {
             assert!(!r.contains(leak), "{leak} leaked: {r}");
         }
         assert!(r.contains("<path>"), "{r}");
         assert!(r.contains("<env>"), "{r}");
-        assert!(r.contains("location: crates/core/src/engine.rs:10:5"), "{r}");
+        assert!(
+            r.contains("location: crates/core/src/engine.rs:10:5"),
+            "{r}"
+        );
         assert!(r.contains("command: build"), "{r}");
         assert!(r.contains("1 ok"), "short env values are kept: {r}");
     }
@@ -234,11 +249,21 @@ mod tests {
     #[test]
     fn registry_locations_keep_only_the_crate_and_file() {
         assert_eq!(
-            location("C:\\Users\\me\\.cargo\\registry\\src\\idx\\oxc-1.0\\src\\lib.rs", 3, 4),
+            location(
+                "C:\\Users\\me\\.cargo\\registry\\src\\idx\\oxc-1.0\\src\\lib.rs",
+                3,
+                4
+            ),
             "oxc-1.0/src/lib.rs:3:4"
         );
-        assert_eq!(location("/home/me/.cargo/registry/src/idx/foo-2/src/a.rs", 1, 1), "foo-2/src/a.rs:1:1");
-        assert_eq!(location("crates/cli/src/main.rs", 7, 1), "crates/cli/src/main.rs:7:1");
+        assert_eq!(
+            location("/home/me/.cargo/registry/src/idx/foo-2/src/a.rs", 1, 1),
+            "foo-2/src/a.rs:1:1"
+        );
+        assert_eq!(
+            location("crates/cli/src/main.rs", 7, 1),
+            "crates/cli/src/main.rs:7:1"
+        );
     }
 
     #[test]

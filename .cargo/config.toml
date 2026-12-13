@@ -4,5 +4,10 @@
 # jobs keep peak memory under ~8 GB; together with the slimmer dev debug
 # info in Cargo.toml ([profile.dev]) the full suite runs without flags.
 # Override per run with `cargo test -j N` or CARGO_BUILD_JOBS.
+# ROADMAP-2 goal 150: the intermittent rustc "crash" on Windows
+# (STATUS_STACK_BUFFER_OVERRUN, then "invalid metadata") is an allocation
+# failure when the commit limit runs out, not a rustc bug; see
+# CONTRIBUTING.md ("Windows: rustc crashes under parallel builds") for the
+# evidence and what to do. Use -j 2 when other heavy processes run.
 [build]
 jobs = 4

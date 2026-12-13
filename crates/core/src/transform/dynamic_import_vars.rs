@@ -34,7 +34,13 @@ impl<'a> Visit<'a> for Finder {
             let quasis = t
                 .quasis
                 .iter()
-                .map(|q| q.value.cooked.as_ref().map(|c| c.to_string()).unwrap_or_default())
+                .map(|q| {
+                    q.value
+                        .cooked
+                        .as_ref()
+                        .map(|c| c.to_string())
+                        .unwrap_or_default()
+                })
                 .collect();
             self.found.push((it.span.start, it.span.end, quasis));
         }
@@ -121,7 +127,11 @@ pub(super) fn apply(
             quasis
                 .iter()
                 .enumerate()
-                .map(|(i, q)| if i == 0 { q.clone() } else { format!("${{…}}{q}") })
+                .map(|(i, q)| if i == 0 {
+                    q.clone()
+                } else {
+                    format!("${{…}}{q}")
+                })
                 .collect::<String>()
         );
         let glob = quasis.join("*");
@@ -141,18 +151,24 @@ pub(super) fn apply(
         let root_glob_path = normalize(&root_rel_dir.join(&glob));
         anyhow::ensure!(
             !root_glob_path.as_os_str().is_empty()
-                && !root_rel_dir.join(&glob).components().fold(0i32, |depth, c| {
-                    match c {
-                        Component::ParentDir => depth - 1,
-                        Component::Normal(_) => depth + 1,
-                        _ => depth,
-                    }
-                }) < 0,
+                && !root_rel_dir
+                    .join(&glob)
+                    .components()
+                    .fold(0i32, |depth, c| {
+                        match c {
+                            Component::ParentDir => depth - 1,
+                            Component::Normal(_) => depth + 1,
+                            _ => depth,
+                        }
+                    })
+                    < 0,
             "{display}: {shown} points outside the project"
         );
         let root_glob = crate::normalize_path(&root_glob_path);
         anyhow::ensure!(
-            declared.iter().any(|d| d.trim_start_matches("./") == root_glob),
+            declared
+                .iter()
+                .any(|d| d.trim_start_matches("./") == root_glob),
             "{display}: {shown} loads files matching `{root_glob}`, which is not declared. \
              Add \"{root_glob}\" to build.dynamicImportGlobs to allow it."
         );
@@ -244,14 +260,26 @@ mod tests {
         assert!(ret.diagnostics.is_empty(), "{:?}", ret.diagnostics);
         let importer = root.join("src/main.ts");
         let declared: Vec<String> = declared.iter().map(|s| s.to_string()).collect();
-        apply(&ret.program, src, importer.to_str().unwrap(), root, &declared)
+        apply(
+            &ret.program,
+            src,
+            importer.to_str().unwrap(),
+            root,
+            &declared,
+        )
     }
 
     #[test]
     fn template_imports_are_limited_to_declared_globs() {
         let t = tempfile::tempdir().unwrap();
         let root = t.path();
-        for f in ["src/locales/en.json", "src/locales/fr.json", "src/locales/x.ts", "src/locales/deep/de.json", "shared/a.json"] {
+        for f in [
+            "src/locales/en.json",
+            "src/locales/fr.json",
+            "src/locales/x.ts",
+            "src/locales/deep/de.json",
+            "shared/a.json",
+        ] {
             let p = root.join(f);
             std::fs::create_dir_all(p.parent().unwrap()).unwrap();
             std::fs::write(p, "{}").unwrap();
@@ -260,9 +288,15 @@ mod tests {
 
         // Allowed: declared glob → map of exactly the matching files.
         let out = run(src, root, &["src/locales/*.json"]).unwrap().unwrap();
-        assert!(out.contains(r#""./locales/en.json": () => import("./locales/en.json")"#), "{out}");
+        assert!(
+            out.contains(r#""./locales/en.json": () => import("./locales/en.json")"#),
+            "{out}"
+        );
         assert!(out.contains(r#""./locales/fr.json""#), "{out}");
-        assert!(!out.contains("x.ts") && !out.contains("deep"), "one segment only: {out}");
+        assert!(
+            !out.contains("x.ts") && !out.contains("deep"),
+            "one segment only: {out}"
+        );
         assert!(out.contains("`./locales/${lang}.json`"), "{out}");
         assert_eq!(out.lines().count(), src.lines().count());
 
@@ -270,22 +304,48 @@ mod tests {
         let out = run("import(`../shared/${n}.json`);", root, &["shared/*.json"])
             .unwrap()
             .unwrap();
-        assert!(out.contains(r#""../shared/a.json": () => import("../shared/a.json")"#), "{out}");
+        assert!(
+            out.contains(r#""../shared/a.json": () => import("../shared/a.json")"#),
+            "{out}"
+        );
 
         // Refused patterns.
         for (src, declared, why) in [
             ("import(`./locales/${l}.json`);", &[][..], "not declared"),
-            ("import(`./locales/${l}.json`);", &["src/other/*.json"][..], "not declared"),
-            ("import(`${base}/x.json`);", &[][..], "must start with ./ or ../"),
-            ("import(`./locales/${l}`);", &["src/locales/*"][..], "file extension"),
-            ("import(`./locales/${a}${b}.json`);", &["src/locales/**.json"][..], "adjacent"),
-            ("import(`../../../${x}.json`);", &["*.json"][..], "outside the project"),
+            (
+                "import(`./locales/${l}.json`);",
+                &["src/other/*.json"][..],
+                "not declared",
+            ),
+            (
+                "import(`${base}/x.json`);",
+                &[][..],
+                "must start with ./ or ../",
+            ),
+            (
+                "import(`./locales/${l}`);",
+                &["src/locales/*"][..],
+                "file extension",
+            ),
+            (
+                "import(`./locales/${a}${b}.json`);",
+                &["src/locales/**.json"][..],
+                "adjacent",
+            ),
+            (
+                "import(`../../../${x}.json`);",
+                &["*.json"][..],
+                "outside the project",
+            ),
         ] {
             let e = run(src, root, declared).unwrap_err().to_string();
             assert!(e.contains(why), "{src}: {e}");
         }
 
         // Plain dynamic imports are untouched.
-        assert_eq!(run("import('./locales/en.json');", root, &[]).unwrap(), None);
+        assert_eq!(
+            run("import('./locales/en.json');", root, &[]).unwrap(),
+            None
+        );
     }
 }

@@ -602,7 +602,10 @@ load("../index").then(
     );
     let out = build_and_run(r, "entry-0");
     assert!(out.contains("LOCALE:Bonjour"), "{out}");
-    assert!(out.contains("REFUSED:no module for dynamic import ./locales/../index.json"), "{out}");
+    assert!(
+        out.contains("REFUSED:no module for dynamic import ./locales/../index.json"),
+        "{out}"
+    );
     assert!(!out.contains("ESCAPED"), "{out}");
 
     write(
@@ -611,7 +614,10 @@ load("../index").then(
         "export default { entry: ['src/index.ts'], outDir: '.pledge' };\n",
     );
     let out = pledge(r, &["build"]);
-    assert!(!out.status.success(), "an undeclared glob must fail the build");
+    assert!(
+        !out.status.success(),
+        "an undeclared glob must fail the build"
+    );
     assert!(
         text(&out).contains("Add \"src/locales/*.json\" to build.dynamicImportGlobs"),
         "{}",
@@ -679,7 +685,11 @@ console.log("OUT:" + live());
         "src/index.ts",
         "import { live } from \"./lib\";\nconsole.log(\"OUT:\" + live());\n",
     );
-    write(clean.path(), "src/lib/index.ts", "export { live } from \"./live\";\n");
+    write(
+        clean.path(),
+        "src/lib/index.ts",
+        "export { live } from \"./live\";\n",
+    );
     write(
         clean.path(),
         "src/lib/live.ts",
@@ -701,7 +711,10 @@ console.log("OUT:" + live());
         "dead code survived: {dead_bytes} bytes vs {clean_bytes} for the live-only build"
     );
     let mut bundle = String::new();
-    for e in std::fs::read_dir(dead.path().join(".pledge")).unwrap().flatten() {
+    for e in std::fs::read_dir(dead.path().join(".pledge"))
+        .unwrap()
+        .flatten()
+    {
         if e.file_name().to_string_lossy().ends_with(".js") {
             bundle.push_str(&std::fs::read_to_string(e.path()).unwrap());
         }
@@ -721,7 +734,11 @@ fn tree(dir: &Path) -> Vec<(String, Vec<u8>)> {
             if p.is_dir() {
                 stack.push(p);
             } else {
-                let rel = p.strip_prefix(dir).unwrap().to_string_lossy().replace('\\', "/");
+                let rel = p
+                    .strip_prefix(dir)
+                    .unwrap()
+                    .to_string_lossy()
+                    .replace('\\', "/");
                 out.push((rel, std::fs::read(&p).unwrap()));
             }
         }
@@ -749,11 +766,19 @@ fn unicode_and_long_paths_build_identically_everywhere() {
         ("src/ünïcødé/style.css".into(), ".café::before { content: 'é' }\n".into()),
     ];
     let build = |root: &Path| {
-        write(root, "pledge.config.ts", "export default { entry: ['src/index.ts'], outDir: 'dist', cache: { enabled: false } };\n");
+        write(
+            root,
+            "pledge.config.ts",
+            "export default { entry: ['src/index.ts'], outDir: 'dist', cache: { enabled: false } };\n",
+        );
         for (p, body) in &files {
             write(root, p, body);
         }
-        write(root, "src/index.ts", &(files[0].1.clone() + "import './ünïcødé/style.css';\n"));
+        write(
+            root,
+            "src/index.ts",
+            &(files[0].1.clone() + "import './ünïcødé/style.css';\n"),
+        );
         let o = pledge(root, &["build"]);
         assert!(o.status.success(), "{}", text(&o));
         tree(&root.join("dist"))
@@ -762,7 +787,10 @@ fn unicode_and_long_paths_build_identically_everywhere() {
     let b = tempfile::tempdir().unwrap();
     let b_root = b.path().join("a deeper root with spaces").join("ünïcødé");
     let long_abs = a.path().join("src").join(&long_dir).join("deep.ts");
-    assert!(long_abs.to_string_lossy().len() > 260, "the fixture path is not long enough");
+    assert!(
+        long_abs.to_string_lossy().len() > 260,
+        "the fixture path is not long enough"
+    );
     let out_a = build(a.path());
     let out_b = build(&b_root);
     assert!(!out_a.is_empty());
@@ -771,7 +799,11 @@ fn unicode_and_long_paths_build_identically_everywhere() {
     for ((n, x), (_, y)) in out_a.iter().zip(&out_b) {
         assert!(x == y, "{n} differs between roots");
     }
-    let js: String = out_a.iter().filter(|(n, _)| n.ends_with(".js")).map(|(_, b)| String::from_utf8_lossy(b).to_string()).collect();
+    let js: String = out_a
+        .iter()
+        .filter(|(n, _)| n.ends_with(".js"))
+        .map(|(_, b)| String::from_utf8_lossy(b).to_string())
+        .collect();
     for s in ["crème brûlée", "こんにちは", "😀 ok", "deep"] {
         assert!(js.contains(s), "{s} missing from the output");
     }
@@ -790,8 +822,14 @@ fn unicode_and_long_paths_build_identically_everywhere() {
         std::fs::create_dir_all(golden.parent().unwrap()).unwrap();
         std::fs::write(&golden, format!("{digest}\n")).unwrap();
     }
-    let want = std::fs::read_to_string(&golden).expect("golden digest (run with PLEDGE_UPDATE_SNAPSHOTS=1)");
-    assert_eq!(digest, want.trim(), "output differs from the golden built on another OS; files: {:?}", names(&out_a));
+    let want = std::fs::read_to_string(&golden)
+        .expect("golden digest (run with PLEDGE_UPDATE_SNAPSHOTS=1)");
+    assert_eq!(
+        digest,
+        want.trim(),
+        "output differs from the golden built on another OS; files: {:?}",
+        names(&out_a)
+    );
 }
 
 /// A directory link, as pnpm makes them: a junction on Windows (no
@@ -845,7 +883,9 @@ fn pnpm_duplicate_package_copies_are_bundled_once_and_versions_reported() {
             &format!("{base}/{owner}"),
             owner,
             "1.0.0",
-            &format!("var c = require('c'); var d = require('d');\nexports.{owner} = function () {{ return c.c() + ':' + d.d(); }};\n"),
+            &format!(
+                "var c = require('c'); var d = require('d');\nexports.{owner} = function () {{ return c.c() + ':' + d.d(); }};\n"
+            ),
         );
         // pnpm links each dependency from the store; the copies are real
         // directories per peer variant.
@@ -853,9 +893,17 @@ fn pnpm_duplicate_package_copies_are_bundled_once_and_versions_reported() {
         pkg(&c_dir, "c", "1.0.0", c_body);
         link_dir(&r.join(&c_dir), &r.join(format!("{base}/c")));
         let d_dir = format!("{store}/d@{d_version}/node_modules/d");
-        pkg(&d_dir, "d", d_version, &format!("exports.d = function () {{ return 'd{d_version}'; }};\n"));
+        pkg(
+            &d_dir,
+            "d",
+            d_version,
+            &format!("exports.d = function () {{ return 'd{d_version}'; }};\n"),
+        );
         link_dir(&r.join(&d_dir), &r.join(format!("{base}/d")));
-        link_dir(&r.join(format!("{base}/{owner}")), &r.join(format!("node_modules/{owner}")));
+        link_dir(
+            &r.join(format!("{base}/{owner}")),
+            &r.join(format!("node_modules/{owner}")),
+        );
     }
     write(
         r,
@@ -867,10 +915,15 @@ fn pnpm_duplicate_package_copies_are_bundled_once_and_versions_reported() {
     assert!(out.status.success(), "{}", text(&out));
     let report = text(&out);
     assert!(
-        report.contains("Package d is bundled in 2 versions") && report.contains("1.0.0") && report.contains("2.0.0"),
+        report.contains("Package d is bundled in 2 versions")
+            && report.contains("1.0.0")
+            && report.contains("2.0.0"),
         "version split not reported:\n{report}"
     );
-    assert!(!report.contains("Package c is bundled"), "identical copies reported as versions:\n{report}");
+    assert!(
+        !report.contains("Package c is bundled"),
+        "identical copies reported as versions:\n{report}"
+    );
 
     let mut js = String::new();
     for e in std::fs::read_dir(r.join(".pledge")).unwrap().flatten() {
@@ -878,11 +931,18 @@ fn pnpm_duplicate_package_copies_are_bundled_once_and_versions_reported() {
             js.push_str(&std::fs::read_to_string(e.path()).unwrap());
         }
     }
-    assert_eq!(js.matches("C_SINGLETON").count(), 1, "c bundled more than once:\n{js}");
+    assert_eq!(
+        js.matches("C_SINGLETON").count(),
+        1,
+        "c bundled more than once:\n{js}"
+    );
 
     // Behaviour: one evaluation of c, both versions of d.
     let run = build_and_run(r, "entry");
-    assert!(run.contains("OUT C_SINGLETON:d1.0.0 C_SINGLETON:d2.0.0 1"), "{run}");
+    assert!(
+        run.contains("OUT C_SINGLETON:d1.0.0 C_SINGLETON:d2.0.0 1"),
+        "{run}"
+    );
 }
 
 /// Copy the vendored real packages (`tests/fixtures/real_packages`) into
@@ -934,14 +994,26 @@ fn browser_field_and_side_effects_hold_on_real_packages() {
         "import { nanoid } from 'nanoid';\nimport pc from 'picocolors';\nimport createDebug from 'debug';\nconst log = createDebug('app');\nconsole.log('OUT', nanoid(12).length, pc.red('plain'), pc.isColorSupported, typeof log, typeof createDebug.enable);\n",
     );
     let run = build_and_run(r, "entry");
-    assert!(run.contains("OUT 12 plain false function function"), "{run}");
+    assert!(
+        run.contains("OUT 12 plain false function function"),
+        "{run}"
+    );
     let js = built_js(&r.join(".pledge"));
     // The browser files were bundled, not the Node ones.
     for node_only in ["allocUnsafe", "FORCE_COLOR", "inspectOpts"] {
-        assert!(!js.contains(node_only), "Node build of a package bundled ({node_only})");
+        assert!(
+            !js.contains(node_only),
+            "Node build of a package bundled ({node_only})"
+        );
     }
-    assert!(js.contains("WebkitAppearance"), "debug's browser build missing");
-    assert!(js.contains("getRandomValues"), "nanoid's browser build missing");
+    assert!(
+        js.contains("WebkitAppearance"),
+        "debug's browser build missing"
+    );
+    assert!(
+        js.contains("getRandomValues"),
+        "nanoid's browser build missing"
+    );
 
     // sideEffects: false — packages imported but unused leave nothing.
     let t = tempfile::tempdir().unwrap();
@@ -956,7 +1028,15 @@ fn browser_field_and_side_effects_hold_on_real_packages() {
     let run = build_and_run(r, "entry");
     assert!(run.contains("OUT unused"), "{run}");
     let js = built_js(&r.join(".pledge"));
-    for marker in ["isColorSupported", "getRandomValues", "urlAlphabet", "useandom"] {
-        assert!(!js.contains(marker), "side-effect-free package kept ({marker}):\n{js}");
+    for marker in [
+        "isColorSupported",
+        "getRandomValues",
+        "urlAlphabet",
+        "useandom",
+    ] {
+        assert!(
+            !js.contains(marker),
+            "side-effect-free package kept ({marker}):\n{js}"
+        );
     }
 }

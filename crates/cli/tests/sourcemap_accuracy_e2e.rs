@@ -56,7 +56,10 @@ fn decode(mappings: &str) -> Mapping {
                 src += v[1];
                 ol += v[2];
                 oc += v[3];
-                m.insert((line, col as usize), (src as usize, ol as usize, oc as usize));
+                m.insert(
+                    (line, col as usize),
+                    (src as usize, ol as usize, oc as usize),
+                );
             }
         }
     }
@@ -92,9 +95,21 @@ fn source_maps_point_to_the_original_line_and_column() {
         "pledge.json",
         r#"{"entry":["src/main.ts"],"outDir":"dist","cache":{"enabled":false},"sourceMaps":true,"jsx":{"runtime":"automatic","importSource":"preact"}}"#,
     );
-    write(r, "node_modules/preact/package.json", r#"{"name":"preact","version":"10.0.0","main":"index.js","exports":{".":"./index.js","./jsx-runtime":"./jsx-runtime.js"}}"#);
-    write(r, "node_modules/preact/index.js", "export const h = () => null;\n");
-    write(r, "node_modules/preact/jsx-runtime.js", "export const jsx = (t, p) => ({ t, p }); export const jsxs = jsx; export const Fragment = 'F';\n");
+    write(
+        r,
+        "node_modules/preact/package.json",
+        r#"{"name":"preact","version":"10.0.0","main":"index.js","exports":{".":"./index.js","./jsx-runtime":"./jsx-runtime.js"}}"#,
+    );
+    write(
+        r,
+        "node_modules/preact/index.js",
+        "export const h = () => null;\n",
+    );
+    write(
+        r,
+        "node_modules/preact/jsx-runtime.js",
+        "export const jsx = (t, p) => ({ t, p }); export const jsxs = jsx; export const Fragment = 'F';\n",
+    );
     for (p, body) in SAMPLES {
         write(r, p, body);
     }
@@ -104,7 +119,12 @@ fn source_maps_point_to_the_original_line_and_column() {
         .stdin(Stdio::null())
         .output()
         .unwrap();
-    assert!(o.status.success(), "{}{}", String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr));
+    assert!(
+        o.status.success(),
+        "{}{}",
+        String::from_utf8_lossy(&o.stdout),
+        String::from_utf8_lossy(&o.stderr)
+    );
 
     // Every marker in the samples, with its original position.
     let mut expected: BTreeMap<String, (String, usize, usize)> = BTreeMap::new();
@@ -113,10 +133,16 @@ fn source_maps_point_to_the_original_line_and_column() {
             let mut from = 0;
             while let Some(i) = line[from..].find("SM_") {
                 let at = from + i;
-                let end = at + line[at..].find(|c: char| !(c.is_ascii_alphanumeric() || c == '_')).unwrap_or(line.len() - at);
+                let end = at
+                    + line[at..]
+                        .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+                        .unwrap_or(line.len() - at);
                 // The literal starts at the quote before the marker.
                 let q = line[..at].rfind(['\'', '"']).unwrap();
-                expected.insert(line[at..end].to_string(), (p.to_string(), ln, utf16_col(line, q)));
+                expected.insert(
+                    line[at..end].to_string(),
+                    (p.to_string(), ln, utf16_col(line, q)),
+                );
                 from = end;
             }
         }
@@ -138,7 +164,12 @@ fn source_maps_point_to_the_original_line_and_column() {
         // each section's generated positions (spec §"Index map").
         let mut decoded: BTreeMap<(usize, usize), (String, usize, usize)> = BTreeMap::new();
         let mut add = |m: &serde_json::Value, (dl, dc): (usize, usize)| {
-            let sources: Vec<String> = m["sources"].as_array().unwrap().iter().map(|s| s.as_str().unwrap_or_default().replace('\\', "/")).collect();
+            let sources: Vec<String> = m["sources"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|s| s.as_str().unwrap_or_default().replace('\\', "/"))
+                .collect();
             for (&(gl, gc), &(si, ol, oc)) in &decode(m["mappings"].as_str().unwrap()) {
                 let at = (gl + dl, if gl == 0 { gc + dc } else { gc });
                 decoded.insert(at, (sources.get(si).cloned().unwrap_or_default(), ol, oc));
@@ -161,17 +192,24 @@ fn source_maps_point_to_the_original_line_and_column() {
             let mut from = 0;
             while let Some(i) = line[from..].find("SM_") {
                 let at = from + i;
-                let end = at + line[at..].find(|c: char| !(c.is_ascii_alphanumeric() || c == '_')).unwrap_or(line.len() - at);
+                let end = at
+                    + line[at..]
+                        .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+                        .unwrap_or(line.len() - at);
                 let marker = &line[at..end];
                 from = end;
-                let Some(want) = expected.get(marker) else { continue };
+                let Some(want) = expected.get(marker) else {
+                    continue;
+                };
                 // The literal's quote in the generated line.
                 let q = line[..at].rfind(['\'', '"', '`']).unwrap();
                 let gcol = utf16_col(line, q);
                 // The segment that covers the literal.
                 let seg = decoded.range((gl, 0)..=(gl, gcol)).next_back();
                 let got = seg.map(|(_, (s, ol, oc))| (s.clone(), *ol, *oc));
-                let ok = got.as_ref().is_some_and(|(s, ol, oc)| s.ends_with(&want.0) && *ol == want.1 && *oc == want.2);
+                let ok = got.as_ref().is_some_and(|(s, ol, oc)| {
+                    s.ends_with(&want.0) && *ol == want.1 && *oc == want.2
+                });
                 if !ok {
                     failures.push(format!("{marker}: want {want:?}, got {got:?}"));
                 }
@@ -179,8 +217,14 @@ fn source_maps_point_to_the_original_line_and_column() {
             }
         }
     }
-    let missing: Vec<_> = expected.keys().filter(|k| !checked.contains_key(*k)).collect();
-    assert!(missing.is_empty(), "markers not found in any mapped output: {missing:?}");
+    let missing: Vec<_> = expected
+        .keys()
+        .filter(|k| !checked.contains_key(*k))
+        .collect();
+    assert!(
+        missing.is_empty(),
+        "markers not found in any mapped output: {missing:?}"
+    );
     let accurate = checked.values().filter(|v| **v).count();
     assert!(
         failures.is_empty(),

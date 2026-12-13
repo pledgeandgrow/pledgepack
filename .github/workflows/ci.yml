@@ -627,3 +627,241 @@ jobs:
           grep -q "platforms.json" output.txt || { echo "ERROR: platforms.json missing from package (postinstall.js requires it at runtime)"; exit 1; }
           grep -q "README.md" output.txt || { echo "ERROR: README.md missing from package"; exit 1; }
 
+
+  # ── Release build time (ROADMAP-2 goal 149) ───────────────────────────
+  # ENFORCED (blocking): a cold release build of the shipped binary (fat
+  # LTO, one codegen unit) must finish within 15 minutes. scripts/timed.sh
+  # writes the time to the job summary and a TSV artifact, and fails over
+  # the limit. No build cache on purpose; crates are fetched before the
+  # clock starts. The job timeout only stops a hung build.
+  release-build-time:
+    name: Release build time (< 15 min)
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+      - run: rustup override unset || true
+      - name: Install Zig (pinned, sha256-verified; goal 178)
+        shell: bash
+        run: scripts/install-zig.sh
+      - name: Fetch crates (not timed)
+        run: cargo fetch --locked
+      - name: Release build, timed (limit 900 s)
+        run: >-
+          bash scripts/timed.sh --max-seconds 900
+          --label "cargo build --release -p pledgepack-cli"
+          --record release-build-time.tsv
+          -- cargo build --release --locked -p pledgepack-cli
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        if: always()
+        with:
+          name: release-build-time
+          path: release-build-time.tsv
+          retention-days: 90
+
+  # ── Identical output on Linux, macOS and Windows (ROADMAP-2 goal 181) ─
+  # ENFORCED (blocking): each OS builds the reproducibility fixture and
+  # lists the sha256 of every output file (scripts/hash-tree.mjs, sorted,
+  # forward slashes); the compare job fails on any line that differs from
+  # Linux. Debug binaries: the output must not depend on the profile, and
+  # the release profile has its own job above.
+  cross-os-output:
+    name: Cross-OS output (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+      - run: rustup override unset || true
+        shell: bash
+      - name: Install Zig (pinned, sha256-verified; goal 178)
+        shell: bash
+        run: scripts/install-zig.sh
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+      - name: Build pledge
+        run: cargo build --locked -p pledgepack-cli
+      - name: Build the fixture and hash every output file
+        shell: bash
+        run: |
+          BIN=target/debug/pledge
+          [ -f "$BIN.exe" ] && BIN="$BIN.exe"
+          bash scripts/repro-build.sh "$PWD/$BIN" "$PWD/cross-os/repro"
+          node scripts/hash-tree.mjs cross-os/repro cross-os/repro.sha256
+          cat cross-os/repro.sha256
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: cross-os-${{ matrix.os }}
+          path: cross-os/
+          retention-days: 7
+
+  cross-os-output-compare:
+    name: Cross-OS output (compare hashes)
+    needs: cross-os-output
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/download-artifact@634f93cb2916e3fdff6788551b99b062d0335ce0 # v5
+        with:
+          path: artifacts
+      - name: Every OS lists the same hashes as Linux
+        run: |
+          status=0
+          ref=artifacts/cross-os-ubuntu-latest/repro.sha256
+          test -s "$ref"
+          for os in macos-latest windows-latest; do
+            if ! diff -u "$ref" "artifacts/cross-os-$os/repro.sha256"; then
+              echo "::error::output built on $os differs from Linux"
+              status=1
+            fi
+          done
+          exit $status
+
+  # ── Reproducible pledge binary (ROADMAP-2 goal 182) ───────────────────
+  # ENFORCED (blocking): the committed tree is built twice in release mode
+  # from two directories (scripts/repro-binary.sh: remapped paths,
+  # SOURCE_DATE_EPOCH from the commit) and the two `pledge` binaries must
+  # have the same sha256. On a difference both binaries are uploaded.
+  reproducible-binary:
+    name: Reproducible pledge binary (Linux, built twice)
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+      - run: rustup override unset || true
+      - name: Install Zig (pinned, sha256-verified; goal 178)
+        shell: bash
+        run: scripts/install-zig.sh
+      - name: Build twice and compare
+        run: bash scripts/repro-binary.sh "$RUNNER_TEMP/repro-binary"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        if: failure()
+        with:
+          name: repro-binary-diff
+          path: |
+            ${{ runner.temp }}/repro-binary/pledge.a
+            ${{ runner.temp }}/repro-binary/pledge.b
+          retention-days: 7
+
+  # ── `pledge verify` on the default template (ROADMAP-2 goal 183) ──────
+  # ENFORCED (blocking), on every push and pull request: scaffolds
+  # PledgeStack's default template from pledgejs, builds it with this
+  # repo's binary, then `pledge verify` must pass cold (build caches
+  # deleted) and warm, and fail after one built chunk is changed
+  # (scripts/verify-default-template.mjs).
+  verify-default-template:
+    name: pledge verify on the default template (cold + warm)
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+      - run: rustup override unset || true
+      - name: Install Zig (pinned, sha256-verified; goal 178)
+        shell: bash
+        run: scripts/install-zig.sh
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+      - name: Check out pledgejs
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          repository: ${{ github.repository_owner }}/pledgejs
+          path: pledgejs
+      - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5
+        with:
+          node-version: "22"
+      - name: Build pledge and pledgejs
+        run: |
+          cargo build --release --locked -p pledgepack-cli
+          cd pledgejs
+          corepack enable
+          pnpm install --frozen-lockfile
+          pnpm build:packages
+          pnpm --filter create-pledge-app run build
+      - name: pledge verify, cold and warm
+        run: node scripts/verify-default-template.mjs --pledgejs "$PWD/pledgejs" --pledge-bin "$PWD/target/release/pledge"
+
+  # ── Dependency audits (ROADMAP-2 goal 185) ────────────────────────────
+  # ENFORCED (blocking): every crate version in Cargo.lock is audited
+  # (supply-chain/audits.toml) or carries a recorded exemption
+  # (supply-chain/config.toml, cargo-vet's layout), checked offline by the
+  # test `every_locked_crate_is_audited_or_exempted`; plus cargo-deny's
+  # advisories, bans, licenses and sources. Mark this job required in
+  # branch protection.
+  vet:
+    name: Dependency audits (supply-chain store + cargo-deny)
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+      - run: rustup override unset || true
+      - name: Install Zig (pinned, sha256-verified; goal 178)
+        shell: bash
+        run: scripts/install-zig.sh
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+      - name: Every locked crate is audited or exempted
+        run: cargo test --locked -p pledgepack-cli --test repo_gates -- supply_chain every_locked_crate
+      - name: cargo-deny (advisories, bans, licenses, sources)
+        uses: EmbarkStudios/cargo-deny-action@70f81531115945ba6eb6b941ec9d39d063438eb9 # v2
+        with:
+          command: check advisories bans licenses sources
+
+  # ── Contract v3 golden files, byte for byte (ROADMAP-2 goal 196) ──────
+  # ENFORCED (blocking): the golden files match the hashes pinned in
+  # tests/fixtures/contract-v3/SHA256SUMS and pledgejs's copies are the
+  # same bytes. pledgejs is checked out without continue-on-error: a
+  # missing or diverged copy fails the job.
+  contract-v3-golden:
+    name: Contract v3 golden files (both repos)
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+      - name: Check out pledgejs
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          repository: ${{ github.repository_owner }}/pledgejs
+          path: pledgejs
+      - name: Compare byte for byte
+        run: bash scripts/check-contract-golden.sh pledgejs
+
+  # ── Contributor setup in a clean container (ROADMAP-2 goal 199) ───────
+  # ENFORCED (blocking): a bare Ubuntu image gets only what scripts/setup
+  # says the OS must provide (git, curl, a C toolchain, Node); setup
+  # installs Rust and the pinned Zig, `setup --check` must then pass, and
+  # the workspace tests run.
+  setup-clean-container:
+    name: scripts/setup in a clean container
+    runs-on: ubuntu-latest
+    container: ubuntu:24.04
+    timeout-minutes: 180
+    permissions:
+      contents: read
+    steps:
+      - name: OS packages setup expects
+        run: |
+          apt-get update
+          DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+            ca-certificates curl git xz-utils build-essential pkg-config nodejs
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+      - name: scripts/setup (installs Rust and Zig)
+        run: bash scripts/setup
+      - name: scripts/setup --check
+        run: bash scripts/setup --check
+      - name: Tests
+        run: cargo test --workspace --locked -j 2

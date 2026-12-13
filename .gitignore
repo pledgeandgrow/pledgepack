@@ -1,5 +1,8 @@
 # Build artifacts
 .pledge/
+# The reproducibility fixture's build policy is a source file (CI jobs
+# `reproducible` and `cross-os-output` build with it).
+!tests/fixtures/repro/.pledge/
 /target
 /target-*
 /zig-out

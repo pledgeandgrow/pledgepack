@@ -862,7 +862,10 @@ fn security_corpus_names_existing_tests() {
 #[test]
 fn postinstall_downloads_are_https_only() {
     let js = std::fs::read_to_string(repo_root().join("bin/postinstall.js")).unwrap();
-    assert!(js.contains("'--proto', '=https'"), "curl is not pinned to https");
+    assert!(
+        js.contains("'--proto', '=https'"),
+        "curl is not pinned to https"
+    );
     assert!(!js.contains("=https,http"), "curl allows plain http");
     for line in js.lines() {
         let l = line.trim_start();
@@ -885,10 +888,13 @@ fn audit_ignores_carry_dated_decisions() {
     fn is_date(s: &str) -> bool {
         let b = s.as_bytes();
         b.len() >= 10
-            && b[..10]
-                .iter()
-                .enumerate()
-                .all(|(i, c)| if i == 4 || i == 7 { *c == b'-' } else { c.is_ascii_digit() })
+            && b[..10].iter().enumerate().all(|(i, c)| {
+                if i == 4 || i == 7 {
+                    *c == b'-'
+                } else {
+                    c.is_ascii_digit()
+                }
+            })
     }
     let root = repo_root();
     let mut ids_per_file = Vec::new();
@@ -938,7 +944,10 @@ fn single_config_surface_schema_types_and_file_names() {
     let committed: serde_json::Value =
         serde_json::from_str(&std::fs::read_to_string(root.join(".pp-schema.json")).unwrap())
             .unwrap();
-    assert_eq!(live, committed, ".pp-schema.json is stale: run `pledge schema > .pp-schema.json`");
+    assert_eq!(
+        live, committed,
+        ".pp-schema.json is stale: run `pledge schema > .pp-schema.json`"
+    );
 
     // 2. index.d.ts is generated from that schema.
     let tmp = tempfile::tempdir().unwrap();
@@ -972,24 +981,41 @@ fn single_config_surface_schema_types_and_file_names() {
     std::fs::create_dir_all(l.join("src")).unwrap();
     std::fs::write(l.join("src/main.ts"), "console.log(1);\n").unwrap();
     std::fs::write(l.join("pledge.config.json"), body).unwrap();
-    let o = Command::new(pledge_bin()).arg("--root").arg(l).arg("build").output().unwrap();
+    let o = Command::new(pledge_bin())
+        .arg("--root")
+        .arg(l)
+        .arg("build")
+        .output()
+        .unwrap();
     let err = String::from_utf8_lossy(&o.stderr);
     assert!(o.status.success(), "{err}");
     assert!(err.contains("pledge.config.json is deprecated"), "{err}");
-    let o = Command::new(pledge_bin()).arg("--root").arg(l).arg("migrate").output().unwrap();
+    let o = Command::new(pledge_bin())
+        .arg("--root")
+        .arg(l)
+        .arg("migrate")
+        .output()
+        .unwrap();
     assert!(
         String::from_utf8_lossy(&o.stdout).contains("renamed pledge.config.json to pledge.json"),
         "{}",
         String::from_utf8_lossy(&o.stdout)
     );
     assert!(l.join("pledge.json").exists() && !l.join("pledge.config.json").exists());
-    let o = Command::new(pledge_bin()).arg("--root").arg(l).arg("build").output().unwrap();
+    let o = Command::new(pledge_bin())
+        .arg("--root")
+        .arg(l)
+        .arg("build")
+        .output()
+        .unwrap();
     assert!(!String::from_utf8_lossy(&o.stderr).contains("deprecated"));
 }
 
 /// Every `.rs` file under `dir`, skipping build output.
 fn rust_sources(dir: &Path, out: &mut String) {
-    let Ok(rd) = std::fs::read_dir(dir) else { return };
+    let Ok(rd) = std::fs::read_dir(dir) else {
+        return;
+    };
     for e in rd.flatten() {
         let p = e.path();
         if p.is_dir() {
@@ -1057,7 +1083,9 @@ fn workspace_has_no_unused_dependencies() {
             }
         }
         for (section, deps) in tables {
-            let Some(deps) = deps.as_table() else { continue };
+            let Some(deps) = deps.as_table() else {
+                continue;
+            };
             for (name, spec) in deps {
                 if spec.get("workspace").and_then(|w| w.as_bool()) == Some(true) {
                     inherited.insert(name.clone());
@@ -1078,9 +1106,15 @@ fn workspace_has_no_unused_dependencies() {
         toml::from_str(&std::fs::read_to_string(root.join("Cargo.toml")).unwrap()).unwrap();
     let wdeps = ws["workspace"]["dependencies"].as_table().unwrap();
     for name in wdeps.keys().filter(|n| !inherited.contains(*n)) {
-        unused.push(format!("Cargo.toml [workspace.dependencies] {name} (no member inherits it)"));
+        unused.push(format!(
+            "Cargo.toml [workspace.dependencies] {name} (no member inherits it)"
+        ));
     }
-    assert!(unused.is_empty(), "unused dependencies:\n{}", unused.join("\n"));
+    assert!(
+        unused.is_empty(),
+        "unused dependencies:\n{}",
+        unused.join("\n")
+    );
     assert!(
         wdeps.len() <= MAX_WORKSPACE_DEPS,
         "{} workspace dependencies (ceiling {MAX_WORKSPACE_DEPS})",
@@ -1095,11 +1129,18 @@ fn new_surface_threats_name_existing_tests() {
     let root = repo_root();
     let fns = all_fn_names(&root);
     let doc = std::fs::read_to_string(root.join("docs/SECURITY.md")).unwrap();
-    let start = doc.find("<!-- new-surface-threats -->").expect("start marker");
-    let end = doc.find("<!-- /new-surface-threats -->").expect("end marker");
+    let start = doc
+        .find("<!-- new-surface-threats -->")
+        .expect("start marker");
+    let end = doc
+        .find("<!-- /new-surface-threats -->")
+        .expect("end marker");
     let mut surfaces = std::collections::BTreeSet::new();
     let mut problems = Vec::new();
-    for line in doc[start..end].lines().filter(|l| l.starts_with("| ") && !l.starts_with("| Surface")) {
+    for line in doc[start..end]
+        .lines()
+        .filter(|l| l.starts_with("| ") && !l.starts_with("| Surface"))
+    {
         let cells: Vec<&str> = line.split('|').map(str::trim).collect();
         surfaces.insert(cells[1].to_string());
         let test = cells[4].trim_matches('`');
@@ -1130,24 +1171,42 @@ fn zig_toolchain_is_pinned_and_verified() {
     let zon = std::fs::read_to_string(root.join("build.zig.zon")).unwrap();
     assert!(zon.contains(&format!(".minimum_zig_version = \"{version}\"")));
     let mut keys = Vec::new();
-    for l in pins.lines().filter(|l| !l.starts_with('#') && !l.starts_with("ZIG_VERSION")) {
+    for l in pins
+        .lines()
+        .filter(|l| !l.starts_with('#') && !l.starts_with("ZIG_VERSION"))
+    {
         let cells: Vec<&str> = l.split_whitespace().collect();
         if cells.is_empty() {
             continue;
         }
         assert_eq!(cells.len(), 3, "{l}");
-        assert!(cells[1].len() == 64 && cells[1].bytes().all(|b| b.is_ascii_hexdigit()), "{l}");
+        assert!(
+            cells[1].len() == 64 && cells[1].bytes().all(|b| b.is_ascii_hexdigit()),
+            "{l}"
+        );
         assert!(cells[2].contains(&version), "{l}");
         keys.push(cells[0].to_string());
     }
-    for k in ["x86_64-linux", "aarch64-linux", "x86_64-macos", "aarch64-macos", "x86_64-windows"] {
+    for k in [
+        "x86_64-linux",
+        "aarch64-linux",
+        "x86_64-macos",
+        "aarch64-macos",
+        "x86_64-windows",
+    ] {
         assert!(keys.iter().any(|x| x == k), "no pin for {k}");
     }
     for wf in [".github/workflows/ci.yml", ".github/workflows/release.yml"] {
         let y = std::fs::read_to_string(root.join(wf)).unwrap();
-        assert!(!y.contains("setup-zig"), "{wf} installs Zig without the pinned hash check");
+        assert!(
+            !y.contains("setup-zig"),
+            "{wf} installs Zig without the pinned hash check"
+        );
         if y.contains("zig build") {
-            assert!(y.contains("scripts/install-zig.sh"), "{wf} builds with Zig but never installs the pinned one");
+            assert!(
+                y.contains("scripts/install-zig.sh"),
+                "{wf} builds with Zig but never installs the pinned one"
+            );
         }
     }
     // The verifier refuses a file that is not the pinned tarball. Paths are
@@ -1157,7 +1216,12 @@ fn zig_toolchain_is_pinned_and_verified() {
     std::fs::write(fake_dir.join("zig.tar.xz"), b"not zig").unwrap();
     match Command::new("bash")
         .current_dir(&root)
-        .args(["scripts/install-zig.sh", "--verify", "target/zig-verify-test/zig.tar.xz", "x86_64-linux"])
+        .args([
+            "scripts/install-zig.sh",
+            "--verify",
+            "target/zig-verify-test/zig.tar.xz",
+            "x86_64-linux",
+        ])
         .output()
     {
         Ok(o) => {
