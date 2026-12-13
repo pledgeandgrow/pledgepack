@@ -1,0 +1,4 @@
+# Shell scripts run under bash, which rejects CRLF (`set: pipefail\r`).
+# Check them out with LF even where core.autocrlf=true (Windows).
+*.sh text eol=lf
+scripts/setup text eol=lf
