@@ -22,7 +22,7 @@
 // (`pnpm build:packages` and create-pledge-app's dist).
 
 import { spawnSync } from 'node:child_process';
-import { existsSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync, appendFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync, appendFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
@@ -77,6 +77,7 @@ const pledge = (args, cwd) => run(process.execPath, [cliEntry, ...args], cwd, { 
 
 // ── 1. Scaffold ──────────────────────────────────────────────────────────
 console.log(`verify-default-template: work dir ${work}`);
+mkdirSync(work, { recursive: true });
 const appName = 'verify-app';
 const appDir = join(work, appName);
 rmSync(appDir, { recursive: true, force: true });

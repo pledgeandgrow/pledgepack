@@ -41,7 +41,8 @@ const opt = (n, d = null) => {
 };
 const has = (n) => argv.includes(n);
 
-const pledgeBin = opt('--pledge-bin', process.env.PLEDGE_BIN);
+const pledgeBinArg = opt('--pledge-bin', process.env.PLEDGE_BIN);
+const pledgeBin = pledgeBinArg ? resolve(pledgeBinArg) : null;
 const pnpmStore = opt('--pnpm') ? resolve(opt('--pnpm')) : null;
 const flatModules = opt('--node-modules') ? resolve(opt('--node-modules')) : null;
 const corpusFile = resolve(opt('--corpus', join(here, 'corpus.json')));
@@ -176,7 +177,8 @@ function execute(dir, entryFile) {
   });
   const line = (r.stdout || '').split('\n').find((l) => l.startsWith('__PP_DIFF__'));
   if (r.status !== 0 || !line) {
-    const err = (r.stderr || '').split('\n').find((l) => /Error|error/.test(l)) || `exit ${r.status}`;
+    const lines = (r.stderr || '').split('\n');
+    const err = lines.find((l) => /^\w*Error\b/.test(l.trim())) || lines.find((l) => /Error|error/.test(l)) || `exit ${r.status}`;
     return { error: err.trim().slice(0, 200) };
   }
   return { record: JSON.parse(line.slice('__PP_DIFF__'.length)) };
@@ -256,7 +258,7 @@ for (const entry of corpus) {
   let pp;
   if (pb.status !== 0) {
     const msg = `${pb.stderr || ''}\n${pb.stdout || ''}`.split('\n').map((l) => l.trim()).find((l) => /error|Error|✖/.test(l)) || `exit ${pb.status}`;
-    pp = { error: `build: ${msg.slice(0, 200)}` };
+    pp = { error: `build: ${pb.error ? pb.error.message : msg.slice(0, 200)}` };
   } else {
     const ent = pledgeEntry(join(proj, 'out-pledgepack'));
     pp = ent ? execute(join(proj, 'out-pledgepack'), ent) : { error: 'no output entry' };
@@ -309,7 +311,7 @@ for (const entry of corpus) {
 // ── Report ───────────────────────────────────────────────────────────────
 const count = (s) => rows.filter((r) => r.status === s).length;
 const untriaged = rows.filter((r) => ['differs', 'pledgepack-fails'].includes(r.status) && !r.triaged);
-const machine = `${platform()} ${arch()} ${release()}, ${cpus()[0]?.model ?? '?'} x${cpus().length}, ${Math.round(totalmem() / 2 ** 30)} GB, node ${process.version}`;
+const machine = `${platform()} ${arch()} ${release()}, ${(cpus()[0]?.model ?? '?').trim()} x${cpus().length}, ${Math.round(totalmem() / 2 ** 30)} GB, node ${process.version}`;
 mkdirSync(outDir, { recursive: true });
 const summary = {
   date: new Date().toISOString().slice(0, 10),

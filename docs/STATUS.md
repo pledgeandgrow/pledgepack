@@ -40,8 +40,12 @@ cite the fixing test in ROADMAP.md.
 - **Output format.** Production output is a module registry
   (`__pp.def`/`__pp.req` wrapped in the `__pp` runtime,
   `crates/core/src/bundle.rs`), not scope-hoisted ESM (ROADMAP goal 61).
-- **No published benchmarks.** `bench/` holds a working harness; no results
-  are committed (ROADMAP goal 66). PledgePack makes no speed claim.
+- **Benchmarks.** One local run against esbuild and Vite is committed
+  (`docs/benchmarks/bench-2026-12-13-windows.md`, ROADMAP goal 66): on the
+  synthetic fixture pledgepack is slower and its output larger. PledgePack
+  makes no speed or size claim. Differential runs against esbuild
+  (ROADMAP-2 goal 155) found 8 packages that fail only with pledgepack
+  (`bench/differential/triage.json`).
 - **JS plugin hooks.**
   - `enforce: "post"` transforms run on compiled JavaScript and are not
     cached; imports they add are not followed (goal 68).
