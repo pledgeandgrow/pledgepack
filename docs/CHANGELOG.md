@@ -6,13 +6,114 @@ Development history of the Pledge build system enhancements.
 
 ## [Unreleased]
 
+### Fixed (2026-12-12, roadmap conformance suites)
+- **ESM imports are live bindings.** Named and default imports used to be
+  copied once (`const {a:e}=__pp.req(...)`), so a value read across an
+  import cycle was `undefined` and an `export let` reassigned later was
+  never seen. Each use now reads the exporter's binding; calls keep `this`
+  undefined (`(0,t.f)()`). Export getters are installed before the module
+  body runs, so a function declaration is callable from a cycle early, as
+  in native ESM (goal 157).
+- **Top-level await orders like native ESM.** A module that imports a
+  top-level-await module now waits for it; a sibling that does not depend
+  on it runs while it is suspended (goal 157).
+- **CommonJS interop follows Node for ESM importers.** In `.mjs`/`.mts`
+  files and `"type": "module"` packages the default import of CommonJS is
+  `module.exports`, whatever `__esModule` says, and a namespace import of
+  CommonJS has `default` (goal 156). Other files keep bundler interop.
+- **Mangling keeps `Function.prototype.name` and class names** (goal 131):
+  `constructor.name` was the mangled one-letter name.
+- **Local CSS `@import` is inlined** without a PostCSS config (it shipped a
+  dangling `@import "./x.css"`), and the imported files are part of the
+  cache key (goal 129).
+- **`optimize.minify: false` is honoured** for production builds.
+- **`import.meta.url` in browser bundles** was `""`, so
+  `new URL("./x", import.meta.url)` threw and no worker could start. It is
+  now the page or worker URL; server chunks keep their own module URL.
+- **Workers**: minified calls and calls with options
+  (`new Worker(url, { type: "module" })`) are rewritten to the built
+  worker, and the URL goes through a pinned `pledge#worker` Trusted Types
+  policy, so workers run under `require-trusted-types-for` (goal 162).
+- **Source maps after bundling**: module maps are moved through the
+  bundle lowering (they were off by the inserted prologue lines and the
+  rewritten imports), and `sources` are relative in every build path
+  (absolute local paths shipped in classic builds) (goal 132).
+- **`exports`/`imports` conditions follow Node**: conditions are matched in
+  the order the package lists them, and a `null` condition target excludes
+  the subpath (goal 158).
+- **Route CSS cascades like the sources**: a page's stylesheets follow the
+  evaluation order of their CSS imports, not chunk order (goal 107).
+- **Identical package copies are bundled once** (pnpm peer variants, npm
+  nested copies), and a package bundled in several versions is reported
+  after the build (goal 127).
+- **An unused exported declaration that referenced an import** left a
+  fragment of rewritten code behind (`_pp_i0.a)()`), a syntax error.
+- **`pledge init --framework` panicked** (it clashed with the global
+  `--framework` flag). The init option is now `--use-framework`.
+
+### Fixed (2026-12-13, performance)
+- **Dev server transformed one module at a time**: every transform ran
+  while holding the pipeline's write lock, so a page's modules queued
+  behind each other. Transforms now run in parallel on blocking threads;
+  1,000 modules load over six connections in 0.60 s (release, Windows)
+  with the rate limit raised; at the default 500 requests/s the limit
+  itself takes 1.4 s (goal 137).
+- **Many-entry production builds used one core after transforms**: chunks
+  are rendered in parallel (when no plugin hooks are loaded), and the
+  emitted-output secret scan reads files in parallel. A 100-route build
+  went from 7.1 s to 4.2 s (debug) and from x1.44 to x2.88 at 8 threads
+  (goal 152).
+
+### Removed (2026-12-13)
+- Unused dependencies: `libc` (core), `bytemuck` (dev-server), `rayon`
+  (task-system) and two unused `[workspace.dependencies]` entries;
+  `workspace_has_no_unused_dependencies` keeps it that way (goal 154).
+
+### Changed (2026-12-12)
+- **Function and class names are mangled by default** (like esbuild and
+  terser); set `optimize.keepNames: true` when code reads `fn.name` or
+  `constructor.name` (goal 131).
+
+### Added (2026-12-12)
+- **`css.removeUnusedSelectors`** (off by default, risky: classes built at
+  runtime look unused) and cascade-safe dedupe of repeated rules (goal 129).
+- **`security.csp: "strict-dynamic"`**: one hashed bootstrap loads the
+  page's scripts with SRI; the policy lists no files (goal 177).
+- **Env folding before minification**: public `import.meta.env` and
+  `process.env` reads become literals, so a disabled feature's branch and
+  its imports are dropped (goal 130).
+- **Persistent dev transform cache** under `<cache.dir>/dev-transforms`
+  (goal 136); counters at `/__pledge_dev_cache`.
+- **`pledge analyze --manifest`**: treemap report from manifest v3, raw and
+  brotli, or `--json` (goal 192).
+- **`pledge update` checks transparency-log inclusion** of the installed
+  release archive (goal 175).
+- **`pledge build --offline`** (goal 40), `enforce: 'post'` plugins (goal
+  68), the `extras` feature for side tools (goal 25).
+
+### Removed
+- **Web components, module federation and GraphQL codegen**: the unused
+  `advanced.rs` items (`.wc.tsx` custom-element compilation, `federation`,
+  `graphql` and `build --codegen`) are gone. `.wc.tsx` files now build as
+  plain TSX. Configs that still set `federation` or `graphql` fail to load;
+  `pledge migrate` removes the keys (JSON configs, with a `.bak` copy).
+
 ### Security
-- **`pledge serve`/`pledge preview` security headers parity**  the static
+- **Security fixes found by the roadmap property tests and audit**: private
+  env var names no longer ship in client JS (SR-01); `.env` expansion is
+  single-pass and the parser no longer panics (SR-02, SR-03); old or
+  unauthenticated cache packs, graph caches and OSV caches are refused
+  (SR-05 to SR-08); remote cache entries are bound to their key, expire,
+  are size-capped and can be TLS-pinned (SR-09 to SR-11); service-worker
+  patterns, route params, i18n paths and `base` are validated (SR-12 to
+  SR-15); dist-manifest keys can be rotated and revoked (SR-30). The
+  corpus is in docs/SECURITY.md §9.
+- **`pledge serve`/`pledge preview` security headers parity** (SR-25)  the static
   server now emits the same default set as the PledgeStack Node server
   (frame-deny, Permissions-Policy, COOP/CORP, Origin-Agent-Cluster,
   X-Permitted-Cross-Domain-Policies, X-XSS-Protection: 0) instead of only
   nosniff + Referrer-Policy.
-- **Postinstall downloads are HTTPS-only**  the curl fallback allowed
+- **Postinstall downloads are HTTPS-only** (SR-26) the curl fallback allowed
   `--proto '=https,http'`; a plain-HTTP mirror could have served both the
   archive and its `.sha256` sidecar.
 - **`PLEDGE_REQUIRE_SIGNATURE=1`** makes cosign absence or a missing

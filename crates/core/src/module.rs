@@ -21,7 +21,6 @@ pub enum ModuleKind {
     Astro,
     Worker,
     SharedWorker,
-    WebComponent,
     Mdx,
     Graphql,
     Yaml,
@@ -47,7 +46,10 @@ impl ModuleKind {
             ".svelte" => Self::Svelte,
             ".astro" => Self::Astro,
             ".worker.js" | ".worker.ts" => Self::Worker,
-            ".wc.tsx" | ".wc.jsx" => Self::WebComponent,
+            // `.wc.tsx` Web Component compilation was removed (ROADMAP goal
+            // 26): these are ordinary TSX/JSX modules now.
+            ".wc.tsx" => Self::Tsx,
+            ".wc.jsx" => Self::Jsx,
             ".mdx" => Self::Mdx,
             ".graphql" | ".gql" => Self::Graphql,
             ".yaml" | ".yml" => Self::Yaml,

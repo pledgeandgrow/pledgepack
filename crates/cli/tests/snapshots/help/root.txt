@@ -26,6 +26,7 @@ Commands:
   why                 Analyze why a module is included in the bundle (#82)
   clean               Clean build artifacts and caches
   update              Self-update PledgePack to the latest (or a specific) version
+  explain             Explain why a module is in its client chunk: the chunk, and the import chain from every entry point that loads it (needs --policy with a schema_version 2 build policy)
   verify-dist         Verify a build output directory against its signed .pledge-manifest.json (SECURITY-100 goal 10) — recomputes sha256 for every file and checks the Ed25519 signature against PLEDGE_DIST_TRUSTED_KEYS
   env                 Environment surface audit and .env tooling (SECURITY-100 goals 11, 13, 14)
   hooks               Git hook management — install a pre-commit secret scanner (goal 12)

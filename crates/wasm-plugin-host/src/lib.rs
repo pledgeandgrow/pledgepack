@@ -673,7 +673,7 @@ impl WasmPlugin {
         let result = self
             .instance
             .call_resolve_id(&mut self.store, &input)
-            .map_err(|e| anyhow::anyhow!("resolve-id hook failed: {}", sanitize_wasm_error(&e)))?;
+            .map_err(|e| self.hook_error("resolve-id", &e))?;
 
         if let Some(ref output) = result {
             debug!(
@@ -686,6 +686,43 @@ impl WasmPlugin {
         }
 
         Ok(result)
+    }
+
+    /// Turn a failed hook call into a clear error: a runaway plugin is
+    /// named with the limit it hit (CPU fuel or memory), anything else is
+    /// the sanitized trap text (ROADMAP-2 goal 173).
+    fn hook_error(&self, hook: &str, e: &wasmtime::Error) -> anyhow::Error {
+        let name = self.name().to_string();
+        if e.downcast_ref::<wasmtime::Trap>() == Some(&wasmtime::Trap::OutOfFuel) {
+            return anyhow::anyhow!(
+                "[plugin:{name}] {hook} hook stopped: it used its whole CPU budget \
+                 ({} fuel per call); the plugin may be stuck in a loop",
+                self.limits.fuel_per_call
+            );
+        }
+        let chain = format!("{e:#}");
+        if chain.contains("forcing trap when growing memory")
+            || chain.contains("memory minimum size")
+        {
+            return anyhow::anyhow!(
+                "[plugin:{name}] {hook} hook stopped: it tried to use more than its \
+                 {} MiB memory limit",
+                self.limits.memory_bytes / (1024 * 1024)
+            );
+        }
+        anyhow::anyhow!("{hook} hook failed: {}", sanitize_wasm_error(e))
+    }
+
+    /// Refuse a hook result larger than [`WasmLimits::output_bytes`].
+    fn check_output(&self, hook: &str, bytes: usize) -> Result<()> {
+        anyhow::ensure!(
+            bytes <= self.limits.output_bytes,
+            "[plugin:{}] {hook} hook stopped: it returned {bytes} bytes, over the \
+             {}-byte output limit",
+            self.name(),
+            self.limits.output_bytes
+        );
+        Ok(())
     }
 
     /// Call the `load` hook.
@@ -702,9 +739,13 @@ impl WasmPlugin {
         let result = self
             .instance
             .call_load(&mut self.store, &input)
-            .map_err(|e| anyhow::anyhow!("load hook failed: {}", sanitize_wasm_error(&e)))?;
+            .map_err(|e| self.hook_error("load", &e))?;
 
         if let Some(ref output) = result {
+            self.check_output(
+                "load",
+                output.code.len() + output.source_map.as_ref().map_or(0, |m| m.len()),
+            )?;
             debug!(
                 "[plugin:{}] load: {} → {} bytes",
                 self.name(),
@@ -740,9 +781,13 @@ impl WasmPlugin {
         let result = self
             .instance
             .call_transform(&mut self.store, &input)
-            .map_err(|e| anyhow::anyhow!("transform hook failed: {}", sanitize_wasm_error(&e)))?;
+            .map_err(|e| self.hook_error("transform", &e))?;
 
         if let Some(ref output) = result {
+            self.check_output(
+                "transform",
+                output.code.len() + output.source_map.as_ref().map_or(0, |m| m.len()),
+            )?;
             debug!(
                 "[plugin:{}] transform: {} → {} bytes (cache-key: {})",
                 self.name(),
@@ -770,12 +815,15 @@ impl WasmPlugin {
         let result = self
             .instance
             .call_transform_index_html(&mut self.store, &input)
-            .map_err(|e| {
-                anyhow::anyhow!(
-                    "transform-index-html hook failed: {}",
-                    sanitize_wasm_error(&e)
-                )
-            })?;
+            .map_err(|e| self.hook_error("transform-index-html", &e))?;
+        if let Some(ref output) = result {
+            let tags: usize = output
+                .tags
+                .iter()
+                .map(|t| t.tag.len() + t.children.as_ref().map_or(0, |c| c.len()))
+                .sum();
+            self.check_output("transform-index-html", output.html.len() + tags)?;
+        }
 
         Ok(result)
     }
@@ -805,9 +853,7 @@ impl WasmPlugin {
         let result = self
             .instance
             .call_render_chunk(&mut self.store, &input)
-            .map_err(|e| {
-                anyhow::anyhow!("render-chunk hook failed: {}", sanitize_wasm_error(&e))
-            })?;
+            .map_err(|e| self.hook_error("render-chunk", &e))?;
 
         if let Some(ref output) = result {
             debug!(
@@ -846,9 +892,7 @@ impl WasmPlugin {
         let result = self
             .instance
             .call_handle_hot_update(&mut self.store, &input)
-            .map_err(|e| {
-                anyhow::anyhow!("handle-hot-update hook failed: {}", sanitize_wasm_error(&e))
-            })?;
+            .map_err(|e| self.hook_error("handle-hot-update", &e))?;
 
         if let Some(ref output) = result {
             debug!(
@@ -871,7 +915,7 @@ impl WasmPlugin {
         debug!("[plugin:{}] build-start", self.name());
         self.instance
             .call_build_start(&mut self.store)
-            .map_err(|e| anyhow::anyhow!("build-start hook failed: {}", sanitize_wasm_error(&e)))?;
+            .map_err(|e| self.hook_error("build-start", &e))?;
         Ok(())
     }
 
@@ -884,7 +928,7 @@ impl WasmPlugin {
         debug!("[plugin:{}] build-end", self.name());
         self.instance
             .call_build_end(&mut self.store)
-            .map_err(|e| anyhow::anyhow!("build-end hook failed: {}", sanitize_wasm_error(&e)))?;
+            .map_err(|e| self.hook_error("build-end", &e))?;
         Ok(())
     }
 
@@ -897,9 +941,7 @@ impl WasmPlugin {
         debug!("[plugin:{}] generate-bundle", self.name());
         self.instance
             .call_generate_bundle(&mut self.store)
-            .map_err(|e| {
-                anyhow::anyhow!("generate-bundle hook failed: {}", sanitize_wasm_error(&e))
-            })?;
+            .map_err(|e| self.hook_error("generate-bundle", &e))?;
         Ok(())
     }
 
@@ -912,9 +954,7 @@ impl WasmPlugin {
         let result = self
             .instance
             .call_configure_server(&mut self.store)
-            .map_err(|e| {
-                anyhow::anyhow!("configure-server hook failed: {}", sanitize_wasm_error(&e))
-            })?;
+            .map_err(|e| self.hook_error("configure-server", &e))?;
         Ok(result)
     }
 }
@@ -1645,7 +1685,14 @@ pub struct WasmLimits {
     pub memory_bytes: usize,
     /// Max elements of any one table.
     pub table_elements: usize,
+    /// Max bytes one hook call may return (code + source map + html), so
+    /// a plugin cannot flood host memory downstream of its own heap cap
+    /// (ROADMAP-2 goal 173; the JS host's equivalent is 64 MiB too).
+    pub output_bytes: usize,
 }
+
+/// Default cap on one hook call's output (64 MiB).
+const DEFAULT_OUTPUT_MAX_BYTES: usize = 64 * 1024 * 1024;
 
 impl Default for WasmLimits {
     fn default() -> Self {
@@ -1654,6 +1701,7 @@ impl Default for WasmLimits {
             lifetime_fuel: Some(DEFAULT_LIFETIME_FUEL),
             memory_bytes: DEFAULT_MEMORY_MAX_BYTES,
             table_elements: DEFAULT_TABLE_ELEMENTS,
+            output_bytes: DEFAULT_OUTPUT_MAX_BYTES,
         }
     }
 }
@@ -1669,6 +1717,10 @@ impl WasmLimits {
             .instances(1_000)
             .tables(64)
             .memories(16)
+            // A refused grow traps instead of returning -1, so a runaway
+            // allocation stops with a memory-limit error rather than a
+            // guest abort that hides the cause.
+            .trap_on_grow_failure(true)
             .build()
     }
 }
@@ -3573,6 +3625,7 @@ mod security_100_section_e {
             lifetime_fuel: Some(10_000),
             memory_bytes: 64 * 1024 * 1024,
             table_elements: 1_000,
+            output_bytes: DEFAULT_OUTPUT_MAX_BYTES,
         });
         let mut sc = test_sidecar();
         sc.wasm.limits.fuel_per_call = Some(9_999_999);

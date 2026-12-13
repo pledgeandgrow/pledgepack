@@ -1,0 +1,18 @@
+{
+  "schema_version": 3,
+  "entries": {
+    "runtime": { "kind": "runtime", "file": "client/runtime.11111111.js", "integrity": "", "bytes": 0, "gzip": 0, "brotli": 0, "imports": [], "css": [] },
+    "island:A": { "kind": "island", "file": "client/island-A.33333333.js", "integrity": "", "bytes": 0, "gzip": 0, "brotli": 0, "imports": ["client/shared-a-b.22222222.js"], "css": ["client/island-A.55555555.css"] },
+    "island:B": { "kind": "island", "file": "client/island-B.44444444.js", "integrity": "", "bytes": 0, "gzip": 0, "brotli": 0, "imports": ["client/shared-a-b.22222222.js"], "css": [] }
+  },
+  "lazy": { "lib/chart.ts": "client/chart.66666666.js" },
+  "routes": [
+    { "path": "/a", "file": "app/a/page.tsx", "entries": ["runtime", "island:A"],
+      "preload": ["client/runtime.11111111.js", "client/shared-a-b.22222222.js", "client/island-A.33333333.js"],
+      "client_assets": [ { "file": "client/island-A.55555555.css", "integrity": "", "bytes": 0, "kind": "style" } ],
+      "js_bytes": 0, "capabilities": [] },
+    { "path": "/b", "file": "app/b/page.tsx", "entries": ["runtime", "island:B"],
+      "preload": ["client/runtime.11111111.js", "client/shared-a-b.22222222.js", "client/island-B.44444444.js"],
+      "client_assets": [], "js_bytes": 0, "capabilities": [] }
+  ]
+}

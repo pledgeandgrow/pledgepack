@@ -2,6 +2,7 @@
 name = "pledgepack-js-plugin-host"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 publish.workspace = true
 description = "JS plugin host for PledgePack"
@@ -20,6 +21,11 @@ pledgepack-core = { workspace = true }
 oxc = { workspace = true }
 # Content-hash check for the plugin signing sidecar (goal 12).
 blake3 = { workspace = true }
+
+[features]
+default = []
+# ROADMAP goal 25: `pledge test`'s runner is optional (CLI feature `extras`).
+test-runner = []
 
 [dev-dependencies]
 tempfile = "3"

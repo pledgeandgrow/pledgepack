@@ -2,6 +2,7 @@
 name = "pledgepack-optimizer"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 publish.workspace = true
 description = "Bundle optimizer for PledgePack"
@@ -12,7 +13,6 @@ categories = ["web-programming", "compilers"]
 [dependencies]
 anyhow = { workspace = true }
 tracing = { workspace = true }
-serde = { workspace = true }
 serde_json = { workspace = true }
 rayon = { workspace = true }
 pledgepack-core = { workspace = true }

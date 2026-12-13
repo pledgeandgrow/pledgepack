@@ -601,9 +601,12 @@ mod tests {
         // Consumer 2: i18n key extraction — the public API is source-based
         // (`extract_i18n_keys` parses internally); no program-based variant
         // exists yet, so this consumer doesn't read the pooled AST.
-        let i18n = crate::i18n::extract_i18n_keys(source, "test.tsx");
-        assert_eq!(i18n.keys.len(), 1);
-        assert_eq!(i18n.keys[0].key, "hello");
+        #[cfg(feature = "i18n")]
+        {
+            let i18n = crate::i18n::extract_i18n_keys(source, "test.tsx");
+            assert_eq!(i18n.keys.len(), 1);
+            assert_eq!(i18n.keys[0].key, "hello");
+        }
 
         // Consumer 3: take for transformation (removes from pool)
         let (allocator, program) = pool.take(handle).unwrap();

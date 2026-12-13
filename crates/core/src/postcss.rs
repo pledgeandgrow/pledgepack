@@ -864,6 +864,97 @@ fn inline_imports(css: &str, file_path: &str, root: &Path) -> String {
     result
 }
 
+/// Inline local `@import`s, recursively, in place (goal 129). Before this a
+/// project without a PostCSS config shipped `@import "./reset.css"` pointing
+/// at a file the build never emitted. Rules:
+/// - only files inside the project root are read (as [`inline_imports`]);
+/// - `@import "x.css" <media>;` becomes `@media <media> { … }`;
+/// - imports with `layer(…)`/`supports(…)`, remote URLs and anything that
+///   does not resolve stay as written;
+/// - every occurrence is inlined (the chunk-level dedupe then keeps the last
+///   copy, which preserves the cascade); a cycle stops at the repeat.
+///
+/// Returns the CSS and every file read, in order (for cache keys).
+pub fn bundle_css_imports(css: &str, file_path: &str, root: &Path) -> (String, Vec<PathBuf>) {
+    let canonical_root = std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+    let mut read = Vec::new();
+    let mut stack = Vec::new();
+    if let Ok(c) = std::fs::canonicalize(file_path) {
+        stack.push(c);
+    }
+    let out = bundle_rec(css, Path::new(file_path), root, &canonical_root, &mut stack, &mut read);
+    (out, read)
+}
+
+fn bundle_rec(
+    css: &str,
+    file: &Path,
+    root: &Path,
+    canonical_root: &Path,
+    stack: &mut Vec<PathBuf>,
+    read: &mut Vec<PathBuf>,
+) -> String {
+    if !css.contains("@import") || stack.len() > 32 {
+        return css.to_string();
+    }
+    let dir = file.parent().unwrap_or(root);
+    let mut out = String::with_capacity(css.len());
+    for line in css.split_inclusive('\n') {
+        let t = line.trim();
+        let spec = t.starts_with("@import").then(|| {
+            extract_import_path(t).or_else(|| extract_import_url(t))
+        }).flatten();
+        let Some(spec) = spec.filter(|s| !s.contains("://") && !s.starts_with("//")) else {
+            out.push_str(line);
+            continue;
+        };
+        // What follows the specifier: media query, layer(), supports().
+        let after = t.strip_prefix("@import").unwrap_or("").trim();
+        let after = after
+            .strip_prefix("url(")
+            .and_then(|r| r.find(')').map(|i| &r[i + 1..]))
+            .unwrap_or_else(|| {
+                let q = after.chars().next().unwrap_or('"');
+                after[1..].find(q).map(|i| &after[i + 2..]).unwrap_or("")
+            });
+        let media = after.trim().trim_end_matches(';').trim();
+        if media.contains("layer") || media.contains("supports(") {
+            out.push_str(line);
+            continue;
+        }
+        let joined = if spec.starts_with('/') {
+            root.join(spec.trim_start_matches('/'))
+        } else {
+            dir.join(&spec)
+        };
+        let Some(canonical) = std::fs::canonicalize(&joined)
+            .ok()
+            .filter(|c| c.starts_with(canonical_root))
+        else {
+            out.push_str(line);
+            continue;
+        };
+        if stack.contains(&canonical) {
+            continue; // cycle: the file is already being inlined
+        }
+        let Ok(body) = std::fs::read_to_string(&canonical) else {
+            out.push_str(line);
+            continue;
+        };
+        read.push(canonical.clone());
+        stack.push(canonical.clone());
+        let inner = bundle_rec(&body, &canonical, root, canonical_root, stack, read);
+        stack.pop();
+        if media.is_empty() {
+            out.push_str(&inner);
+        } else {
+            out.push_str(&format!("@media {media} {{\n{inner}\n}}"));
+        }
+        out.push('\n');
+    }
+    out
+}
+
 /// Extract the path from `@import "path"` or `@import 'path'`.
 /// Strips any media query suffix (everything after the quoted path).
 fn extract_import_path(line: &str) -> Option<String> {
@@ -1489,5 +1580,34 @@ mod tests {
         assert!(browsers.chrome.is_some());
         assert!(browsers.firefox.is_some());
         assert!(browsers.safari.is_some());
+    }
+}
+
+#[cfg(test)]
+mod bundle_imports_tests {
+    use super::bundle_css_imports;
+
+    #[test]
+    fn local_css_imports_inline_recursively_with_media_and_cycles() {
+        let t = tempfile::tempdir().unwrap();
+        let r = t.path();
+        std::fs::create_dir_all(r.join("s/sub")).unwrap();
+        std::fs::write(r.join("s/a.css"), "@import './sub/b.css';\n.a{x:1}\n").unwrap();
+        std::fs::write(r.join("s/sub/b.css"), "@import '../a.css';\n.b{x:2}\n").unwrap();
+        std::fs::write(r.join("s/p.css"), ".p{x:3}\n").unwrap();
+        std::fs::write(r.join("outside.css"), ".leak{}\n").unwrap();
+        let main = r.join("s/main.css");
+        let src = "@import './a.css';\n@import url(p.css) print;\n@import 'https://cdn/x.css';\n@import './p.css' layer(base);\n.m{x:4}\n";
+        std::fs::write(&main, src).unwrap();
+        let (out, read) = bundle_css_imports(src, main.to_str().unwrap(), &r.join("s"));
+        assert!(out.find(".b{x:2}").unwrap() < out.find(".a{x:1}").unwrap(), "{out}");
+        assert!(out.contains("@media print {\n.p{x:3}"), "{out}");
+        assert!(out.contains("@import 'https://cdn/x.css'"), "{out}");
+        assert!(out.contains("layer(base)"), "{out}");
+        assert_eq!(out.matches(".a{x:1}").count(), 1, "cycle repeated a.css: {out}");
+        assert_eq!(read.len(), 3, "{read:?}");
+        // A file outside the root is never read.
+        let (out, _) = bundle_css_imports("@import '../outside.css';\n", main.to_str().unwrap(), &r.join("s"));
+        assert!(!out.contains(".leak"), "{out}");
     }
 }

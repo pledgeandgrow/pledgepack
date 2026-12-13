@@ -6,6 +6,7 @@ Commands:
   search   Search the npm registry for PledgePack plugins
   install  Install a plugin from npm
   list     List installed PledgePack plugins
+  lock     Pin the configured plugins by hash in pledge-plugins.lock; builds then refuse a plugin that changed or is not listed
   create   Scaffold a new plugin project (#68)
   docs     Generate API docs from a plugin source file (#69)
   sign     Sign a plugin file — writes a `<file>.sig.json` trust sidecar that plugin hosts verify at load time (see `plugin_security` config)

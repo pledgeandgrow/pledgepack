@@ -27,7 +27,8 @@ pub(super) fn transform_css(
         if let Some(ref pc) = postcss_config {
             crate::postcss::process_css(source, file_path, pc, &config.root, is_production)
         } else {
-            process_postcss(source, file_path)
+            let (inlined, _) = crate::postcss::bundle_css_imports(source, file_path, &config.root);
+            process_postcss(&inlined, file_path)
         }
     };
 

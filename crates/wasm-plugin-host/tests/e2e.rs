@@ -859,3 +859,58 @@ fn trap_error_does_not_leak_host_paths_or_backtrace() {
         text.len()
     );
 }
+
+// ── ROADMAP-2 goal 173: runaway plugins are stopped ───────────────────
+
+/// The guest's `runaway/*` ids spin forever, allocate without bound, or
+/// return 4 MiB of output. Each is stopped by the matching limit with an
+/// error that names it, and the host process stays healthy.
+#[test]
+#[cfg_attr(
+    not(guest_wasip2),
+    ignore = "needs the guest component: cd crates/wasm-plugin-host/tests/test-plugin-guest && cargo build --release --target wasm32-wasip2"
+)]
+fn runaway_wasm_plugins_are_stopped_with_a_clear_error() {
+    require_test_plugin!();
+    let path = test_plugin_path();
+
+    let mut plugin = WasmPlugin::load_from_file(&path).unwrap();
+    let started = std::time::Instant::now();
+    let err = plugin
+        .transform("", "runaway/spin.js", None)
+        .err()
+        .expect("an endless loop must be stopped")
+        .to_string();
+    assert!(err.contains("CPU budget"), "{err}");
+    assert!(err.contains("test-plugin"), "names the plugin: {err}");
+    assert!(started.elapsed() < std::time::Duration::from_secs(30));
+
+    let mut plugin = WasmPlugin::load_from_file(&path).unwrap();
+    plugin.set_limits(WasmLimits {
+        memory_bytes: 32 * 1024 * 1024,
+        fuel_per_call: 10_000_000_000,
+        ..WasmLimits::default()
+    });
+    let err = plugin
+        .transform("", "runaway/grow.js", None)
+        .err()
+        .expect("unbounded allocation must be stopped")
+        .to_string();
+    assert!(err.contains("32 MiB memory limit"), "{err}");
+
+    let mut plugin = WasmPlugin::load_from_file(&path).unwrap();
+    plugin.set_limits(WasmLimits {
+        output_bytes: 1024 * 1024,
+        fuel_per_call: 10_000_000_000,
+        ..WasmLimits::default()
+    });
+    let err = plugin
+        .transform("", "runaway/huge.js", None)
+        .err()
+        .expect("oversized output must be refused")
+        .to_string();
+    assert!(err.contains("output limit"), "{err}");
+    // The instance is still usable for normal work afterwards.
+    let ok = plugin.transform("const a = 1;", "a.js", None).unwrap().unwrap();
+    assert!(ok.code.contains("transformed by test-plugin"));
+}

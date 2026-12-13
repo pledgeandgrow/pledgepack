@@ -65,6 +65,31 @@ impl Guest for TestPlugin {
     }
 
     fn transform(input: TransformInput) -> Option<TransformOutput> {
+        // Runaway modes for the host's resource-limit tests (ROADMAP-2
+        // goal 173). Each is reached only through these exact ids.
+        match input.id.as_str() {
+            "runaway/spin.js" => {
+                let mut n: u64 = 0;
+                loop {
+                    n = std::hint::black_box(n.wrapping_add(1));
+                }
+            }
+            "runaway/grow.js" => {
+                let mut hoard: Vec<Vec<u8>> = Vec::new();
+                loop {
+                    hoard.push(std::hint::black_box(vec![1u8; 8 << 20]));
+                }
+            }
+            "runaway/huge.js" => {
+                return Some(TransformOutput {
+                    code: "x".repeat(4 << 20),
+                    source_map: None,
+                    cache_key: String::new(),
+                    schema_version: Some(1),
+                });
+            }
+            _ => {}
+        }
         // Append a comment to JS files
         if input.id.ends_with(".js") || input.id.ends_with(".ts") || input.id.ends_with(".jsx") {
             let transformed = format!("// transformed by test-plugin\n{}", input.code);

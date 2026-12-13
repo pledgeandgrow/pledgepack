@@ -775,7 +775,7 @@ impl Resolver {
         let pkg_json = module_path.join("package.json");
         if pkg_json.is_file()
             && let Ok(content) = std::fs::read_to_string(&pkg_json)
-            && let Ok(pkg) = serde_json::from_str::<serde_json::Value>(&content)
+            && let Ok(pkg) = parse_package_json(&content)
         {
             if let Some(resolved) =
                 self.resolve_package_entry(module_path, &pkg, subpath, specifier)?
@@ -927,7 +927,7 @@ impl Resolver {
                     let pkg = if pkg_json.is_file() {
                         std::fs::read_to_string(&pkg_json)
                             .ok()
-                            .and_then(|c| serde_json::from_str::<serde_json::Value>(&c).ok())
+                            .and_then(|c| parse_package_json(&c).ok())
                     } else {
                         None
                     };
@@ -1074,8 +1074,34 @@ impl Resolver {
                 }
                 Ok(None)
             }
+            serde_json::Value::Object(obj) if obj.contains_key(ORDERED_CONDITIONS) => {
+                // Node's PACKAGE_TARGET_RESOLVE: walk the conditions in the
+                // package author's order and take the first active one; a
+                // `null` target there excludes the subpath (no fallthrough
+                // to later conditions), anything unresolved falls through.
+                let active = self.condition_list();
+                let pairs = obj[ORDERED_CONDITIONS].as_array().map(Vec::as_slice).unwrap_or(&[]);
+                for pair in pairs {
+                    let (Some(key), Some(value)) =
+                        (pair.get(0).and_then(|k| k.as_str()), pair.get(1))
+                    else {
+                        continue;
+                    };
+                    if !active.iter().any(|c| c == key) {
+                        continue;
+                    }
+                    if value.is_null() {
+                        return Ok(None);
+                    }
+                    if let Some(p) = self.resolve_target(value, base, star, probe, bare_from)? {
+                        return Ok(Some(p));
+                    }
+                }
+                Ok(None)
+            }
             serde_json::Value::Object(obj) => {
-                // Custom conditions first, then context-derived conditions.
+                // Hand-built values (no source order): custom conditions
+                // first, then context-derived conditions.
                 for condition in self.condition_list() {
                     if let Some(value) = obj.get(&condition)
                         && let Some(p) = self.resolve_target(value, base, star, probe, bare_from)?
@@ -1114,7 +1140,7 @@ impl Resolver {
             let pkg_json_path = current.join("package.json");
             if pkg_json_path.is_file()
                 && let Ok(content) = std::fs::read_to_string(&pkg_json_path)
-                && let Ok(pkg) = serde_json::from_str::<serde_json::Value>(&content)
+                && let Ok(pkg) = parse_package_json(&content)
             {
                 // Node package-scope semantics: the *nearest* package.json
                 // bounds the scope. If it has no `imports` field the `#`
@@ -1161,6 +1187,129 @@ impl Resolver {
         }
         Ok(None)
     }
+}
+
+/// Marker key of a conditions object parsed in source order: its value is
+/// `[[condition, target], ...]`. serde_json's `Map` is sorted, but Node
+/// matches conditions in the order the package author wrote them (ROADMAP-2
+/// goal 158), so `package.json` is read with [`parse_package_json`].
+const ORDERED_CONDITIONS: &str = "\u{0}conditions";
+
+/// A JSON value with object keys kept in source order.
+enum Ordered {
+    Value(serde_json::Value),
+    Array(Vec<Ordered>),
+    Object(Vec<(String, Ordered)>),
+}
+
+impl<'de> serde::Deserialize<'de> for Ordered {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> std::result::Result<Self, D::Error> {
+        struct V;
+        impl<'de> serde::de::Visitor<'de> for V {
+            type Value = Ordered;
+            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                f.write_str("JSON")
+            }
+            fn visit_bool<E>(self, v: bool) -> std::result::Result<Ordered, E> {
+                Ok(Ordered::Value(v.into()))
+            }
+            fn visit_i64<E>(self, v: i64) -> std::result::Result<Ordered, E> {
+                Ok(Ordered::Value(v.into()))
+            }
+            fn visit_u64<E>(self, v: u64) -> std::result::Result<Ordered, E> {
+                Ok(Ordered::Value(v.into()))
+            }
+            fn visit_f64<E>(self, v: f64) -> std::result::Result<Ordered, E> {
+                Ok(Ordered::Value(
+                    serde_json::Number::from_f64(v).map_or(serde_json::Value::Null, Into::into),
+                ))
+            }
+            fn visit_str<E>(self, v: &str) -> std::result::Result<Ordered, E> {
+                Ok(Ordered::Value(v.into()))
+            }
+            fn visit_string<E>(self, v: String) -> std::result::Result<Ordered, E> {
+                Ok(Ordered::Value(v.into()))
+            }
+            fn visit_unit<E>(self) -> std::result::Result<Ordered, E> {
+                Ok(Ordered::Value(serde_json::Value::Null))
+            }
+            fn visit_none<E>(self) -> std::result::Result<Ordered, E> {
+                Ok(Ordered::Value(serde_json::Value::Null))
+            }
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(
+                self,
+                mut a: A,
+            ) -> std::result::Result<Ordered, A::Error> {
+                let mut v = Vec::new();
+                while let Some(x) = a.next_element()? {
+                    v.push(x);
+                }
+                Ok(Ordered::Array(v))
+            }
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                mut a: A,
+            ) -> std::result::Result<Ordered, A::Error> {
+                let mut v: Vec<(String, Ordered)> = Vec::new();
+                while let Some((k, x)) = a.next_entry::<String, Ordered>()? {
+                    // A repeated key keeps its first position, last value (as
+                    // JSON.parse does).
+                    match v.iter_mut().find(|(e, _)| *e == k) {
+                        Some(slot) => slot.1 = x,
+                        None => v.push((k, x)),
+                    }
+                }
+                Ok(Ordered::Object(v))
+            }
+        }
+        d.deserialize_any(V)
+    }
+}
+
+impl Ordered {
+    /// Plain value; inside `exports`/`imports` (`in_map`), objects whose keys
+    /// are conditions (not `.`/`#` subpaths) become ordered markers.
+    fn into_value(self, in_map: bool) -> serde_json::Value {
+        match self {
+            Ordered::Value(v) => v,
+            Ordered::Array(items) => items.into_iter().map(|i| i.into_value(in_map)).collect(),
+            Ordered::Object(pairs) => {
+                let conditions = in_map
+                    && !pairs.iter().any(|(k, _)| k.starts_with('.') || k.starts_with('#'));
+                if conditions {
+                    let list = pairs
+                        .into_iter()
+                        .map(|(k, v)| serde_json::json!([k, v.into_value(true)]))
+                        .collect::<Vec<_>>();
+                    let mut m = serde_json::Map::new();
+                    m.insert(ORDERED_CONDITIONS.to_string(), list.into());
+                    return m.into();
+                }
+                pairs
+                    .into_iter()
+                    .map(|(k, v)| (k, v.into_value(in_map)))
+                    .collect::<serde_json::Map<_, _>>()
+                    .into()
+            }
+        }
+    }
+}
+
+/// Parse a `package.json`, keeping `exports`/`imports` condition order.
+fn parse_package_json(text: &str) -> serde_json::Result<serde_json::Value> {
+    let o: Ordered = serde_json::from_str(text)?;
+    Ok(match o {
+        // Only the root object's `exports`/`imports` are maps.
+        Ordered::Object(pairs) => pairs
+            .into_iter()
+            .map(|(k, v)| {
+                let map = k == "exports" || k == "imports";
+                (k, v.into_value(map))
+            })
+            .collect::<serde_json::Map<_, _>>()
+            .into(),
+        other => other.into_value(false),
+    })
 }
 
 // Pattern-key matching for `exports`/`imports` maps lives in this crate's

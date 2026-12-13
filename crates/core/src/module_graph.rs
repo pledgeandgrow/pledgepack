@@ -67,7 +67,6 @@ impl SerializableModuleGraph {
             ModuleKind::Astro => "astro",
             ModuleKind::Worker => "worker",
             ModuleKind::SharedWorker => "sharedworker",
-            ModuleKind::WebComponent => "webcomponent",
             ModuleKind::Asset => "asset",
             ModuleKind::Mdx => "mdx",
             ModuleKind::Graphql => "graphql",
@@ -244,10 +243,19 @@ impl SerializableModuleGraph {
     /// envelope so a tampered `module_graph.bin` can never feed attacker
     /// module metadata into a build.
     pub fn save_to_disk(&self, path: &Path) -> Result<()> {
+        self.save_to_disk_bound(path, "")
+    }
+
+    /// [`save_to_disk`](Self::save_to_disk) with a freshness binding
+    /// (SECURITY-100 #57): the toolchain/config fingerprint is written inside
+    /// the MAC'd envelope, and [`load_from_disk_bound`](Self::load_from_disk_bound)
+    /// refuses a graph saved under any other binding.
+    pub fn save_to_disk_bound(&self, path: &Path, binding: &str) -> Result<()> {
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)?;
         }
-        let data = bincode::serde::encode_to_vec(self, bincode::config::standard())?;
+        let mut data = graph_binding_header(binding);
+        data.extend(bincode::serde::encode_to_vec(self, bincode::config::standard())?);
         let key =
             pledgepack_cache::local_integrity_key(path.parent().unwrap_or_else(|| Path::new(".")));
         let data = pledgepack_cache::protect_blob(&key, &data);
@@ -257,7 +265,14 @@ impl SerializableModuleGraph {
     }
 
     /// Load from disk using bincode with memory-mapped I/O for large graphs
-    pub fn load_from_disk(path: &PathBuf) -> Result<Self> {
+    pub fn load_from_disk(path: &Path) -> Result<Self> {
+        Self::load_from_disk_bound(path, "")
+    }
+
+    /// Load a graph saved with [`save_to_disk_bound`](Self::save_to_disk_bound)
+    /// under the same `binding`; any other binding (another pledgepack
+    /// version, another config) is an error.
+    pub fn load_from_disk_bound(path: &Path, binding: &str) -> Result<Self> {
         let file = std::fs::File::open(path)?;
         let metadata = file.metadata()?;
 
@@ -278,6 +293,13 @@ impl SerializableModuleGraph {
             )
         })?;
 
+        let header = graph_binding_header(binding);
+        let Some(payload) = payload.strip_prefix(header.as_slice()) else {
+            anyhow::bail!(
+                "module graph {} was saved by another pledgepack version or config — ignoring it",
+                path.display()
+            );
+        };
         let (graph, _) = bincode::serde::decode_from_slice::<SerializableModuleGraph, _>(
             payload,
             bincode::config::standard(),
@@ -290,6 +312,13 @@ impl SerializableModuleGraph {
     pub fn exists_on_disk(path: &Path) -> bool {
         path.exists()
     }
+}
+
+/// `PLGGRAPH` || BLAKE3(binding): the freshness header inside the MAC'd blob.
+fn graph_binding_header(binding: &str) -> Vec<u8> {
+    let mut h = b"PLGGRAPH".to_vec();
+    h.extend_from_slice(blake3::hash(binding.as_bytes()).as_bytes());
+    h
 }
 
 impl Default for SerializableModuleGraph {
@@ -353,5 +382,25 @@ mod tests {
         assert_eq!(loaded.modules.len(), 2);
         assert_eq!(loaded.entry_modules, vec![0]);
         assert!(loaded.reverse_deps.get(&1).unwrap().contains(&0));
+    }
+
+    /// SECURITY-100 #57 / ROADMAP goal 60: a graph saved for one
+    /// toolchain/config binding is refused under another, and a graph whose
+    /// binding header was rewritten fails the MAC.
+    #[test]
+    fn graph_cache_is_bound_to_toolchain_and_config() {
+        let dir = std::env::temp_dir().join(format!("pp_graph_bind_{}", std::process::id()));
+        let path = dir.join("module_graph.bin");
+        let mut graph = SerializableModuleGraph::new();
+        graph.add_module(0, PathBuf::from("/src/a.ts"), ModuleKind::TypeScript, 100);
+        graph.save_to_disk_bound(&path, "pledgepack 0.6.0 config A").unwrap();
+        assert!(SerializableModuleGraph::load_from_disk_bound(&path, "pledgepack 0.6.0 config A").is_ok());
+        let err = SerializableModuleGraph::load_from_disk_bound(&path, "pledgepack 0.7.0 config A")
+            .err()
+            .unwrap()
+            .to_string();
+        assert!(err.contains("another pledgepack version or config"), "{err}");
+        assert!(SerializableModuleGraph::load_from_disk_bound(&path, "pledgepack 0.6.0 config B").is_err());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

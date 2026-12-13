@@ -1,0 +1,104 @@
+{
+  "schema_version": 1,
+  "manifest_version": 3,
+  "totals": {
+    "raw": 344,
+    "brotli": 319
+  },
+  "files": [
+    {
+      "file": "client/chart.66666666.js",
+      "kind": "lazy",
+      "raw": 27,
+      "brotli": 31,
+      "entries": [],
+      "routes": []
+    },
+    {
+      "file": "client/island-A.33333333.js",
+      "kind": "entry",
+      "raw": 82,
+      "brotli": 85,
+      "entries": [
+        "island:A"
+      ],
+      "routes": [
+        "/a"
+      ]
+    },
+    {
+      "file": "client/island-A.55555555.css",
+      "kind": "style",
+      "raw": 28,
+      "brotli": 32,
+      "entries": [
+        "island:A"
+      ],
+      "routes": [
+        "/a"
+      ]
+    },
+    {
+      "file": "client/island-B.44444444.js",
+      "kind": "entry",
+      "raw": 74,
+      "brotli": 66,
+      "entries": [
+        "island:B"
+      ],
+      "routes": [
+        "/b"
+      ]
+    },
+    {
+      "file": "client/runtime.11111111.js",
+      "kind": "entry",
+      "raw": 24,
+      "brotli": 28,
+      "entries": [
+        "runtime"
+      ],
+      "routes": [
+        "/a",
+        "/b"
+      ]
+    },
+    {
+      "file": "client/shared-a-b.22222222.js",
+      "kind": "shared",
+      "raw": 109,
+      "brotli": 77,
+      "entries": [
+        "island:A",
+        "island:B"
+      ],
+      "routes": [
+        "/a",
+        "/b"
+      ]
+    }
+  ],
+  "routes": [
+    {
+      "path": "/a",
+      "files": [
+        "client/runtime.11111111.js",
+        "client/shared-a-b.22222222.js",
+        "client/island-A.33333333.js",
+        "client/island-A.55555555.css"
+      ],
+      "raw": 243,
+      "brotli": 222
+    },
+    {
+      "path": "/b",
+      "files": [
+        "client/runtime.11111111.js",
+        "client/shared-a-b.22222222.js",
+        "client/island-B.44444444.js"
+      ],
+      "raw": 207,
+      "brotli": 171
+    }
+  ]
+}

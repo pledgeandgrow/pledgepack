@@ -407,6 +407,12 @@ fn lightningcss_risk_review_is_not_overdue() {
         today <= review_day,
         "lightningcss accepted-risk review was due {date}: re-check for a stable release and move the date"
     );
+    // ROADMAP-2 goal 187: the entry is re-dated *with a reason* — the latest
+    // review line carries a decision.
+    assert!(
+        toml.contains("Re-reviewed 2026-12-12") && toml.contains("Decision: keep the alpha"),
+        "the lightningcss entry must record the latest review and its decision"
+    );
 }
 
 /// ROADMAP goal 18: source comments must not cite numbered items of a
@@ -817,4 +823,352 @@ fn exit_codes_match_the_documented_table() {
         dir.join(".pledge/build-diagnostics.json").is_file(),
         "code 3 writes the diagnostics file first"
     );
+}
+
+/// ROADMAP-2 goal 179: the security regression corpus in docs/SECURITY.md
+/// §9 links every fixed security bug to a test that exists. IDs are unique
+/// and in order, so a row cannot be silently dropped or renumbered.
+#[test]
+fn security_corpus_names_existing_tests() {
+    let root = repo_root();
+    let fns = all_fn_names(&root);
+    let doc = std::fs::read_to_string(root.join("docs/SECURITY.md")).unwrap();
+    let start = doc
+        .find("<!-- security-corpus -->")
+        .expect("corpus start marker");
+    let end = doc
+        .find("<!-- /security-corpus -->")
+        .expect("corpus end marker");
+    let mut problems = Vec::new();
+    let mut expected = 1;
+    for line in doc[start..end].lines().filter(|l| l.starts_with("| SR-")) {
+        let cells: Vec<&str> = line.split('|').map(str::trim).collect();
+        let id = cells[1];
+        if id != format!("SR-{expected:02}") {
+            problems.push(format!("{id}: expected SR-{expected:02}"));
+        }
+        expected += 1;
+        let test = cells[3].trim_matches('`');
+        if !fns.contains(test) {
+            problems.push(format!("{id}: no test named {test}"));
+        }
+    }
+    assert!(expected > 1, "the corpus has no rows");
+    assert!(problems.is_empty(), "security corpus: {problems:?}");
+}
+
+/// SR-26: the postinstall curl fallback only speaks HTTPS, so a plain-HTTP
+/// mirror cannot serve both the archive and its checksum.
+#[test]
+fn postinstall_downloads_are_https_only() {
+    let js = std::fs::read_to_string(repo_root().join("bin/postinstall.js")).unwrap();
+    assert!(js.contains("'--proto', '=https'"), "curl is not pinned to https");
+    assert!(!js.contains("=https,http"), "curl allows plain http");
+    for line in js.lines() {
+        let l = line.trim_start();
+        if l.starts_with("//") || l.starts_with('*') {
+            continue;
+        }
+        assert!(
+            !l.contains("'http://") && !l.contains("\"http://"),
+            "plain-http literal in postinstall: {line}"
+        );
+    }
+}
+
+/// ROADMAP-2 goal 186: every ignored advisory in .cargo/audit.toml and
+/// deny.toml carries a dated decision (`# decision: YYYY-MM-DD ...`) and a
+/// `review-by` date in its comment block, and both files ignore the same
+/// advisories.
+#[test]
+fn audit_ignores_carry_dated_decisions() {
+    fn is_date(s: &str) -> bool {
+        let b = s.as_bytes();
+        b.len() >= 10
+            && b[..10]
+                .iter()
+                .enumerate()
+                .all(|(i, c)| if i == 4 || i == 7 { *c == b'-' } else { c.is_ascii_digit() })
+    }
+    let root = repo_root();
+    let mut ids_per_file = Vec::new();
+    for file in [".cargo/audit.toml", "deny.toml"] {
+        let text = std::fs::read_to_string(root.join(file)).unwrap();
+        let mut block: Vec<&str> = Vec::new();
+        let mut ids = std::collections::BTreeSet::new();
+        for line in text.lines() {
+            let l = line.trim();
+            if l.starts_with('#') {
+                block.push(l);
+                continue;
+            }
+            if let Some(id) = l.strip_prefix('"').and_then(|r| r.split('"').next())
+                && id.starts_with("RUSTSEC-")
+            {
+                let decided = block.iter().any(|c| {
+                    c.split("decision: ")
+                        .nth(1)
+                        .is_some_and(|d| is_date(d) && d.len() > 11)
+                });
+                let reviewed = block
+                    .iter()
+                    .any(|c| c.split("review-by: ").nth(1).is_some_and(is_date));
+                assert!(decided, "{file}: {id} has no dated decision with a reason");
+                assert!(reviewed, "{file}: {id} has no review-by date");
+                ids.insert(id.to_string());
+            }
+            block.clear();
+        }
+        ids_per_file.push(ids);
+    }
+    assert_eq!(
+        ids_per_file[0], ids_per_file[1],
+        ".cargo/audit.toml and deny.toml ignore different advisories"
+    );
+}
+
+#[test]
+fn single_config_surface_schema_types_and_file_names() {
+    // ROADMAP goal 30: one config object, one schema, generated types.
+    let root = repo_root();
+    // 1. The committed schema is what the binary accepts.
+    let out = Command::new(pledge_bin()).arg("schema").output().unwrap();
+    assert!(out.status.success());
+    let live: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    let committed: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(root.join(".pp-schema.json")).unwrap())
+            .unwrap();
+    assert_eq!(live, committed, ".pp-schema.json is stale: run `pledge schema > .pp-schema.json`");
+
+    // 2. index.d.ts is generated from that schema.
+    let tmp = tempfile::tempdir().unwrap();
+    let dts = tmp.path().join("index.d.ts");
+    // Node cannot open `\\?\` verbatim paths.
+    let plain = |p: PathBuf| PathBuf::from(p.to_string_lossy().trim_start_matches(r"\\?\"));
+    match Command::new("node")
+        .arg(plain(root.join("scripts/generate-config-types.mjs")))
+        .arg(plain(root.join(".pp-schema.json")))
+        .arg(plain(dts.clone()))
+        .output()
+    {
+        Ok(o) => {
+            assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+            let norm = |s: String| s.replace("\r\n", "\n");
+            assert_eq!(
+                norm(std::fs::read_to_string(&dts).unwrap()),
+                norm(std::fs::read_to_string(root.join("index.d.ts")).unwrap()),
+                "index.d.ts is stale: run scripts/generate-config-types.mjs"
+            );
+        }
+        Err(_) => eprintln!("node not on PATH — skipping the types check"),
+    }
+
+    // 3. A legacy file name builds with a deprecation warning and
+    //    `pledge migrate` renames it (the same object in pledge.json and
+    //    pledge.config.ts is `json_and_ts_configs_load_the_same_object`).
+    let body = r#"{"entry":["src/main.ts"],"outDir":"dist"}"#;
+    let legacy = tempfile::tempdir().unwrap();
+    let l = legacy.path();
+    std::fs::create_dir_all(l.join("src")).unwrap();
+    std::fs::write(l.join("src/main.ts"), "console.log(1);\n").unwrap();
+    std::fs::write(l.join("pledge.config.json"), body).unwrap();
+    let o = Command::new(pledge_bin()).arg("--root").arg(l).arg("build").output().unwrap();
+    let err = String::from_utf8_lossy(&o.stderr);
+    assert!(o.status.success(), "{err}");
+    assert!(err.contains("pledge.config.json is deprecated"), "{err}");
+    let o = Command::new(pledge_bin()).arg("--root").arg(l).arg("migrate").output().unwrap();
+    assert!(
+        String::from_utf8_lossy(&o.stdout).contains("renamed pledge.config.json to pledge.json"),
+        "{}",
+        String::from_utf8_lossy(&o.stdout)
+    );
+    assert!(l.join("pledge.json").exists() && !l.join("pledge.config.json").exists());
+    let o = Command::new(pledge_bin()).arg("--root").arg(l).arg("build").output().unwrap();
+    assert!(!String::from_utf8_lossy(&o.stderr).contains("deprecated"));
+}
+
+/// Every `.rs` file under `dir`, skipping build output.
+fn rust_sources(dir: &Path, out: &mut String) {
+    let Ok(rd) = std::fs::read_dir(dir) else { return };
+    for e in rd.flatten() {
+        let p = e.path();
+        if p.is_dir() {
+            if p.file_name().is_some_and(|n| n == "target") {
+                continue;
+            }
+            rust_sources(&p, out);
+        } else if p.extension().is_some_and(|x| x == "rs") {
+            out.push_str(&std::fs::read_to_string(&p).unwrap_or_default());
+            out.push('\n');
+        }
+    }
+}
+
+/// Whether `ident` occurs in `src` as a whole word (`_` counts as a word char).
+fn uses_ident(src: &str, ident: &str) -> bool {
+    let b = src.as_bytes();
+    let word = |c: u8| c.is_ascii_alphanumeric() || c == b'_';
+    src.match_indices(ident).any(|(i, _)| {
+        let before = i == 0 || !word(b[i - 1]);
+        let j = i + ident.len();
+        let after = j >= b.len() || !word(b[j]);
+        before && after
+    })
+}
+
+#[test]
+fn workspace_has_no_unused_dependencies() {
+    // ROADMAP goal 28: dependencies no crate's code names are dropped, and
+    // this keeps new ones from creeping in. A dependency kept only for a
+    // feature or link side effect goes in KEEP with its reason.
+    const KEEP: &[(&str, &str)] = &[
+        // The CLI enables miette's `fancy` renderer and installs its hook.
+        ("cli", "miette"),
+    ];
+    let root = repo_root();
+    let mut unused = Vec::new();
+    let mut inherited = std::collections::HashSet::new();
+    let mut dirs: Vec<PathBuf> = std::fs::read_dir(root.join("crates"))
+        .unwrap()
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.join("Cargo.toml").is_file())
+        .collect();
+    dirs.push(root.join("native-sys"));
+    for dir in dirs {
+        let crate_name = dir.file_name().unwrap().to_string_lossy().into_owned();
+        let manifest: toml::Value =
+            toml::from_str(&std::fs::read_to_string(dir.join("Cargo.toml")).unwrap()).unwrap();
+        let mut src = String::new();
+        rust_sources(&dir, &mut src);
+        // ROADMAP-2 goal 154: `[target.'cfg(..)'.*]` tables too (unused
+        // `libc` and `bytemuck` sat there unnoticed).
+        let mut tables: Vec<(String, &toml::Value)> = Vec::new();
+        for section in ["dependencies", "dev-dependencies", "build-dependencies"] {
+            if let Some(t) = manifest.get(section) {
+                tables.push((section.to_string(), t));
+            }
+            if let Some(targets) = manifest.get("target").and_then(|t| t.as_table()) {
+                for (cfg, t) in targets {
+                    if let Some(t) = t.get(section) {
+                        tables.push((format!("target.{cfg}.{section}"), t));
+                    }
+                }
+            }
+        }
+        for (section, deps) in tables {
+            let Some(deps) = deps.as_table() else { continue };
+            for (name, spec) in deps {
+                if spec.get("workspace").and_then(|w| w.as_bool()) == Some(true) {
+                    inherited.insert(name.clone());
+                }
+                if KEEP.iter().any(|(c, d)| *c == crate_name && d == name) {
+                    continue;
+                }
+                if !uses_ident(&src, &name.replace('-', "_")) {
+                    unused.push(format!("{crate_name} [{section}] {name}"));
+                }
+            }
+        }
+    }
+    // Goal 154: every `[workspace.dependencies]` entry is inherited by a
+    // member, and their number only goes down (70 before the goal).
+    const MAX_WORKSPACE_DEPS: usize = 68;
+    let ws: toml::Value =
+        toml::from_str(&std::fs::read_to_string(root.join("Cargo.toml")).unwrap()).unwrap();
+    let wdeps = ws["workspace"]["dependencies"].as_table().unwrap();
+    for name in wdeps.keys().filter(|n| !inherited.contains(*n)) {
+        unused.push(format!("Cargo.toml [workspace.dependencies] {name} (no member inherits it)"));
+    }
+    assert!(unused.is_empty(), "unused dependencies:\n{}", unused.join("\n"));
+    assert!(
+        wdeps.len() <= MAX_WORKSPACE_DEPS,
+        "{} workspace dependencies (ceiling {MAX_WORKSPACE_DEPS})",
+        wdeps.len()
+    );
+}
+
+#[test]
+fn new_surface_threats_name_existing_tests() {
+    // ROADMAP-2 goal 180: every threat for server bundles, the dev server
+    // and island loading names a mitigating test that exists.
+    let root = repo_root();
+    let fns = all_fn_names(&root);
+    let doc = std::fs::read_to_string(root.join("docs/SECURITY.md")).unwrap();
+    let start = doc.find("<!-- new-surface-threats -->").expect("start marker");
+    let end = doc.find("<!-- /new-surface-threats -->").expect("end marker");
+    let mut surfaces = std::collections::BTreeSet::new();
+    let mut problems = Vec::new();
+    for line in doc[start..end].lines().filter(|l| l.starts_with("| ") && !l.starts_with("| Surface")) {
+        let cells: Vec<&str> = line.split('|').map(str::trim).collect();
+        surfaces.insert(cells[1].to_string());
+        let test = cells[4].trim_matches('`');
+        if !fns.contains(test) {
+            problems.push(format!("no test named {test}"));
+        }
+    }
+    for s in ["Server bundles", "Dev server", "Island loading"] {
+        assert!(surfaces.contains(s), "no threat rows for {s}");
+    }
+    assert!(problems.is_empty(), "{problems:?}");
+}
+
+#[test]
+fn zig_toolchain_is_pinned_and_verified() {
+    // ROADMAP-2 goal 178: every workflow installs Zig through
+    // scripts/install-zig.sh, which checks the tarball against the pins in
+    // toolchain/zig.sha256; the pinned version is the one build.zig.zon
+    // requires; a file that does not match its pin is refused.
+    let root = repo_root();
+    let pins = std::fs::read_to_string(root.join("toolchain/zig.sha256")).unwrap();
+    let version = pins
+        .lines()
+        .find_map(|l| l.strip_prefix("ZIG_VERSION "))
+        .expect("ZIG_VERSION line")
+        .trim()
+        .to_string();
+    let zon = std::fs::read_to_string(root.join("build.zig.zon")).unwrap();
+    assert!(zon.contains(&format!(".minimum_zig_version = \"{version}\"")));
+    let mut keys = Vec::new();
+    for l in pins.lines().filter(|l| !l.starts_with('#') && !l.starts_with("ZIG_VERSION")) {
+        let cells: Vec<&str> = l.split_whitespace().collect();
+        if cells.is_empty() {
+            continue;
+        }
+        assert_eq!(cells.len(), 3, "{l}");
+        assert!(cells[1].len() == 64 && cells[1].bytes().all(|b| b.is_ascii_hexdigit()), "{l}");
+        assert!(cells[2].contains(&version), "{l}");
+        keys.push(cells[0].to_string());
+    }
+    for k in ["x86_64-linux", "aarch64-linux", "x86_64-macos", "aarch64-macos", "x86_64-windows"] {
+        assert!(keys.iter().any(|x| x == k), "no pin for {k}");
+    }
+    for wf in [".github/workflows/ci.yml", ".github/workflows/release.yml"] {
+        let y = std::fs::read_to_string(root.join(wf)).unwrap();
+        assert!(!y.contains("setup-zig"), "{wf} installs Zig without the pinned hash check");
+        if y.contains("zig build") {
+            assert!(y.contains("scripts/install-zig.sh"), "{wf} builds with Zig but never installs the pinned one");
+        }
+    }
+    // The verifier refuses a file that is not the pinned tarball. Paths are
+    // relative to the repo root, so any bash (Git Bash, WSL, Linux) finds them.
+    let fake_dir = root.join("target").join("zig-verify-test");
+    std::fs::create_dir_all(&fake_dir).unwrap();
+    std::fs::write(fake_dir.join("zig.tar.xz"), b"not zig").unwrap();
+    match Command::new("bash")
+        .current_dir(&root)
+        .args(["scripts/install-zig.sh", "--verify", "target/zig-verify-test/zig.tar.xz", "x86_64-linux"])
+        .output()
+    {
+        Ok(o) => {
+            let err = String::from_utf8_lossy(&o.stderr);
+            assert!(!o.status.success(), "a non-matching file passed: {err}");
+            if err.contains("install-zig") {
+                assert!(err.contains("sha256 mismatch"), "{err}");
+            } else {
+                eprintln!("bash could not run the script ({err}) — skipping the verifier run");
+            }
+        }
+        Err(_) => eprintln!("bash not on PATH — skipping the verifier run"),
+    }
 }

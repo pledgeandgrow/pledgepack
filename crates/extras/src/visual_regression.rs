@@ -277,7 +277,7 @@ fn capture_screenshot(url: &str, width: u32, height: u32) -> Result<Vec<u8>> {
         .output()
         .map_err(|e| {
             let _ = std::fs::remove_dir_all(&workdir);
-            anyhow::anyhow!("failed to launch {}: {e}", crate::display_path(&chrome))
+            anyhow::anyhow!("failed to launch {}: {e}", pledgepack_core::display_path(&chrome))
         })?;
 
     let shot = std::fs::read(&out);
@@ -286,7 +286,7 @@ fn capture_screenshot(url: &str, width: u32, height: u32) -> Result<Vec<u8>> {
         Ok(bytes) if !bytes.is_empty() => Ok(bytes),
         _ => anyhow::bail!(
             "{} did not produce a screenshot for {url} (exit: {}): {}",
-            crate::display_path(&chrome),
+            pledgepack_core::display_path(&chrome),
             output.status,
             String::from_utf8_lossy(&output.stderr)
                 .lines()
@@ -304,7 +304,7 @@ fn compare_images(baseline: &Path, current: &Path) -> Result<f32> {
         .map_err(|e| {
             anyhow::anyhow!(
                 "cannot decode baseline {}: {e}",
-                crate::display_path(baseline)
+                pledgepack_core::display_path(baseline)
             )
         })?
         .to_rgba8();
@@ -312,7 +312,7 @@ fn compare_images(baseline: &Path, current: &Path) -> Result<f32> {
         .map_err(|e| {
             anyhow::anyhow!(
                 "cannot decode screenshot {}: {e}",
-                crate::display_path(current)
+                pledgepack_core::display_path(current)
             )
         })?
         .to_rgba8();
@@ -334,7 +334,7 @@ fn generate_diff_image(baseline: &Path, current: &Path, output: &Path) -> Result
         .map_err(|e| {
             anyhow::anyhow!(
                 "cannot decode baseline {}: {e}",
-                crate::display_path(baseline)
+                pledgepack_core::display_path(baseline)
             )
         })?
         .to_rgba8();
@@ -342,7 +342,7 @@ fn generate_diff_image(baseline: &Path, current: &Path, output: &Path) -> Result
         .map_err(|e| {
             anyhow::anyhow!(
                 "cannot decode screenshot {}: {e}",
-                crate::display_path(current)
+                pledgepack_core::display_path(current)
             )
         })?
         .to_rgba8();
@@ -365,7 +365,7 @@ fn generate_diff_image(baseline: &Path, current: &Path, output: &Path) -> Result
         .map_err(|e| {
             anyhow::anyhow!(
                 "cannot write diff image {}: {e}",
-                crate::display_path(output)
+                pledgepack_core::display_path(output)
             )
         })?;
     Ok(())
@@ -406,7 +406,7 @@ pub fn format_visual_report(report: &VisualTestReport) -> String {
         {
             out.push_str(&format!(
                 "    \x1b[90mDiff: {}\x1b[0m\n",
-                crate::display_path(diff)
+                pledgepack_core::display_path(diff)
             ));
         }
     }

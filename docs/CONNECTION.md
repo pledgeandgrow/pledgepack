@@ -8,14 +8,14 @@
 - **npm package:** `pledgepack` (repo version <!-- pkg-version -->`0.6.0`<!-- /pkg-version -->, unpublished; latest published: `0.4.x`)
 - **Binary:** Native Rust binary (`pledge.exe` / `pledge`) distributed via GitHub Releases + postinstall download
 - **Language:** Rust (Oxc parser, Lightning CSS, QuickJS JS runtime for plugin host and tests, wasmtime for WASM plugins)
-- **CLI:** `pledgepack dev`, `pledgepack build`, `pledgepack serve`, `pledgepack preview`, `pledgepack test`, `pledgepack analyze`, `pledgepack create`, `pledgepack init`, `pledgepack migrate`, `pledgepack doctor`, `pledgepack bench`, `pledgepack cache`, `pledgepack clean`, `pledgepack config`, `pledgepack update`, `pledgepack why`, `pledgepack schema`, `pledgepack generate-env-types`, `pledgepack completions`, `pledgepack manpages`, `pledgepack dashboard`, `pledgepack playground`, `pledgepack plugin` (`create`/`docs`/`install`/`keygen`/`list`/`search`/`sign`)
+- **CLI:** `pledgepack dev`, `pledgepack build`, `pledgepack serve`, `pledgepack preview`, `pledgepack test`, `pledgepack analyze`, `pledgepack create`, `pledgepack init`, `pledgepack migrate`, `pledgepack doctor`, `pledgepack bench`, `pledgepack cache`, `pledgepack clean`, `pledgepack config`, `pledgepack update`, `pledgepack why`, `pledgepack schema`, `pledgepack generate-env-types`, `pledgepack completions`, `pledgepack manpages`, `pledgepack dashboard`, `pledgepack playground`, `pledgepack explain`, `pledgepack verify-dist`, `pledgepack env` (`audit`/`example`), `pledgepack hooks` (`install`/`run`), `pledgepack plugin` (`create`/`docs`/`install`/`keygen`/`list`/`lock`/`revoke`/`search`/`sign`)
 
 ### PledgeStack (React Framework)
 - **Role:** Opinionated React framework with SSR/SSG/RSC, file-based routing, API routes (like Next.js is to Turbopack)
-- **Repository:** `https://github.com/pledgeandgrow/pledgestack` (monorepo)
-- **npm package:** `pledgestack` (repo version `0.2.0`; latest published on npm is `0.1.12` — all 34 public packages share one version via a Changesets fixed group)
+- **Repository:** `https://github.com/pledgeandgrow/pledgejs` (monorepo; local checkout `pledgestack/pledgejs`)
+- **npm package:** `pledgestack` (repo version `0.2.0`; latest published on npm is `0.1.12` — the 29 packages under `packages/` are public and, except `create-pledge-app`, share one version)
 - **Language:** TypeScript/JavaScript (depends on pledgepack binary)
-- **CLI:** `pledge dev`, `pledge build`, `pledge start` (`dev`/`build` spawn the compiled `pledgepack` binary directly by resolved path, not via a shell command — see "CLI Command Mapping" below)
+- **CLI:** `pledge dev`, `pledge build`, `pledge start`, plus `doctor`, `typecheck`, `add`, `clean`, `init`, `upgrade` (`dev`/`build` spawn the compiled `pledgepack` binary directly by resolved path, not via a shell command — see "CLI Command Mapping" below)
 
 ---
 
@@ -54,31 +54,31 @@ User installs pledgestack (framework)
 
 | Concern | PledgePack | PledgeStack |
 |---------|-----------|----------|
-| Module bundling | ✅ | |
-| Tree shaking / code splitting | ✅ | |
-| Dev server (HTTP, WebSocket, HMR) | ✅ | |
-| Transform pipeline (JS/TS/JSX/CSS) | ✅ | |
-| Asset pipeline (images, fonts, SVG, MDX) | ✅ | |
-| Plugin system (JS via QuickJS, WASM via wasmtime) | ✅ | |
-| Output formats (ESM, CJS, IIFE, edge) | ✅ | |
-| Source maps | ✅ | |
-| CSS processing (Tailwind, CSS Modules, Lightning CSS) | ✅ | |
-| Test runner (Vitest-compatible) | ✅ | |
-| Bundle analyzer | ✅ | |
-| Cache (memory, disk, remote) | ✅ | |
-| File-based routing (`app/` directory) | | ✅ |
-| Layouts, error boundaries, loading states | | ✅ |
-| SSR / SSG / ISR rendering | | ✅ |
-| React Server Components (RSC) | | ✅ |
-| Data fetching (`cachedFetch`, `serverCachedFetch`, `unstable_cache`) | | ✅ |
-| API routes (`app/api/*/route.ts`) | | ✅ |
-| Server actions (`serverAction()`) | | ✅ |
-| Head / metadata management | | ✅ |
-| `<PledgeLink>`, `<PledgeImage>`, `<PledgeHead>` components | | ✅ |
-| Instrumentation lifecycle hooks (`loadInstrumentation`) | | ✅ |
-| Static export mode (`generateStaticExport`) | | ✅ |
-| Framework conventions and types | | ✅ |
-| Production SSR server | | ✅ |
+| Module bundling | Yes | |
+| Tree shaking / code splitting | Yes | |
+| Dev server (HTTP, WebSocket, HMR) | Yes | |
+| Transform pipeline (JS/TS/JSX/CSS) | Yes | |
+| Asset pipeline (images, fonts, SVG, MDX) | Yes | |
+| Plugin system (JS via QuickJS, WASM via wasmtime) | Yes | |
+| Output formats (ESM, CJS, IIFE, edge) | Yes | |
+| Source maps | Yes | |
+| CSS processing (Tailwind, CSS Modules, Lightning CSS) | Yes | |
+| Test runner (Vitest-compatible) | Yes | |
+| Bundle analyzer | Yes | |
+| Cache (memory, disk, remote) | Yes | |
+| File-based routing (`app/` directory) | | Yes |
+| Layouts, error boundaries, loading states | | Yes |
+| SSR / SSG / ISR rendering | | Yes |
+| React Server Components (RSC) | | Yes |
+| Data fetching (`cachedFetch`, `serverCachedFetch`, `unstable_cache`) | | Yes |
+| API routes (`app/api/*/route.ts`) | | Yes |
+| Server actions (`serverAction()`) | | Yes |
+| Head / metadata management | | Yes |
+| `<PledgeLink>`, `<PledgeImage>`, `<PledgeHead>` components | | Yes |
+| Instrumentation lifecycle hooks (`loadInstrumentation`) | | Yes |
+| Static export mode (`generateStaticExport`) | | Yes |
+| Framework conventions and types | | Yes |
+| Production SSR server | | Yes |
 
 ---
 
@@ -107,12 +107,12 @@ PledgePack is a **dumb bundler** — it transforms files and serves them. It doe
 - **DO NOT** implement static export mode (`generateStaticExport` — PledgeStack only)
 
 **What PledgePack DOES provide for PledgeStack to build on:**
-- `appDir` config field → scans `app/` directory, generates `__pledge_router` virtual module with route table
-- Plugin hooks (`resolveId`, `load`, `transform`, `transformIndexHtml`, `configureServer`, `buildStart`, `buildEnd`, `generateBundle`) → PledgeStack plugins use these
-- Dev server middleware plugin hook (`configureServer`) → PledgeStack injects SSR/API route middleware
-- `ssr` config field → tells PledgePack to preserve server entry for SSR
-- HTML processing (`html.rs`) → processes `<script>` and `<link>` tags in HTML entry
-- Edge bundle generation → outputs edge-compatible bundle for Cloudflare/Vercel
+- `appDir` config field → scans `app/` directory, writes `.pledge/gen/__pledge_router.tsx` with the route table; the dev server also answers `/__pledge_router`
+- `--framework pledgestack` / `--policy` → the PledgeStack adapter: route manifest, policy checks and diagnostics (CONTRACT §2–§5, CONTRACT-V3 §2–§4)
+- Plugin hooks (`resolveId`, `load`, `transform`, `transformIndexHtml`, `renderChunk`, `handleHotUpdate`, `configureServer`, `buildStart`, `buildEnd`, `generateBundle`) — see [PLUGINS.md](PLUGINS.md)
+- `serverEntry` config field → the server entry built for SSR
+- HTML processing (`crates/core/src/html.rs`) → processes `<script>` and `<link>` tags in HTML entry
+- Edge bundle generation (`edgeTarget`) → outputs edge-compatible bundle for Cloudflare/Vercel/Deno
 
 ---
 
@@ -139,8 +139,8 @@ PledgeStack is a **framework layer** — it orchestrates React rendering and rou
 - **DO NOT** implement polyfills (PledgePack has 20 built-in Node.js polyfills)
 - **DO NOT** implement define/compile-time constants (PledgePack handles `define` config)
 - **DO NOT** implement binary distribution (PledgePack handles its own native binary via postinstall)
-- **DO NOT** implement migration tooling (PledgePack migrates from Vite/webpack/Turbopack configs)
-- **DO NOT** implement LSP server (PledgePack has built-in LSP for import resolution and diagnostics)
+- **DO NOT** implement migration tooling (`pledgepack migrate` converts Vite/webpack/CRA/Next.js configs)
+- **DO NOT** implement LSP server (`crates/core/src/lsp_server.rs` has an import-resolution LSP; no CLI command starts it yet)
 
 **What PledgeStack DOES provide on top of PledgePack:**
 - `pledge.config.ts` → user-facing framework config (SSR, i18n, images, experimental features)
@@ -163,44 +163,38 @@ PledgeStack is a **framework layer** — it orchestrates React rendering and rou
 
 ### 1. PledgeStack calls PledgePack via CLI
 
-PledgeStack CLI wraps the `pledge` binary:
+PledgeStack's `pledgestack-bundler-pledgepack` package resolves the native
+binary and spawns it (`runPledgepack` in its `src/binary-resolver.ts`; the
+`pledgepack` npm package itself exports only `defineConfig`):
 
 ```typescript
-// PledgeStack CLI (simplified)
-import { runPledgepack } from 'pledgepack';
+// pledgestack-bundler-pledgepack (simplified)
+// dev: global flags first, then the subcommand
+spawn(binary, ['--framework', 'pledgestack', '--policy', policyPath, 'dev', '--port', String(port), '--host', hostname]);
 
-// dev command
-await runPledgepack(['dev', '--port', '3000']);
-
-// build command
-await runPledgepack(['build']);
-
-// build with SSG
-await runPledgepack(['build', '--ssg']);
+// build
+await runPledgepack(['--framework', 'pledgestack', '--policy', policyPath, 'build', '--out-dir', outDir]);
 ```
+
+`pledgepack build` has no SSG flag; SSG runs in PledgeStack after the build.
 
 ### 2. PledgeStack generates pledge.config.ts
 
-PledgeStack auto-generates or extends the PledgePack config:
+A PledgePack config for a PledgeStack app looks like this (`plugins` is a
+list of plugin file paths):
 
 ```typescript
-// PledgeStack generates this pledge.config.ts
 import { defineConfig } from 'pledgepack';
 
 export default defineConfig({
   entry: ['app/entry.tsx'],
-  framework: 'react',
+  framework: 'pledge',
   appDir: 'app',
   devServer: {
     port: 3000,
     hmr: true,
   },
-  plugins: [
-    // PledgeStack injects its own plugins for RSC, SSR, routing
-    { name: 'pledgestack-rsc', resolve: './plugins/rsc.js' },
-    { name: 'pledgestack-ssr', resolve: './plugins/ssr.js' },
-    { name: 'pledgestack-router', resolve: './plugins/router.js' },
-  ],
+  plugins: ['./plugins/example-plugin.js'],
 });
 ```
 
@@ -209,10 +203,10 @@ export default defineConfig({
 PledgeStack and PledgePack read the same `pledge.config.ts`. PledgePack
 validates the file against its generated schema and warns on unknown fields —
 to keep framework-level keys (e.g. `rsc`, `tailwind`, `ppr`, `rateLimit`,
-`cors`, `appDir`, `rootDir`, `output`) legal in the shared file, PledgePack
+`cors`, `rootDir`, `output`) legal in the shared file, PledgePack
 treats them as a reserved extension namespace (`PLEDGESTACK_FIELDS` in
 `crates/core/src/config_validate.rs`) and never warns on them, whatever
-`framework` is set to ('pledge', 'react', 'vue', … or unset).
+`framework` is set to (`pledge`, `react`, `vue`, … or unset).
 
 When PledgeStack adds a new top-level config field, add the key to
 `PLEDGESTACK_FIELDS` (single source of truth for the contract) — do not add it
@@ -220,28 +214,32 @@ to `PledgeConfig`.
 
 ### 3. PledgePack plugin hooks for PledgeStack
 
-PledgePack exposes these plugin hooks that PledgeStack plugins use:
+PledgePack exposes these plugin hooks (full list and semantics in
+[PLUGINS.md](PLUGINS.md)):
 
 ```
-buildStart       — called before first transform
-resolveId        — intercept import resolution (for virtual modules like __pledge_router)
-load             — provide virtual module content
-transform        — modify source code (for RSC serialization, SSR transforms)
-renderChunk      — modify chunk content before emit
-generateBundle   — add extra files to output (SSG HTML pages, sitemap)
-writeBundle      — post-build actions (submit to search engines, etc.)
+buildStart          — called before first transform
+resolveId           — intercept import resolution (virtual modules)
+load                — provide virtual module content
+transform           — modify source code
+transformIndexHtml  — modify index.html
+renderChunk         — modify chunk content before hashing and emit
+generateBundle      — called after files are emitted
+handleHotUpdate     — dev only, custom HMR update handling
 ```
+
+There is no `writeBundle` hook.
 
 ### 4. Virtual modules
 
-PledgePack already supports virtual modules. PledgeStack uses these:
+PledgePack generates these for PledgeStack:
 
-| Virtual module | Purpose |
+| Name | Purpose |
 |---------------|---------|
-| `__pledge_router` | Auto-generated router from `app/` directory |
-| `__pledge_manifest` | Build manifest for SSR asset injection |
-| `__pledge_rsc_client` | RSC client renderer |
-| `__pledge_rsc_server` | RSC server renderer |
+| `__pledge_router` | Router generated from `app/` (`.pledge/gen/__pledge_router.tsx`; dev endpoint `/__pledge_router`) |
+| `__pledge_ps_manifest.json` | Route manifest (schema version 2, or 3 with a v2 policy) |
+
+Plugins can add more virtual modules with `resolveId` + `load`.
 
 ### 5. PledgePack config fields PledgeStack relies on
 
@@ -252,11 +250,8 @@ PledgePack already supports virtual modules. PledgeStack uses these:
   entry: ['app/entry.tsx'],   // entry points
   htmlEntry: 'index.html',    // HTML template
   sourceMaps: true,           // source maps for dev
-  plugins: [...],             // PledgeStack plugins
-  ssr: {                      // SSR config
-    entry: 'app/entry.server.tsx',
-    runtime: 'node',
-  },
+  plugins: [...],             // plugin file paths
+  serverEntry: 'app/entry.server.tsx', // server entry
   edgeTarget: 'cloudflare',   // edge deployment
 }
 ```
@@ -267,7 +262,7 @@ PledgePack already supports virtual modules. PledgeStack uses these:
 
 ### PledgePack binary
 - Built in Rust, cross-compiled for 6 platform targets via CI (Windows x64, Linux x64/arm64, macOS x64/arm64, Windows ARM64)
-- Distributed via GitHub Releases: `https://github.com/pledgeandgrow/pledgepack/releases/latest/download/pledge-{target}.{ext}`
+- Distributed via GitHub Releases: `https://github.com/pledgeandgrow/pledgepack/releases/download/v{version}/pledge-{target}.{ext}` (`PLEDGE_DOWNLOAD_BASE` overrides the base URL)
 - `postinstall.js` downloads the correct binary automatically
 - JS shim (`bin/pledge.js`) resolves binary from:
   1. `target/release/` (dev mode)
@@ -298,18 +293,18 @@ pledgepack/
 └── LICENSE
 ```
 
-### PledgeStack (published from pledgeandgrow/pledgestack)
+### PledgeStack (published from pledgeandgrow/pledgejs)
 ```
 pledgestack/
 ├── packages/
 │   ├── cli/                       # Main framework package — published as `pledgestack` on npm
 │   │   ├── src/
-│   │   │   ├── commands/          # CLI commands (dev, build, start, create, info, doctor)
+│   │   │   ├── commands/          # CLI commands (dev, build, start, doctor, typecheck, add, clean, init, upgrade)
 │   │   │   ├── config-loader.ts   # Loads pledge.config.ts
 │   │   │   ├── index.ts           # Re-exports all sub-packages
 │   │   │   └── ...
 │   │   ├── scripts/build.mjs      # esbuild bundler (bundles all sub-packages into dist/)
-│   │   ├── package.json           # name: "pledgestack", deps: { pledgepack: "^0.4.0" }
+│   │   ├── package.json           # name: "pledgestack", deps: { pledgepack: "^0.4.2" }
 │   │   └── README.md
 │   ├── shared/                    # Public (`pledgestack-shared`) — also bundled into CLI via esbuild
 │   ├── core/                      # Public (`pledgestack-core`) — bundled into CLI
@@ -321,7 +316,8 @@ pledgestack/
 │   ├── a11y/                      # Public (`pledgestack-a11y`) — bundled into CLI
 │   ├── overlay/                   # Public (`pledgestack-overlay`) — bundled into CLI
 │   ├── seo/                       # Public (`pledgestack-seo`) — bundled into CLI
-│   └── ...                        # 34 public packages total (one shared version); only the two VS Code extensions are private
+│   ├── bundler-pledgepack/        # Public (`pledgestack-bundler-pledgepack`) — spawns the pledgepack binary
+│   └── ...                        # 29 public packages total
 ```
 
 ---
@@ -366,15 +362,11 @@ import { defineConfig } from 'pledgepack';
 
 export default defineConfig({
   entry: ['app/entry.tsx'],
-  framework: 'react',
+  framework: 'pledge',
   appDir: 'app',
   devServer: { port: 3000, hmr: true },
   sourceMaps: true,
-  plugins: [
-    { name: 'pledgestack-rsc', resolve: '@pledgestack/plugin-rsc' },
-    { name: 'pledgestack-ssr', resolve: '@pledgestack/plugin-ssr' },
-    { name: 'pledgestack-router', resolve: '@pledgestack/plugin-router' },
-  ],
+  plugins: ['./plugins/example-plugin.js'],
 });
 ```
 
@@ -382,39 +374,25 @@ export default defineConfig({
 
 ## Dev Server Integration
 
-PledgePack runs the HTTP server. PledgeStack injects middleware:
+PledgeStack runs the Node HTTP server the browser talks to. It spawns
+`pledgepack dev` on an internal port and proxies bundler traffic (modules,
+HMR WebSocket) to it:
 
 ```
 HTTP Request
-  → PledgePack dev server (axum)
-    → PledgeStack middleware (SSR, RSC, API routes)
+  → PledgeStack Node server (SSR, RSC, API routes)
+    → proxy to PledgePack dev server (axum), with X-Pledge-Token
       → PledgePack module transform (Oxc)
-        → Response (HTML / module / HMR payload)
+        → Response (module / HMR payload)
 ```
 
-PledgeStack plugins register as PledgePack dev server middleware via the plugin system:
+PledgeStack passes a per-session token in `PLEDGEPACK_DEV_TOKEN`; PledgePack
+requires it on every request. The dev server behaviour with a v2 policy is
+fixed by CONTRACT-V3 §6.
 
-```typescript
-// PledgeStack SSR plugin
-export default {
-  name: 'pledgestack-ssr',
-  configureServer(server) {
-    app.use(async (req, res, next) => {
-      if (req.url.startsWith('/api/')) {
-        // Handle API route
-        const handler = await resolveApiRoute(req.url);
-        return handler(req, res);
-      }
-      if (req.headers.accept?.includes('text/html')) {
-        // SSR render
-        const html = await renderToString(req.url);
-        return res.html(html);
-      }
-      next();
-    });
-  },
-};
-```
+A JS plugin's `configureServer(server)` can call `server.use(fn)`, but the
+dev server only records and logs the registered middleware. It does not run
+it. PledgeStack does not use this hook.
 
 ---
 
@@ -438,9 +416,8 @@ export default {
 | `pledge dev` | Spawns the `pledgepack` binary's `dev` command + injects framework middleware |
 | `pledge build` | Spawns the `pledgepack` binary's `build` command + runs SSG/SSR post-build |
 | `pledge start` | Starts production SSR server (Node.js, not PledgePack) |
-| `pledge test` | Spawns the `pledgepack` binary's `test` command (PledgePack handles test runner) |
-| `pledge analyze` | Spawns the `pledgepack` binary's `analyze` command (PledgePack handles analyzer) |
-| `pledge migrate` | Spawns the `pledgepack` binary's `migrate` command (PledgePack handles migration) |
+
+PledgeStack has no `test`, `analyze` or `migrate` command; run `pledgepack test`, `pledgepack analyze` or `pledgepack migrate` directly.
 
 ---
 
@@ -448,8 +425,10 @@ export default {
 
 PledgePack postinstall expects binaries at:
 ```
-https://github.com/pledgeandgrow/pledgepack/releases/latest/download/pledge-{target}.{ext}
+https://github.com/pledgeandgrow/pledgepack/releases/download/v{version}/pledge-{target}.{ext}
 ```
+
+Each archive has a `.sha256` sidecar that postinstall checks.
 
 | Platform | Target | Extension | Filename |
 |----------|--------|-----------|----------|
@@ -470,20 +449,24 @@ Inside each archive: a single binary named `pledge` (Unix) or `pledge.exe` (Wind
 - `crates/cli/src/main.rs` — CLI entry point, all commands
 - `crates/core/src/config.rs` — PledgeConfig struct, all config fields
 - `crates/core/src/config_validate.rs` — Config validation with "Did you mean?" suggestions
-- `crates/core/src/pipeline.rs` — Build pipeline (parse → transform → optimize → emit)
-- `crates/core/src/transform.rs` — Oxc-based JS/TS/JSX transform
+- `crates/core/src/engine.rs` — Build engine (resolve → transform → graph → emit)
+- `crates/core/src/pipeline.rs` — Pipeline stages
+- `crates/core/src/transform/` — Oxc-based JS/TS/JSX transform (`mod.rs`, `js.rs`, `css.rs`, …)
 - `crates/core/src/module_graph.rs` — Module dependency graph
 - `crates/core/src/router.rs` — File-based routing scanner (`scan_app_dir`)
 - `crates/core/src/plugin_system.rs` — Plugin hot reload, lifecycle hooks, parallel execution
 - `crates/js-plugin-host/src/lib.rs` — JS plugin host (QuickJS via rquickjs) with Vite-compatible hooks
 - `crates/core/src/html.rs` — HTML entry processing
 - `crates/core/src/edge.rs` — Edge bundle generation
+- `crates/adapter-pledgestack/src/lib.rs` — PledgeStack adapter (route manifest v2/v3)
+- `crates/core/src/policy.rs` — Build policy, diagnostics and `PP-*` codes
 - `bin/pledge.js` — JS shim that resolves and spawns native binary
 - `bin/postinstall.js` — Downloads binary from GitHub Releases
 - `package.json` — npm package definition (version `0.6.0`, unpublished)
 
-### PledgeStack (pledgeandgrow/pledgestack repo)
+### PledgeStack (pledgeandgrow/pledgejs repo)
 - `packages/cli/` — Main framework package (published as `pledgestack` on npm)
+- `packages/bundler-pledgepack/` — Spawns pledgepack, reads the manifest and diagnostics
 - `packages/core/` — Core rendering (SSR, RSC, SSG, static export)
 - `packages/server/` — Node.js + edge server runtime, instrumentation, HMR, server utilities
 - `packages/shared/` — Shared types and config
@@ -500,9 +483,9 @@ Inside each archive: a single binary named `pledge` (Unix) or `pledge.exe` (Wind
 ## Versioning Strategy
 
 - **PledgePack** and **PledgeStack** version independently
-- PledgeStack `package.json` should specify `pledgepack: "^0.5.0"` once 0.5.0 is published; until then pledgejs uses `PLEDGEPACK_BINARY`
+- PledgeStack `package.json` should specify `pledgepack: "^0.6.0"` once 0.6.0 is published (today it says `^0.4.2`); until then pledgejs uses `PLEDGEPACK_BINARY`
 - Breaking changes in PledgePack require PledgeStack to update its dependency range
-- PledgeStack can pin PledgePack version for stability: `pledgepack: "0.5.0"` (exact)
+- PledgeStack can pin PledgePack version for stability: `pledgepack: "0.6.0"` (exact)
 
 ---
 
@@ -526,8 +509,9 @@ independently verified compatibility.
 **How compatibility is actually checked at runtime** (goal 81, implemented
 2026-09-15): every PledgePack dev-server response carries an
 `X-Pledgepack-Schema-Version` header, and `__pledge_ps_manifest.json` carries
-a `schema_version` field, both sourced from the single
-`pledgepack_core::PLEDGESTACK_MANIFEST_SCHEMA_VERSION` constant. `bundler-pledgepack`
+a `schema_version` field, both sourced from
+`pledgepack_core::PLEDGESTACK_MANIFEST_SCHEMA_VERSION` (2), or
+`PLEDGESTACK_MANIFEST_SCHEMA_VERSION_V3` (3) with a v2 policy. `bundler-pledgepack`
 checks both (`waitForServer` for the header, `loadManifest` for the manifest
 field — see `packages/bundler-pledgepack/src/index.ts`) and **warns**, rather
 than hard-fails, on a mismatch — an older PledgeStack talking to a newer
@@ -568,8 +552,10 @@ existing analogue, which doesn't cover this specific kind of drift).
 | Route manifest present but malformed/unparseable | `loadManifest` (goal 82) | `[pledgepack] Route manifest at {path} is not valid JSON ({error}) — falling back to path-guessing. This usually means the manifest was read mid-write; if it persists, re-run "pledge build".` | Re-run the build; if it persists, the manifest generation itself may be broken (check the PledgePack binary's own output). |
 | Route manifest schema version mismatch | `loadManifest` / dev-server response header (goal 81/82) | `[pledgepack] Route manifest at {path} has schema_version {N}, {older,newer} than this adapter {expects,understands} ({M})...` | Upgrade whichever side is behind. Not fatal — proceeds with a warning either way. |
 | Production module genuinely not found after a real build | `resolveProductionPath`, all 4 strategies exhausted | `Production module not found: {sourcePath}\nExpected bundled output at: {directPath}\nTried alternatives: ...\nDid you run "pledge build" first?` | Run `pledge build`; if it still fails, the route/file may not exist or the build itself failed. |
-| Rust addon (`.psx`/`.ps`) compilation fails | `compileRustAddon` in `packages/server/src/transform.ts` | Mapped source-location errors when possible (goal #210's source-map mapping); otherwise `cargo exited with code {N}` | Read the (source-mapped, where possible) Rust compiler error. |
-| Rust addon compilation times out | `compileRustAddon`, `cargo`'s spawn `timeout` (goal 85) | `cargo build timed out after {N}ms` (previously the unhelpful `cargo exited with null`) | Increase `cargoConfig.timeout`, or investigate why the build is slow (cold cache, huge dependency tree). |
+
+The `.psx`/`.ps` Rust addon rows were removed on 2026-12-12 with the feature
+(CONTRACT §8). Native route handlers (`route.rs`/`route.zig`) are only a
+proposal (CONTRACT-V3 §9).
 
 ---
 
@@ -593,25 +579,27 @@ PR-100 (Phase 3-4's verification notes).
 ## Publishing Flow
 
 ```
-1. Build PledgePack binary:     cargo build --release
-2. Create GitHub Release:       gh release create v0.4.0 pledge-x86_64-pc-windows-msvc.zip
-3. Publish PledgePack to npm:   npm publish (from pledgepack repo)
-4. Update PledgeStack dependency:  pledgestack package.json → pledgepack: "^0.4.0" (done — all four package.jsons + pnpm-workspace.yaml; resolves against published 0.4.0)
-5. Publish PledgeStack to npm:     npm publish (from packages/cli directory)
+1. Release PledgePack:          push tag vX.Y.Z (release.yml builds, signs, creates the GitHub Release, publishes to npm)
+2. Update PledgeStack dependency:  pledgestack package.json → pledgepack: "^X.Y.Z"
+3. Publish PledgeStack to npm:     from the pledgejs repo
 ```
+
+See [CONTRIBUTING.md](../CONTRIBUTING.md#cutting-a-release) for the PledgePack steps.
 
 ---
 
 ## What PledgeStack Agent Needs to Know
 
 1. **PledgePack is the bundler** — don't reimplement bundling, transforming, or dev server in PledgeStack
-2. **PledgeStack wraps PledgePack** — spawn `pledge` binary via `runPledgepack()` from `pledgepack` package
-3. **Use PledgePack plugins** — framework features (RSC, SSR, routing) use PledgePack's JS plugin hooks
-4. **Virtual modules** — use `resolveId` + `load` plugin hooks for `__pledge_router`, `__pledge_manifest`, etc.
+2. **PledgeStack wraps PledgePack** — `pledgestack-bundler-pledgepack` spawns the native binary (`runPledgepack()` in its `binary-resolver.ts`) with `--framework pledgestack --policy <path>`
+3. **Contract files** — PledgeStack writes the build policy and reads the route manifest and diagnostics (CONTRACT.md, CONTRACT-V3.md)
+4. **Virtual modules** — plugins can add them with `resolveId` + `load`; PledgePack generates `__pledge_router` itself
 5. **Config** — PledgeStack reads `pledge.config.ts` directly (no separate framework config)
 6. **No Rust needed** — PledgeStack is pure TypeScript/JavaScript
 7. **Binary is automatic** — `npm install pledgepack` handles binary download via postinstall
-8. **Dev server** — PledgePack runs the HTTP server, PledgeStack injects middleware via `configureServer` hook
+8. **Dev server** — PledgeStack runs the Node server and proxies bundler traffic to `pledgepack dev`
 9. **SSR server** — PledgeStack runs its own Node.js server for production SSR (`pledge start` via `startNodeServer`)
 10. **Edge server** — PledgeStack provides `createEdgeHandler` for Cloudflare/Vercel/Deno
-11. **Test runner** — use `pledge test` directly, PledgePack has full Vitest-compatible runner
+11. **Test runner** — use `pledgepack test` directly (Vitest-compatible API); PledgeStack has no `test` command
+12. **React only** — PledgeStack supports React only
+13. **No Rust backend** — `.psx`/`.ps` and the `server/` Rust backend were removed; the manifest keeps `backend: []` and `server_entry: null` for compatibility

@@ -60,7 +60,23 @@ fn check_no_shell_metachars(url: &str) -> Result<()> {
     Ok(())
 }
 
-/// Configuration for the remote cache
+/// Run blocking `reqwest` work off the async runtime. `reqwest::blocking`
+/// creates and drops a tokio runtime per call, which panics on a thread that
+/// is already inside one ("Cannot drop a runtime in a context where
+/// blocking is not allowed") — and `pledge build` drives the engine from the
+/// CLI's tokio runtime, so every remote-cache build crashed. Elsewhere (rayon
+/// workers, tests) the closure runs in place.
+fn off_async<T: Send>(f: impl FnOnce() -> T + Send) -> T {
+    if tokio::runtime::Handle::try_current().is_ok() {
+        std::thread::scope(|s| match s.spawn(f).join() {
+            Ok(v) => v,
+            Err(p) => std::panic::resume_unwind(p),
+        })
+    } else {
+        f()
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RemoteCacheConfig {
     /// Backend type: "http", "s3", "gcs"
@@ -97,6 +113,67 @@ pub struct RemoteCacheConfig {
     /// enabling this accepts whatever the endpoint returns, including
     /// attacker-controlled code. Never set in production.
     pub allow_unsigned: bool,
+    /// PEM files of the only CAs trusted for an HTTPS endpoint (replaces the
+    /// built-in web PKI roots). SECURITY-100 #51.
+    pub trusted_certs: Vec<String>,
+    /// `sha256/<base64>` SubjectPublicKeyInfo pins; some certificate in the
+    /// endpoint's chain must match one. SECURITY-100 #51.
+    pub spki_pins: Vec<String>,
+    /// Largest entry accepted from the endpoint, in bytes. Bodies are read
+    /// through this cap, so a hostile endpoint cannot force unbounded
+    /// buffering before the signature check. SECURITY-100 #52.
+    pub max_entry_bytes: u64,
+    /// Lifetime of entries this machine signs, and the oldest signed entry
+    /// it accepts, in seconds. SECURITY-100 #53.
+    pub entry_ttl_secs: u64,
+}
+
+/// Default [`RemoteCacheConfig::max_entry_bytes`]: 64 MiB.
+pub const DEFAULT_MAX_ENTRY_BYTES: u64 = 64 * 1024 * 1024;
+/// Default [`RemoteCacheConfig::entry_ttl_secs`]: 7 days.
+pub const DEFAULT_ENTRY_TTL_SECS: u64 = 7 * 24 * 3600;
+/// Clock skew tolerated for a signed entry's `created_at`.
+const MAX_CLOCK_SKEW_SECS: u64 = 300;
+/// Magic of the signed remote envelope (format 2: key, signer, expiry).
+const ENVELOPE_MAGIC: &str = "pledge-remote-cache/2";
+
+/// The signed payload of a remote entry (SECURITY-100 #53, #54): the entry
+/// bytes bound to the cache key they were stored under, the signer's key ID
+/// and a validity window. All of it is covered by the Ed25519 signature, so
+/// an entry cannot be replayed under another key, attributed to another
+/// signer, or served after it expires.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct RemoteEnvelope {
+    magic: String,
+    key: String,
+    signer: String,
+    created_at: u64,
+    expires_at: u64,
+    entry: Vec<u8>,
+}
+
+/// Key ID of an Ed25519 public key: the first 16 bytes of its BLAKE3 hash,
+/// in hex. Printed by `pledge cache` diagnostics and bound into entries.
+pub fn signer_key_id(public_key: &[u8]) -> String {
+    blake3::hash(public_key).to_hex()[..32].to_string()
+}
+
+/// A verified remote entry and who signed it.
+#[derive(Debug, Clone)]
+pub struct VerifiedEntry {
+    pub entry: RemoteCacheEntry,
+    /// [`signer_key_id`] of the signer; `None` for an unsigned entry
+    /// (`allow_unsigned`).
+    pub signer: Option<String>,
+    pub created_at: u64,
+    pub expires_at: u64,
+}
+
+fn now_secs() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
 }
 
 impl Default for RemoteCacheConfig {
@@ -116,6 +193,10 @@ impl Default for RemoteCacheConfig {
             trusted_keys: Vec::new(),
             allow_insecure_http: false,
             allow_unsigned: false,
+            trusted_certs: Vec::new(),
+            spki_pins: Vec::new(),
+            max_entry_bytes: DEFAULT_MAX_ENTRY_BYTES,
+            entry_ttl_secs: DEFAULT_ENTRY_TTL_SECS,
         }
     }
 }
@@ -227,24 +308,58 @@ impl RemoteCache {
             info!("Remote cache: verify-only mode (no signing seed; `set` is skipped)");
         }
 
-        let client = if enabled {
-            match reqwest::blocking::Client::builder()
-                .timeout(std::time::Duration::from_secs(config.timeout_secs))
-                .connect_timeout(std::time::Duration::from_secs(config.timeout_secs.min(10)))
-                // A build cache endpoint is a project-configured, trusted
-                // destination, not general web traffic — it should never be
-                // routed through a corporate/system HTTP proxy. This also
-                // sidesteps a well-known reqwest-on-Windows stall: without
-                // `no_proxy()`, the client's first request (in some
-                // environments, every request) can block for many seconds
-                // to tens of seconds on a WinHTTP/WPAD proxy-autoconfig
-                // lookup before it ever reaches the network — reproduced
-                // against the real dev-server-adjacent build path even
-                // though an isolated loopback test of this same code
-                // completed in well under a second (see the tests below).
-                .no_proxy()
-                .build()
+        // TLS trust (SECURITY-100 #51). A configured but unusable trust
+        // setting disables the cache rather than falling back to the
+        // default roots.
+        let pinned_tls = if enabled && config.backend == "http" {
+            match crate::remote_tls::pinned_client_config(&config.trusted_certs, &config.spki_pins)
             {
+                Ok(tls) => tls,
+                Err(e) => {
+                    tracing::error!("Remote cache: {e:#} — disabling the remote cache");
+                    enabled = false;
+                    None
+                }
+            }
+        } else {
+            None
+        };
+        if enabled
+            && config.backend != "http"
+            && (!config.trusted_certs.is_empty() || !config.spki_pins.is_empty())
+        {
+            warn!(
+                "Remote cache: trustedCerts/spkiPins apply to the http backend only; \
+                 the {} backend uses its CLI's TLS settings",
+                config.backend
+            );
+        }
+
+        let client = if enabled {
+            let builder = reqwest::blocking::Client::builder();
+            let builder = match pinned_tls {
+                Some(tls) => builder.use_preconfigured_tls(tls),
+                None => builder,
+            };
+            let timeout_secs = config.timeout_secs;
+            match off_async(move || {
+                builder
+                    .timeout(std::time::Duration::from_secs(timeout_secs))
+                    .connect_timeout(std::time::Duration::from_secs(config.timeout_secs.min(10)))
+                    // A build cache endpoint is a project-configured, trusted
+                    // destination, not general web traffic — it should never be
+                    // routed through a corporate/system HTTP proxy. This also
+                    // sidesteps a well-known reqwest-on-Windows stall: without
+                    // `no_proxy()`, the client's first request (in some
+                    // environments, every request) can block for many seconds
+                    // to tens of seconds on a WinHTTP/WPAD proxy-autoconfig
+                    // lookup before it ever reaches the network — reproduced
+                    // against the real dev-server-adjacent build path even
+                    // though an isolated loopback test of this same code
+                    // completed in well under a second (see the tests below).
+                    .no_proxy()
+                    .build()
+            }) {
                 Ok(c) => Some(c),
                 Err(e) => {
                     warn!(
@@ -279,7 +394,7 @@ impl RemoteCache {
         }
 
         match self.config.backend.as_str() {
-            "http" => self.http_get(key),
+            "http" => off_async(|| self.http_get(key)),
             "s3" => self.s3_get(key),
             "gcs" => self.gcs_get(key),
             _ => bail!("Unknown remote cache backend: {}", self.config.backend),
@@ -293,7 +408,7 @@ impl RemoteCache {
         }
 
         match self.config.backend.as_str() {
-            "http" => self.http_set(key, entry),
+            "http" => off_async(|| self.http_set(key, entry)),
             "s3" => self.s3_set(key, entry),
             "gcs" => self.gcs_set(key, entry),
             _ => bail!("Unknown remote cache backend: {}", self.config.backend),
@@ -315,16 +430,33 @@ impl RemoteCache {
         }
     }
 
-    /// Serialize `entry` for upload, wrapped in an Ed25519
-    /// [`SignedCacheEntry`] envelope when a signing seed is configured.
-    /// Without a seed, only `allow_unsigned` permits an unsigned blob.
-    fn encode_entry(&self, entry: &RemoteCacheEntry) -> Result<Vec<u8>> {
+    /// Serialize `entry` for upload under `key`. With a signing seed it is
+    /// wrapped in a [`RemoteEnvelope`] (key, signer ID, validity window)
+    /// signed as a [`SignedCacheEntry`]. Without a seed, only
+    /// `allow_unsigned` permits an unsigned blob.
+    fn encode_entry(&self, entry: &RemoteCacheEntry, key: &str) -> Result<Vec<u8>> {
+        self.encode_entry_at(entry, key, now_secs())
+    }
+
+    fn encode_entry_at(&self, entry: &RemoteCacheEntry, key: &str, now: u64) -> Result<Vec<u8>> {
         let data = bincode::serde::encode_to_vec(entry, bincode::config::standard())?;
         match &self.signing_key {
-            Some(sk) => Ok(bincode::serde::encode_to_vec(
-                sign_cache_entry(&data, sk),
-                bincode::config::standard(),
-            )?),
+            Some(sk) => {
+                let envelope = RemoteEnvelope {
+                    magic: ENVELOPE_MAGIC.to_string(),
+                    key: key.to_string(),
+                    signer: signer_key_id(sk.verifying_key().as_bytes()),
+                    created_at: now,
+                    expires_at: now.saturating_add(self.config.entry_ttl_secs),
+                    entry: data,
+                };
+                let payload =
+                    bincode::serde::encode_to_vec(&envelope, bincode::config::standard())?;
+                Ok(bincode::serde::encode_to_vec(
+                    sign_cache_entry(&payload, sk),
+                    bincode::config::standard(),
+                )?)
+            }
             None if self.config.allow_unsigned => Ok(data),
             None => bail!(
                 "Remote cache: no signing seed configured — refusing to upload an \
@@ -336,57 +468,107 @@ impl RemoteCache {
 
     /// Decode fetched bytes. When trusted keys are configured the blob MUST
     /// be a valid [`SignedCacheEntry`] whose signature verifies — a hash
-    /// inside the blob is never treated as proof of authenticity. Only
+    /// inside the blob is never treated as proof of authenticity — and whose
+    /// [`RemoteEnvelope`] names `key`, names the key that signed it, and is
+    /// inside its validity window and this machine's `entry_ttl_secs`. Only
     /// `allow_unsigned` accepts a bare `RemoteCacheEntry`.
     fn decode_entry(&self, bytes: &[u8], key: &str) -> Option<RemoteCacheEntry> {
-        if !self.trusted_keys.is_empty() {
-            match bincode::serde::decode_from_slice::<SignedCacheEntry, _>(
-                bytes,
-                bincode::config::standard(),
-            ) {
-                Ok((signed, _)) => match verify_cache_entry(&signed, &self.trusted_keys) {
-                    Ok(true) => {
-                        match bincode::serde::decode_from_slice::<RemoteCacheEntry, _>(
-                            &signed.data,
-                            bincode::config::standard(),
-                        ) {
-                            Ok((entry, _)) => Some(entry),
-                            Err(e) => {
-                                warn!("Remote cache: signed payload decode failed: {}", e);
-                                None
-                            }
-                        }
-                    }
-                    _ => {
-                        warn!(
-                            "Remote cache: signature verification FAILED for {} — \
-                             entry discarded (possible cache poisoning)",
-                            key
-                        );
-                        None
-                    }
-                },
-                Err(e) => {
-                    debug!("Remote cache: bad signed envelope for {}: {}", key, e);
-                    None
+        match self.verify_entry_at(bytes, key, now_secs()) {
+            Ok(v) => {
+                if let Some(signer) = &v.signer {
+                    debug!("Remote cache entry {} signed by {}", key, signer);
                 }
+                Some(v.entry)
             }
-        } else if self.config.allow_unsigned {
-            match bincode::serde::decode_from_slice::<RemoteCacheEntry, _>(
-                bytes,
-                bincode::config::standard(),
-            ) {
-                Ok((entry, _)) => Some(entry),
-                Err(e) => {
-                    warn!("Remote cache deserialization failed: {}", e);
-                    None
-                }
+            Err(e) => {
+                warn!("Remote cache: entry {} discarded: {}", key, e);
+                None
             }
-        } else {
-            // Unreachable: `new` disables the cache in this state.
-            warn!("Remote cache: entry dropped — no trusted keys and unsigned mode off");
-            None
         }
+    }
+
+    /// Verify fetched bytes for `key` at time `now` (seconds).
+    pub fn verify_entry_at(&self, bytes: &[u8], key: &str, now: u64) -> Result<VerifiedEntry> {
+        if bytes.len() as u64 > self.config.max_entry_bytes {
+            bail!(
+                "{} bytes exceeds cache.remote.maxEntryBytes ({})",
+                bytes.len(),
+                self.config.max_entry_bytes
+            );
+        }
+        if self.trusted_keys.is_empty() {
+            if !self.config.allow_unsigned {
+                // Unreachable: `new` disables the cache in this state.
+                bail!("no trusted keys and unsigned mode off");
+            }
+            let (entry, _) = bincode::serde::decode_from_slice::<RemoteCacheEntry, _>(
+                bytes,
+                bincode::config::standard(),
+            )?;
+            return Ok(VerifiedEntry {
+                entry,
+                signer: None,
+                created_at: 0,
+                expires_at: u64::MAX,
+            });
+        }
+        let (signed, _) = bincode::serde::decode_from_slice::<SignedCacheEntry, _>(
+            bytes,
+            bincode::config::standard(),
+        )
+        .map_err(|e| anyhow::anyhow!("bad signed envelope: {e}"))?;
+        if !verify_cache_entry(&signed, &self.trusted_keys)? {
+            bail!("signature verification FAILED (possible cache poisoning)");
+        }
+        let (env, _) = bincode::serde::decode_from_slice::<RemoteEnvelope, _>(
+            &signed.data,
+            bincode::config::standard(),
+        )
+        .map_err(|_| anyhow::anyhow!("signed payload is not a format-2 envelope (re-upload it)"))?;
+        if env.magic != ENVELOPE_MAGIC {
+            bail!("unknown envelope format `{}`", env.magic);
+        }
+        if env.key != key {
+            bail!(
+                "entry was signed for key {}, not {} (replayed entry)",
+                env.key,
+                key
+            );
+        }
+        let signer = signer_key_id(&signed.public_key);
+        if env.signer != signer {
+            bail!(
+                "entry names signer {} but was signed by {}",
+                env.signer,
+                signer
+            );
+        }
+        if env.created_at > now.saturating_add(MAX_CLOCK_SKEW_SECS) {
+            bail!(
+                "entry is dated in the future ({} > {})",
+                env.created_at,
+                now
+            );
+        }
+        if now > env.expires_at {
+            bail!("entry expired at {}", env.expires_at);
+        }
+        if now.saturating_sub(env.created_at) > self.config.entry_ttl_secs {
+            bail!(
+                "entry is older than cache.remote.entryTtlSecs ({}s)",
+                self.config.entry_ttl_secs
+            );
+        }
+        let (entry, _) = bincode::serde::decode_from_slice::<RemoteCacheEntry, _>(
+            &env.entry,
+            bincode::config::standard(),
+        )?;
+        Ok(VerifiedEntry {
+            entry,
+            signer: Some(signer),
+            created_at: env.created_at,
+            expires_at: env.expires_at,
+        })
     }
 
     /// `Authorization: Bearer` header value when an auth token is configured.
@@ -414,7 +596,26 @@ impl RemoteCache {
         let resp = req.send();
         match resp {
             Ok(response) if response.status().is_success() => {
-                let body = response.bytes()?;
+                // SECURITY-100 #52: never buffer more than the cap. A
+                // declared length over it is refused before reading; an
+                // undeclared or lying one is cut off at cap + 1 bytes.
+                let max = self.config.max_entry_bytes;
+                if response.content_length().is_some_and(|n| n > max) {
+                    warn!(
+                        "Remote cache: {} declares {} bytes, over maxEntryBytes {} — ignored",
+                        key,
+                        response.content_length().unwrap_or(0),
+                        max
+                    );
+                    return Ok(None);
+                }
+                let Some(body) = read_capped(response, max) else {
+                    warn!(
+                        "Remote cache: {} body exceeds maxEntryBytes {} — ignored",
+                        key, max
+                    );
+                    return Ok(None);
+                };
                 if body.is_empty() {
                     debug!("Remote cache miss (empty body): {}", key);
                     return Ok(None);
@@ -441,15 +642,23 @@ impl RemoteCache {
     fn http_set(&self, key: &str, entry: &RemoteCacheEntry) -> Result<()> {
         let url = self.build_url(key);
         validate_url(&url)?;
-        let data = self.encode_entry(entry)?;
+        let data = self.encode_entry(entry, key)?;
 
         let Some(client) = self.client.as_ref() else {
             bail!("remote cache client unavailable");
         };
 
+        // RFC 9530 digest: a server can refuse a truncated or altered body
+        // instead of storing a half-written entry (SECURITY-100 #59).
+        let digest = {
+            use base64::Engine as _;
+            use sha2::Digest as _;
+            base64::engine::general_purpose::STANDARD.encode(sha2::Sha256::digest(&data))
+        };
         let mut req = client
             .put(&url)
-            .header("Content-Type", "application/octet-stream");
+            .header("Content-Type", "application/octet-stream")
+            .header("Content-Digest", format!("sha-256=:{digest}:"));
         if let Some(auth) = self.auth_header() {
             req = req.header("Authorization", auth);
         }
@@ -481,20 +690,20 @@ impl RemoteCache {
         let s3_url = format!("s3://{}/{}", bucket, object_key);
         validate_object_url(&s3_url)?;
 
-        let output = std::process::Command::new("aws")
-            .args(["s3", "cp", &s3_url, "-", "--region", region])
-            .output();
+        let output = run_capped(
+            "aws",
+            &["s3", "cp", &s3_url, "-", "--region", region],
+            self.config.max_entry_bytes,
+        );
 
         match output {
-            Ok(result) if result.status.success() && !result.stdout.is_empty() => {
-                match self.decode_entry(&result.stdout, key) {
-                    Some(entry) => {
-                        info!("S3 cache hit: {}/{}", bucket, object_key);
-                        Ok(Some(entry))
-                    }
-                    None => Ok(None),
+            Some(stdout) if !stdout.is_empty() => match self.decode_entry(&stdout, key) {
+                Some(entry) => {
+                    info!("S3 cache hit: {}/{}", bucket, object_key);
+                    Ok(Some(entry))
                 }
-            }
+                None => Ok(None),
+            },
             _ => {
                 debug!("S3 cache miss: {}/{}", bucket, object_key);
                 Ok(None)
@@ -503,38 +712,54 @@ impl RemoteCache {
     }
 
     fn s3_set(&self, key: &str, entry: &RemoteCacheEntry) -> Result<()> {
-        let bucket = self.config.bucket.as_deref().unwrap_or("pledgepack-cache");
-        let region = self.config.region.as_deref().unwrap_or("us-east-1");
-        let ns = self.config.namespace.as_deref().unwrap_or("");
-        let object_key = if ns.is_empty() {
-            key.to_string()
-        } else {
-            format!("{}/{}", ns, key)
-        };
-        let s3_url = format!("s3://{}/{}", bucket, object_key);
-        validate_object_url(&s3_url)?;
-
-        let data = self.encode_entry(entry)?;
-        // Upload from stdin (`aws s3 cp - <url>`): no temp file at all, so
-        // there is no predictable path for another local user to pre-create
-        // or symlink-swap.
-        let output = run_with_stdin(
+        let region = self
+            .config
+            .region
+            .as_deref()
+            .unwrap_or("us-east-1")
+            .to_string();
+        let data = self.encode_entry(entry, key)?;
+        let (tmp_url, final_url) = self.object_publish_urls("s3", key)?;
+        // SECURITY-100 #59: upload to `tmp/` first, then a server-side move,
+        // so readers of the final key never see a half-written object.
+        // Uploads stream from stdin (`aws s3 cp -`): no local temp file for
+        // another user to pre-create or symlink-swap.
+        let upload = run_with_stdin(
             "aws",
-            &["s3", "cp", "-", &s3_url, "--region", region],
+            &["s3", "cp", "-", &tmp_url, "--region", &region],
             &data,
         );
+        check_cli("S3 cache upload", upload)?;
+        let publish = std::process::Command::new("aws")
+            .args(["s3", "mv", &tmp_url, &final_url, "--region", &region])
+            .output();
+        check_cli("S3 cache publish", publish)?;
+        debug!("S3 cache stored: {}", final_url);
+        Ok(())
+    }
 
-        match output {
-            Ok(result) if result.status.success() => {
-                debug!("S3 cache stored: {}/{}", bucket, object_key);
-                Ok(())
-            }
-            Ok(result) => Err(anyhow::anyhow!(
-                "S3 cache store failed: {}",
-                String::from_utf8_lossy(&result.stderr)
-            )),
-            Err(e) => Err(anyhow::anyhow!("S3 cache store failed: {}", e)),
-        }
+    /// `(tmp, final)` object URLs for an atomic publish of `key` on the
+    /// `s3` or `gs` scheme: the temp object lives under `<ns>/tmp/` with a
+    /// unique suffix and is moved onto the final key once complete.
+    fn object_publish_urls(&self, scheme: &str, key: &str) -> Result<(String, String)> {
+        let bucket = self.config.bucket.as_deref().unwrap_or("pledgepack-cache");
+        let ns = self.config.namespace.as_deref().unwrap_or("");
+        let prefix = if ns.is_empty() {
+            String::new()
+        } else {
+            format!("{ns}/")
+        };
+        let nonce = {
+            use rand::RngCore;
+            let mut b = [0u8; 8];
+            rand::rngs::OsRng.fill_bytes(&mut b);
+            hex::encode(b)
+        };
+        let tmp = format!("{scheme}://{bucket}/{prefix}tmp/{key}.{nonce}");
+        let fin = format!("{scheme}://{bucket}/{prefix}{key}");
+        validate_object_url(&tmp)?;
+        validate_object_url(&fin)?;
+        Ok((tmp, fin))
     }
 
     fn gcs_get(&self, key: &str) -> Result<Option<RemoteCacheEntry>> {
@@ -548,20 +773,16 @@ impl RemoteCache {
         let gs_url = format!("gs://{}/{}", bucket, object_key);
         validate_object_url(&gs_url)?;
 
-        let output = std::process::Command::new("gsutil")
-            .args(["cp", &gs_url, "-"])
-            .output();
+        let output = run_capped("gsutil", &["cp", &gs_url, "-"], self.config.max_entry_bytes);
 
         match output {
-            Ok(result) if result.status.success() && !result.stdout.is_empty() => {
-                match self.decode_entry(&result.stdout, key) {
-                    Some(entry) => {
-                        info!("GCS cache hit: {}/{}", bucket, object_key);
-                        Ok(Some(entry))
-                    }
-                    None => Ok(None),
+            Some(stdout) if !stdout.is_empty() => match self.decode_entry(&stdout, key) {
+                Some(entry) => {
+                    info!("GCS cache hit: {}/{}", bucket, object_key);
+                    Ok(Some(entry))
                 }
-            }
+                None => Ok(None),
+            },
             _ => {
                 debug!("GCS cache miss: {}/{}", bucket, object_key);
                 Ok(None)
@@ -570,32 +791,60 @@ impl RemoteCache {
     }
 
     fn gcs_set(&self, key: &str, entry: &RemoteCacheEntry) -> Result<()> {
-        let bucket = self.config.bucket.as_deref().unwrap_or("pledgepack-cache");
-        let ns = self.config.namespace.as_deref().unwrap_or("");
-        let object_key = if ns.is_empty() {
-            key.to_string()
-        } else {
-            format!("{}/{}", ns, key)
-        };
-        let gs_url = format!("gs://{}/{}", bucket, object_key);
-        validate_object_url(&gs_url)?;
-
-        let data = self.encode_entry(entry)?;
-        // Upload from stdin (`gsutil cp - <url>`); see s3_set.
-        let output = run_with_stdin("gsutil", &["cp", "-", &gs_url], &data);
-
-        match output {
-            Ok(result) if result.status.success() => {
-                debug!("GCS cache stored: {}/{}", bucket, object_key);
-                Ok(())
-            }
-            Ok(result) => Err(anyhow::anyhow!(
-                "GCS cache store failed: {}",
-                String::from_utf8_lossy(&result.stderr)
-            )),
-            Err(e) => Err(anyhow::anyhow!("GCS cache store failed: {}", e)),
-        }
+        let data = self.encode_entry(entry, key)?;
+        let (tmp_url, final_url) = self.object_publish_urls("gs", key)?;
+        // Upload to tmp/ then move; see s3_set.
+        let upload = run_with_stdin("gsutil", &["cp", "-", &tmp_url], &data);
+        check_cli("GCS cache upload", upload)?;
+        let publish = std::process::Command::new("gsutil")
+            .args(["mv", &tmp_url, &final_url])
+            .output();
+        check_cli("GCS cache publish", publish)?;
+        debug!("GCS cache stored: {}", final_url);
+        Ok(())
     }
+}
+
+fn check_cli(what: &str, output: std::io::Result<std::process::Output>) -> Result<()> {
+    match output {
+        Ok(r) if r.status.success() => Ok(()),
+        Ok(r) => Err(anyhow::anyhow!(
+            "{what} failed: {}",
+            String::from_utf8_lossy(&r.stderr)
+        )),
+        Err(e) => Err(anyhow::anyhow!("{what} failed: {e}")),
+    }
+}
+
+/// Read at most `max` bytes; `None` when the body is longer (or unreadable).
+fn read_capped(reader: impl std::io::Read, max: u64) -> Option<Vec<u8>> {
+    use std::io::Read;
+    let mut body = Vec::new();
+    reader
+        .take(max.saturating_add(1))
+        .read_to_end(&mut body)
+        .ok()?;
+    (body.len() as u64 <= max).then_some(body)
+}
+
+/// Run `program args...` and read at most `max` bytes of its stdout; the
+/// child is killed when it writes more. `None` on failure or overflow.
+fn run_capped(program: &str, args: &[&str], max: u64) -> Option<Vec<u8>> {
+    use std::process::{Command, Stdio};
+    let mut child = Command::new(program)
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()?;
+    let stdout = child.stdout.take()?;
+    let body = read_capped(stdout, max);
+    if body.is_none() {
+        let _ = child.kill();
+    }
+    let status = child.wait().ok()?;
+    body.filter(|_| status.success())
 }
 
 /// Build a remote cache key from a content hash and function ID
@@ -823,5 +1072,328 @@ mod hang_repro {
             "50 round trips to a local server took {elapsed:?} — expected well under 5s; \
              a fresh reqwest client per call is too slow for a per-module cache path"
         );
+    }
+}
+
+#[cfg(test)]
+mod integrity_tests {
+    //! ROADMAP goals 56–59 / SECURITY-100 #51–#54, #59.
+    use super::*;
+
+    fn signed(seed: &str, ttl: u64) -> RemoteCache {
+        RemoteCache::new(RemoteCacheConfig {
+            enabled: true,
+            endpoint: "https://cache.invalid".into(),
+            signing_seed: Some(seed.into()),
+            entry_ttl_secs: ttl,
+            ..Default::default()
+        })
+    }
+
+    fn entry(code: &str) -> RemoteCacheEntry {
+        RemoteCacheEntry {
+            code: code.into(),
+            source_map: None,
+            deps: vec![],
+            created_at: 0,
+        }
+    }
+
+    #[test]
+    fn signed_entries_carry_key_signer_and_expiry() {
+        let c = signed("seed-a", 3600);
+        let now = 1_000_000;
+        let bytes = c.encode_entry_at(&entry("x"), "k1", now).unwrap();
+        let v = c.verify_entry_at(&bytes, "k1", now + 10).unwrap();
+        assert_eq!(v.entry.code, "x");
+        assert_eq!(v.created_at, now);
+        assert_eq!(v.expires_at, now + 3600);
+        let (_, vk) = derive_signing_keypair(b"seed-a");
+        assert_eq!(
+            v.signer.as_deref(),
+            Some(signer_key_id(vk.as_bytes()).as_str())
+        );
+
+        // Replay under another key.
+        let e = c
+            .verify_entry_at(&bytes, "k2", now)
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains("replayed"), "{e}");
+        // Expired.
+        let e = c
+            .verify_entry_at(&bytes, "k1", now + 3601)
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains("expired"), "{e}");
+        // Dated in the future beyond the skew.
+        let e = c
+            .verify_entry_at(&bytes, "k1", now - 3600)
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains("future"), "{e}");
+    }
+
+    #[test]
+    fn reader_ttl_caps_a_writer_with_a_long_expiry() {
+        let writer = signed("seed-a", 365 * 24 * 3600);
+        let reader = signed("seed-a", 3600);
+        let bytes = writer.encode_entry_at(&entry("x"), "k", 0).unwrap();
+        assert!(reader.verify_entry_at(&bytes, "k", 100).is_ok());
+        let e = reader
+            .verify_entry_at(&bytes, "k", 7200)
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains("entryTtlSecs"), "{e}");
+    }
+
+    #[test]
+    fn untrusted_signer_and_tampered_envelope_are_refused() {
+        let a = signed("seed-a", 3600);
+        let b = signed("seed-b", 3600);
+        let bytes = b.encode_entry_at(&entry("x"), "k", 10).unwrap();
+        assert!(
+            a.verify_entry_at(&bytes, "k", 10).is_err(),
+            "b is not trusted by a"
+        );
+
+        // A trusted signer that lies about its key ID in the envelope.
+        let (sk, _) = derive_signing_keypair(b"seed-a");
+        let env = RemoteEnvelope {
+            magic: ENVELOPE_MAGIC.into(),
+            key: "k".into(),
+            signer: "someone-else".into(),
+            created_at: 10,
+            expires_at: 100,
+            entry: bincode::serde::encode_to_vec(entry("x"), bincode::config::standard()).unwrap(),
+        };
+        let payload = bincode::serde::encode_to_vec(&env, bincode::config::standard()).unwrap();
+        let forged = bincode::serde::encode_to_vec(
+            sign_cache_entry(&payload, &sk),
+            bincode::config::standard(),
+        )
+        .unwrap();
+        let e = a.verify_entry_at(&forged, "k", 10).unwrap_err().to_string();
+        assert!(e.contains("names signer"), "{e}");
+
+        // A format-1 signed entry (bare RemoteCacheEntry) is not accepted.
+        let bare = bincode::serde::encode_to_vec(entry("x"), bincode::config::standard()).unwrap();
+        let v1 = bincode::serde::encode_to_vec(
+            sign_cache_entry(&bare, &sk),
+            bincode::config::standard(),
+        )
+        .unwrap();
+        assert!(a.verify_entry_at(&v1, "k", 10).is_err());
+    }
+
+    #[test]
+    fn oversized_entries_are_refused_before_decoding() {
+        let mut c = signed("seed-a", 3600);
+        let bytes = c
+            .encode_entry_at(&entry(&"x".repeat(4096)), "k", 10)
+            .unwrap();
+        c.config.max_entry_bytes = 1024;
+        let e = c.verify_entry_at(&bytes, "k", 10).unwrap_err().to_string();
+        assert!(e.contains("maxEntryBytes"), "{e}");
+        assert!(read_capped(&b"12345"[..], 5).is_some());
+        assert!(read_capped(&b"123456"[..], 5).is_none());
+    }
+
+    /// A server that answers every request with `len` bytes, optionally
+    /// without a Content-Length (chunked-like, close-delimited body).
+    fn spawn_big_body_server(len: usize, declare_length: bool) -> u16 {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { continue };
+                let mut buf = [0u8; 4096];
+                let _ = stream.read(&mut buf);
+                let head = if declare_length {
+                    format!("HTTP/1.1 200 OK\r\nContent-Length: {len}\r\nConnection: close\r\n\r\n")
+                } else {
+                    "HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n".to_string()
+                };
+                let _ = stream.write_all(head.as_bytes());
+                let chunk = vec![b'a'; 64 * 1024];
+                let mut sent = 0;
+                while sent < len {
+                    let n = chunk.len().min(len - sent);
+                    if stream.write_all(&chunk[..n]).is_err() {
+                        break;
+                    }
+                    sent += n;
+                }
+            }
+        });
+        port
+    }
+
+    #[test]
+    fn hostile_endpoint_cannot_force_unbounded_buffering() {
+        for declare in [true, false] {
+            let port = spawn_big_body_server(8 * 1024 * 1024, declare);
+            let c = RemoteCache::new(RemoteCacheConfig {
+                enabled: true,
+                endpoint: format!("http://127.0.0.1:{port}"),
+                allow_insecure_http: true,
+                signing_seed: Some("seed".into()),
+                max_entry_bytes: 64 * 1024,
+                timeout_secs: 10,
+                ..Default::default()
+            });
+            assert!(c.is_enabled());
+            assert!(c.get("k").unwrap().is_none(), "declare_length={declare}");
+        }
+    }
+
+    #[test]
+    fn object_publish_goes_through_a_tmp_object() {
+        let c = RemoteCache::new(RemoteCacheConfig {
+            backend: "s3".into(),
+            endpoint: "s3".into(),
+            bucket: Some("b".into()),
+            namespace: Some("ns".into()),
+            ..Default::default()
+        });
+        let (tmp, fin) = c.object_publish_urls("s3", "abc").unwrap();
+        assert_eq!(fin, "s3://b/ns/abc");
+        assert!(tmp.starts_with("s3://b/ns/tmp/abc."), "{tmp}");
+        let (tmp2, _) = c.object_publish_urls("s3", "abc").unwrap();
+        assert_ne!(tmp, tmp2, "temp names are unique per upload");
+    }
+
+    /// A one-request-per-connection HTTPS server using rustls.
+    fn spawn_tls_server(
+        chain: Vec<rustls::pki_types::CertificateDer<'static>>,
+        key: rustls::pki_types::PrivateKeyDer<'static>,
+    ) -> u16 {
+        use std::io::{Read, Write};
+        let provider = std::sync::Arc::new(rustls::crypto::ring::default_provider());
+        let cfg = rustls::ServerConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_no_client_auth()
+            .with_single_cert(chain, key)
+            .unwrap();
+        let cfg = std::sync::Arc::new(cfg);
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(stream) = stream else { continue };
+                let cfg = cfg.clone();
+                std::thread::spawn(move || {
+                    let Ok(conn) = rustls::ServerConnection::new(cfg) else {
+                        return;
+                    };
+                    let mut tls = rustls::StreamOwned::new(conn, stream);
+                    let mut buf = [0u8; 4096];
+                    if tls.read(&mut buf).is_err() {
+                        return;
+                    }
+                    let _ = tls.write_all(
+                        b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                    );
+                    let _ = tls.flush();
+                    tls.conn.send_close_notify();
+                    let _ = tls.flush();
+                });
+            }
+        });
+        port
+    }
+
+    /// SECURITY-100 #51: with `trustedCerts` the private CA is accepted;
+    /// with a wrong SPKI pin the same server is refused even though its chain
+    /// is valid; with the right pin it is accepted.
+    #[test]
+    fn remote_cache_tls_pinning_accepts_the_pinned_key_only() {
+        use rcgen::{BasicConstraints, CertificateParams, IsCa, KeyPair};
+        let ca_key = KeyPair::generate().unwrap();
+        let mut ca_params = CertificateParams::new(Vec::<String>::new()).unwrap();
+        ca_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+        let ca = ca_params.self_signed(&ca_key).unwrap();
+        let leaf_key = KeyPair::generate().unwrap();
+        let issuer = rcgen::Issuer::new(ca_params, ca_key);
+        let leaf = CertificateParams::new(vec!["localhost".into()])
+            .unwrap()
+            .signed_by(&leaf_key, &issuer)
+            .unwrap();
+        let dir = std::env::temp_dir().join(format!("pp_tls_pin_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let ca_pem = dir.join("ca.pem");
+        std::fs::write(&ca_pem, ca.pem()).unwrap();
+
+        let port = spawn_tls_server(
+            vec![leaf.der().clone()],
+            rustls::pki_types::PrivateKeyDer::Pkcs8(leaf_key.serialize_der().into()),
+        );
+        let good_pin = crate::remote_tls::spki_pin(leaf.der()).unwrap();
+        let other_key = KeyPair::generate().unwrap();
+        let other = CertificateParams::new(vec!["x".into()])
+            .unwrap()
+            .self_signed(&other_key)
+            .unwrap();
+        let bad_pin = crate::remote_tls::spki_pin(other.der()).unwrap();
+
+        let probe = |pins: Vec<String>| -> std::result::Result<u16, String> {
+            let c = RemoteCache::new(RemoteCacheConfig {
+                enabled: true,
+                endpoint: format!("https://localhost:{port}"),
+                signing_seed: Some("seed".into()),
+                trusted_certs: vec![ca_pem.to_string_lossy().into_owned()],
+                spki_pins: pins,
+                timeout_secs: 10,
+                ..Default::default()
+            });
+            assert!(c.is_enabled());
+            let client = c.client.as_ref().unwrap();
+            client
+                .get(c.build_url("k"))
+                .send()
+                .map(|r| r.status().as_u16())
+                .map_err(|e| format!("{e:?}"))
+        };
+        assert_eq!(
+            probe(vec![]),
+            Ok(404),
+            "trustedCerts alone accepts the private CA"
+        );
+        assert_eq!(probe(vec![good_pin.clone()]), Ok(404), "matching pin");
+        let err = probe(vec![bad_pin]).unwrap_err();
+        assert!(
+            err.contains("spkiPins") || err.contains("certificate"),
+            "{err}"
+        );
+
+        // Without trustedCerts the private CA is not trusted at all.
+        let c = RemoteCache::new(RemoteCacheConfig {
+            enabled: true,
+            endpoint: format!("https://localhost:{port}"),
+            signing_seed: Some("seed".into()),
+            spki_pins: vec![good_pin],
+            timeout_secs: 10,
+            ..Default::default()
+        });
+        assert!(
+            c.client
+                .as_ref()
+                .unwrap()
+                .get(c.build_url("k"))
+                .send()
+                .is_err()
+        );
+        // A configured but unreadable CA file disables the cache.
+        let c = RemoteCache::new(RemoteCacheConfig {
+            enabled: true,
+            endpoint: format!("https://localhost:{port}"),
+            signing_seed: Some("seed".into()),
+            trusted_certs: vec![dir.join("missing.pem").to_string_lossy().into_owned()],
+            ..Default::default()
+        });
+        assert!(!c.is_enabled());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

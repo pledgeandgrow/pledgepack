@@ -46,8 +46,8 @@ Options:
       --env <ENV>
           Environment-specific build (#117) Loads .env.{env} and sets process.env.NODE_ENV accordingly
 
-      --codegen
-          GraphQL code generation (#116) Generates TypeScript types from .graphql schema files
+      --offline
+          Make no network request: the remote cache and webhooks are off (also `build.offline` or `PLEDGE_OFFLINE=1`)
 
   -h, --help
           Print help (see a summary with '-h')

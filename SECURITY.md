@@ -17,11 +17,11 @@ repository. Do not open public issues for exploitable vulnerabilities.
 |---|---|
 | Project source files | **Untrusted input.** Filenames, directory names, and file contents are escaped before reaching generated code. |
 | Dependencies / `node_modules` | **Untrusted.** Post-emit secret scanning covers all output formats (incl. `.map`, `.svg`, `sw.js`). Supply-chain content cannot inject JS into emitted bundles through codegen sinks. |
-| JS plugins | **Trusted code.** Plugins run in a QuickJS sandbox but their `resolveId`/`transform` output feeds the bundle. Signed plugins are required by default (`plugin_security.require_signed = true`); `false` is an explicit, warned opt-out. Plugin-declared capabilities are default-deny: only `fs:read`, `cache`, `stdout` are granted unless `plugin_security.allow_capabilities` adds more. |
-| WASM plugins | **Sandboxed.** The Wasmtime host links only `wasi:cli/environment` (returns an empty environment) and `wasi:cli/exit`. No filesystem, sockets, clock, or stdio is linked. Fuel and memory limits are enforced. |
+| JS plugins | **Trusted code.** Plugins run in a QuickJS sandbox but their `resolveId`/`transform` output feeds the bundle. Signed plugins are required by default (`plugin_security.require_signed = true`); `false` is an explicit, warned opt-out. Plugin-declared capabilities are default-deny: only `fs:read`, `cache`, `stdout:write` are granted unless `plugin_security.allow_capabilities` adds more. |
+| WASM plugins | **Sandboxed.** The Wasmtime host links a small base set (`wasi:io`, `wasi:clocks`, `wasi:cli`) under a restricted context: empty environment and args, empty stdin, discarded stdout/stderr. `wasi:filesystem` is linked only when the signed sidecar declares `fs:read`/`fs:write`, and only over approved preopened directories. Sockets, `wasi:http` and `wasi:random` are never linked. Fuel and memory limits are enforced. |
 | Dev server | **Developer-local.** Loopback binds are open; non-loopback binds require a 128-bit access token (constant-time compare, rate limited). Host/Origin/DNS-rebinding validation applies to HTTP and WebSocket. `fs_guard` serves only canonicalized paths inside allowed roots; UNC/device paths, NULs, trailing dots/spaces, `.env*` and key material are refused. |
 | Local cache (`node_modules/.pledge-cache`) | **Integrity-protected.** Packs and `module_graph.bin` carry a keyed BLAKE3 MAC (key from `PLEDGE_LOCAL_CACHE_KEY` or a per-project key file in `~/.pledge/keys/`). Tampered or foreign entries are rejected and rebuilt. |
-| Remote cache | **Signed + transport-secured.** Entries are Ed25519-signed envelopes verified against `trusted_keys` before decode. `http://` endpoints are refused unless `cache.remote.allow_insecure_http` is set. Bearer auth is sent on GET/PUT. With no signing material configured the remote cache is disabled — it never silently trusts unsigned remote output. |
+| Remote cache | **Signed + transport-secured.** Entries are Ed25519-signed envelopes verified against `cache.remote.trustedKeys` before decode. `http://` endpoints are refused unless `cache.remote.allowInsecureHttp` is set. Bearer auth is sent on GET/PUT. With no signing material configured the remote cache is disabled — it never silently trusts unsigned remote output. |
 
 ### What is NOT guaranteed
 
@@ -29,14 +29,14 @@ repository. Do not open public issues for exploitable vulnerabilities.
   memory and hook time, but a signed/trusted plugin's output *is* bundle
   input. Plugin signing is the boundary; audit your signers.
 - **Secret scanning is best-effort detection**, not proof of absence.
-  High-entropy findings warn by default; `security: "strict"` fails on them.
+  High-entropy findings warn by default; `security.preset: "strict"` fails on them.
 - **The dev server is not a production server.** Do not expose it; use
   `pledgepack preview`/`serve` semantics only for local development.
 
 ## Strict preset
 
 ```jsonc
-// pledge.config.json
+// pledge.json
 { "security": { "preset": "strict" } }
 ```
 
@@ -47,9 +47,15 @@ Strict mode:
 - Forces `sourceMapMode: "nosources"` (source maps never embed
   `sourcesContent`).
 - Forces `plugin_security.require_signed = true`.
-- Refuses an empty `env_prefix` (which would inline every OS env var).
-- Environment values participate in transform cache keys — rotated secrets
-  cannot persist through stale transforms.
+- Replaces an empty `envPrefix` (which would inline every OS env var) with
+  `["PLEDGE_"]` and warns.
+- Refuses `pluginSecurity.requireSigned = false`, high-risk
+  `allow_capabilities` not listed in `acknowledge_capabilities`, and the
+  remote cache's `allowUnsigned` / `allowInsecureHttp`.
+- `PLEDGE_SECURITY_PRESET=strict` in the environment also turns it on.
+
+Environment values are part of every transform cache key in all modes, so a
+rotated secret cannot persist through a stale transform.
 
 ## Remote cache configuration
 
@@ -57,16 +63,20 @@ Strict mode:
 {
   "cache": {
     "remote": {
-      "url": "https://cache.example.com",
-      "signing_seed": "<hex>",        // signs entries this build uploads
-      "trusted_keys": ["<hex-pub>"],  // verifies entries this build downloads
-      "auth_token": "<bearer>",
-      "allow_unsigned": false,        // default; set true only for testing
-      "allow_insecure_http": false    // default; refuses http:// endpoints
+      "enabled": true,
+      "backend": "http",
+      "endpoint": "https://cache.example.com",
+      "trustedKeys": ["<hex-pub>"],  // verifies entries this build downloads
+      "allowUnsigned": false,        // default; set true only for testing
+      "allowInsecureHttp": false     // default; refuses http:// endpoints
     }
   }
 }
 ```
+
+Secrets stay out of the config file. The signing seed comes from
+`PLEDGE_CACHE_SIGN_KEY` (signs entries this build uploads) and the bearer
+token from `PLEDGE_CACHE_AUTH_TOKEN`.
 
 ## Dependency and supply-chain policy
 

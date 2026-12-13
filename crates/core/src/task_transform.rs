@@ -543,7 +543,7 @@ impl TaskTransformEngine {
         parse_task_id: TaskId,
     ) -> Task<TransformTaskOutput> {
         let task_id = Self::transform_task_id(
-            &source,
+            &keyed_source(&source, &file_path, &config),
             kind,
             &file_path,
             is_production,
@@ -629,7 +629,7 @@ impl TaskTransformEngine {
         plugin_cache_key: String,
     ) -> Task<TransformTaskOutput> {
         let task_id = Self::transform_task_id_with_plugin(
-            &source,
+            &keyed_source(&source, &file_path, &config),
             kind,
             &file_path,
             is_production,
@@ -728,7 +728,7 @@ impl TaskTransformEngine {
         plugin_cache_key: String,
     ) -> Task<TransformTaskOutput> {
         let task_id = Self::transform_task_id_with_plugin(
-            &source,
+            &keyed_source(&source, &file_path, &config),
             kind,
             &file_path,
             is_production,
@@ -1379,6 +1379,18 @@ pub(crate) fn scan_worker_specifiers(source: &str) -> Vec<String> {
     out
 }
 
+/// The source a transform task is keyed by: the module source plus the
+/// inputs its transform reads from other files (CSS-type imports, the
+/// files a template `import()` expands to; goals 160/161).
+fn keyed_source<'a>(source: &'a str, file_path: &str, config: &PledgeConfig) -> std::borrow::Cow<'a, str> {
+    let extra = crate::transform::derived_inputs(source, file_path, config);
+    if extra.is_empty() {
+        std::borrow::Cow::Borrowed(source)
+    } else {
+        std::borrow::Cow::Owned(format!("{source}\0{}", String::from_utf8_lossy(&extra)))
+    }
+}
+
 /// Compute a hash of the config for task ID computation.
 ///
 /// This ensures that changing config options (e.g., production mode,
@@ -1395,6 +1407,7 @@ fn config_hash(config: &PledgeConfig) -> u64 {
     crate::engine::TRANSFORM_REVISION.hash(&mut hasher);
     config.source_maps.hash(&mut hasher);
     config.build.env_inline.hash(&mut hasher);
+    config.build.dynamic_import_globs.hash(&mut hasher);
     if let Some(opt) = &config.optimize {
         opt.minify.hash(&mut hasher);
         opt.tree_shake.hash(&mut hasher);
@@ -1417,6 +1430,35 @@ fn task_error_to_anyhow(e: pledgepack_task_system::TaskError) -> anyhow::Error {
         pledgepack_task_system::TaskError::ComputationFailed(msg) => anyhow::anyhow!(msg),
         other => anyhow::anyhow!("Transform task failed: {}", other),
     }
+}
+
+/// ROADMAP-2 goal 136: the key of a module's entry in the dev server's
+/// persistent transform cache. Keyed as the build cache is since the
+/// 2026-12-12 fix: the source plus its derived inputs (template `import()`
+/// expansions), the module kind and path, the transform env fingerprint
+/// (compiler, mode, target, `.env` values), and the whole resolved config,
+/// so any setting that can change a transform gives a new key.
+pub fn dev_transform_cache_key(
+    source: &str,
+    kind: ModuleKind,
+    file_path: &str,
+    config: &PledgeConfig,
+) -> String {
+    let mut h = blake3::Hasher::new();
+    h.update(b"pledge-dev-transform\0");
+    h.update(keyed_source(source, file_path, config).as_bytes());
+    h.update(&[0, kind as u8, 0]);
+    h.update(crate::normalize_path(std::path::Path::new(file_path)).as_bytes());
+    h.update(&crate::engine::transform_env_fingerprint(config).to_le_bytes());
+    // The resolved config with sorted keys (a `Value` object is a BTreeMap),
+    // minus the dev server's own settings (port, host, token), which never
+    // reach a transform and change from run to run.
+    let mut v = serde_json::to_value(config).unwrap_or_default();
+    if let Some(o) = v.as_object_mut() {
+        o.remove("devServer");
+    }
+    h.update(v.to_string().as_bytes());
+    h.finalize().to_hex().to_string()
 }
 
 // ─── Tests ────────────────────────────────────────────────────────────

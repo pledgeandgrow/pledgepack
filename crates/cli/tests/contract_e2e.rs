@@ -446,3 +446,48 @@ fn missing_entry_without_config_names_the_default() {
     assert!(!msg.contains("pledge.config.ts"), "{msg}");
     assert!(msg.contains("No config file was found"), "{msg}");
 }
+
+/// ROADMAP goal 43 / SECURITY-100 #70: production client output carries no
+/// private environment variable names or values (only the public prefix is
+/// inlined), and the generated runtime and app code never print stack
+/// traces. Server builds keep `process.env` reads.
+#[test]
+fn production_client_output_has_no_private_env_names_or_stack_traces() {
+    let t = tempfile::tempdir().unwrap();
+    write(
+        t.path(),
+        "pledge.json",
+        r#"{ "entry": ["app/entry.client.tsx"], "outDir": "dist" }"#,
+    );
+    write(
+        t.path(),
+        ".env",
+        "DB_PASSWORD_INTERNAL=hunter2-secret\nPLEDGE_PUBLIC_FLAG=on\n",
+    );
+    write(
+        t.path(),
+        "app/entry.client.tsx",
+        "const a = process.env.DB_PASSWORD_INTERNAL;\n\
+         const b = import.meta.env.DB_PASSWORD_INTERNAL;\n\
+         const c = import.meta.env.PLEDGE_PUBLIC_FLAG;\n\
+         const d = typeof process !== 'undefined' ? process.env.OTHER_PRIVATE_NAME : 0;\n\
+         try { JSON.parse('{'); } catch (e) { console.log('failed'); }\n\
+         console.log(a, b, c, d);\n",
+    );
+    let out = pledge(t.path(), &["build"]);
+    assert!(out.status.success(), "{}", text(&out));
+    let mut all = String::new();
+    for e in std::fs::read_dir(t.path().join("dist")).unwrap().flatten() {
+        if e.path().is_file() {
+            all.push_str(&String::from_utf8_lossy(&std::fs::read(e.path()).unwrap()));
+        }
+    }
+    for leak in ["DB_PASSWORD_INTERNAL", "hunter2-secret", "OTHER_PRIVATE_NAME", ".stack"] {
+        assert!(!all.contains(leak), "{leak} shipped to the client:\n{all}");
+    }
+    // Inlined as a string literal (the minifier may print it as a template).
+    assert!(
+        all.contains("\"on\"") || all.contains("`on`") || all.contains("'on'"),
+        "the public variable is still inlined:\n{all}"
+    );
+}

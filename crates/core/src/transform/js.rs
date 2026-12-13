@@ -87,6 +87,93 @@ fn targets_browser(target: &TargetConfig) -> bool {
 }
 
 /// Transform JavaScript/TypeScript/JSX using Oxc
+/// The files a template-string `import()` in `source` expands to (goal
+/// 161), as importer-relative specifiers, for dependency discovery. Empty
+/// when there are none or the template is refused (the transform reports
+/// that error).
+pub fn template_import_specifiers(source: &str, file_path: &str, config: &PledgeConfig) -> Vec<String> {
+    if !source.contains("import(`") && !source.contains("import (`") {
+        return Vec::new();
+    }
+    let rewritten = pre_pass(source, file_path, |program, src| {
+        super::dynamic_import_vars::apply(
+            program,
+            src,
+            file_path,
+            &config.root,
+            &config.build.dynamic_import_globs,
+        )
+    });
+    match rewritten {
+        Ok(Some(code)) => detect_dynamic_imports(&code),
+        _ => Vec::new(),
+    }
+}
+
+/// Inputs a module's transform reads besides its own source: the CSS of
+/// `with { type: 'css' }` imports and the files a template `import()`
+/// expands to (goals 160, 161). Returned as the rewritten source (empty
+/// when there is nothing to rewrite), so the module's cache key changes
+/// when any of them does.
+pub fn derived_inputs(source: &str, file_path: &str, config: &PledgeConfig) -> Vec<u8> {
+    // Goal 129: a stylesheet's output includes the files it `@import`s.
+    if file_path.ends_with(".css") {
+        if !source.contains("@import") {
+            return Vec::new();
+        }
+        let (_, read) = crate::postcss::bundle_css_imports(source, file_path, &config.root);
+        let mut out = Vec::new();
+        for p in read {
+            out.extend_from_slice(p.to_string_lossy().as_bytes());
+            out.push(0);
+            out.extend_from_slice(&std::fs::read(&p).unwrap_or_default());
+            out.push(0);
+        }
+        return out;
+    }
+    if !source.contains("with") && !source.contains("import(`") && !source.contains("import (`") {
+        return Vec::new();
+    }
+    let attrs = pre_pass(source, file_path, |program, src| {
+        super::import_attrs::apply(program, src, file_path, &config.root)
+    })
+    .ok()
+    .flatten();
+    let src = attrs.as_deref().unwrap_or(source);
+    let dynamic = pre_pass(src, file_path, |program, s| {
+        super::dynamic_import_vars::apply(
+            program,
+            s,
+            file_path,
+            &config.root,
+            &config.build.dynamic_import_globs,
+        )
+    })
+    .ok()
+    .flatten();
+    match (attrs.is_some(), dynamic) {
+        (_, Some(d)) => d.into_bytes(),
+        (true, None) => src.as_bytes().to_vec(),
+        (false, None) => Vec::new(),
+    }
+}
+
+/// Parse `source` and run a source-rewriting pass over it. A source that
+/// does not parse is left alone: the main parse reports its errors.
+fn pre_pass(
+    source: &str,
+    file_path: &str,
+    pass: impl FnOnce(&oxc::ast::ast::Program, &str) -> Result<Option<String>>,
+) -> Result<Option<String>> {
+    let alloc = Allocator::default();
+    let st = SourceType::from_path(Path::new(file_path)).unwrap_or_else(|_| SourceType::mjs());
+    let ret = Parser::new(&alloc, source, st).parse();
+    if ret.panicked || !ret.diagnostics.is_empty() {
+        return Ok(None);
+    }
+    pass(&ret.program, source)
+}
+
 pub(super) fn transform_js(
     source: &str,
     kind: ModuleKind,
@@ -94,6 +181,31 @@ pub(super) fn transform_js(
     is_production: bool,
     config: &PledgeConfig,
 ) -> Result<TransformOutput> {
+    // ROADMAP-2 goal 160: check import attributes and replace
+    // `with { type: 'css' }` imports before the real parse.
+    // Goal 161: template-string `import()` limited to declared globs.
+    let rewritten = pre_pass(source, file_path, |program, src| {
+        if src.contains("with") {
+            super::import_attrs::apply(program, src, file_path, &config.root)
+        } else {
+            Ok(None)
+        }
+    })?;
+    let source = rewritten.as_deref().unwrap_or(source);
+    let rewritten = pre_pass(source, file_path, |program, src| {
+        if src.contains("import(`") || src.contains("import (`") {
+            super::dynamic_import_vars::apply(
+                program,
+                src,
+                file_path,
+                &config.root,
+                &config.build.dynamic_import_globs,
+            )
+        } else {
+            Ok(None)
+        }
+    })?;
+    let source = rewritten.as_deref().unwrap_or(source);
     let allocator = Allocator::default();
     let path = Path::new(file_path);
 
@@ -190,11 +302,38 @@ pub(super) fn transform_js(
         );
     }
 
+    // Client builds: private env names never ship (SECURITY-100 #70).
+    let server_target = matches!(
+        config.target,
+        crate::config::TargetConfig::Single(crate::config::Target::Node)
+    );
+    if !server_target && (source.contains("process.env") || source.contains("import.meta.env")) {
+        let mode = if is_production {
+            crate::config::BuildMode::Production
+        } else {
+            crate::config::BuildMode::Development
+        };
+        let vars = crate::env::EnvVars::load(&config.root, mode, &config.env_prefix);
+        let public = vars.get_with_prefixes(&config.env_prefix);
+        let builtins = env::meta_env_builtins(&vars);
+        env::fold_private_env_reads(
+            &mut program,
+            oxc::ast::AstBuilder::new(&allocator),
+            &config.env_prefix,
+            &public,
+            &builtins,
+        );
+    }
+
     // The mangler renames symbols in the returned scoping, not in the AST:
     // codegen must be given it, or every binding keeps its original name.
     // (Before 0.5.1 the return value was dropped and nothing was mangled.)
     let mut mangled: Option<oxc::minifier::MinifierReturn> = None;
-    if is_production {
+    // `optimize.minify: false` keeps production output readable (and is how
+    // the mangling suite builds its unmangled reference, goal 131).
+    let minify = is_production
+        && config.optimize.as_ref().and_then(|o| o.minify).unwrap_or(true);
+    if minify {
         // Every bundled module is wrapped in a `__pp.def(key, function(module,
         // exports, require){…})` factory, so its top-level bindings are
         // function locals and safe to rename. oxc only mangles top level for
@@ -207,12 +346,33 @@ pub(super) fn transform_js(
         let has_esm = program.body.iter().any(|s| s.is_module_declaration());
         let mangle_top_level =
             kind != ModuleKind::Worker && (program.source_type.is_module() || !has_esm);
+        // ROADMAP-2 goal 131: mangled output behaves like unmangled output
+        // except for `Function.prototype.name` / a class's `name`, which
+        // follow the mangled binding unless `optimize.keepNames` is on (the
+        // esbuild/terser default; `keepNames` costs bytes on every build).
+        let keep_names = config
+            .optimize
+            .as_ref()
+            .and_then(|o| o.keep_names)
+            .unwrap_or(false);
         let minifier = oxc::minifier::Minifier::new(oxc::minifier::MinifierOptions {
             mangle: Some(oxc::minifier::MangleOptions {
                 top_level: Some(mangle_top_level),
+                keep_names: if keep_names {
+                    oxc::minifier::MangleOptionsKeepNames::all_true()
+                } else {
+                    oxc::minifier::MangleOptionsKeepNames::all_false()
+                },
                 ..Default::default()
             }),
-            compress: Some(Default::default()),
+            compress: Some(oxc::minifier::CompressOptions {
+                keep_names: if keep_names {
+                    oxc::minifier::CompressOptionsKeepNames::all_true()
+                } else {
+                    oxc::minifier::CompressOptionsKeepNames::all_false()
+                },
+                ..Default::default()
+            }),
         });
         mangled = Some(minifier.minify(&allocator, &mut program));
     }
@@ -223,7 +383,7 @@ pub(super) fn transform_js(
     };
     let codegen_result = Codegen::new()
         .with_options(CodegenOptions {
-            minify: is_production,
+            minify,
             comments: if is_production && config.build.strip_legal_comments {
                 // `/** @license */` is also a jsdoc comment.
                 oxc::codegen::CommentOptions {

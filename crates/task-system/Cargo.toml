@@ -2,6 +2,7 @@
 name = "pledgepack-task-system"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 publish.workspace = true
 description = "Task system for PledgePack"
@@ -21,7 +22,6 @@ anyhow = { workspace = true }
 thiserror = { workspace = true }
 tracing = { workspace = true }
 dashmap = { workspace = true }
-rayon = { workspace = true }
 futures = { workspace = true }
 
 # Proc macro for #[task]

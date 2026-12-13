@@ -7,14 +7,23 @@
 # Keep in sync with deny.toml's [advisories].ignore.
 # See PR-100 goal 6.
 ignore = [
-    # bincode 2.0.1 — flagged as unmaintained. Latest major version, stable.
-    # review-by: 2026-12-15
+    # bincode 2.0.1 — unmaintained, no CVE. Serializes only our own cache
+    # files, which are MAC'd and version-checked before decoding (cache
+    # format 3), so a hostile input never reaches it unauthenticated.
+    # decision: 2026-12-12 keep — replacing it changes every cache format
+    # and needs a new dependency; revisit with the next cache format bump.
+    # review-by: 2027-06-12
     "RUSTSEC-2025-0141",
-    # paste 1.0.15 — compile-time macro crate, no runtime code. Transitive.
-    # review-by: 2026-12-15
+    # paste 1.0.15 — unmaintained, no CVE; compile-time macro only, no
+    # runtime code. Transitive via oxc and lightningcss.
+    # decision: 2026-12-12 keep — not ours to remove; drops out when oxc
+    # and lightningcss move off it.
+    # review-by: 2027-06-12
     "RUSTSEC-2024-0436",
-    # fxhash 0.2.1 — unmaintained (no CVE); transitive via scraper -> selectors.
-    # See deny.toml for the full rationale.
-    # review-by: 2026-12-15
+    # fxhash 0.2.1 — unmaintained, no CVE; transitive via scraper ->
+    # selectors, no upgrade path (see deny.toml).
+    # decision: 2026-12-12 keep — non-cryptographic hasher over our own
+    # HTML; revisit when selectors drops it.
+    # review-by: 2027-06-12
     "RUSTSEC-2025-0057",
 ]

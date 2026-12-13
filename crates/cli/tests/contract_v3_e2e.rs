@@ -1622,3 +1622,330 @@ fn profile_writes_a_chrome_trace_with_every_build_phase() {
         assert!(t0 <= a && b <= t1, "{phase} outside total");
     }
 }
+
+/// ROADMAP-2 goal 191: `pledge explain` names the chunk and the import
+/// chain from each entry point, for a vendor module (shared by runtime and
+/// route) and for an island's own module.
+#[test]
+fn explain_shows_chunk_and_import_chain_for_vendor_and_island_modules() {
+    let t = tempfile::tempdir().unwrap();
+    let dir = t.path();
+    app(dir);
+    let explain = |module: &str| -> Value {
+        let out = pledge(
+            dir,
+            &["--policy", ".pledge/build-policy.json", "explain", module, "--json"],
+        );
+        assert!(out.status.success(), "{}", text(&out));
+        serde_json::from_slice(&out.stdout).unwrap_or_else(|e| panic!("{e}: {}", text(&out)))
+    };
+
+    let vendor = explain("node_modules/tiny/index.js");
+    assert_eq!(vendor["vendor"], true, "{vendor:#}");
+    assert!(vendor["chunk"].as_str().unwrap().starts_with("vendor"), "{vendor:#}");
+    let by: Vec<(String, Vec<String>)> = vendor["reached_by"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| (r["entry"].as_str().unwrap().to_string(), strs(&r["chain"])))
+        .collect();
+    assert_eq!(
+        by,
+        [
+            (
+                "runtime".to_string(),
+                vec![
+                    ".pledge/gen/client/runtime.tsx".to_string(),
+                    "node_modules/tiny/index.js".to_string()
+                ]
+            ),
+            (
+                "route:/orders".to_string(),
+                vec![
+                    ".pledge/gen/client/routes/orders.tsx".to_string(),
+                    "node_modules/tiny/index.js".to_string()
+                ]
+            ),
+        ],
+        "{vendor:#}"
+    );
+
+    let island = explain(".pledge/gen/client/islands/OrdersTable.tsx");
+    assert_eq!(island["vendor"], false);
+    assert_eq!(island["reached_by"].as_array().unwrap().len(), 1, "{island:#}");
+    assert_eq!(island["reached_by"][0]["entry"], "island:OrdersTable");
+
+    let shared = explain("lib/fmt.ts");
+    let entries: Vec<&str> = shared["reached_by"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| r["entry"].as_str().unwrap())
+        .collect();
+    assert_eq!(entries, ["route:/orders", "island:OrdersTable"], "{shared:#}");
+
+    // Text form and the error for a module outside the client build.
+    let out = pledge(
+        dir,
+        &["--policy", ".pledge/build-policy.json", "explain", "lib/fmt.ts"],
+    );
+    let txt = text(&out);
+    assert!(txt.contains("loaded by:") && txt.contains("route:/orders: "), "{txt}");
+    let out = pledge(
+        dir,
+        &["--policy", ".pledge/build-policy.json", "explain", "app/api/orders/route.ts"],
+    );
+    assert!(!out.status.success());
+    assert!(text(&out).contains("not part of the client build"), "{}", text(&out));
+}
+
+/// ROADMAP goal 63: a dashboard page with three islands. Code two islands
+/// share sits in one shared chunk (never copied into each island), the
+/// page preloads exactly its own chunks, another route does not load the
+/// dashboard's shared code, and the per-route JS report is the sum of the
+/// files the route loads.
+#[test]
+fn v3_multi_island_dashboard_splits_shared_chunks_and_reports_route_js() {
+    let t = tempfile::tempdir().unwrap();
+    let dir = t.path();
+    write(dir, "app/dashboard/page.tsx", "export default () => 'd';\n");
+    write(dir, "app/settings/page.tsx", "export default () => 's';\n");
+    write(dir, ".pledge/gen/client/runtime.tsx", "console.log('RUNTIME_CODE');\n");
+    write(
+        dir,
+        "lib/chart-core.ts",
+        "export function plot(n: number) { return 'CHART_CORE_CODE' + n; }\n",
+    );
+    write(
+        dir,
+        "lib/format.ts",
+        "export function fmt(n: number) { return 'FORMAT_CODE' + n; }\n",
+    );
+    for (name, body) in [
+        ("Chart", "import { plot } from '../../../../lib/chart-core';\nimport { fmt } from '../../../../lib/format';\nconsole.log('ISLAND_CHART', plot(1), fmt(1));\n"),
+        ("Table", "import { plot } from '../../../../lib/chart-core';\nimport { fmt } from '../../../../lib/format';\nconsole.log('ISLAND_TABLE', plot(2), fmt(2));\n"),
+        ("Filters", "import { fmt } from '../../../../lib/format';\nconsole.log('ISLAND_FILTERS', fmt(3));\n"),
+        ("Toggle", "import { fmt } from '../../../../lib/format';\nconsole.log('ISLAND_TOGGLE', fmt(4));\n"),
+    ] {
+        write(dir, &format!(".pledge/gen/client/islands/{name}.tsx"), body);
+    }
+    write(
+        dir,
+        ".pledge/build-policy.json",
+        r#"{ "schema_version": 2, "entries": [
+            { "id": "runtime", "kind": "runtime", "file": ".pledge/gen/client/runtime.tsx" },
+            { "id": "island:Chart", "kind": "island", "file": ".pledge/gen/client/islands/Chart.tsx", "routes": ["/dashboard"] },
+            { "id": "island:Table", "kind": "island", "file": ".pledge/gen/client/islands/Table.tsx", "routes": ["/dashboard"] },
+            { "id": "island:Filters", "kind": "island", "file": ".pledge/gen/client/islands/Filters.tsx", "routes": ["/dashboard"] },
+            { "id": "island:Toggle", "kind": "island", "file": ".pledge/gen/client/islands/Toggle.tsx", "routes": ["/settings"] } ] }"#,
+    );
+    let out = build(dir);
+    assert!(out.status.success(), "{}", text(&out));
+    let m = manifest(dir);
+    let read = |f: &str| std::fs::read_to_string(dir.join(".pledge").join(f)).unwrap();
+
+    // Each shared module is emitted once, in a chunk of its own.
+    let mut all_files: Vec<String> = Vec::new();
+    for e in std::fs::read_dir(dir.join(".pledge/client")).unwrap().flatten() {
+        let n = e.file_name().to_string_lossy().into_owned();
+        if n.ends_with(".js") {
+            all_files.push(format!("client/{n}"));
+        }
+    }
+    for marker in ["CHART_CORE_CODE", "FORMAT_CODE"] {
+        let holders: Vec<&String> = all_files.iter().filter(|f| read(f).contains(marker)).collect();
+        assert_eq!(holders.len(), 1, "{marker} emitted in {holders:?}");
+        assert!(
+            !read(holders[0]).contains("ISLAND_"),
+            "{marker} sits in an island chunk {}",
+            holders[0]
+        );
+    }
+
+    let dash = route(&m, "/dashboard");
+    let preload = strs(&dash["preload"]);
+    let code: String = preload.iter().map(|f| read(f)).collect();
+    for marker in ["RUNTIME_CODE", "ISLAND_CHART", "ISLAND_TABLE", "ISLAND_FILTERS", "CHART_CORE_CODE", "FORMAT_CODE"] {
+        assert!(code.contains(marker), "/dashboard does not load {marker}: {preload:?}");
+    }
+    assert!(!code.contains("ISLAND_TOGGLE"), "{preload:?}");
+
+    let settings = route(&m, "/settings");
+    let s_code: String = strs(&settings["preload"]).iter().map(|f| read(f)).collect();
+    assert!(s_code.contains("ISLAND_TOGGLE") && s_code.contains("FORMAT_CODE"));
+    assert!(!s_code.contains("CHART_CORE_CODE"), "/settings loads the dashboard's chart core");
+
+    // The per-route JS report is the bytes of exactly the files it loads.
+    let raw: u64 = preload.iter().map(|f| read(f).len() as u64).sum();
+    assert_eq!(dash["js_transfer"]["raw"].as_u64().unwrap(), raw, "{dash:#}");
+    assert!(dash["js_transfer"]["brotli"].as_u64().unwrap() > 0);
+}
+
+/// ROADMAP goal 65 and ROADMAP-2 goal 107: each route ships only the CSS
+/// its modules import, and the split stylesheets cascade exactly as the
+/// unbundled sources do in ESM evaluation order — checked by comparing
+/// computed styles in Chromium for conflicting equal-specificity rules.
+#[test]
+fn v3_route_css_is_isolated_and_cascades_like_the_unbundled_sources() {
+    let t = tempfile::tempdir().unwrap();
+    let dir = t.path();
+    // Shared component with its own stylesheet; each route imports its
+    // stylesheet before (/a) or after (/b) the shared component, so the
+    // conflicting `.title` rule must resolve differently per route.
+    write(dir, "lib/base.css", ".title { color: rgb(0, 0, 255); }\n.box { margin: 1px; }\n");
+    write(dir, "lib/a.css", ".title { color: rgb(255, 0, 0); }\n.only-a { padding: 3px; }\n");
+    write(dir, "lib/b.css", ".title { color: rgb(0, 128, 0); }\n.only-b { padding: 5px; }\n.box { margin: 7px; }\n");
+    write(dir, "lib/Shared.ts", "import './base.css';\nexport const shared = () => 'shared';\n");
+    write(dir, ".pledge/gen/client/runtime.tsx", "(globalThis as any).__ok = 1;\n");
+    write(
+        dir,
+        ".pledge/gen/client/routes/a.tsx",
+        "import '../../../../lib/a.css';\nimport { shared } from '../../../../lib/Shared';\n(globalThis as any).__a = shared();\n",
+    );
+    write(
+        dir,
+        ".pledge/gen/client/routes/b.tsx",
+        "import { shared } from '../../../../lib/Shared';\nimport '../../../../lib/b.css';\n(globalThis as any).__b = shared();\n",
+    );
+    write(dir, "app/a/page.tsx", "export default function A() { return 'a'; }\n");
+    write(dir, "app/b/page.tsx", "export default function B() { return 'b'; }\n");
+    write(
+        dir,
+        ".pledge/build-policy.json",
+        r#"{
+  "schema_version": 2,
+  "mode": "strict",
+  "framework": "pledgestack",
+  "entries": [
+    { "id": "runtime", "kind": "runtime", "file": ".pledge/gen/client/runtime.tsx" },
+    { "id": "route:/a", "kind": "route", "file": ".pledge/gen/client/routes/a.tsx", "routes": ["/a"] },
+    { "id": "route:/b", "kind": "route", "file": ".pledge/gen/client/routes/b.tsx", "routes": ["/b"] }
+  ],
+  "sri": "sha384",
+  "reproducible": true
+}"#,
+    );
+    let out = build(dir);
+    assert!(out.status.success(), "{}", text(&out));
+    let m = manifest(dir);
+    let out_dir = dir.join(".pledge");
+
+    // (route, its stylesheets in source evaluation order, the other route's marker)
+    let cases = [
+        ("/a", ["lib/a.css", "lib/base.css"], "only-b"),
+        ("/b", ["lib/base.css", "lib/b.css"], "only-a"),
+    ];
+    let probe = "JSON.stringify(['title','box','only-a','only-b'].map(function(c){var e=document.querySelector('.'+c),s=getComputedStyle(e);return [c,s.color,s.marginTop,s.paddingTop]}))";
+    let body = "<h1 class=\"title\">t</h1><div class=\"box\">b</div><p class=\"only-a\">a</p><p class=\"only-b\">b</p>";
+    for (path, sources, foreign) in cases {
+        let styles: Vec<String> = route(&m, path)["client_assets"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|a| a["kind"] == "style")
+            .map(|a| a["file"].as_str().unwrap().to_string())
+            .collect();
+        assert!(!styles.is_empty(), "{path}: no CSS listed");
+        // Goal 65: only this route's CSS ships with it.
+        let shipped: String = styles
+            .iter()
+            .map(|f| std::fs::read_to_string(out_dir.join(f)).unwrap())
+            .collect();
+        assert!(!shipped.contains(foreign), "{path} ships another route's CSS:\n{shipped}");
+        // Goal 107: same cascade as the sources in evaluation order.
+        let links = |files: &[String]| -> String {
+            files
+                .iter()
+                .map(|f| format!("<link rel=\"stylesheet\" href=\"/{f}\">"))
+                .collect()
+        };
+        let name = path.trim_start_matches('/');
+        std::fs::create_dir_all(out_dir.join("ref/lib")).unwrap();
+        let mut refs = Vec::new();
+        for s in sources {
+            std::fs::copy(dir.join(s), out_dir.join("ref").join(s)).unwrap();
+            refs.push(format!("ref/{s}"));
+        }
+        std::fs::write(
+            out_dir.join(format!("{name}-split.html")),
+            format!("<!doctype html><html><head>{}</head><body>{body}</body></html>", links(&styles)),
+        )
+        .unwrap();
+        std::fs::write(
+            out_dir.join(format!("{name}-ref.html")),
+            format!("<!doctype html><html><head>{}</head><body>{body}</body></html>", links(&refs)),
+        )
+        .unwrap();
+        let root = out_dir.to_str().unwrap();
+        let run = |page: &str| {
+            browser(&[
+                "--root", root, "--page", page,
+                "--until", "document.readyState === 'complete'",
+                "--result", probe,
+            ])
+        };
+        let (Some(split), Some(reference)) =
+            (run(&format!("{name}-split.html")), run(&format!("{name}-ref.html")))
+        else {
+            return;
+        };
+        assert_eq!(split["result"], reference["result"], "{path}: split CSS cascades differently");
+    }
+}
+
+/// ROADMAP-2 goal 115: one combined build (client entries and
+/// `server.entries` from the same graph) reports a server-only module
+/// reached from a client entry as PP-BND-001, and still builds the server
+/// output; the same module imported only by the server stays allowed.
+#[test]
+fn v3_combined_build_flags_server_only_module_in_client_graph() {
+    let t = tempfile::tempdir().unwrap();
+    let dir = t.path();
+    app(dir);
+    policy(
+        dir,
+        r#", "server_only": { "markers": ["server-only"], "patterns": ["**/*.server.ts"] }"#,
+    );
+    write(dir, "lib/db.server.ts", "export const query = () => 'rows';\n");
+    // The API route (server-only entry) uses it: allowed.
+    write(
+        dir,
+        "app/api/orders/route.ts",
+        "import { query } from '../../../lib/db.server';\nexport function GET() { return new Response(query()); }\n",
+    );
+    let out = build(dir);
+    assert!(out.status.success(), "server-only use on the server is fine: {}", text(&out));
+    let server_files = |dir: &Path| -> usize {
+        fn count(p: &Path) -> usize {
+            std::fs::read_dir(p).map(|d| d.flatten().map(|e| if e.path().is_dir() { count(&e.path()) } else { 1 }).sum()).unwrap_or(0)
+        }
+        count(&dir.join(".pledge/server"))
+    };
+    assert!(server_files(dir) > 0, "server output built");
+    std::fs::remove_dir_all(dir.join(".pledge/server")).unwrap();
+
+    // A client island reaching it: PP-BND-001 from the same build.
+    write(
+        dir,
+        ".pledge/gen/client/islands/OrdersTable.tsx",
+        "import { query } from '../../../../lib/db.server';\n(globalThis as any).__log.push('table:' + query());\n",
+    );
+    let out = build(dir);
+    assert_eq!(out.status.code(), Some(3), "{}", text(&out));
+    let d = diagnostics(dir);
+    let bnd: Vec<&Value> = d["diagnostics"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|x| x["code"] == "PP-BND-001")
+        .collect();
+    assert!(!bnd.is_empty(), "no PP-BND-001: {d:#}");
+    // Found by the graph check at the start of that same build, so a
+    // refused build writes no partial server output.
+    assert_eq!(server_files(dir), 0, "a refused build leaves no server output");
+    assert!(
+        bnd.iter().any(|x| x["module"].as_str().is_some_and(|m| m.ends_with("lib/db.server.ts"))
+            || x["file"].as_str().is_some_and(|m| m.ends_with("lib/db.server.ts"))),
+        "PP-BND-001 does not name lib/db.server.ts: {d:#}"
+    );
+}

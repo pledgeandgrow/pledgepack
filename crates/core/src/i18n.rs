@@ -11,14 +11,62 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use tracing::info;
 
-/// Resolve locale-specific message file path
-pub fn resolve_locale_file(pattern: &str, locale: &str, root: &Path) -> PathBuf {
-    let path = pattern.replace("${locale}", locale);
-    if path.starts_with("./") {
-        root.join(path.strip_prefix("./").unwrap_or(&path))
-    } else {
-        PathBuf::from(path)
+/// Check that an i18n config cannot point outside the project or inject
+/// code (SECURITY-100 #68, ROADMAP goal 74): locales are BCP 47-like tags,
+/// and the message pattern is a relative `./` path with exactly one
+/// `${locale}`, no `..` segment and no quote, backtick or other `${`.
+pub fn validate_i18n_config(config: &I18nConfig) -> anyhow::Result<()> {
+    fn is_locale_tag(tag: &str) -> bool {
+        let mut parts = tag.split('-');
+        let first = parts.next().unwrap_or("");
+        (2..=8).contains(&first.len())
+            && first.chars().all(|c| c.is_ascii_alphabetic())
+            && parts.all(|p| (1..=8).contains(&p.len()) && p.chars().all(|c| c.is_ascii_alphanumeric()))
     }
+    for locale in config.locales.iter().chain(std::iter::once(&config.default_locale)) {
+        if !is_locale_tag(locale) {
+            anyhow::bail!("i18n locale `{}` is not a locale tag like `en` or `pt-BR`", locale.escape_debug());
+        }
+    }
+    let p = &config.message_pattern;
+    if !p.starts_with("./") {
+        anyhow::bail!("i18n.messagePattern `{p}` must be a relative path starting with `./`");
+    }
+    if p.matches("${locale}").count() != 1 {
+        anyhow::bail!("i18n.messagePattern `{p}` must contain `${{locale}}` exactly once");
+    }
+    let rest = p.replace("${locale}", "");
+    if rest.contains("${") || rest.contains(['"', '\'', '`', '\\', '\n', '\r', '\0']) {
+        anyhow::bail!("i18n.messagePattern `{}` contains a character that is not allowed", p.escape_debug());
+    }
+    if p.split('/').any(|seg| seg == "..") {
+        anyhow::bail!("i18n.messagePattern `{p}` may not contain `..` segments");
+    }
+    Ok(())
+}
+
+/// Resolve the message file of `locale` from `pattern`, refusing a locale or
+/// pattern that would leave `root` (SECURITY-100 #68).
+pub fn resolve_locale_file(pattern: &str, locale: &str, root: &Path) -> anyhow::Result<PathBuf> {
+    let probe = I18nConfig {
+        enabled: true,
+        locales: vec![locale.to_string()],
+        default_locale: locale.to_string(),
+        message_pattern: pattern.to_string(),
+        extract: false,
+    };
+    validate_i18n_config(&probe)?;
+    let path = pattern.replace("${locale}", locale);
+    let rel = path.strip_prefix("./").unwrap_or(&path);
+    let full = root.join(rel);
+    // Symlinks may still point out: when the file exists, its real path must
+    // be inside the real root.
+    if let (Ok(real), Ok(real_root)) = (std::fs::canonicalize(&full), std::fs::canonicalize(root))
+        && !real.starts_with(&real_root)
+    {
+        anyhow::bail!("i18n message file {} resolves outside the project", full.display());
+    }
+    Ok(full)
 }
 
 /// Transform import statements that use ${locale} pattern
@@ -402,4 +450,44 @@ fn byte_offset_to_line_col(source: &str, offset: usize) -> (u32, u32) {
 /// Write the translation catalog to a JSON file
 pub fn write_catalog(catalog: &TranslationCatalog, output_path: &Path) -> std::io::Result<()> {
     std::fs::write(output_path, catalog.to_json())
+}
+
+#[cfg(test)]
+mod containment_tests {
+    use super::*;
+
+    /// ROADMAP goal 74 / SECURITY-100 #68: locale names and the message
+    /// pattern cannot leave the project or break out of an import string.
+    #[test]
+    fn i18n_locale_files_are_contained_in_the_project() {
+        let root = std::env::temp_dir().join(format!("pp_i18n_{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        let ok = resolve_locale_file("./locales/${locale}.json", "pt-BR", &root).unwrap();
+        assert!(ok.starts_with(&root) && ok.ends_with("locales/pt-BR.json"), "{ok:?}");
+        for locale in ["../../etc/passwd", "en/../../x", "", "e\"n", "a", "toolonglocale"] {
+            assert!(
+                resolve_locale_file("./locales/${locale}.json", locale, &root).is_err(),
+                "locale {locale:?} accepted"
+            );
+        }
+        for pattern in [
+            "/etc/${locale}.json",
+            "../${locale}.json",
+            "./a/../../${locale}.json",
+            "./${locale}.json\";evil()//",
+            "./${locale}/${locale}.json",
+            "./messages.json",
+            "./`${locale}`.json",
+        ] {
+            assert!(resolve_locale_file(pattern, "en", &root).is_err(), "{pattern} accepted");
+        }
+        let mut cfg = I18nConfig {
+            locales: vec!["en".into(), "fr".into()],
+            ..I18nConfig::default()
+        };
+        assert!(validate_i18n_config(&cfg).is_ok());
+        cfg.locales.push("../x".into());
+        assert!(validate_i18n_config(&cfg).is_err());
+        let _ = std::fs::remove_dir_all(&root);
+    }
 }

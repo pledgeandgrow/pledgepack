@@ -66,6 +66,14 @@ Assets smaller than this are inlined as base64 data URIs
    */
   "assetsInlineLimit"?: number;
   /**
+   * Globs (project-relative, `*` = one path segment) that a dynamic
+`import()` with a template string may load, e.g.
+`"src/locales/*.json"` for ``import(`./locales/${lang}.json`)``.
+A template import whose glob is not listed fails the build
+(ROADMAP-2 goal 161).
+   */
+  "dynamicImportGlobs"?: string[];
+  /**
    * Emit decorator metadata for legacy decorators (default: false)
 Mirrors tsconfig `compilerOptions.emitDecoratorMetadata`.
 Only takes effect when legacy decorators are enabled.
@@ -123,6 +131,14 @@ Maps chunk name to list of module paths/globs to include
    */
   "modulePreloadPolyfill"?: boolean;
   /**
+   * Offline build (ROADMAP goal 40): the build makes no network request.
+The only network inputs a build has are declared in config — the
+remote cache (`cache.remote`) and webhooks — and both are off when
+this is set (also `pledge build --offline` or `PLEDGE_OFFLINE=1`).
+   * @default false
+   */
+  "offline"?: boolean;
+  /**
    * Build concurrency: max parallel module transforms (default: auto-detect CPU cores)
 Set to a specific number to limit concurrency and prevent OOM on large projects (#120)
    */
@@ -150,6 +166,13 @@ Set to a specific number to limit concurrency and prevent OOM on large projects 
    * @default "external"
    */
   "sourceMapMode"?: string;
+  /**
+   * Drop legal comments (`/*! … *&#47;`, `@license`, `@preserve`) from
+production output. Set by CONTRACT-V3 builds, which collect them in
+`client/LICENSES.txt` instead (ROADMAP-2 goal 126).
+   * @default false
+   */
+  "stripLegalComments"?: boolean;
   /**
    * Enable SVG sprite generation (default: false)
    * @default false
@@ -199,6 +222,13 @@ export interface CacheConfig {
    * @default true
    */
   "enabled"?: boolean;
+  /**
+   * Oldest cache pack format accepted (default and minimum: 2). A cache
+directory holding older packs is refused with an error instead of
+being silently rebuilt; run `pledge cache clear` to remove them.
+   * @default 2
+   */
+  "minFormatVersion"?: number;
   /** Remote cache configuration (optional, for CI/team cache sharing) */
   "remote"?: RemoteCacheSettings;
 }
@@ -226,6 +256,14 @@ export interface CssConfig {
    * @default false
    */
   "optimizeCustomProperties"?: boolean;
+  /**
+   * Remove selectors naming a class that appears nowhere in the build's
+JavaScript or HTML (default: false). Risky: class names assembled at
+runtime (`"btn-" + kind`) look unused and their rules are dropped.
+Turn on only when every class name is written out in full.
+   * @default false
+   */
+  "removeUnusedSelectors"?: boolean;
   /**
    * RTL CSS generation mode: "auto", "manual", "off" (default: "off")
    * @default "off"
@@ -343,26 +381,7 @@ e.g., ["production", "browser"] to prefer production/browser entry points
   "conditions"?: string[];
 }
 
-export type Framework = "pledge" | "react" | "vue" | "svelte" | "solid" | "next" | "tanstack" | "astro" | "auto";
-
-/** GraphQL code generation configuration (#116) */
-export interface GraphqlConfig {
-  /**
-   * Output directory for generated types (default: "src/generated")
-   * @default "src/generated"
-   */
-  "output"?: string;
-  /**
-   * Generate React hooks for queries (default: false)
-   * @default false
-   */
-  "reactHooks"?: boolean;
-  /**
-   * Path to schema file (e.g., "schema.graphql")
-   * @default ""
-   */
-  "schema"?: string;
-}
+export type Framework = "react" | "vue" | "svelte" | "solid" | "next" | "tanstack" | "astro" | string;
 
 /** HTTPS configuration for dev server */
 export interface HttpsConfig {
@@ -469,6 +488,13 @@ export interface LibraryConfig {
 
 /** Nested optimization configuration (matches pledge.json format) */
 export interface OptimizeConfig {
+  /**
+   * Keep `Function.prototype.name` and class `name` through mangling
+(default: false, like esbuild's `keepNames`). Turn on when code reads
+`fn.name` / `constructor.name` (registries keyed by class name,
+display names, error messages); costs some bytes.
+   */
+  "keepNames"?: boolean | null;
   /** Enable minification (default: true in production) */
   "minify"?: boolean | null;
   /** Enable code splitting (default: true in production) */
@@ -495,6 +521,13 @@ entirely (unsigned plugins load, no capability audit — documented as
 insecure, useful for local plugin development).
  */
 export interface PluginSecurityConfig {
+  /**
+   * Under `security.preset = "strict"`, every high-risk entry of
+`allow_capabilities` (`fs:write`, `network`, `process:spawn`) must
+also be listed here: widening the plugin allowlist is an explicit,
+reviewable acknowledgement, never a side effect (SECURITY-100 #98).
+   */
+  "acknowledgeCapabilities"?: string[];
   /**
    * Extra capabilities to approve beyond the default policy
 (e.g. "fs:write", "network", or custom strings).
@@ -538,6 +571,17 @@ export interface ProxyConfig {
 
 /** Settings for remote cache (S3/GCS/HTTP) */
 export interface RemoteCacheSettings {
+  /**
+   * Explicitly allow non-HTTPS endpoints (insecure, dev only)
+   * @default false
+   */
+  "allowInsecureHttp"?: boolean;
+  /**
+   * Explicitly accept unsigned/unauthenticated remote entries (INSECURE —
+a compromised cache endpoint can inject code into your builds)
+   * @default false
+   */
+  "allowUnsigned"?: boolean;
   /** Backend: "http", "s3", "gcs" */
   "backend": string;
   /** Bucket name (for S3/GCS) */
@@ -546,10 +590,29 @@ export interface RemoteCacheSettings {
   "enabled": boolean;
   /** Endpoint URL */
   "endpoint": string;
+  /**
+   * Lifetime of signed entries and the oldest accepted, in seconds
+(default 7 days)
+   */
+  "entryTtlSecs"?: number | null;
+  /** Largest remote entry accepted, in bytes (default 64 MiB) */
+  "maxEntryBytes"?: number | null;
   /** Namespace prefix for cache keys */
   "namespace"?: string | null;
   /** Region (for S3) */
   "region"?: string | null;
+  /**
+   * `sha256/<base64>` SubjectPublicKeyInfo pins; some certificate in the
+endpoint's chain must match one (http backend only)
+   */
+  "spkiPins"?: string[];
+  /**
+   * PEM files of the only CAs trusted for an HTTPS endpoint (replaces the
+built-in roots; http backend only)
+   */
+  "trustedCerts"?: string[];
+  /** Extra trusted Ed25519 public keys (hex) allowed to sign remote entries */
+  "trustedKeys"?: string[];
 }
 
 /** Nested resolve configuration (matches pledge.json format) */
@@ -565,11 +628,45 @@ export interface ResolveConfig {
 /** Security configuration for SRI (#81) and CSP (#82) */
 export interface SecurityConfig {
   /**
-   * Content Security Policy generation mode: "auto", "off" (default: "off")
-#82 — auto-generate CSP headers from build output, writes _headers file
+   * Emit `Cross-Origin-Embedder-Policy: require-corp` + tighten COOP to
+`same-origin` in the generated `_headers` (default: false). Enables
+cross-origin isolation — required for SharedArrayBuffer — but breaks
+embedding third-party resources that don't send CORP themselves.
+   * @default false
+   */
+  "coep"?: boolean;
+  /**
+   * Content Security Policy generation mode: "auto", "strict-dynamic",
+"off" (default: "off").
+#82 — auto-generate CSP headers from build output, writes _headers file.
+"strict-dynamic" (ROADMAP-2 goal 177) replaces the page's script tags
+with one hashed bootstrap and emits `'strict-dynamic'`, so the policy
+does not list every file.
    * @default "off"
    */
   "csp"?: string;
+  /**
+   * Security preset: "standard" (default) or "strict". Under "strict":
+SRI is injected, CSP is generated (header file + <meta>), secret
+scanning's entropy tier fails the build instead of warning, source
+maps ship without `sourcesContent`, signed plugins are mandatory,
+emitted HTML may not carry inline `on*=` event handlers, and the
+env prefix cannot be empty. Explicit per-field settings may
+tighten further but cannot loosen the preset.
+   * @default "standard"
+   */
+  "preset"?: string;
+  /**
+   * CSP violation-report endpoint emitted as `report-uri` (e.g.
+`/__pledge_csp_report` in dev, or an external collector URL).
+   */
+  "reportUri"?: string | null;
+  /**
+   * Org-specific credential regexes merged into the secret scanner's
+hard-finding tier (SECURITY-100 goal 18) — e.g. an internal token
+prefix like `"corp_[a-z0-9]{32}"`.
+   */
+  "secretPatterns"?: string[];
   /**
    * Scan emitted client bundles for embedded secrets (private keys,
 provider tokens, non-public `.env` values, high-entropy literals).
@@ -579,11 +676,25 @@ findings warn. Set `secretScan: false` to disable.
    */
   "secretScan"?: boolean;
   /**
-   * Generate Subresource Integrity hashes for script/link tags (default: false)
-#81 — SHA-256 integrity attributes
-   * @default false
+   * Generate Subresource Integrity hashes for script/link tags.
+Default: on (ROADMAP goal 37) — set `sri: false` to opt out.
+   * @default true
    */
   "sri"?: boolean;
+  /**
+   * SRI hash algorithm: `sha256`, `sha384` (default) or `sha512`. A build
+policy's `sri` field overrides it (CONTRACT §5).
+   * @default "sha384"
+   */
+  "sriAlgorithm"?: string;
+  /**
+   * Add `require-trusted-types-for 'script'` to the generated CSP so
+browsers refuse raw-string assignments into script sinks
+(innerHTML/eval). Requires the app to route DOM writes through a
+Trusted Types policy.
+   * @default false
+   */
+  "trustedTypes"?: boolean;
 }
 
 /** A single service worker caching rule */
@@ -840,21 +951,10 @@ exports: { conditions: ['production', 'browser'] }
    */
   "extensions"?: string[];
   /**
-   * Module federation config (#115)
-Share modules across independently deployed apps
-federation: { name: 'host', remotes: { app1: 'http://cdn/app1.js' }, shared: ['react'] }
-   */
-  "federation"?: unknown;
-  /**
    * Framework adapter ("react", "vue", "svelte", "solid", "auto")
-   * @default "pledge"
+   * @default "auto"
    */
   "framework"?: Framework;
-  /**
-   * GraphQL code generation config (#116)
-graphql: { schema: 'schema.graphql' }
-   */
-  "graphql"?: GraphqlConfig | null;
   /** HTML entry point (default: "index.html") */
   "htmlEntry"?: string | null;
   /** HTTPS configuration for dev server */

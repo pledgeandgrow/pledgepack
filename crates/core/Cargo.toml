@@ -2,6 +2,7 @@
 name = "pledgepack-core"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 publish.workspace = true
 description = "Core bundler engine for PledgePack"
@@ -69,7 +70,6 @@ brotli = "7"
 bincode = { workspace = true }
 
 # Date/time formatting for telemetry dashboard (#101)
-chrono = "0.4"
 
 # Fast glob pattern matching
 globset = { workspace = true }
@@ -91,7 +91,6 @@ notify = { workspace = true }
 serde-saphyr = { workspace = true }
 
 # Source-context error diagnostics
-miette = { workspace = true }
 
 # Human-readable file sizes
 humansize = { workspace = true }
@@ -114,6 +113,12 @@ ureq = { workspace = true }
 # HTML parsing for security features (SRI injection, CSP analysis)
 scraper = { workspace = true }
 
+[features]
+default = []
+# ROADMAP goal 25: locale-aware bundling and key extraction are optional
+# (enabled by the CLI's `extras` feature).
+i18n = []
+
 [dev-dependencies]
 tempfile = { workspace = true }
 criterion = { workspace = true }
@@ -123,5 +128,3 @@ proptest = "1"
 name = "transform_bench"
 harness = false
 
-[target.'cfg(unix)'.dependencies]
-libc = { workspace = true }

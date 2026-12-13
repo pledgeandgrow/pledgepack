@@ -13,7 +13,9 @@
 mod assets;
 mod css;
 mod data;
+mod dynamic_import_vars;
 mod env;
+mod import_attrs;
 mod js;
 mod utils;
 
@@ -23,6 +25,7 @@ use anyhow::Result;
 
 pub use env::generate_env_dts;
 pub use js::detect_dynamic_imports_from_program;
+pub use js::{derived_inputs, template_import_specifiers};
 pub use js::{jsx_import_source, jsx_runtime_import};
 
 /// Output of transforming a single module
@@ -96,19 +99,6 @@ pub fn transform(
         ModuleKind::Worker => js::transform_js(source, kind, file_path, is_production, config),
         ModuleKind::SharedWorker => {
             js::transform_js(source, kind, file_path, is_production, config)
-        }
-        ModuleKind::WebComponent => {
-            let code = crate::advanced::compile_web_component(source, file_path)?;
-            Ok(TransformOutput {
-                code,
-                source_map: None,
-                css_modules: None,
-                is_css: false,
-                extracted_css: None,
-                is_worker: false,
-                dynamic_imports: Vec::new(),
-                content_hash: None,
-            })
         }
         ModuleKind::Mdx => data::transform_mdx(source, file_path),
         ModuleKind::Graphql => data::transform_graphql(source, file_path),

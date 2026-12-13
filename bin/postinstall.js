@@ -322,6 +322,18 @@ async function downloadAndExtract() {
 
     writeFileSync(archivePath, buffer);
     await verifyCosignSignature(archivePath, downloadUrl);
+    // ROADMAP-2 goal 175: keep the archive's Sigstore bundle (its
+    // transparency-log entry and inclusion proof) next to the archive;
+    // `pledge update` checks the inclusion with the binary it replaces.
+    try {
+      writeFileSync(archivePath + '.sigstore.json', await httpGet(downloadUrl + '.sigstore.json'));
+    } catch {
+      if (signatureRequired()) {
+        throw new IntegrityError(
+          'No .sigstore.json transparency-log bundle published for this release and PLEDGE_REQUIRE_SIGNATURE=1 — refusing to install.',
+        );
+      }
+    }
   } catch (err) {
     if (err instanceof IntegrityError) {
       // Never "fall back" past a failed integrity check: fail the install.
@@ -363,8 +375,11 @@ async function downloadAndExtract() {
     }
   }
 
-  // Clean up the archive
-  try { rmSync(archivePath, { force: true }); } catch {}
+  // Clean up the archive — unless its transparency-log bundle was kept:
+  // `pledge update` verifies the archive's inclusion (goal 175).
+  if (!existsSync(archivePath + '.sigstore.json')) {
+    try { rmSync(archivePath, { force: true }); } catch {}
+  }
 
   // Make binary executable (Unix only)
   if (platform() !== 'win32') {

@@ -2,6 +2,7 @@
 name = "pledgepack-cli"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 publish.workspace = true
 description = "CLI for PledgePack bundler"
@@ -14,24 +15,22 @@ name = "pledge"
 path = "src/main.rs"
 
 [dependencies]
+pledgepack-extras = { path = "../extras", optional = true }
 clap = { workspace = true }
 tokio = { workspace = true }
 tracing = { workspace = true }
 tracing-subscriber = { workspace = true }
 anyhow = { workspace = true }
-serde = { workspace = true }
 serde_json = { workspace = true }
 pledgepack-core = { workspace = true }
 pledgepack-dev-server = { workspace = true }
 pledgepack-cache = { workspace = true }
-pledgepack-resolver = { workspace = true }
 pledgepack-js-plugin-host = { workspace = true }
 pledgepack-adapter-pledgestack = { workspace = true }
 pledgepack-optimizer = { workspace = true }
 axum = { workspace = true }
 tower-http = { workspace = true }
 notify = { workspace = true }
-rayon = { workspace = true }
 dialoguer = "0.11"
 console = "0.15"
 mimalloc = { workspace = true }
@@ -43,7 +42,6 @@ globset = { workspace = true }
 comfy-table = { workspace = true }
 miette = { workspace = true, features = ["fancy"] }
 clap_mangen = { workspace = true }
-schemars = { workspace = true }
 dirs = "6"
 regex = { workspace = true }
 sha2 = { workspace = true }
@@ -52,9 +50,21 @@ scraper = { workspace = true }
 
 [features]
 default = []
+# ROADMAP goal 25: side features live outside the default binary — the
+# playground, the build-telemetry dashboard, visual regression, i18n and the
+# built-in test runner. `cargo install pledgepack-cli --features extras`
+# builds them in.
+extras = ["dep:pledgepack-extras", "pledgepack-core/i18n", "pledgepack-js-plugin-host/test-runner"]
 # Enable jemalloc with heap profiling support instead of mimalloc
 # Note: jemalloc is not supported on Windows MSVC
 jemalloc = ["dep:tikv-jemallocator"]
+
+# ROADMAP-2 goals 146/151: the scale benchmark reads a child's peak memory.
+[target.'cfg(windows)'.dev-dependencies]
+windows-sys = { workspace = true, features = ["Win32_System_ProcessStatus"] }
+
+[target.'cfg(unix)'.dev-dependencies]
+libc = { workspace = true }
 
 [target.'cfg(not(target_os = "windows"))'.dependencies]
 tikv-jemallocator = { workspace = true, optional = true }
@@ -62,5 +72,8 @@ tikv-jemallocator = { workspace = true, optional = true }
 [dev-dependencies]
 toml = { workspace = true }
 tempfile = { workspace = true }
+ed25519-dalek = { workspace = true }
+proptest = "1"
+blake3 = { workspace = true }
 tower = { version = "0.5", features = ["util"] }
 tokio-tungstenite = { workspace = true }

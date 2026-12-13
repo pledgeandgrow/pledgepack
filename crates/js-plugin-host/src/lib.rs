@@ -6,6 +6,9 @@
 
 pub mod advanced;
 pub mod test_bundle;
+/// The built-in test runner is an optional side feature (ROADMAP goal 25),
+/// built only with the `test-runner` feature (the CLI's `extras`).
+#[cfg(feature = "test-runner")]
 pub mod test_runner;
 //   - transform(code, id) → { code, map } | null
 //   - transformIndexHtml(html) → html | tags[]
@@ -72,6 +75,10 @@ pub struct JsPlugin {
     /// v0.1.3) — previously absent from both plugin hosts entirely; see
     /// PR-100 goal 43.
     pub has_handle_hot_update: bool,
+    /// `enforce: 'pre' | 'post'` (ROADMAP goal 68): a `post` plugin's
+    /// `transform` runs after the built-in TS/JSX transform.
+    #[serde(default)]
+    pub enforce: Option<String>,
     /// Raw source of the plugin file (for evaluation)
     pub source: String,
     /// Path to the plugin file
@@ -598,6 +605,13 @@ impl JsPluginHost {
 
         // Extract apply field if present
         let apply = Self::extract_string_field(source, "apply");
+        let enforce = Self::extract_string_field(source, "enforce");
+        if let Some(e) = enforce.as_deref()
+            && e != "pre"
+            && e != "post"
+        {
+            anyhow::bail!("plugin '{name}': enforce must be 'pre' or 'post', not '{e}'");
+        }
 
         Ok(JsPlugin {
             name,
@@ -612,6 +626,7 @@ impl JsPluginHost {
             has_generate_bundle,
             has_render_chunk,
             has_handle_hot_update,
+            enforce,
             source: source.to_string(),
             path,
         })
@@ -1411,6 +1426,12 @@ impl pledgepack_core::plugin_hooks::PluginHooks for JsPluginHost {
             BuildHook::RenderChunk => p.has_render_chunk,
             BuildHook::TransformIndexHtml => p.has_transform_index_html,
         })
+    }
+
+    fn is_post(&self, plugin: usize) -> bool {
+        self.plugins
+            .get(plugin)
+            .is_some_and(|p| p.enforce.as_deref() == Some("post"))
     }
 
     /// Only plugins that opt in with `cacheable: true` get a fingerprint: the

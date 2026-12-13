@@ -34,6 +34,10 @@ pub mod ast_pool;
 pub mod bench;
 pub mod budgets;
 pub mod bundle;
+/// Bundle analyzer from manifest v3 (ROADMAP-2 goal 192).
+pub mod bundle_report;
+/// Transparency-log inclusion checks for releases (ROADMAP-2 goal 175).
+pub mod transparency;
 pub mod client_v3;
 pub mod compression;
 pub mod config;
@@ -60,6 +64,12 @@ pub mod favicons;
 pub mod fonts;
 pub mod html;
 pub mod html_doc;
+#[cfg(feature = "i18n")]
+pub mod i18n;
+/// ROADMAP goal 25: i18n is optional; without the feature an enabled i18n
+/// config is refused at load.
+#[cfg(not(feature = "i18n"))]
+#[path = "i18n_off.rs"]
 pub mod i18n;
 pub mod image_pipeline;
 pub mod integrity;
@@ -75,9 +85,9 @@ pub mod refresh;
 pub use pledgepack_resolver::package_map;
 pub mod performance;
 pub mod pipeline;
-pub mod playground;
 pub mod plugin_docs;
 pub mod plugin_hooks;
+pub mod plugin_lock;
 pub mod plugin_registry;
 pub mod plugin_system;
 pub mod plugin_template;
@@ -96,17 +106,14 @@ pub mod sourcemap_compose;
 pub mod svg;
 pub mod tailwind_v4;
 pub mod task_transform;
-pub mod telemetry;
 pub mod transform;
 pub mod transform_optimizations;
 pub mod type_check;
-pub mod visual_regression;
 pub mod webhooks;
 
 pub use config::BuildConfig;
 pub use config::CacheConfig;
 pub use config::ExportsConfig;
-pub use config::GraphqlConfig;
 pub use config::HttpsConfig;
 pub use config::ImageConfig;
 pub use config::LibraryConfig;

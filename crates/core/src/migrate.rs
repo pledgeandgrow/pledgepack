@@ -25,6 +25,89 @@ pub struct MigrationResult {
 }
 
 /// Detect and migrate config from existing build tools.
+/// Config keys removed since 0.5.0 (ROADMAP goal 197): `(key, version, what)`.
+/// A config that still sets one fails to load with an error naming
+/// `pledge migrate`; [`retire_keys`] removes them.
+pub const RETIRED_KEYS: &[(&str, &str, &str)] = &[
+    ("federation", "0.6.0", "module federation"),
+    ("graphql", "0.6.0", "GraphQL type generation (`build --codegen`)"),
+];
+
+/// Remove [`RETIRED_KEYS`] from the project's JSON config file
+/// (`pledge.json`, `pledge.config.json`, `.pledge.json`), keeping a `.bak`
+/// copy. Returns one line per removed key. A JS/TS config is not rewritten:
+/// each retired key in it is an error telling the user to delete it.
+pub fn retire_keys(root: &Path, dry_run: bool) -> Result<Vec<String>> {
+    let Some(path) = crate::config::PledgeConfig::find_config_file(root) else {
+        return Ok(Vec::new());
+    };
+    let content = std::fs::read_to_string(&path)?;
+    let is_json = path.extension().is_some_and(|e| e == "json");
+    let name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    if !is_json {
+        let raw = crate::config::PledgeConfig::raw_config_value(&content, &path);
+        if let Some(obj) = raw.as_ref().and_then(|v| v.as_object()) {
+            let found: Vec<&str> = RETIRED_KEYS
+                .iter()
+                .filter(|(k, _, _)| obj.contains_key(*k))
+                .map(|(k, _, _)| *k)
+                .collect();
+            if !found.is_empty() {
+                anyhow::bail!(
+                    "{name} sets {} — removed in 0.6.0; delete {} from the file by hand \
+                     (JS/TS configs are not rewritten)",
+                    found.join(", "),
+                    if found.len() == 1 { "it" } else { "them" }
+                );
+            }
+        }
+        return Ok(Vec::new());
+    }
+    let Ok(Value::Object(mut obj)) = json5::from_str::<Value>(&content) else {
+        return Ok(Vec::new());
+    };
+    let mut removed = Vec::new();
+    for (key, version, what) in RETIRED_KEYS {
+        if obj.remove(*key).is_some() {
+            removed.push(format!("removed `{key}` from {name} ({what}, removed in {version})"));
+        }
+    }
+    if !removed.is_empty() && !dry_run {
+        std::fs::copy(&path, path.with_extension("json.bak"))?;
+        let mut out = serde_json::to_string_pretty(&Value::Object(obj))?;
+        out.push('\n');
+        pledgepack_cache::atomic_write(&path, out.as_bytes())?;
+    }
+    Ok(removed)
+}
+
+/// Rename a legacy config file to its supported name (ROADMAP goal 30):
+/// `pledge.config.js`/`.mjs` become `pledge.config.ts` (the same object
+/// literal), `pledge.config.json`/`.pledge.json` become `pledge.json`.
+/// Nothing is renamed over an existing file.
+pub fn rename_legacy_config(root: &Path, dry_run: bool) -> Result<Vec<String>> {
+    let mut lines = Vec::new();
+    for (old, new) in crate::config::PledgeConfig::LEGACY_CONFIG_FILES {
+        let from = root.join(old);
+        let to = root.join(new);
+        if !from.exists() {
+            continue;
+        }
+        if to.exists() {
+            lines.push(format!("kept {old}: {new} already exists — merge them by hand"));
+            continue;
+        }
+        if !dry_run {
+            std::fs::rename(&from, &to)?;
+        }
+        lines.push(format!("renamed {old} to {new}"));
+    }
+    Ok(lines)
+}
+
 pub fn migrate_config(root: &Path) -> Result<MigrationResult> {
     for ext in &["ts", "js", "mjs", "cjs", "mts", "cts"] {
         let name = format!("vite.config.{}", ext);
@@ -1010,5 +1093,33 @@ module.exports = {
     fn nothing_to_migrate_is_an_error() {
         let dir = project(&[("package.json", "{}")]);
         assert!(migrate_config(dir.path()).is_err());
+    }
+
+    /// ROADMAP goals 26, 197: every key removed since 0.5.0 makes the config
+    /// fail to load with a pointer to `migrate`, and `migrate` removes it.
+    #[test]
+    fn migrate_removes_every_retired_config_key() {
+        for (key, version, _) in RETIRED_KEYS {
+            let dir = project(&[(
+                "pledge.json",
+                &format!(r#"{{ "entry": ["src/main.ts"], "{key}": {{ "x": 1 }} }}"#),
+            )]);
+            let err = crate::config::PledgeConfig::load(dir.path()).unwrap_err().to_string();
+            assert!(err.contains(key) && err.contains("pledge migrate"), "{err}");
+            assert!(err.contains(version), "{err}");
+            // Dry run reports and writes nothing.
+            let removed = retire_keys(dir.path(), true).unwrap();
+            assert_eq!(removed.len(), 1, "{removed:?}");
+            assert!(crate::config::PledgeConfig::load(dir.path()).is_err());
+            let removed = retire_keys(dir.path(), false).unwrap();
+            assert!(removed[0].contains(key), "{removed:?}");
+            let cfg = crate::config::PledgeConfig::load(dir.path()).unwrap();
+            assert_eq!(cfg.entry, vec!["src/main.ts".to_string()]);
+            assert!(dir.path().join("pledge.json.bak").exists());
+        }
+        // A TS config is not rewritten; the user is told to edit it.
+        let dir = project(&[("pledge.config.ts", "export default { graphql: { schema: 'x' } }")]);
+        let err = retire_keys(dir.path(), false).unwrap_err().to_string();
+        assert!(err.contains("graphql") && err.contains("by hand"), "{err}");
     }
 }

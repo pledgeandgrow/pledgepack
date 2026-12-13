@@ -17,11 +17,11 @@ in CI when it is stale.
 <!-- generated:counts -->
 | Measure | Value |
 |---|---|
-| Workspace crates | 12 |
-| Workspace dependencies (`[workspace.dependencies]`) | 70 |
-| Rust source files under `crates/` | 155 |
-| Non-blank Rust lines under `crates/` | 106410 |
-| `#[test]` / `#[tokio::test]` functions | 1278 |
+| Workspace crates | 13 |
+| Workspace dependencies (`[workspace.dependencies]`) | 68 |
+| Rust source files under `crates/` | 175 |
+| Non-blank Rust lines under `crates/` | 116107 |
+| `#[test]` / `#[tokio::test]` functions | 1368 |
 | Version | 0.6.0 |
 <!-- /generated:counts -->
 
@@ -43,11 +43,8 @@ cite the fixing test in ROADMAP.md.
 - **No published benchmarks.** `bench/` holds a working harness; no results
   are committed (ROADMAP goal 66). PledgePack makes no speed claim.
 - **JS plugin hooks.**
-  - `transform` hooks run on the loaded source *before* the built-in
-    TS/JSX/CSS transform; `enforce: "post"` placement after it is not
-    supported (goal 68).
-  - The dev server runs only `configureServer` and `handleHotUpdate`, not
-    per-module hooks (goal 67).
+  - `enforce: "post"` transforms run on compiled JavaScript and are not
+    cached; imports they add are not followed (goal 68).
   - QuickJS has no timers or I/O: an `async` hook waiting on anything but
     already-resolved promises is reported as "did not settle".
   - `generateBundle` receives `({}, {})`; the files are already on disk.

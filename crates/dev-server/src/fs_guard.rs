@@ -576,3 +576,42 @@ mod windows_fs_tests {
         assert!(resolve_servable(&root, r"/src\..\..\outside.ts", &cand).is_err());
     }
 }
+
+#[cfg(test)]
+mod lexer_props {
+    use super::*;
+
+    fn fixture() -> &'static (tempfile::TempDir, PathBuf) {
+        static F: std::sync::OnceLock<(tempfile::TempDir, PathBuf)> = std::sync::OnceLock::new();
+        F.get_or_init(|| {
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path().join("proj");
+            std::fs::create_dir_all(root.join("src")).unwrap();
+            std::fs::write(root.join("src/a.ts"), "x").unwrap();
+            std::fs::write(root.join(".env"), "SECRET=1").unwrap();
+            std::fs::write(dir.path().join("outside.ts"), "x").unwrap();
+            let root = root.canonicalize().unwrap();
+            (dir, root)
+        })
+    }
+
+    proptest::proptest! {
+        /// Mirrors fuzz/fuzz_targets/fs_guard_path.rs: whatever the request
+        /// path, the guard never panics, and anything it allows is a
+        /// non-dot file inside the project root.
+        #[test]
+        fn fs_guard_only_allows_files_inside_the_root(
+            req in "(/|\\\\|\\.|\\.\\.|src|a\\.ts|outside\\.ts|\\.env|%2e|%2f|%5c|\\?|:|C:|\\$DATA|~1| |\u{0}){0,12}"
+        ) {
+            let (_dir, root) = fixture();
+            if let Some(p) = crate::fuzzing::resolve_request(root, &req) {
+                proptest::prop_assert!(p.starts_with(root), "{req:?} -> {p:?}");
+                let rel = p.strip_prefix(root).unwrap();
+                proptest::prop_assert!(
+                    !rel.components().any(|c| c.as_os_str().to_string_lossy().starts_with('.')),
+                    "dot path served: {req:?} -> {p:?}"
+                );
+            }
+        }
+    }
+}

@@ -323,6 +323,8 @@ pub struct CspGenerator {
     /// `report-uri` endpoint for violation reports (e.g.
     /// `/__pledge_csp_report` on the dev server, or an external collector).
     report_uri: Option<String>,
+    /// `'strict-dynamic'` (goal 177): trust flows from the hashed bootstrap.
+    strict_dynamic: bool,
 }
 
 impl CspGenerator {
@@ -339,7 +341,15 @@ impl CspGenerator {
             coep: false,
             trusted_types: false,
             report_uri: None,
+            strict_dynamic: false,
         }
+    }
+
+    /// Emit `'strict-dynamic'` (goal 177). Pair it with
+    /// [`strict_dynamic_bootstrap`]: browsers then ignore `'self'` and run
+    /// only hashed inline scripts and what they load.
+    pub fn set_strict_dynamic(&mut self, on: bool) {
+        self.strict_dynamic = on;
     }
 
     pub fn set_wasm(&mut self, wasm: bool) {
@@ -425,6 +435,10 @@ impl CspGenerator {
         directives.push("default-src 'self'".to_string());
 
         let mut scripts = self.script_src.clone();
+        if self.strict_dynamic {
+            // `'self'` stays for CSP2 browsers, which ignore 'strict-dynamic'.
+            scripts.insert(0, "'strict-dynamic'".to_string());
+        }
         scripts.extend(self.inline_script_hashes.clone());
         if self.wasm {
             // WebAssembly compilation is gated by script-src — without
@@ -491,6 +505,70 @@ impl Default for CspGenerator {
     fn default() -> Self {
         Self::new()
     }
+}
+
+/// ROADMAP-2 goal 177: rewrite a built page for a `'strict-dynamic'` CSP.
+///
+/// Under `'strict-dynamic'` browsers ignore `'self'` and host allowlists:
+/// only scripts with a matching nonce or hash run, plus whatever those
+/// scripts load. Every parser-inserted `<script src>` is replaced by one
+/// inline bootstrap (hashed into the CSP by [`CspGenerator::analyze_html`])
+/// that inserts the same scripts, in the same order (`async = false`), with
+/// their `integrity` and `crossorigin` intact, so SRI still applies and the
+/// app's own `import()` of lazy chunks is trusted transitively. With
+/// Trusted Types on, the URLs pass through a `pledge#boot` policy that only
+/// returns this fixed list. `<link rel=modulepreload>` hints are dropped:
+/// they are not scripts and would be blocked. Pages without external
+/// scripts are returned unchanged.
+pub fn strict_dynamic_bootstrap(html: &str) -> String {
+    let lower = html.to_ascii_lowercase();
+    let mut cuts: Vec<(usize, usize)> = Vec::new();
+    let mut scripts: Vec<serde_json::Value> = Vec::new();
+    let mut first_script: Option<usize> = None;
+    for (s, e) in tag_spans(html, &["script", "link"]) {
+        let tag = &html[s..e];
+        if lower[s..].starts_with("<link") {
+            if tag_attr(tag, "rel").is_some_and(|r| r.eq_ignore_ascii_case("modulepreload")) {
+                cuts.push((s, e));
+            }
+            continue;
+        }
+        let Some(src) = tag_attr(tag, "src") else {
+            continue;
+        };
+        let close = lower[e..].find("</script>").map(|i| e + i + "</script>".len()).unwrap_or(e);
+        cuts.push((s, close));
+        first_script.get_or_insert(s);
+        scripts.push(serde_json::json!([
+            src,
+            tag_attr(tag, "integrity").unwrap_or(""),
+            tag_attr(tag, "type").unwrap_or(""),
+        ]));
+    }
+    let Some(at) = first_script else {
+        return html.to_string();
+    };
+    let list = serde_json::to_string(&scripts)
+        .unwrap_or_else(|_| "[]".into())
+        .replace("</", "<\\/");
+    let boot = format!(
+        "<script>(function(){{var d=document,t=window.trustedTypes&&trustedTypes.createPolicy(\"pledge#boot\",{{createScriptURL:function(u){{return u}}}});{list}.forEach(function(s){{var e=d.createElement(\"script\");if(s[2])e.type=s[2];e.async=false;if(s[1]){{e.integrity=s[1];e.crossOrigin=\"anonymous\"}}e.src=t?t.createScriptURL(s[0]):s[0];d.head.appendChild(e)}})}})()</script>"
+    );
+    cuts.sort();
+    let mut out = String::with_capacity(html.len() + boot.len());
+    let mut pos = 0;
+    for (s, e) in cuts {
+        if s < pos {
+            continue;
+        }
+        out.push_str(&html[pos..s]);
+        if s == at {
+            out.push_str(&boot);
+        }
+        pos = e;
+    }
+    out.push_str(&html[pos..]);
+    out
 }
 
 /// Insert `<meta http-equiv="Content-Security-Policy" content="csp">` right
@@ -588,6 +666,7 @@ pub fn generate_csp_from_build(
     csp_gen.set_coep(sec.coep);
     csp_gen.set_trusted_types(sec.trusted_types);
     csp_gen.set_report_uri(sec.report_uri.as_deref());
+    csp_gen.set_strict_dynamic(sec.csp == "strict-dynamic");
     // Emit wasm-src + 'wasm-unsafe-eval' only when the build actually
     // produced WebAssembly — no point widening the policy otherwise.
     let mut emitted = Vec::new();
@@ -739,9 +818,22 @@ fn osv_cache_path(root: &Path) -> PathBuf {
     root.join(OSV_CACHE_FILE)
 }
 
+/// The cached OSV results, only when their MAC verifies under the local
+/// cache key (SECURITY-100 #58): `osv-cache.json` sits under `node_modules`,
+/// where any package's install script can write, and a forged "clean" file
+/// would silence real advisories. An unsigned or tampered file is a miss.
 fn read_osv_cache(root: &Path) -> Option<OsvCache> {
-    let raw = std::fs::read_to_string(osv_cache_path(root)).ok()?;
-    serde_json::from_str(&raw).ok()
+    let path = osv_cache_path(root);
+    let raw = std::fs::read(&path).ok()?;
+    let key = pledgepack_cache::local_integrity_key(path.parent()?);
+    let Some(payload) = pledgepack_cache::verify_blob(&key, &raw) else {
+        warn!(
+            "OSV result cache {} failed integrity verification — ignoring it",
+            crate::display_path(&path)
+        );
+        return None;
+    };
+    serde_json::from_slice(payload).ok()
 }
 
 fn write_osv_cache(root: &Path, results: &HashMap<String, Vec<Vulnerability>>) {
@@ -752,12 +844,13 @@ fn write_osv_cache(root: &Path, results: &HashMap<String, Vec<Vulnerability>>) {
             .unwrap_or(0),
         results: results.clone(),
     };
-    if let Ok(json) = serde_json::to_string(&cache) {
+    if let Ok(json) = serde_json::to_vec(&cache) {
         let path = osv_cache_path(root);
-        if let Some(parent) = path.parent() {
-            let _ = std::fs::create_dir_all(parent);
-        }
-        let _ = std::fs::write(&path, json);
+        let Some(parent) = path.parent() else { return };
+        let _ = std::fs::create_dir_all(parent);
+        let key = pledgepack_cache::local_integrity_key(parent);
+        // Atomic: a concurrent reader never sees a half-written file.
+        let _ = pledgepack_cache::atomic_write(&path, &pledgepack_cache::protect_blob(&key, &json));
     }
 }
 
@@ -1621,6 +1714,22 @@ pub struct DistManifest {
     /// Hex verifying key of the signer. Transport only — trust comes from
     /// `PLEDGE_DIST_TRUSTED_KEYS`, never from a key the manifest carries.
     pub public_key: Option<String>,
+    /// ID of the signing key ([`dist_key_id`]), inside the signed payload
+    /// (v3+). Lets verifiers pick the right key while several are trusted
+    /// during a rotation, and refuse a revoked one by ID.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key_id: Option<String>,
+}
+
+/// Environment variable listing revoked dist-manifest signer keys:
+/// comma-separated hex public keys or key IDs. Lines of the keyring
+/// revocation list (`~/.pledge/keys/revoked`) are honoured too.
+pub const DIST_REVOKED_KEYS_ENV: &str = "PLEDGE_DIST_REVOKED_KEYS";
+
+/// Stable ID of a dist signing key: the first 16 bytes of
+/// sha256(public key), hex.
+pub fn dist_key_id(key: &ed25519_dalek::VerifyingKey) -> String {
+    hex::encode(&sha2::Sha256::digest(key.to_bytes())[..16])
 }
 
 /// Canonical bytes covered by the signature: JSON of the unsigned fields
@@ -1648,7 +1757,28 @@ fn manifest_payload(m: &DistManifest) -> anyhow::Result<Vec<u8>> {
         plugins: &'a [PluginProvenance],
         plugin_security: &'a ManifestPluginSecurity,
     }
-    let bytes = if m.version <= 1 {
+    #[derive(Serialize)]
+    #[serde(rename_all = "camelCase")]
+    struct PayloadV3<'a> {
+        version: u32,
+        tool: &'a str,
+        config_hash: &'a str,
+        files: &'a std::collections::BTreeMap<String, String>,
+        plugins: &'a [PluginProvenance],
+        plugin_security: &'a ManifestPluginSecurity,
+        key_id: &'a Option<String>,
+    }
+    let bytes = if m.version >= 3 {
+        serde_json::to_vec(&PayloadV3 {
+            version: m.version,
+            tool: &m.tool,
+            config_hash: &m.config_hash,
+            files: &m.files,
+            plugins: &m.plugins,
+            plugin_security: &m.plugin_security,
+            key_id: &m.key_id,
+        })?
+    } else if m.version <= 1 {
         serde_json::to_vec(&PayloadV1 {
             version: m.version,
             tool: &m.tool,
@@ -1795,7 +1925,7 @@ pub fn write_dist_manifest_with_seed(
     }
 
     let mut manifest = DistManifest {
-        version: 2,
+        version: 3,
         tool: format!("pledgepack {}", env!("CARGO_PKG_VERSION")),
         config_hash: config_hash.to_string(),
         files,
@@ -1803,10 +1933,12 @@ pub fn write_dist_manifest_with_seed(
         plugin_security: plugin_security.clone(),
         signature: None,
         public_key: None,
+        key_id: None,
     };
 
     let signed = if let Some(seed) = signing_seed {
         let (sk, vk) = pledgepack_cache::advanced::derive_signing_keypair(seed.as_bytes());
+        manifest.key_id = Some(dist_key_id(&vk));
         let payload = manifest_payload(&manifest)?;
         use ed25519_dalek::Signer;
         manifest.signature = Some(hex::encode(sk.sign(&payload).to_bytes()));
@@ -1830,6 +1962,57 @@ pub struct DistVerifyReport {
     pub missing_files: Vec<String>,
     pub extra_files: Vec<String>,
     pub errors: Vec<String>,
+    /// ID of the key the signature verified against, when it did.
+    pub signer_key_id: Option<String>,
+}
+
+/// Trust inputs for [`verify_dist_manifest_with`].
+#[derive(Default)]
+pub struct DistTrust {
+    /// Trusted signer keys; empty means "self-signed check only".
+    pub trusted: Vec<ed25519_dalek::VerifyingKey>,
+    /// Revoked keys, as hex public keys or key IDs (lowercase hex).
+    pub revoked: Vec<String>,
+}
+
+impl DistTrust {
+    /// Read `PLEDGE_DIST_TRUSTED_KEYS`, `PLEDGE_DIST_REVOKED_KEYS` and the
+    /// keyring revocation list.
+    pub fn from_env() -> Self {
+        let trusted = std::env::var(DIST_TRUSTED_KEYS_ENV)
+            .map(|v| v.split(',').filter_map(parse_verifying_key).collect())
+            .unwrap_or_default();
+        let mut revoked: Vec<String> = std::env::var(DIST_REVOKED_KEYS_ENV)
+            .map(|v| {
+                v.split(',')
+                    .map(|k| k.trim().to_ascii_lowercase())
+                    .filter(|k| !k.is_empty())
+                    .collect()
+            })
+            .unwrap_or_default();
+        if let Some(path) = crate::plugin_registry::revocation_list_path()
+            && let Ok(text) = std::fs::read_to_string(path)
+        {
+            revoked.extend(
+                text.lines()
+                    .map(|l| l.trim().to_ascii_lowercase())
+                    .filter(|l| !l.is_empty() && !l.starts_with('#')),
+            );
+        }
+        Self { trusted, revoked }
+    }
+
+    fn is_revoked(&self, key: &ed25519_dalek::VerifyingKey) -> bool {
+        let hex_key = hex::encode(key.to_bytes());
+        let id = dist_key_id(key);
+        self.revoked.iter().any(|r| *r == hex_key || *r == id)
+    }
+}
+
+fn parse_verifying_key(k: &str) -> Option<ed25519_dalek::VerifyingKey> {
+    let b = hex::decode(k.trim()).ok()?;
+    let arr: [u8; 32] = b.as_slice().try_into().ok()?;
+    ed25519_dalek::VerifyingKey::from_bytes(&arr).ok()
 }
 
 /// Recompute every hash in `dir` and compare with the manifest; verify the
@@ -1837,6 +2020,11 @@ pub struct DistVerifyReport {
 /// `PLEDGE_DIST_TRUSTED_KEYS` (or when the manifest carries its signer key
 /// — reported as self-signed, integrity-only).
 pub fn verify_dist_manifest(dir: &Path) -> anyhow::Result<DistVerifyReport> {
+    verify_dist_manifest_with(dir, &DistTrust::from_env())
+}
+
+/// [`verify_dist_manifest`] with explicit trust inputs (no env reads).
+pub fn verify_dist_manifest_with(dir: &Path, trust: &DistTrust) -> anyhow::Result<DistVerifyReport> {
     let mut report = DistVerifyReport {
         missing_manifest: false,
         unsigned: false,
@@ -1845,6 +2033,7 @@ pub fn verify_dist_manifest(dir: &Path) -> anyhow::Result<DistVerifyReport> {
         missing_files: Vec::new(),
         extra_files: Vec::new(),
         errors: Vec::new(),
+        signer_key_id: None,
     };
 
     let manifest_path = dir.join(DIST_MANIFEST_NAME);
@@ -1856,7 +2045,7 @@ pub fn verify_dist_manifest(dir: &Path) -> anyhow::Result<DistVerifyReport> {
         }
     };
     let manifest: DistManifest = serde_json::from_str(&raw)?;
-    if manifest.version != 1 && manifest.version != 2 {
+    if !(1..=3).contains(&manifest.version) {
         report
             .errors
             .push(format!("unknown manifest version {}", manifest.version));
@@ -1898,22 +2087,8 @@ pub fn verify_dist_manifest(dir: &Path) -> anyhow::Result<DistVerifyReport> {
             // Trust roots: env-provided keys first; the embedded key is a
             // self-integrity check only (an attacker could re-sign with a
             // swapped key, so it is reported but not "trusted").
-            let env_keys: Vec<ed25519_dalek::VerifyingKey> = std::env::var(DIST_TRUSTED_KEYS_ENV)
-                .map(|v| {
-                    v.split(',')
-                        .filter_map(|k| {
-                            let b = hex::decode(k.trim()).ok()?;
-                            let arr: [u8; 32] = b.as_slice().try_into().ok()?;
-                            ed25519_dalek::VerifyingKey::from_bytes(&arr).ok()
-                        })
-                        .collect()
-                })
-                .unwrap_or_default();
-            let embedded_key = manifest.public_key.as_ref().and_then(|k| {
-                let b = hex::decode(k).ok()?;
-                let arr: [u8; 32] = b.as_slice().try_into().ok()?;
-                ed25519_dalek::VerifyingKey::from_bytes(&arr).ok()
-            });
+            let env_keys = &trust.trusted;
+            let embedded_key = manifest.public_key.as_deref().and_then(parse_verifying_key);
             let sig_bytes = match hex::decode(sig_hex) {
                 Ok(b) => b,
                 Err(_) => {
@@ -1936,11 +2111,35 @@ pub fn verify_dist_manifest(dir: &Path) -> anyhow::Result<DistVerifyReport> {
             } else {
                 env_keys.iter().collect()
             };
-            report.signature_valid = Some(
-                key_pool
-                    .iter()
-                    .any(|k| k.verify(&payload, &signature).is_ok()),
-            );
+            // A v3 manifest names its key: only that key may verify it.
+            let key_pool: Vec<&ed25519_dalek::VerifyingKey> = match &manifest.key_id {
+                Some(id) => key_pool
+                    .into_iter()
+                    .filter(|k| dist_key_id(k) == *id)
+                    .collect(),
+                None => key_pool,
+            };
+            if manifest.version >= 3 && manifest.key_id.is_none() {
+                report.errors.push("v3 manifest has no key ID".into());
+                report.signature_valid = Some(false);
+                return Ok(report);
+            }
+            let signer = key_pool
+                .iter()
+                .find(|k| k.verify(&payload, &signature).is_ok());
+            match signer {
+                Some(k) if trust.is_revoked(k) => {
+                    report.signature_valid = Some(false);
+                    report
+                        .errors
+                        .push(format!("signer key {} is revoked", dist_key_id(k)));
+                }
+                Some(k) => {
+                    report.signature_valid = Some(true);
+                    report.signer_key_id = Some(dist_key_id(k));
+                }
+                None => report.signature_valid = Some(false),
+            }
             if env_keys.is_empty() {
                 report.errors.push(format!(
                     "manifest is signed but {DIST_TRUSTED_KEYS_ENV} is unset — \
@@ -2071,6 +2270,77 @@ mod tests {
         assert_eq!(report.missing_files, vec!["index.html".to_string()]);
     }
 
+    /// ROADMAP-2 goal 174: the key ID is signed; during a rotation both
+    /// keys verify their own manifests; a revoked key (by hex or ID) is
+    /// refused even while still trusted; a swapped key ID fails.
+    #[test]
+    fn dist_manifest_key_rotation_and_revocation() {
+        let (_, old_key) = pledgepack_cache::advanced::derive_signing_keypair(b"old-seed");
+        let (_, new_key) = pledgepack_cache::advanced::derive_signing_keypair(b"new-seed");
+        let build = |seed: &str| {
+            let dir = tempfile::tempdir().unwrap();
+            std::fs::write(dir.path().join("app.js"), b"bundle").unwrap();
+            write_dist_manifest_with_seed(
+                dir.path(),
+                "c",
+                Some(seed),
+                &[],
+                &ManifestPluginSecurity::default(),
+            )
+            .unwrap();
+            dir
+        };
+        let old_dir = build("old-seed");
+        let new_dir = build("new-seed");
+        let raw = std::fs::read_to_string(old_dir.path().join(DIST_MANIFEST_NAME)).unwrap();
+        let m: DistManifest = serde_json::from_str(&raw).unwrap();
+        assert_eq!(m.version, 3);
+        assert_eq!(m.key_id.as_deref(), Some(dist_key_id(&old_key).as_str()));
+
+        let rotating = DistTrust {
+            trusted: vec![old_key, new_key],
+            revoked: vec![],
+        };
+        for (dir, key) in [(&old_dir, &old_key), (&new_dir, &new_key)] {
+            let r = verify_dist_manifest_with(dir.path(), &rotating).unwrap();
+            assert_eq!(r.signature_valid, Some(true), "{:?}", r.errors);
+            assert_eq!(r.signer_key_id, Some(dist_key_id(key)));
+            assert!(r.errors.is_empty(), "{:?}", r.errors);
+        }
+
+        // Only the new key trusted: the old manifest no longer verifies.
+        let rotated = DistTrust {
+            trusted: vec![new_key],
+            revoked: vec![],
+        };
+        let r = verify_dist_manifest_with(old_dir.path(), &rotated).unwrap();
+        assert_eq!(r.signature_valid, Some(false));
+
+        // Revoked by key ID, then by hex key: refused even though trusted.
+        for revoked in [dist_key_id(&old_key), hex::encode(old_key.to_bytes())] {
+            let trust = DistTrust {
+                trusted: vec![old_key, new_key],
+                revoked: vec![revoked],
+            };
+            let r = verify_dist_manifest_with(old_dir.path(), &trust).unwrap();
+            assert_eq!(r.signature_valid, Some(false));
+            assert!(r.errors.iter().any(|e| e.contains("revoked")), "{:?}", r.errors);
+            let r = verify_dist_manifest_with(new_dir.path(), &trust).unwrap();
+            assert_eq!(r.signature_valid, Some(true), "{:?}", r.errors);
+        }
+
+        // The key ID is signed: pointing it at the other key breaks it.
+        let mut forged = m.clone();
+        forged.key_id = Some(dist_key_id(&new_key));
+        std::fs::write(
+            old_dir.path().join(DIST_MANIFEST_NAME),
+            serde_json::to_string_pretty(&forged).unwrap(),
+        )
+        .unwrap();
+        let r = verify_dist_manifest_with(old_dir.path(), &rotating).unwrap();
+        assert_eq!(r.signature_valid, Some(false));
+    }
+
     #[test]
     fn dist_manifest_signature_verifies() {
         // goal 10: signed manifests verify against the embedded key pool.
@@ -2116,7 +2386,7 @@ mod tests {
 
         let raw = std::fs::read_to_string(dir.path().join(DIST_MANIFEST_NAME)).unwrap();
         let manifest: DistManifest = serde_json::from_str(&raw).unwrap();
-        assert_eq!(manifest.version, 2);
+        assert_eq!(manifest.version, 3);
         assert_eq!(manifest.plugins.len(), 1);
         assert_eq!(manifest.plugins[0].signer_identity.as_deref(), Some("@me"));
         assert!(manifest.plugin_security.require_signed);
@@ -2407,6 +2677,57 @@ mod ops_guide_tests {
         for line in generated.lines().skip(1) {
             let name = line.trim().split(':').next().unwrap();
             assert!(listed.contains(&format!("`{name}`")), "guide misses {name}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod osv_cache_tests {
+    use super::*;
+
+    /// SECURITY-100 #58 / ROADMAP goal 60: the OSV result cache is MAC'd; a
+    /// forged plain-JSON "clean" cache is ignored.
+    #[test]
+    fn osv_result_cache_is_macd_and_forgeries_are_ignored() {
+        let root = std::env::temp_dir().join(format!("pp_osv_mac_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let mut results = HashMap::new();
+        results.insert("left-pad@1.0.0".to_string(), Vec::new());
+        write_osv_cache(&root, &results);
+        let back = read_osv_cache(&root).expect("own cache verifies");
+        assert!(back.results.contains_key("left-pad@1.0.0"));
+
+        let forged = serde_json::json!({ "fetched_at": u64::MAX / 2, "results": {} });
+        std::fs::write(osv_cache_path(&root), forged.to_string()).unwrap();
+        assert!(read_osv_cache(&root).is_none(), "unsigned JSON is not trusted");
+
+        write_osv_cache(&root, &results);
+        let mut raw = std::fs::read(osv_cache_path(&root)).unwrap();
+        let last = raw.len() - 2;
+        raw[last] ^= 1;
+        std::fs::write(osv_cache_path(&root), raw).unwrap();
+        assert!(read_osv_cache(&root).is_none(), "tampered cache is not trusted");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+}
+
+#[cfg(test)]
+mod csp_props {
+    proptest::proptest! {
+        /// Mirrors fuzz/fuzz_targets/csp_analyzer.rs.
+        #[test]
+        fn csp_analyzer_never_panics_and_page_content_cannot_add_directives(
+            html in "(<script>|</script>|<style>|</style>|<script src=x>|;|'|\"|\n|script-src \\*|[a-z ]|é){0,40}"
+        ) {
+            let mut csp = super::CspGenerator::new();
+            csp.analyze_html(&html);
+            let policy = csp.generate();
+            proptest::prop_assert!(!policy.contains(['\n', '\r']));
+            let names: Vec<&str> = policy.split("; ").map(|d| d.split(' ').next().unwrap()).collect();
+            let fresh = super::CspGenerator::new().generate();
+            let expected: Vec<&str> = fresh.split("; ").map(|d| d.split(' ').next().unwrap()).collect();
+            proptest::prop_assert_eq!(names, expected);
         }
     }
 }

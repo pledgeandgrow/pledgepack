@@ -28,6 +28,7 @@ use tracing::{info, warn};
 
 pub use plugin_hooks::PluginHookService;
 
+mod dev_cache;
 mod fs_guard;
 mod hmr_diff;
 mod lazy_pipeline;
@@ -36,6 +37,30 @@ mod origin_guard;
 mod plugin_hooks;
 mod shell_generator;
 mod watcher;
+
+/// Entry points for `fuzz/` (ROADMAP goal 70 / SECURITY-100 #62). Not a
+/// stable API.
+#[doc(hidden)]
+pub mod fuzzing {
+    use std::path::{Path, PathBuf};
+
+    /// The request-path guard: `Some(path)` only for a servable file, which
+    /// is always inside `root`.
+    pub fn resolve_request(root: &Path, request_path: &str) -> Option<PathBuf> {
+        let rel = request_path.trim_start_matches(['/', '\\']);
+        let candidate = root.join(rel);
+        crate::fs_guard::resolve_servable(root, request_path, &candidate).ok()
+    }
+
+    /// The dev import-map builder over the project at `root`.
+    pub fn import_map(root: &Path) -> String {
+        let config = pledgepack_core::config::PledgeConfig {
+            root: root.to_path_buf(),
+            ..Default::default()
+        };
+        crate::generate_import_map(&config, &Default::default())
+    }
+}
 
 /// Maximum number of entries in the transformed-module cache before eviction.
 const MAX_MODULE_CACHE_SIZE: usize = 1000;
@@ -427,6 +452,8 @@ pub struct DevServerState {
     /// [`pledgepack_core::plugin_hooks::PluginHooks`] trait as production
     /// builds. `None` when no plugin defines any of those hooks.
     pub plugin_hooks: Option<Arc<PluginHookService>>,
+    /// Persistent transform cache (goal 136).
+    pub dev_cache: dev_cache::DevCache,
     /// Pre-bundled dependencies: bare specifier → served URL
     /// (`/node_modules/.pledge-deps/<file>.js`), produced by
     /// [`pledgepack_core::dep_bundler::DepBundler::pre_bundle`] at server
@@ -757,6 +784,7 @@ pub fn try_create_app_with_plugin_hooks(
         middleware_chain: RwLock::new(middleware_fns),
         entries: RwLock::new(entries),
         plugin_hooks,
+        dev_cache: dev_cache::DevCache::for_config(&config),
         prebundled_deps: std::sync::Arc::new(prebundled_deps),
         node_modules_imported: Default::default(),
         import_map_targets: Default::default(),
@@ -768,6 +796,7 @@ pub fn try_create_app_with_plugin_hooks(
         .route("/__pledge_hmr_client.js", get(hmr_client_handler))
         .route("/__pledge_refresh_runtime.js", get(refresh_runtime_handler))
         .route("/__pledge_error", get(error_overlay_handler))
+        .route("/__pledge_dev_cache", get(dev_cache_stats_handler))
         .route("/__pledge_router", get(router_handler))
         .route("/__pledge_entry", get(entry_module_handler))
         .route("/__pledge_shell", get(shell_preview_handler))
@@ -1222,6 +1251,7 @@ pub async fn serve(engine: BuildEngine, config: &PledgeConfig) -> Result<()> {
         middleware_chain: RwLock::new(middleware_fns),
         entries: RwLock::new(entries),
         plugin_hooks: serve_plugin_hooks,
+        dev_cache: dev_cache::DevCache::for_config(config),
         prebundled_deps: std::sync::Arc::new(prebundled_deps),
         node_modules_imported: Default::default(),
         import_map_targets: Default::default(),
@@ -1240,6 +1270,7 @@ pub async fn serve(engine: BuildEngine, config: &PledgeConfig) -> Result<()> {
         .route("/__pledge_hmr_client.js", get(hmr_client_handler))
         .route("/__pledge_refresh_runtime.js", get(refresh_runtime_handler))
         .route("/__pledge_error", get(error_overlay_handler))
+        .route("/__pledge_dev_cache", get(dev_cache_stats_handler))
         .route("/__pledge_router", get(router_handler))
         .route("/__pledge_entry", get(entry_module_handler))
         .route("/__pledge_shell", get(shell_preview_handler))
@@ -2704,9 +2735,29 @@ async fn module_handler(
     // The transform pipeline (Oxc, Lightning CSS) is only loaded on first request
     let file_path = full_path.to_str().unwrap_or("");
     let transform_output = {
-        let mut lazy_pipeline = state.lazy_pipeline.write().await;
-        lazy_pipeline.ensure_initialized();
-        match pledge_transform::transform(&source_str, kind, file_path, false, &state.config) {
+        // The lock guards the pipeline's flags only. The transform itself
+        // runs outside it, on a blocking thread: holding the write lock
+        // across it made every module wait for the one before it, so a
+        // page's modules were transformed one at a time (ROADMAP-2 goal
+        // 137).
+        state.lazy_pipeline.write().await.ensure_initialized();
+        let st = state.clone();
+        let (src, fp) = (source_str.clone(), file_path.to_string());
+        let result = tokio::task::spawn_blocking(move || {
+            // Goal 136: reuse a transform from an earlier `pledge dev` run.
+            let cache_key = st.dev_cache.key(&src, kind, &fp, &st.config);
+            if let Some(hit) = cache_key.as_deref().and_then(|k| st.dev_cache.get(k)) {
+                return Ok(hit);
+            }
+            let r = pledge_transform::transform(&src, kind, &fp, false, &st.config);
+            if let (Ok(out), Some(k)) = (&r, cache_key.as_deref()) {
+                st.dev_cache.put(k, out);
+            }
+            r
+        })
+        .await
+        .unwrap_or_else(|e| Err(anyhow::anyhow!("transform task failed: {e}")));
+        match result {
             Ok(output) => output,
             Err(e) => {
                 // Send error to all HMR clients via WebSocket
@@ -2757,6 +2808,31 @@ async fn module_handler(
             }
         }
     };
+
+    // `enforce: 'post'` plugin transforms run on the compiled JavaScript,
+    // after the built-in transform, as in the production build (goal 68).
+    let mut transform_output = transform_output;
+    if let Some(hooks) = state.plugin_hooks.as_ref()
+        && !path.starts_with("node_modules/")
+        && !transform_output.is_css
+    {
+        let id = normalize_path(&full_path);
+        match hooks.transform_post(&transform_output.code, &id).await {
+            Ok(Some(r)) => {
+                transform_output.source_map = match (transform_output.source_map.take(), r.map) {
+                    (Some(prev), Some(map)) => {
+                        pledgepack_core::sourcemap_compose::compose_source_maps(&map, &prev)
+                    }
+                    _ => None,
+                };
+                transform_output.code = r.code;
+            }
+            Ok(None) => {}
+            Err(e) => {
+                return plugin_hook_error_response(&state, &path, &id, &e);
+            }
+        }
+    }
 
     // Track import patterns for on-demand dependency optimization (feature 15)
     {
@@ -5655,4 +5731,41 @@ mod cookie_hardening_tests {
         );
         assert_eq!(token_from_cookie(&h, true).as_deref(), Some("hosted"));
     }
+}
+
+#[cfg(test)]
+mod import_map_props {
+    proptest::proptest! {
+        #![proptest_config(proptest::prelude::ProptestConfig::with_cases(48))]
+        /// Mirrors fuzz/fuzz_targets/import_map.rs: hostile package names and
+        /// package.json fields never break out of the `<script type=importmap>`
+        /// and the map stays valid JSON.
+        #[test]
+        fn import_map_is_json_without_raw_angle_brackets(
+            name in "[a-z][a-z0-9<>\"'`-]{0,12}",
+            field in "(</script>|<|\"|\\\\|\\.|/|[a-z]){0,20}"
+        ) {
+            let dir = tempfile::tempdir().unwrap();
+            let pkg = dir.path().join("node_modules").join(&name);
+            if std::fs::create_dir_all(&pkg).is_ok() {
+                let pj = serde_json::json!({
+                    "name": name, "version": "1.0.0", "module": field,
+                    "exports": { ".": { "import": field } }
+                });
+                std::fs::write(pkg.join("package.json"), pj.to_string()).unwrap();
+                let map = crate::fuzzing::import_map(dir.path());
+                proptest::prop_assert!(!map.contains('<'), "{map}");
+                proptest::prop_assert!(serde_json::from_str::<serde_json::Value>(&map).is_ok(), "{map}");
+            }
+        }
+    }
+}
+
+/// `GET /__pledge_dev_cache`: persistent transform cache counters (goal 136).
+async fn dev_cache_stats_handler(State(state): State<Arc<DevServerState>>) -> Response {
+    (
+        [(header::CONTENT_TYPE, "application/json")],
+        state.dev_cache.stats_json(),
+    )
+        .into_response()
 }

@@ -312,3 +312,42 @@ pub fn response_headers(
     }
     out
 }
+
+#[cfg(test)]
+mod trust_doc_tests {
+    use super::*;
+
+    /// ROADMAP goal 78 / SECURITY-100 #80: the middleware trust table in
+    /// docs/SECURITY.md matches the chain: only `headers` runs, every other
+    /// kind is refused at startup, and none of them can serve a file.
+    #[test]
+    fn middleware_trust_doc_matches_the_chain() {
+        let doc = include_str!("../../../docs/SECURITY.md");
+        let a = doc.find("<!-- middleware-trust -->").expect("marker");
+        let b = doc.find("<!-- /middleware-trust -->").expect("end marker");
+        let table = &doc[a..b];
+        let cases: &[(&str, &str, bool)] = &[
+            ("headers:X-Test=1", "`headers`", true),
+            ("cors", "`cors`", false),
+            (r#"{"name":"proxy","target":"http://x","path":"/api"}"#, "`proxy`", false),
+            (r#"{"name":"rewrite","from":"/a","to":"/b"}"#, "`rewrite`", false),
+            ("function (req, res) { res.end(require('fs').readFileSync('/etc/passwd')) }", "custom JS", false),
+        ];
+        for (src, row, runs) in cases {
+            let line = table
+                .lines()
+                .find(|l| l.contains("dev_server.middleware") && l.contains(row))
+                .unwrap_or_else(|| panic!("no trust row for {row}"));
+            let built = build_chain(&[src.to_string()]);
+            assert_eq!(built.is_ok(), *runs, "{src}: {:?}", built.err());
+            if *runs {
+                assert!(line.contains("| yes |"), "{line}");
+            } else {
+                assert!(line.contains("refused at startup"), "{line}");
+            }
+        }
+        for point in ["top-level `proxy`", "`configureServer`", "`resolveId`", "fs_guard"] {
+            assert!(table.contains(point), "trust table misses {point}");
+        }
+    }
+}

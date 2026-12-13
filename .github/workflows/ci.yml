@@ -44,10 +44,9 @@ jobs:
         # override up front is a harmless no-op when none exists.
         run: rustup override unset || true
 
-      - name: Install Zig
-        uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2
-        with:
-          version: 0.16.0
+      - name: Install Zig (pinned, sha256-verified; goal 178)
+        shell: bash
+        run: scripts/install-zig.sh
 
       - name: Cache Zig build output
         uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
@@ -93,6 +92,16 @@ jobs:
 
       - name: Test
         run: cargo test --locked --workspace --all-targets
+
+      # ROADMAP goal 25: the side features (playground, dashboard, visual
+      # regression, i18n, test runner) are outside the default binary; test
+      # them with the `extras` feature on.
+      - name: Test optional side features
+        run: |
+          cargo clippy --locked -p pledgepack-cli -p pledgepack-core -p pledgepack-js-plugin-host --features pledgepack-cli/extras --all-targets -- -D warnings
+          cargo test --locked -p pledgepack-extras
+          cargo test --locked -p pledgepack-core --features i18n --lib
+          cargo test --locked -p pledgepack-cli --features extras --test cli_fixes_e2e
 
       - name: Binary size budget (release build, Linux only)
         # Goal 61 (PR-100): the former LIMITATIONS.md "Binary Size" entry claimed a resolved
@@ -153,10 +162,9 @@ jobs:
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
       - run: rustup override unset || true
-      - name: Install Zig
-        uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2
-        with:
-          version: 0.16.0
+      - name: Install Zig (pinned, sha256-verified; goal 178)
+        shell: bash
+        run: scripts/install-zig.sh
       - name: Cache cargo
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
       - name: Build pledge
@@ -183,9 +191,9 @@ jobs:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
       - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
       - run: rustup override unset || true
-      - uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2
-        with:
-          version: 0.16.0
+      - name: Install Zig (pinned, sha256-verified; goal 178)
+        shell: bash
+        run: scripts/install-zig.sh
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
       - uses: actions/download-artifact@634f93cb2916e3fdff6788551b99b062d0335ce0 # v5
         with:
@@ -208,9 +216,9 @@ jobs:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
       - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
       - run: rustup override unset || true
-      - uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2
-        with:
-          version: 0.16.0
+      - name: Install Zig (pinned, sha256-verified; goal 178)
+        shell: bash
+        run: scripts/install-zig.sh
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
       - name: Contract tests
         run: cargo test -p pledgepack-cli --test contract_e2e
@@ -225,16 +233,84 @@ jobs:
         with:
           repository: ${{ github.repository_owner }}/pledgejs
           path: pledgejs
-      - name: pledgejs consumer against this build
+      - name: Setup Node.js (pledgejs)
+        if: steps.pledgejs.outcome == 'success'
+        uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5
+        with:
+          node-version: "22"
+      - name: pledgejs contract e2e against this build (ROADMAP goal 98)
+        # pledgejs's own checker (`scripts/contract-e2e.mjs`, PJ-101): builds
+        # every contract-app variant with this binary through the policy
+        # pledgejs writes, validates manifests v2/v3, SRI, CSP hashes,
+        # reproducibility and server bundles.
         if: steps.pledgejs.outcome == 'success'
         run: |
           cargo build --release -p pledgepack-cli
-          bash scripts/repro-build.sh "$PWD/target/release/pledge" "$PWD/repro/out"
-          if [ -f pledgejs/scripts/check-pledgepack-contract.mjs ]; then
-            node pledgejs/scripts/check-pledgepack-contract.mjs repro/out
-          else
-            echo "pledgejs has no contract checker yet; golden files only"
-          fi
+          cd pledgejs
+          corepack enable  # pnpm at pledgejs's `packageManager` version
+          pnpm install --frozen-lockfile
+          pnpm build:packages
+          PLEDGEPACK_BINARY="$GITHUB_WORKSPACE/target/release/pledge" node scripts/contract-e2e.mjs --require-binary
+
+  # ── CLI fuzz (ROADMAP-2 goal 166) ─────────────────────────────────────
+  # ENFORCED (blocking): runs the real `pledge` binary on generated command
+  # lines and mutated/random project files (crates/cli/tests/cli_fuzz.rs).
+  # Any panic fails: exit 101, the crash hook's message or a crash report.
+  # Complements the libFuzzer targets in fuzz/ (parsers, in fuzz-smoke).
+  cli-fuzz:
+    name: CLI fuzz (no panics)
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+      - run: rustup override unset || true
+        shell: bash
+      - name: Install Zig (pinned, sha256-verified; goal 178)
+        shell: bash
+        run: scripts/install-zig.sh
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+      - name: Fuzz the CLI entry points
+        env:
+          PLEDGE_FUZZ_CASES: "1500"
+        run: cargo test --release -p pledgepack-cli --test cli_fuzz -- --nocapture
+
+  # ── Performance gates (ROADMAP-2 goals 137, 146, 151, 152) ───────────
+  # ENFORCED (blocking), release builds only (debug timings mean nothing):
+  # dev cold start for 1,000 modules under 1 s; the 1,000-route /
+  # 10,000-module app under its build-time and memory-per-10k-modules
+  # limits; build scaling to 8 threads. The scaling table is uploaded.
+  perf-gates:
+    name: Performance gates
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+      - run: rustup override unset || true
+      - name: Install Zig (pinned, sha256-verified; goal 178)
+        shell: bash
+        run: scripts/install-zig.sh
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+      - name: Dev cold start (1,000 modules, < 1 s)
+        # The default global rate limit (500 requests/s) alone takes ~1 s to
+        # admit 1,000 module requests; whether to raise that default is an
+        # open decision (ROADMAP-2 goal 137), so this gate raises it here.
+        env:
+          DEV_SERVER_RATE_LIMIT_PER_SEC: "5000"
+        run: cargo test --release -p pledgepack-dev-server --test dev_cold_start -- --nocapture
+      - name: Large app, memory per 10k modules, scaling
+        env:
+          PLEDGE_SCALE_BENCH: "1"
+        run: cargo test --release -p pledgepack-cli --test scale_bench -- --nocapture --test-threads=1
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        if: always()
+        with:
+          name: scaling-results
+          path: docs/benchmarks/
 
   # ── Security audit ────────────────────────────────────────────────────
   audit:
@@ -276,6 +352,30 @@ jobs:
         uses: EmbarkStudios/cargo-deny-action@70f81531115945ba6eb6b941ec9d39d063438eb9 # v2
         with:
           command: check advisories licenses bans sources
+
+  # ── MSRV (ROADMAP-2 goal 188) ───────────────────────────────────────
+  msrv:
+    name: MSRV (Rust 1.95)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+
+      - name: Install the MSRV toolchain
+        uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          toolchain: "1.95"
+
+      - name: Work around stale rustup directory override
+        run: rustup override unset || true
+
+      - name: Check that the MSRV in Cargo.toml matches this job
+        run: grep -q '^rust-version = "1.95"$' Cargo.toml
+
+      - name: cargo check on the MSRV toolchain
+        # RUSTUP_TOOLCHAIN wins over rust-toolchain.toml's `stable` channel.
+        env:
+          RUSTUP_TOOLCHAIN: "1.95"
+        run: cargo check --workspace --all-targets --locked
 
   # ── Production-readiness scorecard (goal 100) ──────────────────────────
   scorecard:
@@ -346,10 +446,9 @@ jobs:
         # override up front is a harmless no-op when none exists.
         run: rustup override unset || true
 
-      - name: Install Zig
-        uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2
-        with:
-          version: 0.16.0
+      - name: Install Zig (pinned, sha256-verified; goal 178)
+        shell: bash
+        run: scripts/install-zig.sh
 
       - name: Install cross-compilation tools (aarch64-linux)
         if: matrix.target == 'aarch64-unknown-linux-gnu'
@@ -410,10 +509,9 @@ jobs:
         # override up front is a harmless no-op when none exists.
         run: rustup override unset || true
 
-      - name: Install Zig
-        uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2
-        with:
-          version: 0.16.0
+      - name: Install Zig (pinned, sha256-verified; goal 178)
+        shell: bash
+        run: scripts/install-zig.sh
 
       - name: Cache Zig build output
         uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
@@ -466,10 +564,9 @@ jobs:
         # override up front is a harmless no-op when none exists.
         run: rustup override unset || true
 
-      - name: Install Zig
-        uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2
-        with:
-          version: 0.16.0
+      - name: Install Zig (pinned, sha256-verified; goal 178)
+        shell: bash
+        run: scripts/install-zig.sh
 
       - name: Cache Zig build output
         uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4

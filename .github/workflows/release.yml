@@ -210,10 +210,9 @@ jobs:
         # See the identical step in ci.yml's `test` job for why this exists.
         run: rustup override unset || true
 
-      - name: Install Zig
-        uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2
-        with:
-          version: 0.16.0
+      - name: Install Zig (pinned, sha256-verified; goal 178)
+        shell: bash
+        run: scripts/install-zig.sh
 
       - name: Install cross-compilation tools (aarch64-linux)
         if: matrix.cross == true
@@ -343,9 +342,12 @@ jobs:
           cd artifacts
           for f in *; do
             case "$f" in
-              *.sha256|*.sig|*.pem) continue ;;
+              *.sha256|*.sig|*.pem|*.sigstore.json) continue ;;
             esac
-            cosign sign-blob --yes "$f" --output-signature "$f.sig" --output-certificate "$f.pem"
+            # ROADMAP-2 goal 175: --bundle keeps the Rekor entry and its
+            # inclusion proof + signed checkpoint; `pledge update` checks it.
+            cosign sign-blob --yes "$f" --output-signature "$f.sig" --output-certificate "$f.pem" \
+              --bundle "$f.sigstore.json"
           done
         env:
           COSIGN_EXPERIMENTAL: "1"

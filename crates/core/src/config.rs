@@ -346,17 +346,6 @@ pub struct PledgeConfig {
     #[serde(default)]
     pub budgets: BudgetConfig,
 
-    /// Module federation config (#115)
-    /// Share modules across independently deployed apps
-    /// federation: { name: 'host', remotes: { app1: 'http://cdn/app1.js' }, shared: ['react'] }
-    #[serde(default)]
-    pub federation: Option<serde_json::Value>,
-
-    /// GraphQL code generation config (#116)
-    /// graphql: { schema: 'schema.graphql' }
-    #[serde(default)]
-    pub graphql: Option<GraphqlConfig>,
-
     /// Service worker caching strategies (#113)
     /// sw: { caching: [{ pattern: '/api/*', strategy: 'network-first' }] }
     #[serde(default)]
@@ -567,6 +556,21 @@ pub struct BuildConfig {
     #[serde(default)]
     pub strip_legal_comments: bool,
 
+    /// Globs (project-relative, `*` = one path segment) that a dynamic
+    /// `import()` with a template string may load, e.g.
+    /// `"src/locales/*.json"` for ``import(`./locales/${lang}.json`)``.
+    /// A template import whose glob is not listed fails the build
+    /// (ROADMAP-2 goal 161).
+    #[serde(default)]
+    pub dynamic_import_globs: Vec<String>,
+
+    /// Offline build (ROADMAP goal 40): the build makes no network request.
+    /// The only network inputs a build has are declared in config — the
+    /// remote cache (`cache.remote`) and webhooks — and both are off when
+    /// this is set (also `pledge build --offline` or `PLEDGE_OFFLINE=1`).
+    #[serde(default)]
+    pub offline: bool,
+
     /// Module preloading strategy for entry chunks (default: "lazy")
     /// "eager" — preload all entry + async chunks via <link rel="modulepreload">
     /// "lazy" — only preload entry chunks, async chunks loaded on demand
@@ -705,6 +709,8 @@ impl Default for BuildConfig {
     fn default() -> Self {
         Self {
             strip_legal_comments: false,
+            dynamic_import_globs: Vec::new(),
+            offline: false,
             manual_chunks: std::collections::HashMap::new(),
             inline_dynamic_imports: false,
             source_map_mode: "external".to_string(),
@@ -818,6 +824,11 @@ pub struct OptimizeConfig {
     pub tree_shake: Option<bool>,
     /// Enable code splitting (default: true in production)
     pub split_chunks: Option<bool>,
+    /// Keep `Function.prototype.name` and class `name` through mangling
+    /// (default: false, like esbuild's `keepNames`). Turn on when code reads
+    /// `fn.name` / `constructor.name` (registries keyed by class name,
+    /// display names, error messages); costs some bytes.
+    pub keep_names: Option<bool>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
@@ -830,6 +841,15 @@ pub struct CacheConfig {
     /// Remote cache configuration (optional, for CI/team cache sharing)
     #[serde(default)]
     pub remote: RemoteCacheSettings,
+    /// Oldest cache pack format accepted (default and minimum: 2). A cache
+    /// directory holding older packs is refused with an error instead of
+    /// being silently rebuilt; run `pledge cache clear` to remove them.
+    #[serde(default = "default_min_cache_format")]
+    pub min_format_version: u32,
+}
+
+fn default_min_cache_format() -> u32 {
+    pledgepack_cache::CACHE_FORMAT_FLOOR
 }
 
 /// Settings for remote cache (S3/GCS/HTTP)
@@ -858,6 +878,49 @@ pub struct RemoteCacheSettings {
     /// a compromised cache endpoint can inject code into your builds)
     #[serde(default)]
     pub allow_unsigned: bool,
+    /// PEM files of the only CAs trusted for an HTTPS endpoint (replaces the
+    /// built-in roots; http backend only)
+    #[serde(default)]
+    pub trusted_certs: Vec<String>,
+    /// `sha256/<base64>` SubjectPublicKeyInfo pins; some certificate in the
+    /// endpoint's chain must match one (http backend only)
+    #[serde(default)]
+    pub spki_pins: Vec<String>,
+    /// Largest remote entry accepted, in bytes (default 64 MiB)
+    #[serde(default)]
+    pub max_entry_bytes: Option<u64>,
+    /// Lifetime of signed entries and the oldest accepted, in seconds
+    /// (default 7 days)
+    #[serde(default)]
+    pub entry_ttl_secs: Option<u64>,
+}
+
+/// `base` must be a clean URL path or absolute http(s) URL (SECURITY-100
+/// #69, ROADMAP goal 74): it is written into `<script src>`, `<link href>`
+/// and the runtime's chunk URLs, so quotes, angle brackets, whitespace,
+/// backslashes and `javascript:`-style schemes are refused.
+pub fn validate_base(base: &str) -> anyhow::Result<()> {
+    let bad = base
+        .chars()
+        .find(|c| c.is_whitespace() || c.is_control() || "\"'<>`\\{}|^".contains(*c));
+    if let Some(c) = bad {
+        anyhow::bail!("base `{}` contains the character {:?}", base.escape_debug(), c);
+    }
+    let ok_shape = base.is_empty()
+        || base.starts_with('/') && !base.starts_with("//")
+        || base.starts_with("./")
+        || base.starts_with("https://")
+        || base.starts_with("http://");
+    if !ok_shape {
+        anyhow::bail!(
+            "base `{base}` must start with `/`, `./`, `https://` or `http://` \
+             (protocol-relative `//` is not allowed)"
+        );
+    }
+    if base.split('/').any(|seg| seg == "..") {
+        anyhow::bail!("base `{base}` may not contain `..` segments");
+    }
+    Ok(())
 }
 
 impl Default for CacheConfig {
@@ -866,6 +929,7 @@ impl Default for CacheConfig {
             enabled: true,
             dir: PathBuf::from("node_modules/.pledge-cache"),
             remote: RemoteCacheSettings::default(),
+            min_format_version: default_min_cache_format(),
         }
     }
 }
@@ -1201,11 +1265,18 @@ pub struct CssConfig {
     /// #69 — data-v-xxxxx attribute-based scoping like Vue for React components
     #[serde(default = "default_scoped_css")]
     pub scoped: String,
+    /// Remove selectors naming a class that appears nowhere in the build's
+    /// JavaScript or HTML (default: false). Risky: class names assembled at
+    /// runtime (`"btn-" + kind`) look unused and their rules are dropped.
+    /// Turn on only when every class name is written out in full.
+    #[serde(default)]
+    pub remove_unused_selectors: bool,
 }
 
 impl Default for CssConfig {
     fn default() -> Self {
         Self {
+            remove_unused_selectors: false,
             rtl: default_rtl_mode(),
             dark_mode: default_dark_mode(),
             optimize_custom_properties: false,
@@ -1370,8 +1441,6 @@ impl Default for PledgeConfig {
             a11y: A11yConfig::default(),
             encrypt: EncryptConfig::default(),
             budgets: BudgetConfig::default(),
-            federation: None,
-            graphql: None,
             sw: None,
             exports: None,
             presets: vec![],
@@ -1520,7 +1589,41 @@ impl PledgeConfig {
     /// cache's insecure escape hatches are refused outright — they exist
     /// for dev/debugging and must not be reachable in a strict deployment.
     /// Called at build start; a violation is a hard error, not a warning.
+    /// SECURITY-100 #98 (decision: explicit acknowledgement, not "ignore"):
+    /// under `strict`, unsigned plugins are refused and the plugin
+    /// capability allowlist may only widen to a high-risk capability that is
+    /// also listed in `plugin_security.acknowledge_capabilities`.
+    pub fn validate_strict_plugin_policy(&self) -> anyhow::Result<()> {
+        if !self.is_security_strict() {
+            return Ok(());
+        }
+        let p = &self.plugin_security;
+        if !p.require_signed {
+            anyhow::bail!(
+                "security preset 'strict': plugin_security.require_signed = false is refused — \
+                 unsigned plugins run inside the build"
+            );
+        }
+        let unacknowledged: Vec<&str> = p
+            .allow_capabilities
+            .iter()
+            .filter(|c| crate::plugin_system::PluginCapability::parse(c).is_high_risk())
+            .filter(|c| !p.acknowledge_capabilities.contains(c))
+            .map(String::as_str)
+            .collect();
+        if !unacknowledged.is_empty() {
+            anyhow::bail!(
+                "security preset 'strict': plugin_security.allow_capabilities grants high-risk \
+                 {} without acknowledgement — list them in \
+                 plugin_security.acknowledge_capabilities to confirm",
+                unacknowledged.join(", ")
+            );
+        }
+        Ok(())
+    }
+
     pub fn validate_strict_remote_policy(&self) -> anyhow::Result<()> {
+        self.validate_strict_plugin_policy()?;
         if !self.is_security_strict() || !self.cache.remote.enabled {
             return Ok(());
         }
@@ -1604,6 +1707,53 @@ impl PledgeConfig {
         Ok(Self::load_checked(root)?.0)
     }
 
+    /// The supported config files (ROADMAP goal 30): one config object,
+    /// described by one schema (`.pp-schema.json`, types in `index.d.ts`),
+    /// written either as JSON (`pledge.json`, what PledgeStack generates) or
+    /// as that same object literal in `pledge.config.ts`.
+    pub const CONFIG_FILES: [&'static str; 2] = ["pledge.config.ts", "pledge.json"];
+
+    /// Older config file names that still load, with a deprecation warning,
+    /// and what `pledge migrate` renames each to (ROADMAP goals 30, 197).
+    pub const LEGACY_CONFIG_FILES: [(&'static str, &'static str); 4] = [
+        ("pledge.config.js", "pledge.config.ts"),
+        ("pledge.config.mjs", "pledge.config.ts"),
+        ("pledge.config.json", "pledge.json"),
+        (".pledge.json", "pledge.json"),
+    ];
+
+    /// Every network endpoint a build may contact, all declared in config
+    /// (ROADMAP goal 40). Empty for an offline build.
+    pub fn network_inputs(&self) -> Vec<String> {
+        if self.build.offline {
+            return Vec::new();
+        }
+        let mut out = Vec::new();
+        if self.cache.enabled && self.cache.remote.enabled {
+            out.push(format!("remote cache {}", self.cache.remote.endpoint));
+        }
+        if self.webhooks.enabled {
+            for url in [&self.webhooks.on_build, &self.webhooks.on_error].into_iter().flatten() {
+                out.push(format!("webhook {url}"));
+            }
+        }
+        out
+    }
+
+    /// The deprecation warning for a legacy config file name, if `path` is one.
+    pub fn legacy_config_warning(path: &Path) -> Option<String> {
+        let name = path.file_name()?.to_string_lossy().into_owned();
+        Self::LEGACY_CONFIG_FILES
+            .iter()
+            .find(|(old, _)| *old == name)
+            .map(|(old, new)| {
+                format!(
+                    "{old} is deprecated: the supported config files are pledge.config.ts and \
+                     pledge.json. Rename it to {new} (`pledge migrate` does this)"
+                )
+            })
+    }
+
     /// The config file [`load`](Self::load) would read for `root`, if any.
     pub fn find_config_file(root: &Path) -> Option<PathBuf> {
         [
@@ -1675,6 +1825,16 @@ impl PledgeConfig {
         if let Some(at) = crate::policy::find_prototype_key(raw, "") {
             anyhow::bail!("prototype key `{at}` is not allowed in config");
         }
+        // Removed keys (ROADMAP goals 26, 197): an error, never silently
+        // ignored; `pledge migrate` removes them.
+        for (key, version, what) in crate::migrate::RETIRED_KEYS {
+            if raw.get(*key).is_some() {
+                anyhow::bail!(
+                    "`{key}` was removed in pledgepack {version}: {what} is no longer built in. \
+                     Remove the key (`pledge migrate` does this for JSON configs)"
+                );
+            }
+        }
         if let Some(define) = raw.get("define").and_then(|d| d.as_object()) {
             for (k, v) in define {
                 let ok = match v {
@@ -1691,6 +1851,46 @@ impl PledgeConfig {
                     );
                 }
             }
+        }
+        // SECURITY-100 #64: service-worker URL patterns run in the browser's
+        // backtracking regex engine; only linear-time-safe ones are accepted.
+        if let Some(rules) = raw
+            .get("sw")
+            .and_then(|s| s.get("caching"))
+            .and_then(|c| c.as_array())
+        {
+            for (i, rule) in rules.iter().enumerate() {
+                let pattern = rule.get("pattern").and_then(|p| p.as_str()).unwrap_or("");
+                if let Err(e) = crate::service_worker::safe_pattern_source(pattern) {
+                    anyhow::bail!("sw.caching[{i}].pattern `{pattern}`: {e}");
+                }
+                let strategy = rule.get("strategy").and_then(|p| p.as_str()).unwrap_or("");
+                if !matches!(
+                    strategy,
+                    "cache-first"
+                        | "network-first"
+                        | "stale-while-revalidate"
+                        | "network-only"
+                        | "cache-only"
+                ) {
+                    anyhow::bail!(
+                        "sw.caching[{i}].strategy `{strategy}` is not one of cache-first, \
+                         network-first, stale-while-revalidate, network-only, cache-only"
+                    );
+                }
+            }
+        }
+        // SECURITY-100 #68: locale names and the message pattern become
+        // file paths and import strings.
+        if let Some(i18n) = raw.get("i18n")
+            && let Ok(cfg) = serde_json::from_value::<I18nConfig>(i18n.clone())
+            && (cfg.enabled || i18n.get("locales").is_some())
+        {
+            crate::i18n::validate_i18n_config(&cfg).map_err(|e| anyhow::anyhow!("i18n: {e}"))?;
+        }
+        // SECURITY-100 #69: `base` is interpolated into emitted HTML and URLs.
+        if let Some(base) = raw.get("base").and_then(|b| b.as_str()) {
+            validate_base(base)?;
         }
         Ok(())
     }
@@ -1816,37 +2016,6 @@ impl PledgeConfig {
 // `convert_quotes_string_aware` were removed from here — both were
 // hand-written JS-comment/quote normalizers superseded by the `json5` crate
 // (see `js_object_to_json` above) and had zero remaining call sites.
-
-// ─── Feature 116: GraphQL code generation config ──────────────────────
-
-/// GraphQL code generation configuration (#116)
-#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
-#[serde(rename_all = "camelCase")]
-pub struct GraphqlConfig {
-    /// Path to schema file (e.g., "schema.graphql")
-    #[serde(default)]
-    pub schema: String,
-    /// Output directory for generated types (default: "src/generated")
-    #[serde(default = "default_graphql_output")]
-    pub output: String,
-    /// Generate React hooks for queries (default: false)
-    #[serde(default)]
-    pub react_hooks: bool,
-}
-
-fn default_graphql_output() -> String {
-    "src/generated".to_string()
-}
-
-impl Default for GraphqlConfig {
-    fn default() -> Self {
-        Self {
-            schema: String::new(),
-            output: default_graphql_output(),
-            react_hooks: false,
-        }
-    }
-}
 
 // ─── Feature 113: Service worker caching config ───────────────────────
 
@@ -1985,8 +2154,12 @@ pub struct SecurityConfig {
     /// policy's `sri` field overrides it (CONTRACT §5).
     #[serde(default = "default_sri_algorithm")]
     pub sri_algorithm: String,
-    /// Content Security Policy generation mode: "auto", "off" (default: "off")
-    /// #82 — auto-generate CSP headers from build output, writes _headers file
+    /// Content Security Policy generation mode: "auto", "strict-dynamic",
+    /// "off" (default: "off").
+    /// #82 — auto-generate CSP headers from build output, writes _headers file.
+    /// "strict-dynamic" (ROADMAP-2 goal 177) replaces the page's script tags
+    /// with one hashed bootstrap and emits `'strict-dynamic'`, so the policy
+    /// does not list every file.
     #[serde(default = "default_csp_mode")]
     pub csp: String,
     /// Scan emitted client bundles for embedded secrets (private keys,
@@ -2090,6 +2263,13 @@ pub struct PluginSecurityConfig {
     /// Extra capabilities to deny beyond the default policy.
     #[serde(default, alias = "denyCapabilities")]
     pub deny_capabilities: Vec<String>,
+
+    /// Under `security.preset = "strict"`, every high-risk entry of
+    /// `allow_capabilities` (`fs:write`, `network`, `process:spawn`) must
+    /// also be listed here: widening the plugin allowlist is an explicit,
+    /// reviewable acknowledgement, never a side effect (SECURITY-100 #98).
+    #[serde(default, alias = "acknowledgeCapabilities")]
+    pub acknowledge_capabilities: Vec<String>,
 }
 
 impl Default for PluginSecurityConfig {
@@ -2099,6 +2279,7 @@ impl Default for PluginSecurityConfig {
             trusted_keys: std::collections::HashMap::new(),
             allow_capabilities: Vec::new(),
             deny_capabilities: Vec::new(),
+            acknowledge_capabilities: Vec::new(),
         }
     }
 }
@@ -2223,10 +2404,53 @@ mod base_path_tests {
         config.security = Some(SecurityConfig::default());
         assert!(config.validate_strict_remote_policy().is_ok());
     }
+
+    /// ROADMAP goal 97 / SECURITY-100 #98: under strict, widening the plugin
+    /// capability allowlist to a high-risk capability needs an explicit
+    /// acknowledgement, and unsigned plugins are refused.
+    #[test]
+    fn strict_requires_acknowledging_high_risk_plugin_capabilities() {
+        let mut config = PledgeConfig::default();
+        config.plugin_security.allow_capabilities = vec!["network".into(), "cache".into()];
+        config.validate_strict_plugin_policy().unwrap(); // not strict: allowed
+        config.security = Some(SecurityConfig {
+            preset: "strict".to_string(),
+            ..Default::default()
+        });
+        assert!(config.is_security_strict());
+        let e = config.validate_strict_plugin_policy().unwrap_err().to_string();
+        assert!(e.contains("network") && e.contains("acknowledge_capabilities"), "{e}");
+        assert!(!e.contains("cache"), "low-risk capabilities need no ack: {e}");
+        config.plugin_security.acknowledge_capabilities = vec!["network".into()];
+        config.validate_strict_plugin_policy().unwrap();
+        config.plugin_security.require_signed = false;
+        assert!(config.validate_strict_plugin_policy().is_err());
+        // The build-start check runs it too.
+        assert!(config.validate_strict_remote_policy().is_err());
+    }
 }
 
 #[cfg(test)]
 mod raw_input_tests {
+    #[test]
+    fn json_and_ts_configs_load_the_same_object() {
+        // ROADMAP goal 30: pledge.json and pledge.config.ts carry one object.
+        let body = r#"{"entry":["src/main.ts"],"outDir":"dist","define":{"__X__":"1"},"resolve":{"alias":{"@":"./src"}},"build":{"dynamicImportGlobs":["src/l/*.json"]}}"#;
+        let json = tempfile::tempdir().unwrap();
+        std::fs::write(json.path().join("pledge.json"), body).unwrap();
+        let ts = tempfile::tempdir().unwrap();
+        std::fs::write(
+            ts.path().join("pledge.config.ts"),
+            format!("import {{ defineConfig }} from 'pledgepack';\nexport default defineConfig({body});\n"),
+        )
+        .unwrap();
+        let a = serde_json::to_value(PledgeConfig::load(json.path()).unwrap()).unwrap();
+        let b = serde_json::to_value(PledgeConfig::load(ts.path()).unwrap()).unwrap();
+        assert_eq!(a, b);
+        assert!(PledgeConfig::legacy_config_warning(std::path::Path::new("x/.pledge.json")).is_some());
+        assert!(PledgeConfig::legacy_config_warning(std::path::Path::new("x/pledge.json")).is_none());
+    }
+
     use super::PledgeConfig;
 
     /// SECURITY-100 #65/#66, ROADMAP goal 73.
@@ -2242,6 +2466,41 @@ mod raw_input_tests {
             serde_json::json!({"plugins": [{"prototype": 1}]}),
         ] {
             assert!(PledgeConfig::validate_raw_input(&bad).is_err(), "{bad}");
+        }
+    }
+
+    /// ROADMAP goals 72, 74 / SECURITY-100 #64, #69: unsafe service-worker
+    /// patterns, unknown strategies and hostile `base` values are refused at
+    /// config load.
+    #[test]
+    fn config_rejects_unsafe_sw_patterns_and_hostile_base() {
+        use serde_json::json;
+        let sw = |pattern: &str, strategy: &str| {
+            json!({ "sw": { "caching": [ { "pattern": pattern, "strategy": strategy } ] } })
+        };
+        PledgeConfig::validate_raw_input(&sw("glob:/api/**", "network-first")).unwrap();
+        PledgeConfig::validate_raw_input(&sw(r"\.css$", "cache-first")).unwrap();
+        let e = PledgeConfig::validate_raw_input(&sw("(a+)+$", "cache-first")).unwrap_err();
+        assert!(e.to_string().contains("sw.caching[0].pattern"), "{e}");
+        let e = PledgeConfig::validate_raw_input(&sw("/x", "cache-maybe")).unwrap_err();
+        assert!(e.to_string().contains("strategy"), "{e}");
+
+        for ok in ["/", "/app/", "./", "", "https://cdn.example.com/assets/"] {
+            PledgeConfig::validate_raw_input(&json!({ "base": ok })).unwrap();
+        }
+        for bad in [
+            "/x\"><script>alert(1)</script>",
+            "/a b/",
+            "javascript:alert(1)",
+            "//evil.example/",
+            "/a/../../b",
+            "/a\\b",
+            "/`x`",
+        ] {
+            assert!(
+                PledgeConfig::validate_raw_input(&json!({ "base": bad })).is_err(),
+                "{bad} accepted"
+            );
         }
     }
 }

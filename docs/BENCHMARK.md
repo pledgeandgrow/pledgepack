@@ -26,11 +26,12 @@
 
 ## What's real
 
-Two genuine, runnable benchmark tools exist in this codebase today:
+Four runnable benchmark tools exist in this codebase today:
 
-- **`pledgepack bench`** — runs the current project's build N times and reports
-  min/max/avg/median wall-clock time, optionally against a saved baseline
-  (`--baseline <ref>`, `--save`). This measures PledgePack's own build
+- **`pledgepack bench`** — runs the current project's build 5 times and reports
+  min/max/avg/median wall-clock time. Each run is recorded under the current
+  git commit; `--baseline <ref>` compares against a recorded run and
+  `--threshold <pct>` sets the regression threshold (default 10). This measures PledgePack's own build
   performance over time (e.g. did a change regress build speed), not a
   comparison against other tools.
 - **`zig build bench`** — the Zig-side micro-benchmark suite
@@ -39,14 +40,69 @@ Two genuine, runnable benchmark tools exist in this codebase today:
   numbers against other tools.
 - **`cargo bench -p pledgepack-core`** — criterion benchmarks for the core
   transform pipeline (`crates/core/benches/transform_bench.rs`), added
-  2026-09-15 (`PR-100` Phase 9 goal 98), tracked in CI
-  as a build artifact per push. Also internal-only.
+  2026-09-15 (`PR-100` Phase 9 goal 98). `cargo bench -p pledgepack-optimizer`
+  runs `crates/optimizer/benches/demand_bench.rs`. CI does not run either.
+  Also internal-only.
+- **`bench/run.mjs`** — the comparative harness. It builds one synthetic
+  TypeScript project with pledgepack, esbuild, rolldown, rspack and vite and
+  reports build time, output size and output correctness. See
+  [../bench/README.md](../bench/README.md) for how to run it and its known
+  limits.
 
-None of these three currently compare against Vite, Turbopack, esbuild, or
-webpack. Producing an honest comparative benchmark would require actually
-building equivalent test projects in each tool and running them
-side-by-side under controlled conditions — real work that hasn't been done
-yet, tracked as open follow-up rather than filled in with invented numbers.
+The comparative harness is the only one that measures other tools. It does
+not cover Turbopack or webpack, CSS, JSX, dev-server start or HMR. This
+document quotes no numbers from it; run it on your own machine.
+
+## Compile time of pledgepack itself (ROADMAP goal 28)
+
+Measured with `cargo build -p pledgepack-cli --offline --timings` into an
+empty target directory (debug profile, Windows 11, rustc 1.97), with no
+other build running. One machine, one run each: these are this machine's
+numbers, not a benchmark.
+
+| Change | Cold build | Units |
+|---|---|---|
+| Baseline (goal text) | 6m44s | — |
+| Before the cuts, 2026-12-12 | 7m24s | 630 |
+| After the cuts, 2026-12-12 | **5m36s** | 578 |
+
+The cuts:
+
+- `image` without its default features: only the JPEG, PNG, WebP, GIF, BMP
+  and ICO codecs the image pipeline and favicons use. The defaults pulled
+  AVIF encoding (`rav1e` 19.7s, `ravif` 18.7s), OpenEXR (`exr` 14.3s), TIFF
+  and HDR — about a minute of compile for formats the pipeline skips.
+- Unused dependencies removed: `chrono` and `miette` from core; `serde`,
+  `rayon`, `schemars` and `pledgepack-resolver` from the CLI; `oxc` from the
+  dev server; `serde` from the optimizer; `tracing` from the PledgeStack
+  adapter. `workspace_has_no_unused_dependencies` keeps them out.
+- The playground, dashboard, visual-regression, telemetry, i18n and test
+  runner moved behind the `extras` feature (goal 25), so the default
+  binary does not compile them.
+
+Slowest units after the cuts: `pledgepack-core` 73.6s, `lightningcss`
+67.0s, the `pledge` binary 28.0s, `pledgepack-dev-server` 25.4s,
+`grass_compiler` 20.5s, then the oxc parser, AST, transformer and minifier
+(16–19s each). Reproduce with the command above and open the report under
+`target/cargo-timings/`.
+
+## Large app, memory and scaling (ROADMAP-2 goals 146, 151, 152)
+
+`crates/cli/tests/scale_bench.rs` generates a 1,000-route, 10,000-module
+dashboard and builds it with every route as an entry. CI job `perf-gates`
+runs it in release (`PLEDGE_SCALE_BENCH=1`) with a 60 s build limit and a
+3,072 MB peak-memory limit per 10,000 modules.
+
+Measured 2026-12-13 (release, Windows, 16 logical cores): 24.3 s and a
+2,200 MB peak. Speedup with `build.parallel` = 1, 2, 4, 8 is in
+[benchmarks/scaling-windows.md](benchmarks/scaling-windows.md): x1.64 at 8
+threads, because the graph walk's dependency scans and resolution still
+run on one thread.
+
+The dev server serves a 1,000-module page from a cold start in 0.60 s
+(release, six connections, `crates/dev-server/tests/dev_cold_start.rs`)
+when its global rate limit is raised; at the default 500 requests/s the
+limit alone takes about 1.4 s.
 
 ## Architectural characteristics (verifiable from source, not measurements)
 
@@ -70,5 +126,5 @@ own terms, without attaching fabricated timing numbers to them:
 
 None of these claims are, on their own, a performance number — they're
 structural facts about how the code is built. Whether they add up to
-"faster than Vite" in practice is an empirical question this document no
-longer claims an answer to until it's actually measured.
+"faster than Vite" in practice is an empirical question. This document does
+not claim an answer; `bench/run.mjs` is the tool for measuring it.

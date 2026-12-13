@@ -15,6 +15,9 @@ Options:
       --graph
           Generate interactive dependency graph instead of treemap (#104)
 
+      --manifest <MANIFEST>
+          Report on a CONTRACT-V3 build instead of rebuilding: read this manifest v3 (`.pledge/__pledge_ps_manifest.json`) and its chunks
+
       --strict
           Treat config-file problems (unknown / misspelled keys) as errors
 
@@ -24,6 +27,12 @@ Options:
           Possible values:
           - none:        Plain bundler: no PledgeStack adapter, sitemap or route manifest
           - pledgestack: Run the PledgeStack adapter (route manifest v2, policy checks)
+
+      --out <OUT>
+          With --manifest: write the treemap HTML here instead of serving it
+
+      --json
+          With --manifest: print the report data as JSON
 
       --policy <POLICY>
           PledgeStack build policy (`.pledge/build-policy.json`). Enables the capability, secret, boundary, budget and CSP checks; violations exit with code 3 and are written to `.pledge/build-diagnostics.json`

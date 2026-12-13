@@ -115,6 +115,13 @@ pub trait PluginHooks {
         None
     }
 
+    /// `enforce: 'post'` (ROADMAP goal 68): this plugin's `transform` runs on
+    /// the *compiled* JavaScript, after the built-in TS/JSX transform, instead
+    /// of on the source before it.
+    fn is_post(&self, _plugin: usize) -> bool {
+        false
+    }
+
     fn resolve_id(
         &self,
         plugin: usize,
@@ -208,7 +215,7 @@ impl<'a> HookRunner<'a> {
     pub fn transform_fingerprint(&self) -> Option<String> {
         let mut out = String::new();
         for i in 0..self.hooks.plugin_count() {
-            if !self.hooks.supports(i, BuildHook::Transform) {
+            if !self.hooks.supports(i, BuildHook::Transform) || self.hooks.is_post(i) {
                 continue;
             }
             let fp = self.hooks.transform_fingerprint(i)?;
@@ -220,7 +227,21 @@ impl<'a> HookRunner<'a> {
     /// `transform`: chained in plugin order. Returns `None` when no plugin
     /// changed the code.
     pub fn transform(&self, code: &str, id: &str) -> Result<Option<CodeResult>> {
-        self.chain(BuildHook::Transform, code, id, |i, current| {
+        self.chain_where(BuildHook::Transform, code, id, |i| !self.hooks.is_post(i), |i, current| {
+            self.hooks.transform(i, current, id)
+        })
+    }
+
+    /// Whether any plugin has an `enforce: 'post'` `transform`.
+    pub fn has_post_transform(&self) -> bool {
+        (0..self.hooks.plugin_count())
+            .any(|i| self.hooks.is_post(i) && self.hooks.supports(i, BuildHook::Transform))
+    }
+
+    /// `transform` of the `enforce: 'post'` plugins (ROADMAP goal 68), chained
+    /// in plugin order over the compiled JavaScript.
+    pub fn transform_post(&self, code: &str, id: &str) -> Result<Option<CodeResult>> {
+        self.chain_where(BuildHook::Transform, code, id, |i| self.hooks.is_post(i), |i, current| {
             self.hooks.transform(i, current, id)
         })
     }
@@ -245,9 +266,20 @@ impl<'a> HookRunner<'a> {
         subject: &str,
         call: impl Fn(usize, &str) -> Result<Option<CodeResult>>,
     ) -> Result<Option<CodeResult>> {
+        self.chain_where(hook, code, subject, |_| true, call)
+    }
+
+    fn chain_where(
+        &self,
+        hook: BuildHook,
+        code: &str,
+        subject: &str,
+        include: impl Fn(usize) -> bool,
+        call: impl Fn(usize, &str) -> Result<Option<CodeResult>>,
+    ) -> Result<Option<CodeResult>> {
         let mut current: Option<CodeResult> = None;
         for i in 0..self.hooks.plugin_count() {
-            if !self.hooks.supports(i, hook) {
+            if !self.hooks.supports(i, hook) || !include(i) {
                 continue;
             }
             let input = current.as_ref().map_or(code, |c| c.code.as_str());

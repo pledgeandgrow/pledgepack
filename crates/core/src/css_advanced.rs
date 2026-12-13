@@ -621,6 +621,136 @@ pub fn polyfill_nesting(css: &str) -> String {
 // Comments inside processed blocks are dropped. Complex cases that survive
 // are passed through in declaration position.
 
+/// ROADMAP-2 goal 129: drop earlier exact copies of a top-level style rule,
+/// keeping the last. Safe for the cascade: the kept copy is the later one,
+/// so whatever won before still wins. At-rules (`@layer` order, `@import`
+/// position, `@font-face`) are never touched. Returns the input unchanged
+/// when nothing repeats.
+pub fn dedupe_css_rules(css: &str) -> String {
+    let items = parse_css_items(css);
+    let key = |prelude: &str, body: &str| {
+        format!("{}{{{}}}", prelude.split_whitespace().collect::<Vec<_>>().join(" "),
+            body.split_whitespace().collect::<Vec<_>>().join(" "))
+    };
+    let mut last: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+    for (i, it) in items.iter().enumerate() {
+        if let CssItem::Block(p, b) = it
+            && !p.trim_start().starts_with('@')
+        {
+            last.insert(key(p, b), i);
+        }
+    }
+    let mut dropped = 0;
+    let mut out = String::with_capacity(css.len());
+    for (i, it) in items.iter().enumerate() {
+        match it {
+            CssItem::Block(p, b) => {
+                if !p.trim_start().starts_with('@') && last.get(&key(p, b)) != Some(&i) {
+                    dropped += 1;
+                    continue;
+                }
+                out.push_str(p.trim());
+                out.push('{');
+                out.push_str(b);
+                out.push('}');
+            }
+            CssItem::Statement(t) => out.push_str(t.trim()),
+        }
+    }
+    if dropped == 0 { css.to_string() } else { out }
+}
+
+/// Every identifier-like token (`[A-Za-z0-9_-]+`) in `text`: the class
+/// names a page could possibly use.
+pub fn class_tokens(text: &str, into: &mut std::collections::HashSet<String>) {
+    for t in text.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == '-')) {
+        if !t.is_empty() {
+            into.insert(t.to_string());
+        }
+    }
+}
+
+/// ROADMAP-2 goal 129, opt-in (`css.removeUnusedSelectors`): drop selectors
+/// naming a class that appears nowhere in the build's JavaScript or HTML,
+/// and rules left with no selector. Risky: class names built at runtime
+/// (`"btn-" + kind`) look unused and are removed. Selectors without a class
+/// are kept; `@media`/`@supports` bodies are processed, other at-rules kept.
+pub fn remove_unused_selectors(css: &str, used: &std::collections::HashSet<String>) -> String {
+    fn classes(sel: &str) -> Vec<String> {
+        let mut out = Vec::new();
+        let b = sel.as_bytes();
+        let mut i = 0;
+        while i < b.len() {
+            match b[i] {
+                b'\\' => i += 2,
+                b'[' => {
+                    // attribute selectors may contain dots in values
+                    while i < b.len() && b[i] != b']' { i += 1; }
+                }
+                b'.' => {
+                    let start = i + 1;
+                    let mut j = start;
+                    while j < b.len() && (b[j].is_ascii_alphanumeric() || b[j] == b'_' || b[j] == b'-') { j += 1; }
+                    if j < b.len() && b[j] == b'\\' {
+                        // escaped class (Tailwind `md\:flex`): never judged unused
+                        return Vec::new();
+                    }
+                    if j > start { out.push(sel[start..j].to_string()); }
+                    i = j;
+                    continue;
+                }
+                _ => {}
+            }
+            i += 1;
+        }
+        out
+    }
+    fn split_top_commas(p: &str) -> Vec<&str> {
+        let (mut depth, mut start, mut out) = (0i32, 0, Vec::new());
+        for (i, c) in p.char_indices() {
+            match c {
+                '(' | '[' => depth += 1,
+                ')' | ']' => depth -= 1,
+                ',' if depth == 0 => { out.push(&p[start..i]); start = i + 1; }
+                _ => {}
+            }
+        }
+        out.push(&p[start..]);
+        out
+    }
+    let mut out = String::with_capacity(css.len());
+    let mut changed = false;
+    for it in parse_css_items(css) {
+        match it {
+            CssItem::Statement(t) => out.push_str(t.trim()),
+            CssItem::Block(p, b) => {
+                let pt = p.trim();
+                if pt.starts_with("@media") || pt.starts_with("@supports") {
+                    let inner = remove_unused_selectors(&b, used);
+                    changed |= inner != b;
+                    if !inner.trim().is_empty() {
+                        out.push_str(pt); out.push('{'); out.push_str(&inner); out.push('}');
+                    }
+                    continue;
+                }
+                if pt.starts_with('@') {
+                    out.push_str(pt); out.push('{'); out.push_str(&b); out.push('}');
+                    continue;
+                }
+                let kept: Vec<&str> = split_top_commas(pt)
+                    .into_iter()
+                    .filter(|sel| classes(sel).iter().all(|c| used.contains(c)))
+                    .collect();
+                if kept.len() != split_top_commas(pt).len() { changed = true; }
+                if kept.is_empty() { continue; }
+                out.push_str(&kept.iter().map(|s| s.trim()).collect::<Vec<_>>().join(","));
+                out.push('{'); out.push_str(&b); out.push('}');
+            }
+        }
+    }
+    if changed { out } else { css.to_string() }
+}
+
 /// A top-level item in a CSS block: either a `;`-terminated statement
 /// (declaration, @import, etc.) or a prelude + `{ ... }` block.
 enum CssItem {
@@ -927,6 +1057,30 @@ mod tests {
             invert_color_lightness("rgba(0, 0, 0, 0.5)"),
             "rgba(255, 255, 255, 0.5)"
         );
+    }
+
+    #[test]
+    fn css_rule_dedupe_keeps_the_last_copy_and_leaves_at_rules() {
+        let css = ".a{color:red}.b{color:blue}.a{color:red}@layer x{.c{x:1}}@layer x{.c{x:1}}";
+        let out = dedupe_css_rules(css);
+        assert_eq!(out.matches(".a{color:red}").count(), 1);
+        // the later copy is kept: .b comes before it
+        assert!(out.find(".b{").unwrap() < out.find(".a{").unwrap(), "{out}");
+        assert_eq!(out.matches("@layer x").count(), 2, "{out}");
+        assert_eq!(dedupe_css_rules(".a{x:1}"), ".a{x:1}");
+    }
+
+    #[test]
+    fn unused_selector_removal_drops_only_classes_never_named() {
+        let mut used = std::collections::HashSet::new();
+        class_tokens("el.className = 'card ' + (on ? 'active' : '')", &mut used);
+        let css = ".card{a:1}.ghost{b:2}.card.ghost,.card .active{c:3}h1{d:4}@media (min-width:1px){.ghost{e:5}.card{f:6}}.md\\:flex{g:7}";
+        let out = remove_unused_selectors(css, &used);
+        assert!(out.contains(".card{a:1}"), "{out}");
+        assert!(!out.contains(".ghost{b:2}"), "{out}");
+        assert!(out.contains(".card .active{c:3}") && !out.contains(".card.ghost"), "{out}");
+        assert!(out.contains("h1{d:4}") && out.contains(".card{f:6}") && !out.contains("e:5"), "{out}");
+        assert!(out.contains("flex{g:7}"), "escaped classes are kept: {out}");
     }
 
     #[test]

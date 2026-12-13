@@ -28,6 +28,22 @@ fn pledge(dir: &Path, args: &[&str]) -> Output {
         .expect("spawn pledge")
 }
 
+/// `(transformed, reused)` from the build summary line
+/// `Built N modules (M cached) in Xms`.
+fn module_counts(out: &str) -> (usize, usize) {
+    let line = out
+        .lines()
+        .find(|l| l.contains("Built ") && l.contains(" cached)"))
+        .unwrap_or_else(|| panic!("no build summary in:\n{out}"));
+    // After "Built ": the line may start with ANSI colour codes.
+    let line = &line[line.find("Built ").unwrap()..];
+    let nums: Vec<usize> = line
+        .split(|c: char| !c.is_ascii_digit())
+        .filter_map(|n| n.parse().ok())
+        .collect();
+    (nums[0], nums[1])
+}
+
 fn text(o: &Output) -> String {
     format!(
         "{}{}",
@@ -133,14 +149,29 @@ fn cold_warm_and_relocated_builds_of_a_real_shaped_app_are_identical() {
     real_app(a.path());
     real_app(b.path());
 
+    // (tree, modules transformed, modules reused, wall time)
     let build = |d: &Path| {
+        let t0 = std::time::Instant::now();
         let out = pledge(d, &["--framework", "pledgestack", "build"]);
+        let took = t0.elapsed();
         assert!(out.status.success(), "{}", text(&out));
-        read_tree(&d.join(".pledge"))
+        let (built, cached) = module_counts(&text(&out));
+        (read_tree(&d.join(".pledge")), built, cached, took)
     };
-    let cold = build(a.path());
-    let warm = build(a.path());
-    let moved = build(b.path());
+    let (cold, cold_built, _, cold_time) = build(a.path());
+    let (warm, warm_built, warm_cached, warm_time) = build(a.path());
+    let (moved, ..) = build(b.path());
+
+    // ROADMAP-2 goal 145: the warm build is incremental — every module
+    // comes from the cache, none is transformed again — and (below) its
+    // output is byte-identical to the cold build.
+    eprintln!(
+        "real-shaped app: cold {cold_time:?} ({cold_built} modules transformed), \
+         warm {warm_time:?} ({warm_built} transformed, {warm_cached} reused)"
+    );
+    assert!(cold_built >= 15, "cold build transformed only {cold_built} modules");
+    assert_eq!(warm_built, 0, "warm build re-transformed modules");
+    assert!(warm_cached >= cold_built, "warm build reused {warm_cached} of {cold_built}");
 
     // Local telemetry never lands in the deployable output.
     assert!(

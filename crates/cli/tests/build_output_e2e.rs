@@ -556,3 +556,407 @@ fn env_prefix_wildcard_is_rejected_at_build_time() {
         text(&out)
     );
 }
+
+/// ROADMAP-2 goal 161: ``import(`./locales/${lang}.json`)`` loads only the
+/// files of a declared glob, each as its own lazy chunk; an undeclared
+/// glob fails the build.
+#[test]
+fn template_dynamic_import_loads_declared_glob_only() {
+    if !node_available() {
+        eprintln!("node not on PATH — skipping");
+        return;
+    }
+    let t = tempfile::tempdir().unwrap();
+    let r = t.path();
+    write(
+        r,
+        "pledge.config.ts",
+        r#"export default {
+  entry: ['src/index.ts'],
+  outDir: '.pledge',
+  build: { dynamicImportGlobs: ['src/locales/*.json'] },
+};
+"#,
+    );
+    write(
+        r,
+        "index.html",
+        r#"<!DOCTYPE html><html><body><div id="root"></div>
+<script src="/src/index.ts"></script></body></html>"#,
+    );
+    write(r, "src/locales/en.json", r#"{"hello":"Hello"}"#);
+    write(r, "src/locales/fr.json", r#"{"hello":"Bonjour"}"#);
+    write(
+        r,
+        "src/index.ts",
+        r#"async function load(lang: string) {
+  const m: any = await import(`./locales/${lang}.json`);
+  return (m.default ?? m).hello;
+}
+load("fr").then((v) => console.log("LOCALE:" + v));
+load("../index").then(
+  () => console.log("ESCAPED"),
+  (e) => console.log("REFUSED:" + (e as Error).message),
+);
+"#,
+    );
+    let out = build_and_run(r, "entry-0");
+    assert!(out.contains("LOCALE:Bonjour"), "{out}");
+    assert!(out.contains("REFUSED:no module for dynamic import ./locales/../index.json"), "{out}");
+    assert!(!out.contains("ESCAPED"), "{out}");
+
+    write(
+        r,
+        "pledge.config.ts",
+        "export default { entry: ['src/index.ts'], outDir: '.pledge' };\n",
+    );
+    let out = pledge(r, &["build"]);
+    assert!(!out.status.success(), "an undeclared glob must fail the build");
+    assert!(
+        text(&out).contains("Add \"src/locales/*.json\" to build.dynamicImportGlobs"),
+        "{}",
+        text(&out)
+    );
+}
+
+/// Total bytes of every emitted `.js` file.
+fn emitted_js_bytes(dir: &Path) -> usize {
+    std::fs::read_dir(dir.join(".pledge"))
+        .unwrap()
+        .flatten()
+        .filter(|e| e.file_name().to_string_lossy().ends_with(".js"))
+        .filter(|e| !e.file_name().to_string_lossy().starts_with('_'))
+        .map(|e| std::fs::metadata(e.path()).unwrap().len() as usize)
+        .sum()
+}
+
+#[test]
+fn tree_shaking_fixture_output_size_matches_the_live_code_only_build() {
+    // ROADMAP goal 62: a fixture with known dead code — an unused barrel
+    // member, a pure module only reached through it, an unused export of a
+    // kept module and a dead `if (false)` branch — must emit about the same
+    // bytes as the same app with the dead code deleted by hand.
+    if !node_available() {
+        eprintln!("node not on PATH — skipping");
+        return;
+    }
+    const PAYLOAD: &str = "\"DEAD_PAYLOAD_0123456789abcdefghijklmnopqrstuvwxyz\"";
+    let dead = tempfile::tempdir().unwrap();
+    scaffold(dead.path());
+    write(
+        dead.path(),
+        "src/index.ts",
+        r#"import { live } from "./lib";
+if (false) { console.log("DEAD_BRANCH_0123456789abcdefghijklmnopqrstuvwxyz"); }
+console.log("OUT:" + live());
+"#,
+    );
+    write(
+        dead.path(),
+        "src/lib/index.ts",
+        "export { live, unusedHelper } from \"./live\";\nexport { heavy } from \"./heavy\";\n",
+    );
+    write(
+        dead.path(),
+        "src/lib/live.ts",
+        &format!(
+            "export function live(): string {{ return \"LIVE\"; }}\nexport function unusedHelper(): string {{ return {PAYLOAD} + {PAYLOAD}; }}\n"
+        ),
+    );
+    let heavy_body: String = (0..40)
+        .map(|i| format!("export const heavy{i} = {PAYLOAD} + \"{i}\";\n"))
+        .collect();
+    write(
+        dead.path(),
+        "src/lib/heavy.ts",
+        &format!("{heavy_body}export function heavy(): string {{ return heavy0 + heavy1; }}\n"),
+    );
+
+    let clean = tempfile::tempdir().unwrap();
+    scaffold(clean.path());
+    write(
+        clean.path(),
+        "src/index.ts",
+        "import { live } from \"./lib\";\nconsole.log(\"OUT:\" + live());\n",
+    );
+    write(clean.path(), "src/lib/index.ts", "export { live } from \"./live\";\n");
+    write(
+        clean.path(),
+        "src/lib/live.ts",
+        "export function live(): string { return \"LIVE\"; }\n",
+    );
+
+    let out = build_and_run(dead.path(), "entry-");
+    assert!(out.contains("OUT:LIVE"), "got:\n{out}");
+    let out = build_and_run(clean.path(), "entry-");
+    assert!(out.contains("OUT:LIVE"), "got:\n{out}");
+
+    let dead_bytes = emitted_js_bytes(dead.path());
+    let clean_bytes = emitted_js_bytes(clean.path());
+    eprintln!("tree-shaking fixture: {dead_bytes} bytes with dead code, {clean_bytes} without");
+    // The dead code is ~2.3 KB of source; what may remain is at most a
+    // module stub per pruned file.
+    assert!(
+        dead_bytes <= clean_bytes + 200,
+        "dead code survived: {dead_bytes} bytes vs {clean_bytes} for the live-only build"
+    );
+    let mut bundle = String::new();
+    for e in std::fs::read_dir(dead.path().join(".pledge")).unwrap().flatten() {
+        if e.file_name().to_string_lossy().ends_with(".js") {
+            bundle.push_str(&std::fs::read_to_string(e.path()).unwrap());
+        }
+    }
+    for marker in ["DEAD_PAYLOAD", "DEAD_BRANCH"] {
+        assert!(!bundle.contains(marker), "{marker} survived:\n{bundle}");
+    }
+}
+
+/// (relative path, bytes) of every file under `dir`, sorted.
+fn tree(dir: &Path) -> Vec<(String, Vec<u8>)> {
+    let mut out = Vec::new();
+    let mut stack = vec![dir.to_path_buf()];
+    while let Some(d) = stack.pop() {
+        for e in std::fs::read_dir(&d).unwrap().flatten() {
+            let p = e.path();
+            if p.is_dir() {
+                stack.push(p);
+            } else {
+                let rel = p.strip_prefix(dir).unwrap().to_string_lossy().replace('\\', "/");
+                out.push((rel, std::fs::read(&p).unwrap()));
+            }
+        }
+    }
+    out.sort();
+    out
+}
+
+#[test]
+fn unicode_and_long_paths_build_identically_everywhere() {
+    // ROADMAP-2 goal 163: module paths with accents, CJK, emoji and spaces,
+    // and one nested past Windows' 260-character MAX_PATH, build in two
+    // roots of different depth to byte-identical output; the output's
+    // digest is a golden checked on every OS in CI.
+    let long_dir = (0..9)
+        .map(|i| format!("segment-number-{i}-with-a-fairly-long-name"))
+        .collect::<Vec<_>>()
+        .join("/");
+    let files: Vec<(String, String)> = vec![
+        ("src/index.ts".into(), "import { café } from './ünïcødé/café';\nimport { 日本 } from './日本語/モジュール';\nimport { smile } from './emoji 😀/smile';\nimport { deep } from './LONG/deep';\nconsole.log(café, 日本, smile, deep);\n".replace("LONG", &long_dir)),
+        ("src/ünïcødé/café.ts".into(), "export const café = 'crème brûlée';\n".into()),
+        ("src/日本語/モジュール.ts".into(), "export const 日本 = 'こんにちは';\n".into()),
+        ("src/emoji 😀/smile.ts".into(), "export const smile = '😀 ok';\n".into()),
+        (format!("src/{long_dir}/deep.ts"), "export const deep = 'deep';\n".into()),
+        ("src/ünïcødé/style.css".into(), ".café::before { content: 'é' }\n".into()),
+    ];
+    let build = |root: &Path| {
+        write(root, "pledge.config.ts", "export default { entry: ['src/index.ts'], outDir: 'dist', cache: { enabled: false } };\n");
+        for (p, body) in &files {
+            write(root, p, body);
+        }
+        write(root, "src/index.ts", &(files[0].1.clone() + "import './ünïcødé/style.css';\n"));
+        let o = pledge(root, &["build"]);
+        assert!(o.status.success(), "{}", text(&o));
+        tree(&root.join("dist"))
+    };
+    let a = tempfile::tempdir().unwrap();
+    let b = tempfile::tempdir().unwrap();
+    let b_root = b.path().join("a deeper root with spaces").join("ünïcødé");
+    let long_abs = a.path().join("src").join(&long_dir).join("deep.ts");
+    assert!(long_abs.to_string_lossy().len() > 260, "the fixture path is not long enough");
+    let out_a = build(a.path());
+    let out_b = build(&b_root);
+    assert!(!out_a.is_empty());
+    let names = |t: &[(String, Vec<u8>)]| t.iter().map(|x| x.0.clone()).collect::<Vec<_>>();
+    assert_eq!(names(&out_a), names(&out_b));
+    for ((n, x), (_, y)) in out_a.iter().zip(&out_b) {
+        assert!(x == y, "{n} differs between roots");
+    }
+    let js: String = out_a.iter().filter(|(n, _)| n.ends_with(".js")).map(|(_, b)| String::from_utf8_lossy(b).to_string()).collect();
+    for s in ["crème brûlée", "こんにちは", "😀 ok", "deep"] {
+        assert!(js.contains(s), "{s} missing from the output");
+    }
+
+    // Cross-OS golden: the digest of the whole output tree.
+    let mut h = blake3::Hasher::new();
+    for (n, bytes) in &out_a {
+        h.update(n.as_bytes());
+        h.update(&[0]);
+        h.update(bytes);
+        h.update(&[0]);
+    }
+    let digest = h.finalize().to_hex().to_string();
+    let golden = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/unicode_paths.digest");
+    if std::env::var_os("PLEDGE_UPDATE_SNAPSHOTS").is_some() {
+        std::fs::create_dir_all(golden.parent().unwrap()).unwrap();
+        std::fs::write(&golden, format!("{digest}\n")).unwrap();
+    }
+    let want = std::fs::read_to_string(&golden).expect("golden digest (run with PLEDGE_UPDATE_SNAPSHOTS=1)");
+    assert_eq!(digest, want.trim(), "output differs from the golden built on another OS; files: {:?}", names(&out_a));
+}
+
+/// A directory link, as pnpm makes them: a junction on Windows (no
+/// privilege needed), a symlink elsewhere.
+fn link_dir(target: &Path, link: &Path) {
+    std::fs::create_dir_all(link.parent().unwrap()).unwrap();
+    #[cfg(windows)]
+    {
+        let s = |p: &Path| {
+            // `cmd` reads `/x` as a switch: backslashes only.
+            let s = p.to_string_lossy().replace('/', "\\");
+            s.strip_prefix(r"\\?\").unwrap_or(&s).to_string()
+        };
+        let o = Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(s(link))
+            .arg(s(target))
+            .output()
+            .unwrap();
+        assert!(o.status.success(), "mklink /J: {}", text(&o));
+    }
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(target, link).unwrap();
+}
+
+#[test]
+fn pnpm_duplicate_package_copies_are_bundled_once_and_versions_reported() {
+    // ROADMAP-2 goal 127: pnpm gives a package one directory per peer
+    // variant, so `c@1.0.0` exists twice with identical files; `d` is a
+    // genuine version split (1.0.0 under `a`, 2.0.0 under `b`).
+    if !node_available() {
+        eprintln!("node not on PATH — skipping");
+        return;
+    }
+    let t = tempfile::tempdir().unwrap();
+    let r = t.path();
+    scaffold(r);
+    let store = "node_modules/.pnpm";
+    let pkg = |dir: &str, name: &str, version: &str, body: &str| {
+        write(
+            r,
+            &format!("{dir}/package.json"),
+            &format!(r#"{{"name":"{name}","version":"{version}","main":"index.js"}}"#),
+        );
+        write(r, &format!("{dir}/index.js"), body);
+    };
+    let c_body = "globalThis.__cEvaluated = (globalThis.__cEvaluated || 0) + 1;\nexports.c = function () { return 'C_SINGLETON'; };\n";
+    for (owner, peer, d_version) in [("a", "react@17", "1.0.0"), ("b", "react@18", "2.0.0")] {
+        let base = format!("{store}/{owner}@1.0.0_{peer}/node_modules");
+        pkg(
+            &format!("{base}/{owner}"),
+            owner,
+            "1.0.0",
+            &format!("var c = require('c'); var d = require('d');\nexports.{owner} = function () {{ return c.c() + ':' + d.d(); }};\n"),
+        );
+        // pnpm links each dependency from the store; the copies are real
+        // directories per peer variant.
+        let c_dir = format!("{store}/c@1.0.0_{peer}/node_modules/c");
+        pkg(&c_dir, "c", "1.0.0", c_body);
+        link_dir(&r.join(&c_dir), &r.join(format!("{base}/c")));
+        let d_dir = format!("{store}/d@{d_version}/node_modules/d");
+        pkg(&d_dir, "d", d_version, &format!("exports.d = function () {{ return 'd{d_version}'; }};\n"));
+        link_dir(&r.join(&d_dir), &r.join(format!("{base}/d")));
+        link_dir(&r.join(format!("{base}/{owner}")), &r.join(format!("node_modules/{owner}")));
+    }
+    write(
+        r,
+        "src/index.ts",
+        "import { a } from 'a';\nimport { b } from 'b';\nconsole.log('OUT', a(), b(), (globalThis as any).__cEvaluated);\n",
+    );
+
+    let out = pledge(r, &["build"]);
+    assert!(out.status.success(), "{}", text(&out));
+    let report = text(&out);
+    assert!(
+        report.contains("Package d is bundled in 2 versions") && report.contains("1.0.0") && report.contains("2.0.0"),
+        "version split not reported:\n{report}"
+    );
+    assert!(!report.contains("Package c is bundled"), "identical copies reported as versions:\n{report}");
+
+    let mut js = String::new();
+    for e in std::fs::read_dir(r.join(".pledge")).unwrap().flatten() {
+        if e.file_name().to_string_lossy().ends_with(".js") {
+            js.push_str(&std::fs::read_to_string(e.path()).unwrap());
+        }
+    }
+    assert_eq!(js.matches("C_SINGLETON").count(), 1, "c bundled more than once:\n{js}");
+
+    // Behaviour: one evaluation of c, both versions of d.
+    let run = build_and_run(r, "entry");
+    assert!(run.contains("OUT C_SINGLETON:d1.0.0 C_SINGLETON:d2.0.0 1"), "{run}");
+}
+
+/// Copy the vendored real packages (`tests/fixtures/real_packages`) into
+/// `root/node_modules`.
+fn install_real_packages(root: &Path) {
+    let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/real_packages");
+    let mut stack = vec![src.clone()];
+    while let Some(d) = stack.pop() {
+        for e in std::fs::read_dir(&d).unwrap().flatten() {
+            let p = e.path();
+            let rel = p.strip_prefix(&src).unwrap();
+            if p.is_dir() {
+                stack.push(p);
+            } else if rel.components().count() > 1 {
+                let to = root.join("node_modules").join(rel);
+                std::fs::create_dir_all(to.parent().unwrap()).unwrap();
+                std::fs::copy(&p, &to).unwrap();
+            }
+        }
+    }
+}
+
+fn built_js(dir: &Path) -> String {
+    let mut js = String::new();
+    for e in std::fs::read_dir(dir).unwrap().flatten() {
+        if e.file_name().to_string_lossy().ends_with(".js") {
+            js.push_str(&std::fs::read_to_string(e.path()).unwrap());
+        }
+    }
+    js
+}
+
+#[test]
+fn browser_field_and_side_effects_hold_on_real_packages() {
+    // ROADMAP-2 goal 159, on the published files of nanoid 6 (ESM, browser
+    // object map, sideEffects: false), picocolors 1 (CommonJS, browser
+    // object map, sideEffects: false) and debug 4 (browser string field).
+    if !node_available() {
+        eprintln!("node not on PATH — skipping");
+        return;
+    }
+    let t = tempfile::tempdir().unwrap();
+    let r = t.path();
+    scaffold(r);
+    install_real_packages(r);
+    write(
+        r,
+        "src/index.ts",
+        "import { nanoid } from 'nanoid';\nimport pc from 'picocolors';\nimport createDebug from 'debug';\nconst log = createDebug('app');\nconsole.log('OUT', nanoid(12).length, pc.red('plain'), pc.isColorSupported, typeof log, typeof createDebug.enable);\n",
+    );
+    let run = build_and_run(r, "entry");
+    assert!(run.contains("OUT 12 plain false function function"), "{run}");
+    let js = built_js(&r.join(".pledge"));
+    // The browser files were bundled, not the Node ones.
+    for node_only in ["allocUnsafe", "FORCE_COLOR", "inspectOpts"] {
+        assert!(!js.contains(node_only), "Node build of a package bundled ({node_only})");
+    }
+    assert!(js.contains("WebkitAppearance"), "debug's browser build missing");
+    assert!(js.contains("getRandomValues"), "nanoid's browser build missing");
+
+    // sideEffects: false — packages imported but unused leave nothing.
+    let t = tempfile::tempdir().unwrap();
+    let r = t.path();
+    scaffold(r);
+    install_real_packages(r);
+    write(
+        r,
+        "src/index.ts",
+        "import 'picocolors';\nimport { customAlphabet } from 'nanoid';\nconsole.log('OUT', 'unused');\n",
+    );
+    let run = build_and_run(r, "entry");
+    assert!(run.contains("OUT unused"), "{run}");
+    let js = built_js(&r.join(".pledge"));
+    for marker in ["isColorSupported", "getRandomValues", "urlAlphabet", "useandom"] {
+        assert!(!js.contains(marker), "side-effect-free package kept ({marker}):\n{js}");
+    }
+}

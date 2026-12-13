@@ -3,7 +3,7 @@
 // package) from `pledgepack schema` output, so the shipped config types can
 // never drift from what the Rust binary actually accepts.
 //
-// Usage: node scripts/generate-config-types.mjs [schema.json]
+// Usage: node scripts/generate-config-types.mjs [schema.json] [out.d.ts]
 //   With no argument it shells out to `bin/pledge.js schema`.
 
 import { execFileSync } from 'node:child_process';
@@ -148,7 +148,7 @@ out += `
 export declare function defineConfig(config: PledgeConfig): PledgeConfig;
 `;
 
-writeFileSync(join(root, 'index.d.ts'), out);
+writeFileSync(process.argv[3] ?? join(root, 'index.d.ts'), out);
 console.log(`wrote index.d.ts (${defsCount(defs)} $defs, ${Object.keys(schema.properties ?? {}).length} config fields)`);
 
 function defsCount(d) {

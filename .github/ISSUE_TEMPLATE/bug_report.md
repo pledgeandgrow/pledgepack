@@ -14,7 +14,7 @@ A clear and concise description of what the bug is.
 
 Steps to reproduce the behavior:
 
-1. Run `pledge ...`
+1. Run `pledgepack ...`
 2. See error
 
 ## Expected behavior
@@ -23,10 +23,10 @@ What you expected to happen.
 
 ## Environment
 
-- Pledge version: [e.g., 0.1.0]
+- PledgePack version (`pledgepack --version`): [e.g., 0.6.0]
 - OS: [e.g., Windows 11, macOS 14, Ubuntu 22.04]
-- Rust version: [e.g., 1.75.0]
-- Zig version: [e.g., 0.14.0]
+- Rust version: [e.g., 1.95.0]
+- Zig version: [e.g., 0.16.0]
 - Node.js version: [e.g., 20.10.0]
 
 ## Minimal reproduction

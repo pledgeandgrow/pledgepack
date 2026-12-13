@@ -1200,6 +1200,97 @@ mod fs_tests {
         assert_eq!(seen.len(), n, "lost events under burst");
     }
 
+    // ---- ROADMAP-2 goal 140: the editor and file-system cases -----------
+
+    /// Wait until every event for `file` has settled and return the last
+    /// kind reported for it.
+    fn settled_kind(rx: &mpsc::Receiver<FileEvent>, file: &Path) -> Option<EventKind> {
+        let mut last = None;
+        let deadline = Instant::now() + WAIT;
+        while let Some(left) = deadline.checked_duration_since(Instant::now()) {
+            // Once one event arrived, a quiet second means the save is over.
+            let wait = if last.is_some() { left.min(Duration::from_secs(1)) } else { left };
+            match rx.recv_timeout(wait) {
+                Ok(e) if same_file(&e.path, file) || e.path == file => last = Some(e.kind),
+                Ok(_) => {}
+                Err(_) => break,
+            }
+        }
+        last
+    }
+
+    /// VS Code, JetBrains and `sed -i` style: write a temp file next to
+    /// the target, then rename it over the target.
+    #[test]
+    fn atomic_save_by_rename_over_reports_the_target_changed() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("index.tsx");
+        fs::write(&file, "a").unwrap();
+        let rx = start(dir.path());
+        let tmp = dir.path().join("index.tsx.tmp.4711");
+        fs::write(&tmp, "b").unwrap();
+        fs::rename(&tmp, &file).unwrap();
+        let kind = settled_kind(&rx, &file).expect("no event for the atomically saved file");
+        assert_ne!(kind, EventKind::Remove, "the saved file must not end up reported removed");
+        assert_eq!(fs::read_to_string(&file).unwrap(), "b");
+    }
+
+    /// Vim style (`backupcopy=no`): move the original to a backup, write a
+    /// new file under the old name, delete the backup.
+    #[test]
+    fn atomic_save_by_backup_and_rewrite_reports_the_target_changed() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("app.ts");
+        fs::write(&file, "a").unwrap();
+        let rx = start(dir.path());
+        let backup = dir.path().join("app.ts~");
+        fs::rename(&file, &backup).unwrap();
+        fs::write(&file, "b").unwrap();
+        fs::remove_file(&backup).unwrap();
+        let kind = settled_kind(&rx, &file).expect("no event for the rewritten file");
+        assert_ne!(kind, EventKind::Remove, "the rewritten file must not end up reported removed");
+    }
+
+    /// `git mv a.ts A.ts` on a case-insensitive file system: the new
+    /// spelling must be reported so the module is re-keyed under it.
+    #[test]
+    fn case_only_rename_reports_the_new_spelling() {
+        let dir = tempfile::tempdir().unwrap();
+        let old = dir.path().join("button.ts");
+        let new = dir.path().join("Button.ts");
+        fs::write(&old, "x").unwrap();
+        let rx = start(dir.path());
+        fs::rename(&old, &new).unwrap();
+        let names: Vec<String> = fs::read_dir(dir.path())
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert!(names.contains(&"Button.ts".to_string()), "rename did not change the case: {names:?}");
+        let ev = wait_for(&rx, |e| {
+            e.path.file_name().is_some_and(|n| n == "Button.ts") && e.kind != EventKind::Remove
+        })
+        .expect("new spelling not reported");
+        assert_eq!(ev.path.file_name().unwrap(), "Button.ts");
+    }
+
+    /// A file whose full path is past Windows' 260-character MAX_PATH.
+    #[test]
+    fn edits_past_max_path_are_reported() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut deep = dir.path().to_path_buf();
+        for i in 0..6 {
+            deep.push(format!("{}{i}", "nested-directory-name-".repeat(2)));
+        }
+        fs::create_dir_all(&deep).unwrap();
+        let file = deep.join("long-path-module.ts");
+        assert!(file.to_string_lossy().len() > 260, "fixture path not past MAX_PATH");
+        fs::write(&file, "a").unwrap();
+        let rx = start(dir.path());
+        fs::write(&file, "b").unwrap();
+        let ev = wait_for(&rx, is_for(&file)).expect("no event past MAX_PATH");
+        assert!(ev.path.ends_with("long-path-module.ts"));
+    }
+
     // ---- pure-logic unit tests --------------------------------------------
 
     #[test]

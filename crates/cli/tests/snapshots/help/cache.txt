@@ -3,9 +3,10 @@ Manage the cache
 Usage: pledgepack cache [OPTIONS] <COMMAND>
 
 Commands:
-  clear  Clear the filesystem cache
-  stats  Show cache statistics
-  help   Print this message or the help of the given subcommand(s)
+  clear       Clear the filesystem cache
+  stats       Show cache statistics
+  rotate-key  Write a fresh local integrity key and remove everything MAC'd under the old one (packs, module graph, OSV results)
+  help        Print this message or the help of the given subcommand(s)
 
 Options:
       --root <ROOT>

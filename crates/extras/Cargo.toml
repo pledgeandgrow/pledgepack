@@ -1,0 +1,21 @@
+[package]
+name = "pledgepack-extras"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Optional PledgePack side features (playground, build-telemetry dashboard, visual regression), built only with the CLI's `extras` feature"
+repository = "https://github.com/pledgeandgrow/pledgepack"
+
+[dependencies]
+pledgepack-core = { path = "../core" }
+anyhow = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+tracing = { workspace = true }
+image = { workspace = true }
+chrono = "0.4"
+
+[dev-dependencies]
+tempfile = { workspace = true }

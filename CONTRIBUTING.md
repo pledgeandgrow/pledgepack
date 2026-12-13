@@ -147,9 +147,8 @@ Then create a pull request on GitHub with:
 
 ### TypeScript/JavaScript
 
-- Use TypeScript for all new code
-- Follow the existing ESLint configuration
 - Use ESM (`import`/`export`) syntax
+- Match the style of the surrounding file (the repo has no ESLint config)
 
 ## Project Structure
 
@@ -165,12 +164,11 @@ crates/
 ├── wasm-plugin-host/    # WASM plugin host (wasmtime, Component Model)
 ├── task-system/         # Parallel task execution engine
 ├── task-system-macros/  # #[task] proc macros for task-system
-├── adapter-react/       # React adapter
-├── adapter-solid/       # Solid.js adapter
-├── adapter-next/        # Next.js adapter
-├── adapter-tanstack/    # TanStack Router adapter
 └── adapter-pledgestack/ # PledgeStack adapter (route discovery + manifest)
-native-sys/              # Zig FFI bindings
+native-sys/              # Zig hot paths behind a C ABI, plus Rust FFI bindings
+wit/                     # WIT world for WASM plugins
+fuzz/                    # cargo-fuzz targets
+bench/                   # Cross-tool benchmark harness
 docs/                    # Documentation
 ```
 

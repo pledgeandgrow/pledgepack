@@ -58,10 +58,10 @@ Legend: `[ ]` open · `[~]` partial · `[x]` done.
 8. [x] **Inline handler detection.** `detect_inline_handlers` scans emitted
    HTML for `on*=` attributes; strict preset fails the build, other presets
    warn loudly (they require `'unsafe-inline'` and defeat the CSP story).
-9. [x] **Federation remote integrity.** `parse_federation_config` accepts
-   `{url, integrity}` per remote; integrity-pinned remotes generate
-   fetch→SHA-384-verify→blob-`import()` code. `validate_remote_url` fails
-   the build on non-HTTPS remote URLs (same-origin paths allowed).
+9. [x] **Federation remote integrity.** Moot: module federation was removed
+   in 0.6.0 (ROADMAP goal 26), so there are no remote containers to load.
+   A config that still sets `federation` fails to load until `pledge
+   migrate` removes it (`removed_config_keys_fail_until_migrate_removes_them`).
 10. [x] **Signed output manifest.** Every build emits
     `dist/.pledge-manifest.json` — sha256 of every emitted file + config
     hash — Ed25519-signed when `PLEDGE_DIST_SIGN_KEY` is set. `pledgepack
@@ -291,30 +291,40 @@ Legend: `[ ]` open · `[~]` partial · `[x]` done.
 
 ## F. Cache & artifact integrity
 
-51. [ ] **Remote cache TLS pinning.** `trusted_certs`/`spki_pins` config for
+51. [x] **Remote cache TLS pinning.** `trusted_certs`/`spki_pins` config for
     self-hosted endpoints; without it TLS alone doesn't stop a rogue CA.
-52. [ ] **Remote response caps.** Max entry size + streaming signature
+    Done: `trustedCerts`/`spkiPins`. Tests: `remote_cache_tls_pinning_accepts_the_pinned_key_only`.
+52. [x] **Remote response caps.** Max entry size + streaming signature
     verification — today a hostile endpoint can force unbounded buffering.
-53. [ ] **Signed entry expiry.** Embed `created_at`/`expires_at` inside the
+    Done: `maxEntryBytes`, capped reads. Test: `hostile_endpoint_cannot_force_unbounded_buffering`.
+53. [x] **Signed entry expiry.** Embed `created_at`/`expires_at` inside the
     signed envelope and enforce a TTL — prevents replay of stale-but-valid
     signed entries after a key rotation.
-54. [ ] **Signer identity in entries.** Bind signer key ID into the signed
+    Done: envelope format 2 with `created_at`/`expires_at` and reader TTL. Test: `signed_entries_carry_key_signer_and_expiry`.
+54. [x] **Signer identity in entries.** Bind signer key ID into the signed
     payload so multi-tenant caches can attribute/scope entries per signer.
-55. [ ] **`cache rotate-key` command.** Generate a fresh local integrity key
+    Done: signer key ID bound into the envelope. Test: `untrusted_signer_and_tampered_envelope_are_refused`.
+55. [x] **`cache rotate-key` command.** Generate a fresh local integrity key
     and re-MAC or invalidate existing packs.
-56. [ ] **Cache dir permission audit.** Recommend/enforce `0700` on
+    Done: `pledge cache rotate-key`. Test: `cache_rotate_key_writes_a_new_key_and_invalidates_packs`.
+56. [x] **Cache dir permission audit.** Recommend/enforce `0700` on
     `node_modules/.pledge-cache` and `~/.pledge` on unix.
-57. [ ] **Graph cache freshness binding.** `module_graph.bin` is MAC'd —
+    Done: 0700 enforced on unix, doctor audit. Test: `cache_dirs_are_owner_only_on_unix`.
+57. [x] **Graph cache freshness binding.** `module_graph.bin` is MAC'd —
     also bind it to a config/toolchain hash so graphs from a different
     pledgepack version are never loaded.
-58. [ ] **OSV result cache integrity.** `osv-cache.json` sits under
+    Done: version + config binding. Test: `graph_cache_is_bound_to_toolchain_and_config`.
+58. [x] **OSV result cache integrity.** `osv-cache.json` sits under
     `node_modules` — writable by any dep's scripts; a forged "clean" cache
     file silences real advisories. MAC it with the local integrity key.
-59. [ ] **Atomic remote publish.** Write to `tmp/<hash>` then rename —
+    Done: MAC with the local key. Test: `osv_result_cache_is_macd_and_forgeries_are_ignored`.
+59. [x] **Atomic remote publish.** Write to `tmp/<hash>` then rename —
     readers never observe a half-written signed entry.
-60. [ ] **Cache format floor.** Config-declared minimum format version;
+    Done: tmp object + move (S3/GCS), `Content-Digest` (HTTP). Test: `object_publish_goes_through_a_tmp_object`.
+60. [x] **Cache format floor.** Config-declared minimum format version;
     refuse (don't silently ignore-and-rebuild) ancient formats so downgrade
     tricks can't resurrect pre-MAC packs.
+    Done: `cache.minFormatVersion`, floor 2. Test: `cache_format_floor_refuses_pre_mac_packs`.
 
 ## G. Codegen, parsing & input validation
 
@@ -322,15 +332,17 @@ Legend: `[ ]` open · `[~]` partial · `[x]` done.
     filenames/config values, emitted JS/HTML must never contain an unquoted
     `</script>`, `"` breakout, or `\n` injection.
     Done 2026-12-11: tests `js_str_round_trips_every_hostile_name`, `js_str_never_breaks_out_of_a_literal`.
-62. [~] **Fuzz the new parsers.** Targets for: HTML tag scanner
+62. [x] **Fuzz the new parsers.** Targets for: HTML tag scanner
     (`security.rs`), fs_guard path lexer, `.env` parser, import-map builder,
     CSP analyzer, config-file fold. (Fuzz exists for 5 older parsers.)
-    Partial: fuzz targets `html_doc`, `build_policy` + `html_doc_never_panics_and_always_injects`. Remaining: fs_guard lexer, `.env` parser, import-map builder, CSP analyzer, config fold.
-63. [ ] **Router pattern ReDoS audit.** Cap complexity of generated route
+    Done: targets `html_doc`, `build_policy`, `env_file`, `fs_guard_path`, `import_map`, `csp_analyzer`, `config_parse` (fuzz-smoke CI) with mirrored property tests, e.g. `env_parser_never_panics`, `fs_guard_only_allows_files_inside_the_root`.
+63. [x] **Router pattern ReDoS audit.** Cap complexity of generated route
     regexes; reject pathological `[...param]` patterns.
-64. [ ] **Service-worker pattern validation.** User-supplied precache/runtime
+    Done: segment matcher, route name validation. Test: `hostile_route_param_names_are_refused`.
+64. [x] **Service-worker pattern validation.** User-supplied precache/runtime
     patterns must compile as linear-time-safe regexes or glob, not arbitrary
     backtracking regex.
+    Done: glob or linear-time regex subset. Test: `service_worker_patterns_must_be_linear_time_safe`.
 65. [x] **`define` value restriction.** Reject non-JSON-serializable define
     values at config load (documented JSON-only contract).
     Done: test `config_rejects_prototype_keys_and_non_json_defines`.
@@ -343,14 +355,16 @@ Legend: `[ ]` open · `[~]` partial · `[x]` done.
     (`cli/main.rs:1932` uses the raw name as a `Path`); `sitemap.xml`/`robots`
     XML-escape emitted URLs (`advanced.rs:481` interpolates raw).
     Done: tests `create_rejects_path_like_project_names`, `sitemap_escapes_hostile_page_names`.
-68. [ ] **i18n locale file containment.** Locale loading constrained to the
+68. [x] **i18n locale file containment.** Locale loading constrained to the
     locales dir; file format validated before codegen.
-69. [ ] **`base` path escaping.** `config.base` is interpolated into emitted
+    Done: locale tags, contained `./` pattern. Test: `i18n_locale_files_are_contained_in_the_project`.
+69. [x] **`base` path escaping.** `config.base` is interpolated into emitted
     HTML/URLs — validate it's a clean path segment (no `"`, `<`, whitespace).
-70. [~] **Production error sanitization.** No absolute paths, stack traces,
+    Done: `validate_base`. Test: `config_rejects_unsafe_sw_patterns_and_hostile_base`.
+70. [x] **Production error sanitization.** No absolute paths, stack traces,
     or env names in production HTML/error output (overlay is dev-only —
     verify nothing else leaks).
-    Partial: test `production_output_has_no_source_maps_or_absolute_paths`. Remaining: stack traces and env names in error output.
+    Done: private env reads folded to `undefined` in client builds. Test: `production_client_output_has_no_private_env_names_or_stack_traces`.
 
 ## H. PledgeJS framework & adapters
 
@@ -375,9 +389,10 @@ Legend: `[ ]` open · `[~]` partial · `[x]` done.
 79. [x] **Client-router DOM audit.** Generated router code contains no HTML
     sink and route params come from hostile directory names in the test.
     Test: `router_codegen_parses_with_hostile_route_files`.
-80. [ ] **Framework middleware trust docs + enforcement.** Which hooks can
+80. [x] **Framework middleware trust docs + enforcement.** Which hooks can
     serve arbitrary files — ensure they route through fs_guard-style
     validation.
+    Done: docs/SECURITY.md §3.1. Test: `middleware_trust_doc_matches_the_chain`.
 
 ## I. Supply chain & release
 
@@ -444,10 +459,11 @@ Legend: `[ ]` open · `[~]` partial · `[x]` done.
     adversarial test cataloged in this file — the test *is* the proof the
     vuln class is closed.
     Done: test `every_done_goal_names_an_existing_test`.
-98. [~] **Extend `strict` coverage.** `validate_strict_remote_policy`
+98. [x] **Extend `strict` coverage.** `validate_strict_remote_policy`
     runs at build start: `allowUnsigned`, `allowInsecureHttp`, and
     `http://` remote endpoints are hard errors under strict. Remaining:
     capability-allowlist freeze decision (ignore vs. explicit ack).
+    Done (explicit ack): `plugin_security.acknowledgeCapabilities`. Test: `strict_requires_acknowledging_high_risk_plugin_capabilities`.
 99. [x] **Ops hardening guide.** Deployment matrix: recommended headers per
     host type, reverse-proxy notes, what `_headers` covers vs. what needs
     server config — security users deploy on heterogeneous infra.

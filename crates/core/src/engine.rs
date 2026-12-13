@@ -57,7 +57,10 @@ fn remove_entry_script_tags(html: &str, entries: &[String]) -> String {
 /// 2: mangled names reach codegen (scoping from `Minifier::minify`).
 /// 3: deps include the JSX runtime import the transform adds.
 /// 4: binary assets are transformed from their file bytes, not lossy text.
-pub(crate) const TRANSFORM_REVISION: u32 = 4;
+/// 5: client builds replace private `process.env.X` / `import.meta.env.X`
+///    reads with `undefined` (SECURITY-100 #70).
+/// 6: `with { type: 'css' }` imports become constructed stylesheets.
+pub(crate) const TRANSFORM_REVISION: u32 = 6;
 
 const MAX_MODULES: usize = 50_000;
 
@@ -322,12 +325,27 @@ pub struct BuildEngine {
     function_cache: DashMap<u64, CachedOutput>,
     /// Persistent function-level cache (disk-backed)
     persistent_cache: Option<pledgepack_cache::FunctionCache>,
+    /// The cache directory holds packs below `cache.minFormatVersion`
+    /// (SECURITY-100 #60): every build fails with this until it is cleared.
+    cache_refusal: Option<pledgepack_cache::CacheFormatRefused>,
     /// Results of the plugin `transform` chain, keyed by
     /// `blake3(plugin-chain fingerprint, module id, input source)`. `None`
     /// records "no plugin changed this module" so it is not re-run either.
     /// Only populated for chains whose plugins all report a
     /// [`PluginHooks::transform_fingerprint`].
     plugin_transform_cache: HashMap<[u8; 32], Option<crate::plugin_hooks::CodeResult>>,
+    /// Function-cache keys whose entry already went through the
+    /// `enforce: 'post'` transform chain (ROADMAP goal 68), so a rebuild in
+    /// the same process never applies it twice.
+    post_transformed: HashSet<u64>,
+    /// Module keys whose evaluation is asynchronous (goal 157), computed
+    /// once per build on first emit; `None` until then.
+    async_keys: Mutex<Option<Arc<HashSet<String>>>>,
+    /// Directory → is it under a `"type": "module"` package (goal 156).
+    esm_dirs: Mutex<HashMap<PathBuf, bool>>,
+    /// Goal 127: package-file dedupe — resolved path → the path every
+    /// identical copy uses, plus the copies seen per (name, version, file).
+    pkg_dedupe: Mutex<PackageDedupe>,
     /// Source map of the plugin transform chain per module
     /// (`post-plugin source -> original`). Composed with the built-in
     /// transform's map at emit time so the final map points at the file on
@@ -387,6 +405,19 @@ pub struct CachedOutput {
     pub extracted_css: Option<String>,
     pub is_worker: bool,
     pub dynamic_imports: Vec<String>,
+}
+
+/// State of [`BuildEngine::dedupe_package_file`].
+#[derive(Default)]
+struct PackageDedupe {
+    memo: HashMap<PathBuf, PathBuf>,
+    /// package dir → (name, version) from its package.json.
+    packages: HashMap<PathBuf, Option<(String, String)>>,
+    /// (name, version, file in package) → (content hash, first path) per
+    /// distinct content.
+    copies: HashMap<(String, String, String), Vec<(blake3::Hash, PathBuf)>>,
+    /// name → version → first package dir.
+    versions: std::collections::BTreeMap<String, std::collections::BTreeMap<String, PathBuf>>,
 }
 
 #[derive(Debug)]
@@ -487,19 +518,52 @@ pub fn module_resolver(config: &PledgeConfig) -> pledgepack_resolver::Resolver {
     resolver
 }
 
+/// What a cached `module_graph.bin` is bound to (SECURITY-100 #57): the
+/// pledgepack version, the transform revision and the whole resolved config.
+/// A graph saved under a different binding is never loaded.
+pub(crate) fn graph_freshness_binding(config: &PledgeConfig) -> String {
+    let mut h = blake3::Hasher::new();
+    h.update(env!("CARGO_PKG_VERSION").as_bytes());
+    h.update(&TRANSFORM_REVISION.to_le_bytes());
+    // Through `Value` (sorted maps): HashMap fields serialize in a random
+    // order, which would give every run a new binding.
+    let canonical = serde_json::to_value(config)
+        .map(|v| v.to_string())
+        .unwrap_or_default();
+    h.update(canonical.as_bytes());
+    format!(
+        "pledgepack {} r{} config {}",
+        env!("CARGO_PKG_VERSION"),
+        TRANSFORM_REVISION,
+        &h.finalize().to_hex()[..32]
+    )
+}
+
 impl BuildEngine {
     pub fn new(config: Arc<PledgeConfig>) -> Self {
+        let mut cache_refusal = None;
         let persistent_cache = if config.cache.enabled {
-            Some(pledgepack_cache::FunctionCache::new(
+            match pledgepack_cache::FunctionCache::open(
                 config.cache.dir.clone(),
                 true,
-            ))
+                config.cache.min_format_version,
+            ) {
+                Ok(c) => Some(c),
+                Err(refused) => {
+                    cache_refusal = Some(refused);
+                    None
+                }
+            }
         } else {
             None
         };
 
         // Initialize remote cache if configured
-        let remote_cache = if config.cache.enabled && config.cache.remote.enabled {
+        // ROADMAP goal 40: an offline build never contacts the remote cache.
+        let remote_cache = if config.cache.enabled
+            && config.cache.remote.enabled
+            && !config.build.offline
+        {
             let remote_config = pledgepack_cache::remote::RemoteCacheConfig {
                 backend: config.cache.remote.backend.clone(),
                 endpoint: config.cache.remote.endpoint.clone(),
@@ -518,6 +582,31 @@ impl BuildEngine {
                 trusted_keys: config.cache.remote.trusted_keys.clone(),
                 allow_insecure_http: config.cache.remote.allow_insecure_http,
                 allow_unsigned: config.cache.remote.allow_unsigned,
+                trusted_certs: config
+                    .cache
+                    .remote
+                    .trusted_certs
+                    .iter()
+                    .map(|p| {
+                        let p = std::path::Path::new(p);
+                        if p.is_absolute() {
+                            p.to_string_lossy().into_owned()
+                        } else {
+                            config.root.join(p).to_string_lossy().into_owned()
+                        }
+                    })
+                    .collect(),
+                spki_pins: config.cache.remote.spki_pins.clone(),
+                max_entry_bytes: config
+                    .cache
+                    .remote
+                    .max_entry_bytes
+                    .unwrap_or(pledgepack_cache::remote::DEFAULT_MAX_ENTRY_BYTES),
+                entry_ttl_secs: config
+                    .cache
+                    .remote
+                    .entry_ttl_secs
+                    .unwrap_or(pledgepack_cache::remote::DEFAULT_ENTRY_TTL_SECS),
             };
             let rc = pledgepack_cache::remote::RemoteCache::new(remote_config);
             if rc.is_enabled() { Some(rc) } else { None }
@@ -528,11 +617,15 @@ impl BuildEngine {
         // Initialize git-based invalidator
         let git_invalidator = pledgepack_cache::git_cache::GitCacheInvalidator::new(&config.root);
 
-        // Try to load previous module graph from disk for incremental rebuilds
+        // Try to load previous module graph from disk for incremental rebuilds.
+        // The graph is bound to this pledgepack and this config (SECURITY-100
+        // #57): a graph written by another version or for another config is
+        // never loaded.
         let graph_path = config.cache.dir.join("module_graph.bin");
+        let graph_binding = graph_freshness_binding(&config);
         let previous_graph =
             if config.cache.enabled && SerializableModuleGraph::exists_on_disk(&graph_path) {
-                match SerializableModuleGraph::load_from_disk(&graph_path) {
+                match SerializableModuleGraph::load_from_disk_bound(&graph_path, &graph_binding) {
                     Ok(g) => {
                         info!("Loaded previous module graph: {} modules", g.modules.len());
                         Some(g)
@@ -576,33 +669,7 @@ impl BuildEngine {
         // Fingerprint the resolved env values: transformed output embeds
         // them verbatim, so a `.env` edit or secret rotation must invalidate
         // every transform-cache entry (memory, disk and remote).
-        let env_fingerprint = {
-            let env = crate::env::EnvVars::load(&config.root, config.mode, &config.env_prefix);
-            let mut pairs: Vec<(&String, &String)> = env.all().iter().collect();
-            pairs.sort();
-            let mut h = blake3::Hasher::new();
-            // Transform output also depends on the compiler and the build
-            // mode: without these, a dev transform (unminified) or one from
-            // an older pledgepack was served from the persistent cache to a
-            // production build, so cold and warm builds differed.
-            h.update(env!("CARGO_PKG_VERSION").as_bytes());
-            h.update(&TRANSFORM_REVISION.to_le_bytes());
-            h.update(format!("{:?}", config.mode).as_bytes());
-            // A server (Node) build and a client build of the same file, or
-            // builds with and without source maps, must not share entries.
-            h.update(format!("{:?}|{}", config.target, config.source_maps).as_bytes());
-            if config.build.strip_legal_comments {
-                h.update(b"|legal:none");
-            }
-            h.update(&[0xfe]);
-            for (k, v) in pairs {
-                h.update(k.as_bytes());
-                h.update(&[0]);
-                h.update(v.as_bytes());
-                h.update(&[0xff]);
-            }
-            u64::from_le_bytes(h.finalize().as_bytes()[0..8].try_into().unwrap())
-        };
+        let env_fingerprint = transform_env_fingerprint(&config);
 
         let resolver = module_resolver(&config);
 
@@ -613,7 +680,12 @@ impl BuildEngine {
             modules: HashMap::new(),
             function_cache: DashMap::new(),
             persistent_cache,
+            cache_refusal,
             plugin_transform_cache: HashMap::new(),
+            post_transformed: HashSet::new(),
+            async_keys: Mutex::new(None),
+            esm_dirs: Mutex::new(HashMap::new()),
+            pkg_dedupe: Mutex::new(PackageDedupe::default()),
             plugin_source_maps: HashMap::new(),
             remote_cache,
             module_graph: SerializableModuleGraph::new(),
@@ -665,6 +737,9 @@ impl BuildEngine {
     /// This is a synchronous function: the only reason [`build`](Self::build)
     /// is `async` is API compatibility; nothing in the pipeline awaits.
     pub fn build_with_hooks(&mut self, hooks: Option<&dyn PluginHooks>) -> Result<BuildResult> {
+        *self.async_keys.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        self.esm_dirs.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        *self.pkg_dedupe.lock().unwrap_or_else(|e| e.into_inner()) = PackageDedupe::default();
         let runner = hooks.map(HookRunner::new);
         let runner = runner.as_ref();
         let start = std::time::Instant::now();
@@ -672,6 +747,11 @@ impl BuildEngine {
         // SECURITY-100 goal 98: strict preset refuses the remote cache's
         // insecure escape hatches (unsigned entries, http endpoints).
         self.config.validate_strict_remote_policy()?;
+        // SECURITY-100 #60: a cache holding packs below the format floor is
+        // refused, never silently skipped.
+        if let Some(refused) = &self.cache_refusal {
+            anyhow::bail!("{refused}");
+        }
 
         // envPrefix floor: `""` and `"*"` match EVERY environment variable —
         // `.env` secrets, CI tokens, OS vars — and `starts_with("")` is always
@@ -1026,6 +1106,13 @@ document.addEventListener("click", function(e) {
                         dep_specs.push((dep, module.path.clone()));
                     }
                 }
+                // Goal 161: files a template `import()` expands to.
+                let file_path = module.path.to_string_lossy();
+                for dep in
+                    crate::transform::template_import_specifiers(&source_str, &file_path, &self.config)
+                {
+                    dep_specs.push((dep, module.path.clone()));
+                }
                 // CJS `require("x")` calls inside deps (e.g. node_modules
                 // index files) are dependencies the SIMD scan can't see.
                 for dep in crate::task_transform::scan_require_specifiers(&source_str) {
@@ -1228,6 +1315,51 @@ document.addEventListener("click", function(e) {
             }
         }
 
+        // Phase 3c': `enforce: 'post'` plugin transforms run on the compiled
+        // JavaScript of every JS module (ROADMAP goal 68). They run on this
+        // thread (plugin runtimes are single-threaded) and are not cached:
+        // the cached entry is always the built-in transform's output.
+        if let Some(h) = runner
+            && h.has_post_transform()
+        {
+            let ids: Vec<ModuleId> = self.modules.keys().copied().collect();
+            for id in ids {
+                let module = &self.modules[&id];
+                if !matches!(
+                    module.kind,
+                    ModuleKind::JavaScript
+                        | ModuleKind::TypeScript
+                        | ModuleKind::Tsx
+                        | ModuleKind::Jsx
+                        | ModuleKind::Worker
+                ) {
+                    continue;
+                }
+                let key = module_cache_key(module.content_hash, &module.path, self.env_fingerprint);
+                if self.post_transformed.contains(&key) {
+                    continue;
+                }
+                let path = crate::normalize_path(&module.path);
+                let Some(mut entry) = self.function_cache.get(&key).map(|e| e.clone()) else {
+                    continue;
+                };
+                if entry.is_css {
+                    continue;
+                }
+                if let Some(r) = h.transform_post(&entry.code, &path)? {
+                    entry.source_map = match (entry.source_map.take(), r.map) {
+                        (Some(prev), Some(map)) => {
+                            crate::sourcemap_compose::compose_source_maps(&map, &prev)
+                        }
+                        _ => None,
+                    };
+                    entry.code = r.code;
+                    self.function_cache.insert(key, entry);
+                }
+                self.post_transformed.insert(key);
+            }
+        }
+
         drop(_phase);
         let _phase = crate::profile::phase("link");
         // Phase 3d: Wire up dependency graph for all modules (cached + transformed)
@@ -1248,6 +1380,16 @@ document.addEventListener("click", function(e) {
                     {
                         dynamic_dep_ids.insert(dep_id);
                         self.module_graph.add_dynamic_dependency(module_id, dep_id);
+                        // A dynamic import the source scan did not see (a
+                        // template `import()` expanded by the transform, goal
+                        // 161) still needs its edge for chunking and export
+                        // demand, like the ones listed in `deps`.
+                        if !cached.deps.contains(spec) {
+                            self.graph
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .add_dependency(module_id, dep_id);
+                        }
                     }
                 }
                 for dep_path in &cached.deps {
@@ -1299,7 +1441,10 @@ document.addEventListener("click", function(e) {
             if let Some(ref git) = self.git_invalidator {
                 self.module_graph.git_tree_hash = git.root_tree_hash().map(|s| s.to_string());
             }
-            if let Err(e) = self.module_graph.save_to_disk(&graph_path) {
+            if let Err(e) = self
+                .module_graph
+                .save_to_disk_bound(&graph_path, &graph_freshness_binding(&self.config))
+            {
                 warn!("Failed to save module graph: {}", e);
             }
         }
@@ -1707,8 +1852,24 @@ document.addEventListener("click", function(e) {
             }
         }
 
-        let content_hash =
-            u64::from_be_bytes(blake3::hash(&source).as_bytes()[0..8].try_into().unwrap());
+        let content_hash = {
+            let mut h = blake3::Hasher::new();
+            h.update(&source);
+            // Goals 160/161: CSS-type imports and template `import()` read
+            // other files; their content must reach the cache key.
+            if let Ok(text) = std::str::from_utf8(&source) {
+                let extra = crate::transform::derived_inputs(
+                    text,
+                    &path.to_string_lossy(),
+                    &self.config,
+                );
+                if !extra.is_empty() {
+                    h.update(&[0]);
+                    h.update(&extra);
+                }
+            }
+            u64::from_be_bytes(h.finalize().as_bytes()[0..8].try_into().unwrap())
+        };
 
         let module = ResolvedModule {
             id,
@@ -1786,7 +1947,7 @@ document.addEventListener("click", function(e) {
             .map(|p| p.as_path())
             .unwrap_or(self.config.root.as_path());
         match self.resolver.resolve(specifier, importer_path) {
-            Ok(path) => Ok(path),
+            Ok(path) => Ok(self.dedupe_package_file(path)),
             Err(err) => {
                 // Last resort: a root-relative specifier that is not a module
                 // specifier (e.g. `import "src/util"` without an alias).
@@ -1797,6 +1958,77 @@ document.addEventListener("click", function(e) {
                 Err(err).with_context(|| format!("Cannot resolve module: {specifier}"))
             }
         }
+    }
+
+    /// ROADMAP-2 goal 127: a file of an installed package that is
+    /// identical (same package name and version, same path inside the
+    /// package, same bytes) to one already resolved — pnpm peer variants,
+    /// npm nested copies — resolves to that first copy, so it is bundled and
+    /// evaluated once. Different versions of one package are recorded for
+    /// [`duplicate_package_versions`](Self::duplicate_package_versions).
+    fn dedupe_package_file(&self, path: PathBuf) -> PathBuf {
+        let Some(pkg_dir) = crate::client_v3::package_dir_of(&path) else {
+            return path;
+        };
+        let mut d = self.pkg_dedupe.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(p) = d.memo.get(&path) {
+            return p.clone();
+        }
+        let id = d
+            .packages
+            .entry(pkg_dir.clone())
+            .or_insert_with(|| {
+                std::fs::read_to_string(pkg_dir.join("package.json"))
+                    .ok()
+                    .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok())
+                    .and_then(|v| {
+                        Some((
+                            v.get("name")?.as_str()?.to_string(),
+                            v.get("version")?.as_str()?.to_string(),
+                        ))
+                    })
+            })
+            .clone();
+        let Some((name, version)) = id else {
+            d.memo.insert(path.clone(), path.clone());
+            return path;
+        };
+        d.versions
+            .entry(name.clone())
+            .or_default()
+            .entry(version.clone())
+            .or_insert_with(|| pkg_dir.clone());
+        let rel = path
+            .strip_prefix(&pkg_dir)
+            .map(crate::normalize_path)
+            .unwrap_or_default();
+        let hash = std::fs::read(&path).map(|b| blake3::hash(&b)).ok();
+        let canonical = match hash {
+            Some(h) => {
+                let copies = d.copies.entry((name, version, rel)).or_default();
+                match copies.iter().find(|(x, _)| *x == h) {
+                    Some((_, first)) => first.clone(),
+                    None => {
+                        copies.push((h, path.clone()));
+                        path.clone()
+                    }
+                }
+            }
+            None => path.clone(),
+        };
+        d.memo.insert(path, canonical.clone());
+        canonical
+    }
+
+    /// Packages bundled in more than one version: name → (version, package
+    /// directory), sorted (goal 127).
+    pub fn duplicate_package_versions(&self) -> Vec<(String, Vec<(String, PathBuf)>)> {
+        let d = self.pkg_dedupe.lock().unwrap_or_else(|e| e.into_inner());
+        d.versions
+            .iter()
+            .filter(|(_, v)| v.len() > 1)
+            .map(|(n, v)| (n.clone(), v.iter().map(|(a, b)| (a.clone(), b.clone())).collect()))
+            .collect()
     }
 
     // PR-100 goal 91: the single-module `transform_module`
@@ -1848,6 +2080,14 @@ document.addEventListener("click", function(e) {
                         &config,
                     )?;
 
+                    // Goal 161: a template `import()` is expanded by the
+                    // transform into static `import()`s the source scan above
+                    // can't see; they are linked as dynamic edges.
+                    for d in &transform_output.dynamic_imports {
+                        if !deps.contains(d) {
+                            deps.push(d.clone());
+                        }
+                    }
                     // i18n-aware bundling: transform locale imports (#106)
                     // The JSX transform adds a runtime import the source
                     // scan above can't see.
@@ -1909,14 +2149,23 @@ document.addEventListener("click", function(e) {
                 .collect()
         });
 
-        // Collect results, propagating errors
+        // Collect results. Every module's error is reported, not only the
+        // first (ROADMAP-2 goal 165).
         let mut outputs = Vec::with_capacity(results.len());
+        let mut errors = Vec::new();
         for result in results {
-            let (id, output, i18n_keys) = result?;
-            if let Some(catalog) = i18n_keys {
-                self.i18n_catalog.merge(catalog);
+            match result {
+                Ok((id, output, i18n_keys)) => {
+                    if let Some(catalog) = i18n_keys {
+                        self.i18n_catalog.merge(catalog);
+                    }
+                    outputs.push((id, output));
+                }
+                Err(e) => errors.push(e),
             }
-            outputs.push((id, output));
+        }
+        if let Some(e) = join_module_errors(errors) {
+            return Err(e);
         }
         Ok(outputs)
     }
@@ -2033,8 +2282,15 @@ document.addEventListener("click", function(e) {
 
         let mut outputs = Vec::with_capacity(results.len());
         let mut cache_hits = 0usize;
+        let mut errors = Vec::new();
         for result in results {
-            let (id, output, i18n_keys, was_cached) = result?;
+            let (id, output, i18n_keys, was_cached) = match result {
+                Ok(r) => r,
+                Err(e) => {
+                    errors.push(e);
+                    continue;
+                }
+            };
             if let Some(catalog) = i18n_keys {
                 self.i18n_catalog.merge(catalog);
             }
@@ -2042,6 +2298,10 @@ document.addEventListener("click", function(e) {
                 cache_hits += 1;
             }
             outputs.push((id, output));
+        }
+        // Every module's error, not only the first (ROADMAP-2 goal 165).
+        if let Some(e) = join_module_errors(errors) {
+            return Err(e);
         }
         Ok((outputs, cache_hits))
     }
@@ -2423,6 +2683,94 @@ document.addEventListener("click", function(e) {
     /// prelude; `always_dyn` lowers every internal `import()` to `__pp.dyn`
     /// (CONTRACT-V3 client chunks: a page never has every static chunk).
     #[allow(clippy::too_many_arguments)]
+    /// Goal 157: the module keys whose evaluation is asynchronous — a
+    /// top-level `await`, or a static import of such a module (to a fixed
+    /// point). Computed once per build.
+    fn async_module_keys(
+        &self,
+        module_keys: &HashMap<ModuleId, String>,
+        res_memo: &mut HashMap<(String, PathBuf), Resolution>,
+        runner: Option<&HookRunner<'_>>,
+    ) -> Arc<HashSet<String>> {
+        if let Some(k) = self.async_keys.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
+            return k.clone();
+        }
+        let mut asynchronous: HashSet<String> = HashSet::new();
+        let mut imports: Vec<(String, Vec<String>)> = Vec::new();
+        let any_await = self.modules.values().any(|m| {
+            self.cached_for(m).is_some_and(|c| !c.is_css && c.code.contains("await"))
+        });
+        if any_await {
+            for (id, m) in &self.modules {
+                let Some(c) = self.cached_for(m) else { continue };
+                if c.is_css {
+                    continue;
+                }
+                let (tla, specs) = crate::bundle::async_scan(&c.code);
+                let Some(key) = module_keys.get(id) else { continue };
+                if tla {
+                    asynchronous.insert(key.clone());
+                }
+                let deps = specs
+                    .iter()
+                    .filter_map(|s| match self.resolve_memo(res_memo, s, &m.path, runner) {
+                        Ok(Resolution::File(p)) => self
+                            .path_to_id
+                            .get(&p)
+                            .and_then(|d| module_keys.get(d))
+                            .cloned(),
+                        _ => None,
+                    })
+                    .collect();
+                imports.push((key.clone(), deps));
+            }
+            loop {
+                let before = asynchronous.len();
+                for (k, deps) in &imports {
+                    if !asynchronous.contains(k) && deps.iter().any(|d| asynchronous.contains(d)) {
+                        asynchronous.insert(k.clone());
+                    }
+                }
+                if asynchronous.len() == before {
+                    break;
+                }
+            }
+        }
+        let k = Arc::new(asynchronous);
+        *self.async_keys.lock().unwrap_or_else(|e| e.into_inner()) = Some(k.clone());
+        k
+    }
+
+    /// Goal 156: is `path` ESM in Node's sense (`.mjs`/`.mts`, or under the
+    /// nearest `package.json` with `"type": "module"`)? `.cjs`/`.cts` never.
+    fn node_esm(&self, path: &Path) -> bool {
+        match path.extension().and_then(|e| e.to_str()) {
+            Some("mjs" | "mts") => return true,
+            Some("cjs" | "cts") => return false,
+            _ => {}
+        }
+        let Some(dir) = path.parent() else { return false };
+        let mut cache = self.esm_dirs.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(v) = cache.get(dir) {
+            return *v;
+        }
+        let mut found = false;
+        let mut d = Some(dir);
+        while let Some(cur) = d {
+            if let Ok(text) = std::fs::read_to_string(cur.join("package.json")) {
+                found = serde_json::from_str::<serde_json::Value>(&text)
+                    .ok()
+                    .and_then(|v| v.get("type").and_then(|t| t.as_str()).map(|t| t == "module"))
+                    .unwrap_or(false);
+                break;
+            }
+            d = cur.parent();
+        }
+        cache.insert(dir.to_path_buf(), found);
+        found
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn render_chunk_with(
         &self,
         chunk: &EmitChunk,
@@ -2436,6 +2784,7 @@ document.addEventListener("click", function(e) {
         always_dyn: bool,
         asset_dir: Option<&Path>,
     ) -> Result<RenderedChunk> {
+        let async_keys = self.async_module_keys(module_keys, res_memo, runner);
         let mut chunk_content = String::from(prelude);
         let mut chunk_css = String::new();
         let mut assets: Vec<String> = Vec::new();
@@ -2539,11 +2888,16 @@ document.addEventListener("click", function(e) {
                     .export_demand
                     .as_ref()
                     .and_then(|d| d.keep_set(module_id));
-                let lowered = crate::bundle::lower_module(
+                let lower_opts = crate::bundle::LowerOptions {
+                    node_interop: self.node_esm(&module.path),
+                    async_keys: Some(&async_keys),
+                };
+                let lowered = crate::bundle::lower_module_with(
                     code,
                     &mut resolve,
                     &mut is_static_target,
                     keep.as_ref(),
+                    &lower_opts,
                 );
                 let wrapped = crate::bundle::wrap_module(
                     &module_key,
@@ -2553,7 +2907,9 @@ document.addEventListener("click", function(e) {
 
                 // The section offset is the line of the module's first
                 // *body* line — the `__pp.def(` wrapper occupies `line`.
+                // Goal 132: the map describes `code`; lowering moved it.
                 if let Some(m) = self.effective_source_map(module, &cached) {
+                    let m = crate::bundle::remap_source_map(&m, code, &lowered).unwrap_or(m);
                     map_sections.push((line + 1, m));
                 }
                 line += wrapped.matches('\n').count();
@@ -2698,19 +3054,82 @@ document.addEventListener("click", function(e) {
         // non-entry, non-async chunk files — emitted as <script> tags
         let mut static_chunk_files: Vec<String> = Vec::new();
 
+        // Goal 129: the class names any page could use — every token of the
+        // build's JavaScript and HTML — for opt-in unused-selector removal.
+        let used_classes: Option<std::collections::HashSet<String>> =
+            self.config.css.remove_unused_selectors.then(|| {
+                let mut used = std::collections::HashSet::new();
+                for m in self.modules.values() {
+                    if let Some(c) = self.cached_for(m)
+                        && !c.is_css
+                    {
+                        crate::css_advanced::class_tokens(&c.code, &mut used);
+                    }
+                }
+                for e in std::fs::read_dir(&self.config.root).into_iter().flatten().flatten() {
+                    if e.path().extension().is_some_and(|x| x == "html")
+                        && let Ok(h) = std::fs::read_to_string(e.path())
+                    {
+                        crate::css_advanced::class_tokens(&h, &mut used);
+                    }
+                }
+                used
+            });
+
+        // Render the chunks in parallel (ROADMAP-2 goal 152: this loop was
+        // most of a many-entry build and ran on one core). Rendering is a
+        // pure function of the chunk; the resolution memo is only a cache,
+        // so each worker keeps its own. Plugin hooks may not be thread-safe:
+        // with hooks, chunks render one at a time below, as before.
+        let mut prerendered: Vec<Option<Result<RenderedChunk>>> =
+            if runner.is_none() && chunks.len() > 1 {
+                use rayon::prelude::*;
+                let pool = build_transform_pool(crate::advanced::determine_parallelism(
+                    self.config.build.parallel,
+                ))?;
+                pool.install(|| {
+                    chunks
+                        .par_iter()
+                        .map(|c| {
+                            let mut memo = HashMap::new();
+                            Some(self.render_chunk(
+                                c,
+                                &module_keys,
+                                &id_by_key,
+                                &chunk_of,
+                                chunks,
+                                &mut memo,
+                                None,
+                            ))
+                        })
+                        .collect()
+                })
+            } else {
+                chunks.iter().map(|_| None).collect()
+            };
+
         // Emit each chunk as a single file of `__pp.def`-wrapped modules.
-        for chunk in chunks.iter() {
-            let rendered = self.render_chunk(
-                chunk,
-                &module_keys,
-                &id_by_key,
-                &chunk_of,
-                chunks,
-                &mut res_memo,
-                runner,
-            )?;
+        for (ci, chunk) in chunks.iter().enumerate() {
+            let rendered = match prerendered[ci].take() {
+                Some(r) => r?,
+                None => self.render_chunk(
+                    chunk,
+                    &module_keys,
+                    &id_by_key,
+                    &chunk_of,
+                    chunks,
+                    &mut res_memo,
+                    runner,
+                )?,
+            };
             let mut chunk_content = rendered.content;
-            let chunk_css = rendered.css;
+            // Goal 129: repeated rules (a stylesheet `@import`ed by several
+            // modules of the chunk) ship once; unused selectors only when
+            // `css.removeUnusedSelectors` is on.
+            let mut chunk_css = crate::css_advanced::dedupe_css_rules(&rendered.css);
+            if let Some(used) = &used_classes {
+                chunk_css = crate::css_advanced::remove_unused_selectors(&chunk_css, used);
+            }
             let has_css = !chunk_css.is_empty();
             let map_sections = rendered.map_sections;
 
@@ -2750,6 +3169,11 @@ document.addEventListener("click", function(e) {
             } else {
                 merge_chunk_source_maps(&chunk_filename, &map_sections)
             };
+            // Relative `sources`: no local paths in shipped maps, and the
+            // same map in every checkout (goal 118 for the classic path).
+            let chunk_map = chunk_map.map(|m| {
+                relative_map_sources(&m, chunk_path.parent().unwrap_or(&self.config.out_dir))
+            });
             let write_map = chunk_map.is_some() && self.config.build.source_map_mode != "hidden";
 
             // Write the chunk file (the trailing comment is not part of the hash)
@@ -3181,7 +3605,16 @@ document.addEventListener("click", function(e) {
         // Any `import()` of bundled code needs the loader, even one whose
         // target is another entry (then the plan has no lazy entry point).
         let lazy = plan.has_lazy() || plan.needs_lazy_map.iter().any(|x| *x);
-        let prelude = crate::bundle::runtime_prelude_v3(server, lazy);
+        // Goals 156/157: interop and async helpers only when used.
+        let asynchronous = !self
+            .async_module_keys(&module_keys, &mut res_memo, None)
+            .is_empty();
+        let interop = self.modules.values().any(|m| {
+            self.cached_for(m).is_some_and(|c| {
+                !c.is_css && crate::bundle::needs_interop_helpers(&c.code, self.node_esm(&m.path))
+            })
+        });
+        let prelude = crate::bundle::runtime_prelude_v3_with(server, lazy, asynchronous, interop);
         let mut result = ClientEmit::default();
         let sri_of = |name: &str| -> Result<String> {
             let bytes = std::fs::read(client_dir.join(name))?;
@@ -3262,7 +3695,7 @@ document.addEventListener("click", function(e) {
                 // Server modules see the chunk's own URL as `import.meta.url`
                 // (like other bundlers' ESM output) and `import.meta.env.SSR`.
                 content.push_str(&rendered.content.replace(
-                    "var __pp_meta={url:\"\",env:{MODE:\"production\",DEV:!1,PROD:!0,SSR:!1,",
+                    "var __pp_meta={url:typeof location<\"u\"?location.href:\"\",env:{MODE:\"production\",DEV:!1,PROD:!0,SSR:!1,",
                     "var __pp_meta={url:import.meta.url,env:{MODE:\"production\",DEV:!1,PROD:!0,SSR:!0,",
                 ));
             } else {
@@ -4151,24 +4584,27 @@ document.addEventListener("click", function(e) {
             })
             .collect();
 
-        let mut findings = Vec::new();
-        for f in &files {
+        // One file per task (ROADMAP-2 goal 152: the serial scan was most
+        // of the emit time of a many-entry build). Findings keep file order.
+        let scan = |f: &std::path::PathBuf| {
             let Ok(content) = std::fs::read_to_string(f) else {
-                continue;
+                return Vec::new();
             };
             let name = f
                 .strip_prefix(out_dir)
                 .map(crate::normalize_path)
                 .unwrap_or_else(|_| f.to_string_lossy().to_string());
-            findings.extend(crate::security::scan_code_for_secrets_full(
-                &content,
-                &name,
-                &leaked_env,
-                &extra_patterns,
-            ));
-        }
-
-        findings
+            crate::security::scan_code_for_secrets_full(&content, &name, &leaked_env, &extra_patterns)
+        };
+        let parallelism = crate::advanced::determine_parallelism(self.config.build.parallel);
+        let per_file: Vec<Vec<crate::security::SecretFinding>> = match build_transform_pool(parallelism) {
+            Ok(pool) if files.len() > 1 => pool.install(|| {
+                use rayon::prelude::*;
+                files.par_iter().map(scan).collect()
+            }),
+            _ => files.iter().map(scan).collect(),
+        };
+        per_file.into_iter().flatten().collect()
     }
 
     fn report_secret_findings(&self, findings: Vec<crate::security::SecretFinding>) -> Result<()> {
@@ -4614,6 +5050,56 @@ enum Resolution {
 /// into the content hash: keyed by content alone, two files with identical
 /// text at different paths (or `x.ts` vs `x.tsx`, which compile differently)
 /// shared one entry — and therefore one output.
+/// Everything besides the file itself that a module's transformed output
+/// depends on: the compiler, the build mode and target, and the resolved
+/// env values (transformed output embeds them). Shared by the build's
+/// transform cache and the dev server's persistent cache (goal 136).
+pub fn transform_env_fingerprint(config: &PledgeConfig) -> u64 {
+    let env = crate::env::EnvVars::load(&config.root, config.mode, &config.env_prefix);
+    let mut pairs: Vec<(&String, &String)> = env.all().iter().collect();
+    pairs.sort();
+    let mut h = blake3::Hasher::new();
+    // Transform output also depends on the compiler and the build
+    // mode: without these, a dev transform (unminified) or one from
+    // an older pledgepack was served from the persistent cache to a
+    // production build, so cold and warm builds differed.
+    h.update(env!("CARGO_PKG_VERSION").as_bytes());
+    h.update(&TRANSFORM_REVISION.to_le_bytes());
+    h.update(format!("{:?}", config.mode).as_bytes());
+    // A server (Node) build and a client build of the same file, or
+    // builds with and without source maps, must not share entries.
+    h.update(format!("{:?}|{}", config.target, config.source_maps).as_bytes());
+    if config.build.strip_legal_comments {
+        h.update(b"|legal:none");
+    }
+    // `optimize.minify: false` turns off compression and mangling.
+    if config.optimize.as_ref().and_then(|o| o.minify) == Some(false) {
+        h.update(b"|minify:off");
+    }
+    if config.optimize.as_ref().and_then(|o| o.keep_names) == Some(true) {
+        h.update(b"|keep-names");
+    }
+    // Public `.env` values are folded into the AST (goal 130) and the
+    // client/server split decides which reads survive.
+    for p in &config.env_prefix {
+        h.update(b"|prefix:");
+        h.update(p.as_bytes());
+    }
+    // Template `import()` is accepted or refused per these globs.
+    for g in &config.build.dynamic_import_globs {
+        h.update(b"|dyn:");
+        h.update(g.as_bytes());
+    }
+    h.update(&[0xfe]);
+    for (k, v) in pairs {
+        h.update(k.as_bytes());
+        h.update(&[0]);
+        h.update(v.as_bytes());
+        h.update(&[0xff]);
+    }
+    u64::from_le_bytes(h.finalize().as_bytes()[0..8].try_into().unwrap())
+}
+
 pub fn module_cache_key(content_hash: u64, path: &Path, env_fingerprint: u64) -> u64 {
     let mut h = blake3::Hasher::new();
     h.update(&content_hash.to_le_bytes());
@@ -4943,6 +5429,27 @@ fn ensure_safe_out_dir(out_dir: &Path, root: &Path, entries: &[String]) -> Resul
     Ok(())
 }
 
+/// One error for all failed modules (ROADMAP-2 goal 165): a single failure
+/// passes through unchanged; several are listed in path order, each with
+/// its own rendered diagnostic, followed by a count.
+fn join_module_errors(mut errors: Vec<anyhow::Error>) -> Option<anyhow::Error> {
+    match errors.len() {
+        0 => None,
+        1 => errors.pop(),
+        n => {
+            let mut rendered: Vec<String> = errors.iter().map(|e| format!("{e:#}")).collect();
+            rendered.sort();
+            rendered.dedup();
+            let body = rendered
+                .iter()
+                .map(|m| if m.starts_with("error:") { m.clone() } else { format!("error: {m}") })
+                .collect::<Vec<_>>()
+                .join("\n\n");
+            Some(anyhow::anyhow!("{body}\n\nerror: {n} modules failed to build"))
+        }
+    }
+}
+
 fn extract_module_specifier(source: &str, offset: usize) -> Option<String> {
     // `offset` comes from a byte scan of the raw source; the lossy UTF-8 string
     // can differ in length, so never slice off a char boundary.
@@ -4961,6 +5468,21 @@ fn extract_module_specifier(source: &str, offset: usize) -> Option<String> {
 
     let first = after.chars().next()?;
     let dynamic = first == '(';
+    if dynamic {
+        // `import(x)` only names a dependency when its argument *is* a
+        // string. A template with `${…}` (goal 161, expanded by the
+        // transform) or any expression has none: scanning on would take
+        // the next string literal in the file as the specifier.
+        let arg = after[1..].trim_start();
+        if let Some(body) = arg.strip_prefix('`') {
+            let end = body.find('`')?;
+            let spec = &body[..end];
+            return (!spec.contains("${")).then(|| spec.to_string());
+        }
+        if !arg.starts_with('"') && !arg.starts_with('\'') {
+            return None;
+        }
+    }
     if !dynamic {
         // Statement-position check: the match must start a statement. Scanning
         // back, a newline counts as a boundary (ASI); otherwise the previous
@@ -5111,6 +5633,15 @@ mod tests {
             extract_module_specifier(dyn_import, off),
             Some("./lazy".to_string())
         );
+
+        // Dynamic import of a template or an expression names no
+        // dependency — not the next string literal in the file.
+        let tpl = "const m = import(`./l/${lang}.json`); load(\"fr\");";
+        assert_eq!(extract_module_specifier(tpl, tpl.find("import").unwrap()), None);
+        let expr = "import(name); f('x');";
+        assert_eq!(extract_module_specifier(expr, 0), None);
+        let plain_tpl = "import(`./x`);";
+        assert_eq!(extract_module_specifier(plain_tpl, 0).as_deref(), Some("./x"));
 
         // Multi-line clause import.
         let multi = "import {\n  a,\n  b,\n} from 'pkg';";

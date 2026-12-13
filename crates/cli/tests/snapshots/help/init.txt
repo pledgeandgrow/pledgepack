@@ -3,10 +3,30 @@ Add Pledgepack to an existing project (migrates config from Vite/webpack/CRA)
 Usage: pledgepack init [OPTIONS]
 
 Options:
-      --force                  Force overwrite existing pledge.config.ts
-      --root <ROOT>            Project root directory (default: current directory)
-      --config <CONFIG>        Config file path (default: auto-detect pledge.json)
-      --framework <FRAMEWORK>  Skip framework detection, use this framework
-      --strict                 Treat config-file problems (unknown / misspelled keys) as errors
-      --policy <POLICY>        PledgeStack build policy (`.pledge/build-policy.json`). Enables the capability, secret, boundary, budget and CSP checks; violations exit with code 3 and are written to `.pledge/build-diagnostics.json`
-  -h, --help                   Print help
+      --force
+          Force overwrite existing pledge.config.ts
+
+      --root <ROOT>
+          Project root directory (default: current directory)
+
+      --config <CONFIG>
+          Config file path (default: auto-detect pledge.json)
+
+      --use-framework <FRAMEWORK>
+          Skip framework detection, use this framework (react, vue, svelte, …). Not `--framework`: that global flag picks the build adapter, and sharing its name panicked in clap (goal 166 fuzz)
+
+      --strict
+          Treat config-file problems (unknown / misspelled keys) as errors
+
+      --framework <FRAMEWORK>
+          Framework adapter to run. Without it (and without --policy) pledgepack is a plain bundler: no sitemap, no route manifest
+
+          Possible values:
+          - none:        Plain bundler: no PledgeStack adapter, sitemap or route manifest
+          - pledgestack: Run the PledgeStack adapter (route manifest v2, policy checks)
+
+      --policy <POLICY>
+          PledgeStack build policy (`.pledge/build-policy.json`). Enables the capability, secret, boundary, budget and CSP checks; violations exit with code 3 and are written to `.pledge/build-diagnostics.json`
+
+  -h, --help
+          Print help (see a summary with '-h')

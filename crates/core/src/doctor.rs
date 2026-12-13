@@ -996,8 +996,42 @@ fn check_security_posture(
         }
     }
 
-    // Remote cache over plain HTTP or accepting unsigned entries.
+    // Cache and key directories other users can read or write
+    // (SECURITY-100 #56). Unix only: elsewhere the profile ACLs apply.
+    let mut private_dirs = vec![root.join(&config.cache.dir)];
+    if let Some(home) = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")) {
+        private_dirs.push(Path::new(&home).join(".pledge"));
+        private_dirs.push(Path::new(&home).join(".pledge").join("keys"));
+    }
+    for dir in private_dirs {
+        if let Some(message) = pledgepack_cache::audit_dir_permissions(&dir) {
+            checks.push(warn(
+                "Cache directory open to other users",
+                message,
+                "Restrict cache and key directories to their owner (0700)",
+            ));
+        }
+    }
+
+    // Remote cache without pinning to a self-hosted endpoint's CA or key.
     let r = &config.cache.remote;
+    if r.enabled
+        && r.backend == "http"
+        && r.endpoint.starts_with("https://")
+        && r.trusted_certs.is_empty()
+        && r.spki_pins.is_empty()
+    {
+        checks.push(DiagnosticCheck {
+            status: DiagnosticStatus::Info,
+            ..warn(
+                "Remote cache TLS not pinned",
+                format!("'{}' is trusted through any public CA", r.endpoint),
+                "For a self-hosted cache set cache.remote.trustedCerts or cache.remote.spkiPins",
+            )
+        });
+    }
+
+    // Remote cache over plain HTTP or accepting unsigned entries.
     if r.enabled && (r.endpoint.starts_with("http://") || r.allow_insecure_http) {
         checks.push(DiagnosticCheck {
             status: DiagnosticStatus::Fail,

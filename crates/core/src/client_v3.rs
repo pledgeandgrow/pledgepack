@@ -423,6 +423,88 @@ impl ExternalsSpec {
     }
 }
 
+/// Why a module is in its chunk (ROADMAP-2 goal 191, `pledge explain`).
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct ModuleExplanation {
+    /// The module's runtime key (project-relative path).
+    pub module: String,
+    /// File stem of the chunk holding it.
+    pub chunk: String,
+    /// The chunk holds only `node_modules` code.
+    pub vendor: bool,
+    /// The module was tree-shaken to an empty stub.
+    pub stubbed: bool,
+    /// Every entry point that loads it, with the shortest static import
+    /// chain from the entry module to this module.
+    pub reached_by: Vec<EntryChain>,
+}
+
+/// One entry point's import chain to a module.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct EntryChain {
+    pub entry: String,
+    /// Reached only through a dynamic `import()`.
+    pub lazy: bool,
+    /// Module keys from the entry module to the explained module.
+    pub chain: Vec<String>,
+}
+
+/// Explain why `target` is in its chunk, or `None` when no chunk holds it.
+pub fn explain(input: &PlanInput<'_>, plan: &ChunkPlan, target: ModuleId) -> Option<ModuleExplanation> {
+    let (chunk, stubbed) = plan.chunks.iter().find_map(|c| {
+        if c.modules.contains(&target) {
+            Some((c, false))
+        } else if c.stubbed.contains(&target) {
+            Some((c, true))
+        } else {
+            None
+        }
+    })?;
+    let key = |m: &ModuleId| input.keys.get(m).cloned().unwrap_or_default();
+    let mut reached_by = Vec::new();
+    for &e in &chunk.members {
+        let ep = &plan.entry_points[e];
+        // Breadth-first over static imports: the first path found is a
+        // shortest one, and source order breaks ties deterministically.
+        let mut parent: HashMap<ModuleId, ModuleId> = HashMap::new();
+        let mut seen: HashSet<ModuleId> = HashSet::from([ep.module]);
+        let mut queue = std::collections::VecDeque::from([ep.module]);
+        while let Some(m) = queue.pop_front() {
+            if m == target {
+                break;
+            }
+            if let Some((stat, _)) = input.deps.get(&m) {
+                for d in stat {
+                    if input.keys.contains_key(d) && seen.insert(*d) {
+                        parent.insert(*d, m);
+                        queue.push_back(*d);
+                    }
+                }
+            }
+        }
+        if !seen.contains(&target) {
+            continue;
+        }
+        let mut chain = vec![target];
+        while let Some(p) = parent.get(chain.last().unwrap()) {
+            chain.push(*p);
+        }
+        chain.reverse();
+        reached_by.push(EntryChain {
+            entry: ep.id.clone(),
+            lazy: ep.lazy,
+            chain: chain.iter().map(key).collect(),
+        });
+    }
+    Some(ModuleExplanation {
+        module: key(&target),
+        chunk: chunk.name.clone(),
+        vendor: chunk.vendor,
+        stubbed,
+        reached_by,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -687,5 +769,49 @@ mod tests {
         let own = &a.chunks[a.own_chunk[0]];
         assert_eq!(own.modules, vec![2, 1], "import order (post-order)");
         assert_eq!(own.stubbed, vec![3]);
+    }
+
+    /// Goal 191: a shared vendor module names every entry point that loads
+    /// it with its shortest import chain; an entry's own module has a
+    /// one-element chain.
+    #[test]
+    fn explain_names_the_chunk_and_each_import_chain() {
+        // 1 → 3 → 5(vendor); 2 → 4 → 5; 2 → 6
+        let g = graph(
+            &[
+                (1, &[3], &[]),
+                (2, &[4, 6], &[]),
+                (3, &[5], &[]),
+                (4, &[5], &[]),
+                (5, &[], &[]),
+                (6, &[], &[]),
+            ],
+            &[5],
+        );
+        let entries = [("route:/a", 1), ("island:B", 2)];
+        let p = run(&g, &entries, &[]);
+        let stubbed = HashSet::new();
+        let input = PlanInput {
+            entries: entries.iter().map(|(i, m)| (i.to_string(), *m)).collect(),
+            deps: &g.deps,
+            keys: &g.keys,
+            stubbed: &stubbed,
+            vendor: &g.vendor,
+        };
+        let x = explain(&input, &p, 5).unwrap();
+        assert_eq!(x.chunk, "vendor");
+        assert!(x.vendor);
+        assert_eq!(x.reached_by.len(), 2);
+        assert_eq!(x.reached_by[0].entry, "route:/a");
+        assert_eq!(x.reached_by[0].chain, ["m1.ts", "m3.ts", "m5.ts"]);
+        assert_eq!(x.reached_by[1].entry, "island:B");
+        assert_eq!(x.reached_by[1].chain, ["m2.ts", "m4.ts", "m5.ts"]);
+
+        let own = explain(&input, &p, 6).unwrap();
+        assert_eq!(own.chunk, "island-B");
+        assert!(!own.vendor);
+        assert_eq!(own.reached_by.len(), 1);
+        assert_eq!(own.reached_by[0].chain, ["m2.ts", "m6.ts"]);
+        assert!(explain(&input, &p, 99).is_none());
     }
 }

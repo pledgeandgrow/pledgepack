@@ -11,6 +11,8 @@ cargo-fuzz = true
 libfuzzer-sys = "0.4"
 pledgepack-core = { path = "../crates/core" }
 pledgepack-resolver = { path = "../crates/resolver" }
+pledgepack-dev-server = { path = "../crates/dev-server" }
+serde_json = "1"
 tempfile = "3"
 
 [[bin]]
@@ -60,6 +62,41 @@ bench = false
 [[bin]]
 name = "build_policy"
 path = "fuzz_targets/build_policy.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "env_file"
+path = "fuzz_targets/env_file.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fs_guard_path"
+path = "fuzz_targets/fs_guard_path.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "import_map"
+path = "fuzz_targets/import_map.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "csp_analyzer"
+path = "fuzz_targets/csp_analyzer.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "config_parse"
+path = "fuzz_targets/config_parse.rs"
 test = false
 doc = false
 bench = false

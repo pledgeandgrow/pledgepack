@@ -2,9 +2,9 @@
 
 Fuzz targets for code that parses input PledgePack doesn't control — import
 specifiers and `package.json` content from whatever the user (or a
-transitive dependency) has installed. See
-[`../docs/PR-100`](../docs/PR-100)
-goal 29.
+transitive dependency) has installed. Added for PR-100 goal 29 (the retired
+production-readiness register, kept in git history; see
+[`../ROADMAP.md`](../ROADMAP.md)).
 
 ## Setup (one-time)
 
@@ -57,6 +57,22 @@ cargo +nightly fuzz run resolve_specifier artifacts/resolve_specifier/<crash-fil
   termination is guaranteed on any byte sequence.
 - **`migrate_config`** — feeds fuzzed Vite/webpack-style config source to
   the migration static evaluator; same no-panic/must-terminate contract.
+- **`html_doc`** — the HTML tag scanner and injector: never panics, and
+  injection always adds the tag.
+- **`build_policy`** — the PledgeStack build-policy parser.
+- **`env_file`** — the `.env` parser: never panics and always terminates
+  (it found an expansion loop and a lone-quote panic).
+- **`fs_guard_path`** — the dev server's request-path guard: an allowed
+  path is always a file inside the project root.
+- **`import_map`** — the dev import-map builder over a fuzzed package name
+  and `package.json`: valid JSON, no raw `<`.
+- **`csp_analyzer`** — CSP generation from arbitrary HTML: page content
+  cannot add or end a directive.
+- **`config_parse`** — the TS/JS config extractor and raw-config validation.
+
+`html_doc`, `env_file`, `fs_guard_path`, `import_map` and `csp_analyzer`
+also have a property test with the same contract in the default `cargo test`
+run.
 
 ## CI
 

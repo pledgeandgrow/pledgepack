@@ -78,12 +78,35 @@ fn in_node_modules(p: &Path) -> bool {
     p.components().any(|c| c.as_os_str() == "node_modules")
 }
 
+/// Planner inputs: policy entries, module deps, module keys, vendor set.
+type PlanParts = (
+    Vec<(String, ModuleId)>,
+    HashMap<ModuleId, (Vec<ModuleId>, Vec<ModuleId>)>,
+    HashMap<ModuleId, String>,
+    HashSet<ModuleId>,
+);
+
 /// Plan the client chunks from the built module graph.
 pub fn plan_client(
     engine: &BuildEngine,
     policy: &BuildPolicy,
     stubbed: &[ModuleId],
 ) -> std::result::Result<ChunkPlan, Vec<Diagnostic>> {
+    let (entries, deps, keys, vendor) = plan_parts(engine, policy)?;
+    let stubbed: HashSet<ModuleId> = stubbed.iter().copied().collect();
+    Ok(client_v3::plan(&PlanInput {
+        entries,
+        deps: &deps,
+        keys: &keys,
+        stubbed: &stubbed,
+        vendor: &vendor,
+    }))
+}
+
+fn plan_parts(
+    engine: &BuildEngine,
+    policy: &BuildPolicy,
+) -> std::result::Result<PlanParts, Vec<Diagnostic>> {
     let root = &engine_root(engine);
     let by_path: HashMap<PathBuf, ModuleId> = engine
         .modules()
@@ -127,19 +150,99 @@ pub fn plan_client(
         .filter(|(_, m)| in_node_modules(&m.path))
         .map(|(id, _)| *id)
         .collect();
-    let stubbed: HashSet<ModuleId> = stubbed.iter().copied().collect();
-    Ok(client_v3::plan(&PlanInput {
+    Ok((entries, deps, keys, vendor))
+}
+
+/// `pledge explain <module>` (ROADMAP-2 goal 191): build the client graph
+/// as `pledge build` would (without writing output), plan the chunks and
+/// explain why `module` (a project-relative or absolute path) is in its
+/// chunk.
+pub fn explain(
+    config: &PledgeConfig,
+    policy: &BuildPolicy,
+    module: &Path,
+) -> Result<client_v3::ModuleExplanation> {
+    anyhow::ensure!(
+        !policy.entries.is_empty(),
+        "the build policy has no client entries, so no module is in a chunk"
+    );
+    let root = &config.root;
+    let mut cc = config.clone();
+    cc.build.strip_legal_comments = true;
+    let mut e = BuildEngine::new(Arc::new(cc))
+        .without_router_generation()
+        .with_bare_chunk_imports(policy.chunk_imports == ChunkImports::ImportMap);
+    e.build_with_hooks(None)?;
+    let entry_ids = e.entry_ids();
+    let mut optimizer = pledgepack_optimizer::Optimizer::new();
+    {
+        let g = e.graph();
+        optimizer.optimize_with_config(&entry_ids, e.modules(), &g, &config.build)?;
+    }
+    let (entries, deps, keys, vendor) = plan_parts(&e, policy).map_err(|d| {
+        anyhow::anyhow!(
+            "{}",
+            d.iter().map(|d| d.message.clone()).collect::<Vec<_>>().join("\n")
+        )
+    })?;
+    let stubbed: HashSet<ModuleId> = optimizer.stubbed_modules().iter().copied().collect();
+    let input = PlanInput {
         entries,
         deps: &deps,
         keys: &keys,
         stubbed: &stubbed,
         vendor: &vendor,
-    }))
+    };
+    let plan = client_v3::plan(&input);
+    let wanted = canon(&if module.is_absolute() {
+        module.to_path_buf()
+    } else {
+        root.join(module)
+    });
+    let id = e
+        .modules()
+        .iter()
+        .find(|(_, m)| canon(&m.path) == wanted)
+        .map(|(id, _)| *id)
+        .ok_or_else(|| {
+            anyhow::anyhow!(
+                "{} is not part of the client build (no policy entry imports it)",
+                module.display()
+            )
+        })?;
+    client_v3::explain(&input, &plan, id).ok_or_else(|| {
+        anyhow::anyhow!("{} is in the graph but in no client chunk", module.display())
+    })
+}
+
+/// Human-readable form of a [`client_v3::ModuleExplanation`].
+pub fn render_explanation(x: &client_v3::ModuleExplanation) -> String {
+    let mut out = format!("{}\n  chunk: {}", x.module, x.chunk);
+    if x.vendor {
+        out.push_str(" (vendor)");
+    }
+    if x.stubbed {
+        out.push_str(" (tree-shaken to a stub)");
+    }
+    out.push_str("\n  loaded by:\n");
+    for r in &x.reached_by {
+        let lazy = if r.lazy { " (lazy)" } else { "" };
+        out.push_str(&format!("    {}{lazy}: {}\n", r.entry, r.chain.join(" -> ")));
+    }
+    out
 }
 
 fn engine_root(engine: &BuildEngine) -> PathBuf {
     engine.config().root.clone()
 }
+
+/// What CSS ordering needs from the module plan: entry id to its module,
+/// each module's (static, dynamic) imports, and module to module key.
+type CssOrderInput = (
+    HashMap<String, ModuleId>,
+    HashMap<ModuleId, (Vec<ModuleId>, Vec<ModuleId>)>,
+    HashMap<ModuleId, String>,
+);
 
 /// Run a CONTRACT-V3 production build.
 pub fn build(b: V3Build<'_>) -> Result<V3Summary> {
@@ -169,6 +272,9 @@ pub fn build(b: V3Build<'_>) -> Result<V3Summary> {
     let mut plan = ChunkPlan::default();
     let mut emit = ClientEmit::default();
     let mut engine: Option<BuildEngine> = None;
+    // Goal 107: entry modules and static deps in source order, to order
+    // a page's stylesheets as the sources evaluate.
+    let mut css_order_input: Option<CssOrderInput> = None;
     if policy.entries.is_empty() {
         // Zero-JS app: no client chunks at all.
         let client = out_dir.join("client");
@@ -204,6 +310,9 @@ pub fn build(b: V3Build<'_>) -> Result<V3Summary> {
         drop(plan_phase);
         emit = e.emit_client_v3(&plan, Some(demand), b.hooks)?;
         module_paths = e.modules().values().map(|m| m.path.clone()).collect();
+        if let Ok((entries, deps, keys, _)) = plan_parts(&e, policy) {
+            css_order_input = Some((entries.into_iter().collect(), deps, keys));
+        }
         engine = Some(e);
     }
 
@@ -308,6 +417,63 @@ pub fn build(b: V3Build<'_>) -> Result<V3Summary> {
             .filter_map(|&i| emit.chunks[i].css.clone())
             .collect()
     };
+    // Goal 107: a page's stylesheets in the order the sources evaluate
+    // their CSS (ESM post-order from the page's entries, in order), so the
+    // split files cascade like one bundle. A chunk's stylesheet ranks by
+    // its first CSS module the page evaluates.
+    let css_chunk: HashMap<&str, usize> = emit
+        .chunks
+        .iter()
+        .enumerate()
+        .filter_map(|(i, c)| c.css.as_deref().map(|f| (f, i)))
+        .collect();
+    let order_css = |ids: &[String], files: Vec<String>| -> Vec<String> {
+        let Some((entry_mods, deps, keys)) = &css_order_input else {
+            return files;
+        };
+        let mut rank: HashMap<ModuleId, usize> = HashMap::new();
+        let mut visited: HashSet<ModuleId> = HashSet::new();
+        for id in ids {
+            let Some(&m) = entry_mods.get(id) else { continue };
+            // Iterative post-order DFS over static imports in source order.
+            let mut stack: Vec<(ModuleId, usize)> = Vec::new();
+            if visited.insert(m) {
+                stack.push((m, 0));
+            }
+            while let Some((node, i)) = stack.pop() {
+                let next = deps.get(&node).and_then(|(s, _)| s.get(i)).copied();
+                match next {
+                    Some(d) => {
+                        stack.push((node, i + 1));
+                        if visited.insert(d) {
+                            stack.push((d, 0));
+                        }
+                    }
+                    None => {
+                        let n = rank.len();
+                        rank.insert(node, n);
+                    }
+                }
+            }
+        }
+        let first_css = |f: &String| -> usize {
+            css_chunk
+                .get(f.as_str())
+                .and_then(|&c| {
+                    plan.chunks[c]
+                        .modules
+                        .iter()
+                        .filter(|m| keys.get(m).is_some_and(|k| k.ends_with(".css")))
+                        .filter_map(|m| rank.get(m))
+                        .min()
+                        .copied()
+                })
+                .unwrap_or(usize::MAX)
+        };
+        let mut files = files;
+        files.sort_by_key(first_css);
+        files
+    };
     let mut entries_v3: BTreeMap<String, EntryV3> = BTreeMap::new();
     for e in &policy.entries {
         let Some(&ep) = ep_index.get(e.id.as_str()) else {
@@ -327,7 +493,7 @@ pub fn build(b: V3Build<'_>) -> Result<V3Summary> {
                 gzip: fi.gzip,
                 brotli: fi.brotli,
                 imports: own.imports.clone(),
-                css: css_of(&closure),
+                css: order_css(std::slice::from_ref(&e.id), css_of(&closure)),
             },
         );
     }
@@ -399,7 +565,7 @@ pub fn build(b: V3Build<'_>) -> Result<V3Summary> {
                 kind: "script".into(),
             })
             .collect();
-        for css in css_of(&preload) {
+        for css in order_css(&ids, css_of(&preload)) {
             client_assets.push(ClientAsset {
                 integrity: info[&css].integrity.clone(),
                 bytes: info[&css].bytes,

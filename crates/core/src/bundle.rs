@@ -54,6 +54,9 @@ pub struct Lowered {
     /// `module.exports` directly, breaking every other module's synchronous
     /// `require`.
     pub has_top_level_await: bool,
+    /// The edits applied to the input, `(start, end, new_len)` in input
+    /// byte offsets, ascending — for [`remap_source_map`] (goal 132).
+    pub shifts: Vec<(u32, u32, u32)>,
 }
 
 /// Detects whether a module's *top-level* scope contains an `await`
@@ -113,9 +116,15 @@ pub const RUNTIME_PRELUDE: &str = concat!(
     "  if(!f){if(typeof require===\"function\")return require(id);\n",
     "    throw new Error(\"[pledgepack] cannot find module: \"+id)}\n",
     "  var m={id:id,exports:{}};P.c[id]=m;\n",
-    "  f.call(m.exports,m,m.exports,P.req);\n",
+    "  var r=f.call(m.exports,m,m.exports,P.req);if(r&&r.then)m.p=r;\n",
     "  return m.exports\n",
     "};\n",
+    "P.reqa=function(i){var e=P.req(i),c=P.c[i];return c&&c.p?c.p.then(function(){return e}):e};\n",
+    "P.dn=function(i){var e=P.req(i);return(P.c[i]||{}).esm?e.default:e};\n",
+    "P.ns=function(i,n){var e=P.req(i),c=P.c[i]||{},k=n?\"N\":\"B\",o;\n",
+    "  if(c.esm||!n&&e&&e.__esModule)return e;if(c[k])return c[k];o=c[k]={};\n",
+    "  for(var p in Object(e))p!==\"default\"&&function(p){P.live(o,p,function(){return e[p]})}(p);\n",
+    "  o.default=e;return o};\n",
     "P.d=function(m){return m&&m.__esModule?m.default:m};\n",
     "P.live=function(e){var A=arguments;\n",
     "  for(var i=1;i+1<A.length;i+=2)\n",
@@ -162,9 +171,15 @@ pub const RUNTIME_PRELUDE_V3: &str = concat!(
     "  if(!f){if(typeof require===\"function\")return require(id);\n",
     "    throw new Error(\"[pledgepack] cannot find module: \"+id)}\n",
     "  var m={id:id,exports:{}};P.c[id]=m;\n",
-    "  f.call(m.exports,m,m.exports,P.req);\n",
+    "  var r=f.call(m.exports,m,m.exports,P.req);if(r&&r.then)m.p=r;\n",
     "  return m.exports\n",
     "};\n",
+    "P.reqa=function(i){var e=P.req(i),c=P.c[i];return c&&c.p?c.p.then(function(){return e}):e};\n",
+    "P.dn=function(i){var e=P.req(i);return(P.c[i]||{}).esm?e.default:e};\n",
+    "P.ns=function(i,n){var e=P.req(i),c=P.c[i]||{},k=n?\"N\":\"B\",o;\n",
+    "  if(c.esm||!n&&e&&e.__esModule)return e;if(c[k])return c[k];o=c[k]={};\n",
+    "  for(var p in Object(e))p!==\"default\"&&function(p){P.live(o,p,function(){return e[p]})}(p);\n",
+    "  o.default=e;return o};\n",
     "P.d=function(m){return m&&m.__esModule?m.default:m};\n",
     "P.live=function(e){var A=arguments;\n",
     "  for(var i=1;i+1<A.length;i+=2)\n",
@@ -198,7 +213,28 @@ pub const RUNTIME_PRELUDE_V3: &str = concat!(
 /// no `P.pre`/`P.dyn` loader. Every chunk of a build gets the same variant:
 /// the first chunk to run installs the runtime for all of them.
 pub fn runtime_prelude_v3(server: bool, lazy: bool) -> String {
+    runtime_prelude_v3_with(server, lazy, true, true)
+}
+
+/// [`runtime_prelude_v3`], also dropping `P.reqa` when no module is
+/// asynchronous (goal 157) and `P.dn`/`P.ns` when no module imports a
+/// namespace or a Node-interop default (goal 156).
+pub fn runtime_prelude_v3_with(server: bool, lazy: bool, asynchronous: bool, interop: bool) -> String {
     let mut s = RUNTIME_PRELUDE_V3.to_string();
+    let cut = |s: &mut String, from: &str, to_incl: &str| {
+        if let Some(a) = s.find(from)
+            && let Some(len) = s[a..].find(to_incl)
+        {
+            s.replace_range(a..a + len + to_incl.len(), "");
+        }
+    };
+    if !asynchronous {
+        cut(&mut s, "P.reqa=function", "};\n");
+    }
+    if !interop {
+        cut(&mut s, "P.dn=function", "};\n");
+        cut(&mut s, "P.ns=function", "return o};\n");
+    }
     if !server {
         s = s.replace(
             "  if(!f){if(typeof require===\"function\")return require(id);\n    throw",
@@ -405,37 +441,240 @@ fn local_access(temp: &str, name: &ModuleExportName) -> String {
 
 /// Splice `edits` (absolute positions) into `code`. Edits must not overlap;
 /// they are applied right-to-left.
-fn apply_edits(code: &str, mut edits: Vec<Edit>) -> String {
+#[cfg(test)]
+fn apply_edits(code: &str, edits: Vec<Edit>) -> String {
+    apply_edits_tracked(code, edits).0
+}
+
+/// [`apply_edits`], also returning the applied edits as
+/// `(start, end, new_len)`, ascending.
+fn apply_edits_tracked(code: &str, mut edits: Vec<Edit>) -> (String, Vec<(u32, u32, u32)>) {
+    // An edit inside a replaced range is overridden by it (a dropped
+    // declaration whose references were rewritten): applying both would
+    // shift the outer range and leave fragments behind. Insertions at the
+    // outer range's edges are kept.
+    let ranges: Vec<(u32, u32)> = edits
+        .iter()
+        .filter(|e| e.start < e.end)
+        .map(|e| (e.start, e.end))
+        .collect();
+    edits.retain(|e| {
+        !ranges.iter().any(|&(s, t)| {
+            (s, t) != (e.start, e.end)
+                && s <= e.start
+                && e.end <= t
+                && !(e.start == e.end && (e.start == s || e.start == t))
+        })
+    });
     edits.sort_by_key(|e| std::cmp::Reverse(e.start));
     let mut out = code.to_string();
+    let mut applied = Vec::with_capacity(edits.len());
     for e in edits {
         let (s, t) = (e.start as usize, e.end as usize);
         if s <= t && t <= out.len() && out.is_char_boundary(s) && out.is_char_boundary(t) {
             out.replace_range(s..t, &e.text);
+            applied.push((e.start, e.end, e.text.len() as u32));
         }
     }
-    out
+    applied.reverse();
+    (out, applied)
 }
 
-/// Extract edits lying inside `span` from `pending`, apply them to the
-/// span's slice of `code`, and return the rewritten slice.
-fn slice_with_edits(code: &str, span: Span, pending: &mut Vec<Edit>) -> String {
-    let (s, e) = (span.start as usize, span.end as usize);
-    let slice = code.get(s..e).unwrap_or_default();
-    let mut inner: Vec<Edit> = Vec::new();
-    pending.retain(|x| {
-        if x.start >= span.start && x.end <= span.end {
-            inner.push(Edit {
-                start: x.start - span.start,
-                end: x.end - span.start,
-                text: x.text.clone(),
-            });
-            false
+// ── Source maps through lowering (ROADMAP-2 goal 132) ─────────────────────
+
+const B64: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+
+fn vlq_decode(seg: &str) -> Option<Vec<i64>> {
+    let mut out = Vec::new();
+    let (mut val, mut shift) = (0i64, 0u32);
+    for c in seg.bytes() {
+        let d = B64.iter().position(|&b| b == c)? as i64;
+        val |= (d & 31) << shift;
+        if d & 32 != 0 {
+            shift += 5;
+            if shift > 60 {
+                return None;
+            }
         } else {
-            true
+            out.push(if val & 1 == 1 { -(val >> 1) } else { val >> 1 });
+            val = 0;
+            shift = 0;
         }
-    });
-    apply_edits(slice, inner)
+    }
+    (shift == 0).then_some(out)
+}
+
+fn vlq_encode(v: i64, out: &mut String) {
+    let mut x = if v < 0 { ((-v) << 1) | 1 } else { v << 1 };
+    loop {
+        let mut d = x & 31;
+        x >>= 5;
+        if x > 0 {
+            d |= 32;
+        }
+        out.push(B64[d as usize] as char);
+        if x == 0 {
+            break;
+        }
+    }
+}
+
+/// Byte offset ↔ (line, UTF-16 column) for one text, for positions
+/// visited mostly in ascending order.
+struct Positions<'a> {
+    text: &'a str,
+    line_starts: Vec<usize>,
+}
+
+impl<'a> Positions<'a> {
+    fn new(text: &'a str) -> Self {
+        let mut line_starts = vec![0];
+        line_starts.extend(text.match_indices('\n').map(|(i, _)| i + 1));
+        Positions { text, line_starts }
+    }
+
+    fn to_byte(&self, line: usize, col16: usize) -> Option<usize> {
+        let start = *self.line_starts.get(line)?;
+        let end = self.line_starts.get(line + 1).map_or(self.text.len(), |e| e - 1);
+        let mut units = 0;
+        for (i, c) in self.text[start..end].char_indices() {
+            if units >= col16 {
+                return Some(start + i);
+            }
+            units += c.len_utf16();
+        }
+        Some(end)
+    }
+
+    fn to_line_col(&self, byte: usize) -> (usize, usize) {
+        let line = self.line_starts.partition_point(|&s| s <= byte) - 1;
+        let start = self.line_starts[line];
+        let col = self.text[start..byte.min(self.text.len())]
+            .chars()
+            .map(char::len_utf16)
+            .sum();
+        (line, col)
+    }
+}
+
+/// Rewrite a module's source map (for `before`, the code given to
+/// [`lower_module_with`]) so its generated positions point into the
+/// lowered `body`. A rewritten token keeps its start; positions strictly
+/// inside replaced text (removed `import`/`export` keywords) are dropped.
+pub fn remap_source_map(map: &str, before: &str, lowered: &Lowered) -> Option<String> {
+    let mut v: serde_json::Value = serde_json::from_str(map).ok()?;
+    let mappings = v.get("mappings")?.as_str()?.to_string();
+    let src = Positions::new(before);
+    let dst = Positions::new(&lowered.body);
+    // Applied edits do not overlap and ascend, so their ends ascend too:
+    // prefix sums of the length change give the shift before any offset.
+    let shifts = &lowered.shifts;
+    let mut prefix = Vec::with_capacity(shifts.len() + 1);
+    prefix.push(0i64);
+    for &(s, e, len) in shifts {
+        prefix.push(prefix.last().unwrap() + len as i64 - (e - s) as i64);
+    }
+    // Translate a byte offset of `before`; None when it was replaced.
+    let translate = |o: usize| -> Option<usize> {
+        let o = o as u32;
+        // Edits wholly before `o` (insertions at `o` included).
+        let before_n = shifts.partition_point(|&(_, e, _)| e <= o);
+        if let Some(&(s, e, _)) = shifts.get(before_n)
+            && s < o
+            && o < e
+        {
+            return None;
+        }
+        Some((o as i64 + prefix[before_n]) as usize)
+    };
+    // Decode to absolute segments: (gen line, gen col, rest...)
+    let mut segs: Vec<(usize, usize, Vec<i64>)> = Vec::new();
+    let mut abs = [0i64; 4];
+    for (line, l) in mappings.split(';').enumerate() {
+        let mut col = 0i64;
+        for seg in l.split(',').filter(|s| !s.is_empty()) {
+            let f = vlq_decode(seg)?;
+            col += f[0];
+            let mut rest = Vec::new();
+            for (i, d) in f.iter().skip(1).enumerate().take(4) {
+                abs[i] += d;
+                rest.push(abs[i]);
+            }
+            segs.push((line, col as usize, rest));
+        }
+    }
+    let mut moved: Vec<(usize, usize, Vec<i64>)> = Vec::with_capacity(segs.len());
+    for (line, col, rest) in segs {
+        let Some(b) = src.to_byte(line, col) else { continue };
+        let Some(nb) = translate(b) else { continue };
+        let (nl, nc) = dst.to_line_col(nb);
+        moved.push((nl, nc, rest));
+    }
+    moved.sort_by_key(|m| (m.0, m.1));
+    moved.dedup_by_key(|m| (m.0, m.1));
+    // Re-encode.
+    let mut out = String::new();
+    let mut prev = [0i64; 4];
+    let mut cur_line = 0usize;
+    let mut prev_col = 0i64;
+    let mut first = true;
+    for (l, c, rest) in moved {
+        while cur_line < l {
+            out.push(';');
+            cur_line += 1;
+            prev_col = 0;
+            first = true;
+        }
+        if !first {
+            out.push(',');
+        }
+        first = false;
+        vlq_encode(c as i64 - prev_col, &mut out);
+        prev_col = c as i64;
+        for (i, x) in rest.iter().enumerate() {
+            vlq_encode(x - prev[i], &mut out);
+            prev[i] = *x;
+        }
+    }
+    v["mappings"] = serde_json::Value::String(out);
+    Some(v.to_string())
+}
+
+/// What becomes of a statement that wraps a kept span (`export <decl>`,
+/// `export default <x>`): dropped whole, or kept with the text around the
+/// inner span replaced. Kept spans stay in place so the edits inside them
+/// (and source-map positions, goal 132) keep their real offsets.
+enum Out {
+    Drop,
+    Wrap(String, String),
+}
+
+impl Out {
+    fn wrap(prefix: &str, suffix: &str) -> Self {
+        Out::Wrap(prefix.to_string(), suffix.to_string())
+    }
+
+    fn push(self, edits: &mut Vec<Edit>, outer: Span, inner: Span) {
+        match self {
+            Out::Drop => edits.push(Edit {
+                start: outer.start,
+                end: outer.end,
+                text: String::new(),
+            }),
+            Out::Wrap(prefix, suffix) => {
+                edits.push(Edit {
+                    start: outer.start,
+                    end: inner.start,
+                    text: prefix,
+                });
+                edits.push(Edit {
+                    start: inner.end,
+                    end: outer.end,
+                    text: suffix,
+                });
+            }
+        }
+    }
 }
 
 /// Collect every `IdentifierReference` name in the program — used to decide
@@ -551,9 +790,38 @@ fn pure_decl(decl: &Declaration) -> bool {
 /// tells us via `is_same_chunk` whether a dynamic target lives in this chunk.
 pub fn lower_module<R, S>(
     code: &str,
+    resolve: R,
+    is_same_chunk: S,
+    keep_exports: Option<&std::collections::HashSet<String>>,
+) -> Lowered
+where
+    R: FnMut(&str) -> SpecResolution,
+    S: FnMut(&str, &SpecResolution) -> bool,
+{
+    lower_module_with(code, resolve, is_same_chunk, keep_exports, &LowerOptions::default())
+}
+
+/// Per-module lowering options (ROADMAP-2 goals 156, 157).
+#[derive(Debug, Default, Clone)]
+pub struct LowerOptions<'o> {
+    /// The importer is ESM in Node's sense (`.mjs`/`.mts`, or a `.js`/`.ts`
+    /// file under a `"type": "module"` package): importing CommonJS follows
+    /// Node — the default import is `module.exports`, whatever
+    /// `__esModule` says. Otherwise bundler interop applies (`__esModule`
+    /// picks `exports.default`).
+    pub node_interop: bool,
+    /// Module keys whose evaluation is asynchronous (top-level `await`, or
+    /// a static import of such a module). Importing one awaits it.
+    pub async_keys: Option<&'o std::collections::HashSet<String>>,
+}
+
+/// [`lower_module`] with [`LowerOptions`].
+pub fn lower_module_with<R, S>(
+    code: &str,
     mut resolve: R,
     mut is_same_chunk: S,
     keep_exports: Option<&std::collections::HashSet<String>>,
+    opts: &LowerOptions<'_>,
 ) -> Lowered
 where
     R: FnMut(&str) -> SpecResolution,
@@ -569,6 +837,7 @@ where
             is_esm: false,
             lowered: false,
             has_top_level_await: false,
+            shifts: Vec::new(),
         };
     }
 
@@ -610,6 +879,140 @@ where
         });
     }
 
+    // Pass 1b — imports (goals 156/157). Every import binding is read
+    // through its module's exports at each use, never copied: ESM bindings
+    // are live (a cycle, or an `export let` the exporter reassigns, is seen
+    // as it is when read). Calls keep `this` undefined: `(0,t.f)(…)`.
+    let is_async_key = |k: &str| opts.async_keys.is_some_and(|a| a.contains(k));
+    let semantic = oxc::semantic::SemanticBuilder::new()
+        .with_build_nodes(true)
+        .build(&program)
+        .semantic;
+    let mut import_starts: Vec<String> = Vec::new();
+    let mut import_awaits: Vec<String> = Vec::new();
+    let mut import_binds: Vec<String> = Vec::new();
+    // local name → expression that reads it (for `export { local }`).
+    let mut import_access: std::collections::HashMap<String, String> =
+        std::collections::HashMap::new();
+    let mut awaits_import = false;
+    {
+        let scoping = semantic.scoping();
+        let nodes = semantic.nodes();
+        let mut ref_edits: Vec<Edit> = Vec::new();
+        let mut n = 0usize;
+        for stmt in &program.body {
+            let Statement::ImportDeclaration(d) = stmt else { continue };
+            if d.import_kind == ImportOrExportKind::Type {
+                continue;
+            }
+            let key = match resolve(&d.source.value) {
+                SpecResolution::Module(k) | SpecResolution::External(k) => k,
+            };
+            let asynchronous = is_async_key(&key);
+            let specs = d.specifiers.as_ref().map(|v| v.as_slice()).unwrap_or(&[]);
+            let value_specs: Vec<&ImportDeclarationSpecifier> = specs
+                .iter()
+                .filter(|s| !matches!(s, ImportDeclarationSpecifier::ImportSpecifier(i) if i.import_kind == ImportOrExportKind::Type))
+                .collect();
+            if value_specs.is_empty() {
+                if asynchronous {
+                    let t = format!("__pp_i{n}");
+                    n += 1;
+                    import_starts.push(format!("var {t}=__pp.reqa({});", js_str(&key)));
+                    import_awaits.push(format!("await {t};"));
+                    awaits_import = true;
+                } else {
+                    import_starts.push(format!("__pp.req({});", js_str(&key)));
+                }
+                continue;
+            }
+            let t = format!("__pp_i{n}");
+            n += 1;
+            if asynchronous {
+                import_starts.push(format!("var {t}=__pp.reqa({});", js_str(&key)));
+                import_awaits.push(format!("{t}=await {t};"));
+                awaits_import = true;
+            } else {
+                import_starts.push(format!("var {t}=__pp.req({});", js_str(&key)));
+            }
+            for spec in value_specs {
+                let (local, access) = match spec {
+                    ImportDeclarationSpecifier::ImportNamespaceSpecifier(ns) => {
+                        // A namespace is an object: bind it once.
+                        import_binds.push(format!(
+                            "const {}=__pp.ns({},{});",
+                            ns.local.name,
+                            js_str(&key),
+                            if opts.node_interop { 1 } else { 0 }
+                        ));
+                        continue;
+                    }
+                    ImportDeclarationSpecifier::ImportDefaultSpecifier(dflt) => (
+                        &dflt.local,
+                        if opts.node_interop {
+                            format!("__pp.dn({})", js_str(&key))
+                        } else {
+                            format!("__pp.d({t})")
+                        },
+                    ),
+                    ImportDeclarationSpecifier::ImportSpecifier(i) => {
+                        let imported = match &i.imported {
+                            ModuleExportName::IdentifierName(x) => x.name.to_string(),
+                            ModuleExportName::IdentifierReference(x) => x.name.to_string(),
+                            ModuleExportName::StringLiteral(l) => l.value.to_string(),
+                        };
+                        let access = if imported == "default" {
+                            if opts.node_interop {
+                                format!("__pp.dn({})", js_str(&key))
+                            } else {
+                                format!("__pp.d({t})")
+                            }
+                        } else {
+                            local_access(&t, &i.imported)
+                        };
+                        (&i.local, access)
+                    }
+                };
+                import_access.insert(local.name.to_string(), access.clone());
+                let Some(symbol) = local.symbol_id.get() else { continue };
+                for &rid in scoping.get_resolved_reference_ids(symbol) {
+                    let node_id = scoping.get_reference(rid).node_id();
+                    let oxc::ast::AstKind::IdentifierReference(ident) = nodes.kind(node_id) else {
+                        continue;
+                    };
+                    let span = ident.span;
+                    let text = match nodes.parent_kind(node_id) {
+                        // `export { x }` statements are rewritten whole.
+                        oxc::ast::AstKind::ExportSpecifier(_) => continue,
+                        oxc::ast::AstKind::ObjectProperty(p) if p.shorthand => {
+                            format!("{}:{access}", ident.name)
+                        }
+                        oxc::ast::AstKind::CallExpression(c) if c.callee.span() == span => {
+                            format!("(0,{access})")
+                        }
+                        oxc::ast::AstKind::TaggedTemplateExpression(tt) if tt.tag.span() == span => {
+                            format!("(0,{access})")
+                        }
+                        _ => access.clone(),
+                    };
+                    ref_edits.push(Edit {
+                        start: span.start,
+                        end: span.end,
+                        text,
+                    });
+                }
+            }
+        }
+        // A reference inside an expression pass 1 already rewrote (an
+        // `import()` argument) keeps the outer edit.
+        ref_edits.retain(|r| {
+            !expr_edits
+                .iter()
+                .any(|e| r.start < e.end && e.start < r.end)
+        });
+        expr_edits.extend(ref_edits);
+    }
+
     // Pass 2 — top-level module declarations.
     // When export pruning is on, we need the set of identifiers referenced
     // anywhere in the module to decide whether a dead export's declaration
@@ -617,9 +1020,7 @@ where
     let ref_names = keep_exports.map(|_| referenced_names(&program));
     let keep_name = |n: &str| keep_exports.is_none_or(|k| k.contains(n));
     let mut stmt_edits: Vec<Edit> = Vec::new();
-    let mut hoisted_imports: Vec<String> = Vec::new();
     let mut export_getters: Vec<(String, String)> = Vec::new(); // (name, getter expr)
-    let mut tail_statements: Vec<String> = Vec::new();
     let mut tmp = 0usize;
     let mut is_esm = false;
 
@@ -635,14 +1036,7 @@ where
                     });
                     continue;
                 }
-                let key = match resolve(&d.source.value) {
-                    SpecResolution::Module(k) | SpecResolution::External(k) => k,
-                };
-                hoisted_imports.push(import_stmt(
-                    d.specifiers.as_ref().map(|v| v.as_slice()),
-                    &key,
-                    &mut tmp,
-                ));
+                // Planned in pass 1b.
                 stmt_edits.push(Edit {
                     start: d.span.start,
                     end: d.span.end,
@@ -658,12 +1052,17 @@ where
                     let key = match resolve(&d.source.value) {
                         SpecResolution::Module(k) | SpecResolution::External(k) => k,
                     };
+                    let req = if is_async_key(&key) {
+                        awaits_import = true;
+                        format!("(await __pp.reqa({}))", js_str(&key))
+                    } else {
+                        format!("__pp.req({})", js_str(&key))
+                    };
                     match &d.exported {
-                        None => format!("__pp.star(exports,__pp.req({}));", js_str(&key)),
+                        None => format!("__pp.star(exports,{req});"),
                         Some(name) => format!(
-                            "exports[{}]=__pp.req({});",
-                            js_str(&export_key(name)),
-                            js_str(&key)
+                            "exports[{}]={req};",
+                            js_str(&export_key(name))
                         ),
                     }
                 };
@@ -701,7 +1100,12 @@ where
                     } else {
                         let tmp_name = format!("__pp_e{tmp}");
                         tmp += 1;
-                        let mut text = format!("var {tmp_name}=__pp.req({});", js_str(&key));
+                        let mut text = if is_async_key(&key) {
+                            awaits_import = true;
+                            format!("var {tmp_name}=await __pp.reqa({});", js_str(&key))
+                        } else {
+                            format!("var {tmp_name}=__pp.req({});", js_str(&key))
+                        };
                         for s in live {
                             let exported = export_key(&s.exported);
                             let access = local_access(&tmp_name, &s.local);
@@ -748,11 +1152,6 @@ where
                         && names
                             .iter()
                             .all(|n| !ref_names.as_ref().is_some_and(|r| r.contains(n.as_str())));
-                    let text = if droppable {
-                        String::new()
-                    } else {
-                        slice_with_edits(code, decl.span(), &mut expr_edits)
-                    };
                     if !all_dead {
                         for n in &names {
                             if keep_name(n) {
@@ -760,11 +1159,8 @@ where
                             }
                         }
                     }
-                    stmt_edits.push(Edit {
-                        start: d.span.start,
-                        end: d.span.end,
-                        text,
-                    });
+                    let out = if droppable { Out::Drop } else { Out::wrap("", "") };
+                    out.push(&mut stmt_edits, d.span, decl.span());
                 } else {
                     // export { a, b as c } — no source, no declaration.
                     for s in &d.specifiers {
@@ -794,9 +1190,8 @@ where
                 // getter; the declaration/expression itself survives only
                 // if it is referenced or effectful (see `export <decl>`).
                 let default_dead = !keep_name("default");
-                let text = match &d.declaration {
-                    ExportDefaultDeclarationKind::FunctionDeclaration(f) => {
-                        let inner = slice_with_edits(code, f.span, &mut expr_edits);
+                let (out, inner_span) = match &d.declaration {
+                    ExportDefaultDeclarationKind::FunctionDeclaration(f) => (
                         match &f.id {
                             Some(id) => {
                                 let name = id.name.to_string();
@@ -804,24 +1199,24 @@ where
                                     ref_names.as_ref().is_none_or(|r| r.contains(name.as_str()));
                                 if !default_dead {
                                     export_getters.push(("default".to_string(), name));
-                                    inner
+                                    Out::wrap("", "")
                                 } else if referenced {
-                                    inner
+                                    Out::wrap("", "")
                                 } else {
-                                    String::new()
+                                    Out::Drop
                                 }
                             }
                             None => {
                                 if default_dead {
-                                    String::new()
+                                    Out::Drop
                                 } else {
-                                    format!("exports.default={inner}")
+                                    Out::wrap("exports.default=", "")
                                 }
                             }
-                        }
-                    }
-                    ExportDefaultDeclarationKind::ClassDeclaration(c) => {
-                        let inner = slice_with_edits(code, c.span, &mut expr_edits);
+                        },
+                        f.span,
+                    ),
+                    ExportDefaultDeclarationKind::ClassDeclaration(c) => (
                         match &c.id {
                             Some(id) => {
                                 let name = id.name.to_string();
@@ -838,68 +1233,82 @@ where
                                             .any(|el| matches!(el, ClassElement::StaticBlock(_)));
                                 if !default_dead {
                                     export_getters.push(("default".to_string(), name));
-                                    inner
+                                    Out::wrap("", "")
                                 } else if referenced || effectful {
-                                    inner
+                                    Out::wrap("", "")
                                 } else {
-                                    String::new()
+                                    Out::Drop
                                 }
                             }
                             None => {
                                 if default_dead {
-                                    String::new()
+                                    Out::Drop
                                 } else {
-                                    format!("exports.default={inner}")
+                                    Out::wrap("exports.default=", "")
                                 }
                             }
-                        }
-                    }
-                    ExportDefaultDeclarationKind::TSInterfaceDeclaration(_) => String::new(),
-                    other => {
-                        let inner = slice_with_edits(code, other.span(), &mut expr_edits);
+                        },
+                        c.span,
+                    ),
+                    ExportDefaultDeclarationKind::TSInterfaceDeclaration(_) => (Out::Drop, span),
+                    other => (
                         if default_dead {
                             // `export default <expr>` with a dead export: drop
                             // the assignment; keep the expression itself only
                             // when evaluating it has an observable effect.
                             if other.as_expression().is_none_or(pure_expr) {
-                                String::new()
+                                Out::Drop
                             } else {
-                                format!("{inner};")
+                                Out::wrap("", ";")
                             }
                         } else {
-                            format!("exports.default={inner};")
-                        }
-                    }
+                            Out::wrap("exports.default=", ";")
+                        },
+                        other.span(),
+                    ),
                 };
-                stmt_edits.push(Edit {
-                    start: span.start,
-                    end: span.end,
-                    text,
-                });
+                out.push(&mut stmt_edits, span, inner_span);
+
             }
 
             _ => {}
         }
     }
 
-    // Collapse export getters into __pp.live calls appended at module end.
+    // Collapse export getters into one __pp.live call. It runs first in the
+    // factory, as ESM bindings exist before the module body runs: an
+    // exported function declaration is callable from a cycle before its
+    // module has evaluated, and an exported `let`/`const` read too early
+    // throws (TDZ), as it does natively (goal 157).
+    let mut live_block: Option<String> = None;
     if !export_getters.is_empty() {
         let mut s = String::from("__pp.live(exports");
         for (name, local) in export_getters {
-            s.push_str(&format!(",{},function(){{return {local}}}", js_str(&name)));
+            // `import { x } from …; export { x }` re-exports the live binding.
+            let read = import_access.get(&local).cloned().unwrap_or(local);
+            s.push_str(&format!(",{},function(){{return {read}}}", js_str(&name)));
         }
         s.push_str(");");
-        tail_statements.push(s);
+        live_block = Some(s);
     }
 
     // Insertion point for hoisted imports: after the directive prologue.
     let insert_pos = program.directives.last().map(|d| d.span.end).unwrap_or(0);
     let mut prologue = String::new();
-    prologue.push_str("\nvar __pp_meta={url:\"\",env:{MODE:\"production\",DEV:!1,PROD:!0,SSR:!1,BASE_URL:\"/\"}};\n");
+    // `import.meta.url`: the page (or worker) URL in a browser, so
+    // `new URL("/src/x.js", import.meta.url)` has a valid same-origin base
+    // (goal 162); server chunks replace it with their own module URL.
+    prologue.push_str("\nvar __pp_meta={url:typeof location<\"u\"?location.href:\"\",env:{MODE:\"production\",DEV:!1,PROD:!0,SSR:!1,BASE_URL:\"/\"}};\n");
     if is_esm {
-        prologue.push_str("Object.defineProperty(exports,\"__esModule\",{value:!0});\n");
+        // `module.esm` tells interop helpers this is real ESM, not CommonJS
+        // that sets `__esModule` (goal 156).
+        prologue.push_str("Object.defineProperty(exports,\"__esModule\",{value:!0});module.esm=!0;\n");
     }
-    for imp in &hoisted_imports {
+    if let Some(live) = &live_block {
+        prologue.push_str(live);
+        prologue.push('\n');
+    }
+    for imp in import_starts.iter().chain(&import_awaits).chain(&import_binds) {
         prologue.push_str(imp);
         prologue.push('\n');
     }
@@ -908,110 +1317,76 @@ where
         end: insert_pos,
         text: prologue,
     });
-    let tail = tail_statements.concat();
-    if !tail.is_empty() {
-        stmt_edits.push(Edit {
-            start: code.len() as u32,
-            end: code.len() as u32,
-            text: format!("\n{tail}"),
-        });
-    }
 
     expr_edits.extend(stmt_edits);
+    let (body, shifts) = apply_edits_tracked(code, expr_edits);
     Lowered {
-        body: apply_edits(code, expr_edits),
+        body,
         is_esm,
         lowered: true,
-        has_top_level_await,
+        has_top_level_await: has_top_level_await || awaits_import,
+        shifts,
     }
 }
 
-/// Build the `__pp.req(...)` import statements for an `ImportDeclaration`.
-fn import_stmt(specs: Option<&[ImportDeclarationSpecifier]>, key: &str, tmp: &mut usize) -> String {
-    let req = format!("__pp.req({})", js_str(key));
-    let specs = match specs {
-        None => return format!("{req};"),
-        Some([]) => return format!("{req};"),
-        Some(s) => s,
-    };
-
-    let mut default: Option<String> = None;
-    let mut namespace: Option<String> = None;
-    let mut named: Vec<(String, String, bool)> = Vec::new(); // (imported, local, imported_is_str)
-
-    for s in specs {
-        match s {
-            ImportDeclarationSpecifier::ImportDefaultSpecifier(d) => {
-                default = Some(d.local.name.to_string());
+/// Goal 156: does lowering `code` need the interop helpers — a namespace
+/// import, or (in Node-interop mode) a default import?
+pub fn needs_interop_helpers(code: &str, node_interop: bool) -> bool {
+    let b = code.as_bytes();
+    let mut from = 0;
+    while let Some(i) = code[from..].find("import") {
+        let at = from + i;
+        from = at + 6;
+        if at > 0 && (b[at - 1].is_ascii_alphanumeric() || b[at - 1] == b'_' || b[at - 1] == b'$' || b[at - 1] == b'.') {
+            continue;
+        }
+        let rest = code[at + 6..].trim_start();
+        match rest.as_bytes().first() {
+            Some(b'*') => return true,
+            Some(c) if node_interop && (c.is_ascii_alphabetic() || *c == b'_' || *c == b'$') => {
+                // `import x from` / `import x, {…} from` (not `import type`)
+                let word: String = rest.chars().take_while(|c| c.is_alphanumeric() || *c == '_' || *c == '$').collect();
+                if word != "type" && word != "from" {
+                    return true;
+                }
             }
-            ImportDeclarationSpecifier::ImportNamespaceSpecifier(n) => {
-                namespace = Some(n.local.name.to_string());
-            }
-            ImportDeclarationSpecifier::ImportSpecifier(i) => {
-                let (imported, is_str) = match &i.imported {
-                    ModuleExportName::IdentifierName(n) => (n.name.to_string(), false),
-                    ModuleExportName::IdentifierReference(n) => (n.name.to_string(), false),
-                    ModuleExportName::StringLiteral(l) => (l.value.to_string(), true),
-                };
-                named.push((imported, i.local.name.to_string(), is_str));
-            }
+            Some(b'{') if node_interop && rest.contains("default") => return true,
+            _ => {}
         }
     }
+    false
+}
 
-    // Does any named specifier import the `default` binding?
-    let has_default_named = named.iter().any(|(i, _, _)| i == "default");
-    let needs_tmp = (default.is_some() || namespace.is_some() || has_default_named)
-        && !named.is_empty()
-        || (default.is_some() && namespace.is_some());
-
-    let mut out = String::new();
-    let req_target = if needs_tmp {
-        let t = format!("__pp_i{tmp}");
-        *tmp += 1;
-        out.push_str(&format!("var {t}={req};"));
-        t
-    } else {
-        String::new()
-    };
-    let base = if needs_tmp {
-        req_target.clone()
-    } else {
-        req.clone()
-    };
-
-    if let Some(d) = default {
-        out.push_str(&format!("const {d}=__pp.d({base});"));
+/// Goal 157: does `code` have a top-level `await`, and which specifiers
+/// does it import statically (`import`, `export … from`)? `None` when the
+/// code has no `await` at all (the common case, no parse needed) or does not
+/// parse.
+pub fn async_scan(code: &str) -> (bool, Vec<String>) {
+    let allocator = Allocator::default();
+    let ParserReturn { program, panicked, .. } =
+        Parser::new(&allocator, code, SourceType::mjs()).parse();
+    if panicked {
+        return (false, Vec::new());
     }
-    if let Some(n) = namespace {
-        out.push_str(&format!("const {n}={base};"));
-    }
-    // Remaining named specifiers.
-    let rest: Vec<&(String, String, bool)> =
-        named.iter().filter(|(i, _, _)| i != "default").collect();
-    if has_default_named {
-        // `import { default as d }` → the default export.
-        for (_, local, _) in named.iter().filter(|(i, _, _)| i == "default") {
-            out.push_str(&format!("const {local}=__pp.d({base});"));
+    let tla = code.contains("await") && has_top_level_await(&program);
+    let mut specs = Vec::new();
+    for stmt in &program.body {
+        match stmt {
+            Statement::ImportDeclaration(d) if d.import_kind != ImportOrExportKind::Type => {
+                specs.push(d.source.value.to_string())
+            }
+            Statement::ExportAllDeclaration(d) if d.export_kind != ImportOrExportKind::Type => {
+                specs.push(d.source.value.to_string())
+            }
+            Statement::ExportNamedDeclaration(d) if d.export_kind != ImportOrExportKind::Type => {
+                if let Some(src) = &d.source {
+                    specs.push(src.value.to_string())
+                }
+            }
+            _ => {}
         }
     }
-    if !rest.is_empty() {
-        let mut destructure = String::from("const{");
-        for (i, (imported, local, is_str)) in rest.iter().enumerate() {
-            if i > 0 {
-                destructure.push(',');
-            }
-            if *is_str {
-                destructure.push_str(&format!("{}:{}", js_str(imported), local));
-            } else if imported == local {
-                destructure.push_str(local);
-            } else {
-                destructure.push_str(&format!("{imported}:{local}"));
-            }
-        }
-        destructure.push_str(&format!("}}={base};"));
-        out.push_str(&destructure);
-    }
-    out
+    (tla, specs)
 }
 
 /// Wrap a lowered module body in its `__pp.def` registration.
@@ -1264,9 +1639,35 @@ mod tests {
         }
         assert_eq!(runtime_prelude_v3(true, true), RUNTIME_PRELUDE_V3);
         // The client runtime without lazy loading is the smallest variant.
-        let min =
-            crate::compression::brotli_bytes(runtime_prelude_v3(false, false).as_bytes()).len();
+        // The client runtime without lazy loading, async modules or
+        // interop helpers is the smallest variant.
+        let min = crate::compression::brotli_bytes(
+            runtime_prelude_v3_with(false, false, false, false).as_bytes(),
+        )
+        .len();
         assert!(min < 512, "{min} bytes brotli");
+        let small = runtime_prelude_v3_with(false, false, false, false);
+        assert!(!small.contains("P.reqa") && !small.contains("P.ns=") && !small.contains("P.dn="), "{small}");
+        assert!(oxc::parser::Parser::new(&oxc::allocator::Allocator::default(), &small, oxc::span::SourceType::mjs())
+            .parse()
+            .diagnostics
+            .is_empty());
+    }
+
+    #[test]
+    fn edits_inside_a_dropped_range_do_not_leave_fragments() {
+        let code = "function b(){return 1}export function c(){return a()}";
+        let start = code.find("export function c").unwrap() as u32;
+        let a = code.find("a()").unwrap() as u32;
+        let out = apply_edits(
+            code,
+            vec![
+                Edit { start: a, end: a + 1, text: "(0,__pp_i0.a)".into() },
+                Edit { start, end: code.len() as u32, text: String::new() },
+                Edit { start: code.len() as u32, end: code.len() as u32, text: ";x".into() },
+            ],
+        );
+        assert_eq!(out, "function b(){return 1};x");
     }
 
     #[test]

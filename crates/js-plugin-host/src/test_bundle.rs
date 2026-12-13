@@ -196,8 +196,7 @@ fn compile_module(path: &Path, config: &PledgeConfig) -> Result<(String, Vec<Str
         | ModuleKind::TypeScript
         | ModuleKind::Jsx
         | ModuleKind::Tsx
-        | ModuleKind::Worker
-        | ModuleKind::WebComponent => {
+        | ModuleKind::Worker => {
             let out = pledgepack_core::transform::transform(
                 &text,
                 kind,

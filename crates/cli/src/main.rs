@@ -18,7 +18,7 @@ static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 #[global_allocator]
 static GLOBAL: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use camino::Utf8PathBuf;
 use clap::{Parser, Subcommand};
 use pledgepack_core::compression;
@@ -43,6 +43,7 @@ use tracing_subscriber::EnvFilter;
 /// templates (cached and from-scratch) without hunting through string literals.
 mod contract;
 mod contract_v3;
+mod crash;
 mod env_cmds;
 mod redact;
 
@@ -327,10 +328,10 @@ enum Commands {
         #[arg(long)]
         env: Option<String>,
 
-        /// GraphQL code generation (#116)
-        /// Generates TypeScript types from .graphql schema files
+        /// Make no network request: the remote cache and webhooks are off
+        /// (also `build.offline` or `PLEDGE_OFFLINE=1`)
         #[arg(long)]
-        codegen: bool,
+        offline: bool,
     },
 
     /// Preview a production build with compression
@@ -383,9 +384,11 @@ enum Commands {
         #[arg(long)]
         force: bool,
 
-        /// Skip framework detection, use this framework
-        #[arg(long)]
-        framework: Option<String>,
+        /// Skip framework detection, use this framework (react, vue,
+        /// svelte, …). Not `--framework`: that global flag picks the build
+        /// adapter, and sharing its name panicked in clap (goal 166 fuzz).
+        #[arg(long = "use-framework", value_name = "FRAMEWORK")]
+        use_framework: Option<String>,
     },
 
     /// Diagnose build issues, config problems, and performance bottlenecks
@@ -410,6 +413,19 @@ enum Commands {
         /// Generate interactive dependency graph instead of treemap (#104)
         #[arg(long)]
         graph: bool,
+
+        /// Report on a CONTRACT-V3 build instead of rebuilding: read this
+        /// manifest v3 (`.pledge/__pledge_ps_manifest.json`) and its chunks
+        #[arg(long)]
+        manifest: Option<PathBuf>,
+
+        /// With --manifest: write the treemap HTML here instead of serving it
+        #[arg(long)]
+        out: Option<PathBuf>,
+
+        /// With --manifest: print the report data as JSON
+        #[arg(long)]
+        json: bool,
     },
 
     /// Run tests (Vitest-compatible API)
@@ -521,6 +537,18 @@ enum Commands {
         version: Option<String>,
     },
 
+    /// Explain why a module is in its client chunk: the chunk, and the
+    /// import chain from every entry point that loads it (needs --policy
+    /// with a schema_version 2 build policy)
+    Explain {
+        /// Module path, relative to the project root
+        module: PathBuf,
+
+        /// Print the explanation as JSON
+        #[arg(long)]
+        json: bool,
+    },
+
     /// Verify a build output directory against its signed .pledge-manifest.json
     /// (SECURITY-100 goal 10) — recomputes sha256 for every file and checks
     /// the Ed25519 signature against PLEDGE_DIST_TRUSTED_KEYS
@@ -586,6 +614,10 @@ enum PluginAction {
 
     /// List installed PledgePack plugins
     List,
+
+    /// Pin the configured plugins by hash in pledge-plugins.lock; builds
+    /// then refuse a plugin that changed or is not listed
+    Lock,
 
     /// Scaffold a new plugin project (#68)
     Create {
@@ -674,6 +706,9 @@ enum CacheAction {
     Clear,
     /// Show cache statistics
     Stats,
+    /// Write a fresh local integrity key and remove everything MAC'd under
+    /// the old one (packs, module graph, OSV results)
+    RotateKey,
 }
 
 /// Frameworks removed in 0.5.0 (ROADMAP goals 21-24).
@@ -719,11 +754,61 @@ fn validate_project_name(name: &str) -> anyhow::Result<()> {
 /// npm postinstall refuses binaries without a verified cosign signature.
 const SELF_UPDATE_ENV: &[(&str, &str)] = &[("PLEDGE_REQUIRE_SIGNATURE", "1")];
 
+/// The error for a side command that is not built into this binary
+/// (ROADMAP goal 25).
+#[cfg(not(feature = "extras"))]
+fn extras_not_built(command: &str) -> anyhow::Error {
+    anyhow::anyhow!(
+        "`pledge {command}` is not built into this binary: the playground, dashboard, \
+         visual regression, i18n and the test runner are optional since 0.6.0. \
+         Install a build with them: `cargo install pledgepack-cli --features extras`"
+    )
+}
+
+/// ROADMAP-2 goal 175: every release archive under `dir` that postinstall
+/// kept with its Sigstore bundle (`<archive>.sigstore.json`) must be
+/// included in a trusted transparency log. Finding none is an error.
+fn verify_installed_release(dir: &std::path::Path) -> Result<usize> {
+    let trusted = pledgepack_core::transparency::trusted_logs_from_env()?;
+    let mut checked = 0;
+    let mut stack = vec![dir.to_path_buf()];
+    while let Some(d) = stack.pop() {
+        for e in std::fs::read_dir(&d).into_iter().flatten().flatten() {
+            let p = e.path();
+            if p.is_dir() {
+                stack.push(p);
+                continue;
+            }
+            let name = p.to_string_lossy();
+            let Some(archive) = name.strip_suffix(".sigstore.json") else {
+                continue;
+            };
+            let bundle = std::fs::read_to_string(&p)?;
+            let bytes = std::fs::read(archive)
+                .with_context(|| format!("{archive}: the archive its bundle names is missing"))?;
+            let r = pledgepack_core::transparency::verify_bundle(&bundle, &bytes, &trusted)
+                .with_context(|| pledgepack_core::display_path(std::path::Path::new(archive)))?;
+            tracing::info!("{archive}: in {} at index {}", r.log_origin, r.log_index);
+            checked += 1;
+        }
+    }
+    if checked == 0 {
+        anyhow::bail!(
+            "no release archive with a transparency-log bundle under {}",
+            pledgepack_core::display_path(dir)
+        );
+    }
+    Ok(checked)
+}
+
 /// `--profile` output path (goal 147).
 static PROFILE_OUT: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
 
 #[tokio::main]
 async fn main() {
+    // ROADMAP-2 goal 195: a panic writes a redacted local crash report.
+    crash::install();
+    crash::maybe_force_panic();
     // `run()`'s future is large (every subcommand's locals); keep it on the
     // heap so debug builds don't overflow Windows' 1 MiB main-thread stack.
     let result = Box::pin(run()).await;
@@ -795,6 +880,32 @@ async fn run() -> Result<()> {
     }
     let root = cli.root.unwrap_or_else(|| Utf8PathBuf::from("."));
     let root_path = root.as_std_path().to_path_buf();
+    // ROADMAP goal 197: `migrate` removes config keys retired since 0.5.0
+    // before the config is loaded (loading refuses them).
+    let mut retired_keys = 0usize;
+    if let Commands::Migrate { dry_run } = &cli.command {
+        // ROADMAP goal 30: one config surface — legacy file names first.
+        for line in pledgepack_core::migrate::rename_legacy_config(&root_path, *dry_run)? {
+            println!("  \x1b[32m✓\x1b[0m {line}");
+            retired_keys += 1;
+        }
+        for line in pledgepack_core::migrate::retire_keys(&root_path, *dry_run)? {
+            println!("  \x1b[32m✓\x1b[0m {line}");
+            retired_keys += 1;
+        }
+        if *dry_run
+            && PledgeConfig::find_config_file(&root_path).is_some_and(|p| {
+                std::fs::read_to_string(&p).is_ok_and(|c| {
+                    pledgepack_core::migrate::RETIRED_KEYS
+                        .iter()
+                        .any(|(k, _, _)| c.contains(&format!("\"{k}\"")))
+                })
+            })
+        {
+            println!("\n  \x1b[90mDry run — no files written\x1b[0m\n");
+            return Ok(());
+        }
+    }
     let cli_config_path = cli.config.as_ref().map(|p| p.as_std_path().to_path_buf());
     let (mut config, config_issues) = if let Some(config_path) = cli.config {
         PledgeConfig::load_file_checked(config_path.as_std_path())?
@@ -829,6 +940,15 @@ async fn run() -> Result<()> {
         contract::apply_policy_to_config(&mut config, pol);
     }
 
+    // ROADMAP goal 30: legacy config file names still load, with a warning.
+    if matches!(cli.command, Commands::Build { .. } | Commands::Dev { .. })
+        && let Some(w) = cli_config_path
+            .clone()
+            .or_else(|| PledgeConfig::find_config_file(&config.root))
+            .and_then(|p| PledgeConfig::legacy_config_warning(&p))
+    {
+        eprintln!("warning: {w}");
+    }
     // Unknown / misspelled config keys: a warning by default, an error under
     // `strict` / `--strict`. `pledge config` reports them itself.
     if !config_issues.is_empty()
@@ -1011,9 +1131,19 @@ async fn run() -> Result<()> {
             verify,
             check_budgets,
             env,
-            codegen,
             type_check,
+            offline,
         } => {
+            // ROADMAP goal 40: offline builds; otherwise name every network
+            // input the config declares.
+            if offline || std::env::var("PLEDGE_OFFLINE").is_ok_and(|v| v == "1" || v == "true") {
+                config.build.offline = true;
+                println!("  \x1b[90moffline: no network requests (remote cache and webhooks off)\x1b[0m");
+            } else {
+                for input in config.network_inputs() {
+                    println!("  \x1b[90mnetwork input: {input}\x1b[0m");
+                }
+            }
             if let Some(out) = out_dir {
                 let out = out.into_std_path_buf();
                 // A `--out` given on the command line is relative to the cwd.
@@ -1061,69 +1191,6 @@ async fn run() -> Result<()> {
                 );
             }
 
-            // Feature 116: GraphQL code generation
-            if codegen {
-                if let Some(ref gql_cfg) = config.graphql {
-                    if !gql_cfg.schema.is_empty() {
-                        let schema_path = config.root.join(&gql_cfg.schema);
-                        if schema_path.exists() {
-                            let schema_source = std::fs::read_to_string(&schema_path)?;
-                            let codegen_cfg = pledgepack_core::advanced::GraphqlCodegenConfig {
-                                schema: gql_cfg.schema.clone(),
-                                output: gql_cfg.output.clone(),
-                                typescript: true,
-                                react_hooks: gql_cfg.react_hooks,
-                            };
-                            let types = pledgepack_core::advanced::generate_graphql_types(
-                                &schema_source,
-                                &codegen_cfg,
-                            )?;
-                            let out_dir = config.root.join(&gql_cfg.output);
-                            std::fs::create_dir_all(&out_dir)?;
-                            std::fs::write(out_dir.join("graphql-types.ts"), &types)?;
-                            println!(
-                                "  \x1b[32m✓\x1b[0m GraphQL types generated → {}/graphql-types.ts",
-                                gql_cfg.output
-                            );
-                        } else {
-                            println!(
-                                "  \x1b[33m⚠\x1b[0m GraphQL schema not found: {}",
-                                pledgepack_core::display_path(&schema_path)
-                            );
-                        }
-                    } else {
-                        println!("  \x1b[33m⚠\x1b[0m GraphQL schema path not configured");
-                    }
-                } else {
-                    println!(
-                        "  \x1b[33m⚠\x1b[0m GraphQL config not set — add `graphql: {{ schema: 'schema.graphql' }}` to pledge.config.ts"
-                    );
-                }
-            }
-
-            // Feature 115: Module federation bootstrap
-            if let Some(ref fed_cfg) = config.federation
-                && let Some(parsed) = pledgepack_core::advanced::parse_federation_config(fed_cfg)
-            {
-                // Remote containers are import()ed into the page's origin —
-                // plain-HTTP remote code is a trivial MITM-to-XSS. HTTPS or
-                // same-origin paths only (SECURITY-100 goal 9).
-                for (name, remote) in &parsed.remotes {
-                    pledgepack_core::advanced::validate_remote_url(name, &remote.url)?;
-                }
-                let bootstrap =
-                    pledgepack_core::advanced::generate_federation_host_bootstrap(&parsed);
-                let bootstrap_path = config.out_dir.join("__pledge_federation__.js");
-                // Write after build — store for now
-                std::fs::create_dir_all(&config.out_dir)?;
-                std::fs::write(&bootstrap_path, &bootstrap)?;
-                tracing::info!(
-                    "Module federation: host '{}' with {} remotes",
-                    parsed.name,
-                    parsed.remotes.len()
-                );
-            }
-
             // Load JS plugins (signature/capability policy enforced) and run
             // their `buildStart` hooks BEFORE the build so they can prepare
             // state the build depends on.
@@ -1157,6 +1224,12 @@ async fn run() -> Result<()> {
                     .find(|p| !std::path::Path::new(p.as_str()).is_file())
                 {
                     anyhow::bail!("Configured plugin not found: {missing}");
+                }
+                // ROADMAP-2 goal 184: pinned plugins must match the lockfile.
+                if let pledgepack_core::plugin_lock::LockStatus::Verified(n) =
+                    pledgepack_core::plugin_lock::check_plugin_lock(&config.root, &config.plugins)?
+                {
+                    println!("  \x1b[32m✓\x1b[0m {n} plugin(s) match pledge-plugins.lock");
                 }
                 host.load_plugins(&plugin_paths).map_err(|e| {
                     anyhow::anyhow!(
@@ -1288,6 +1361,7 @@ async fn run() -> Result<()> {
             let entry_ids = engine.entry_ids();
             let mut optimizer = pledgepack_optimizer::Optimizer::new();
             let chunks = {
+                let _phase = pledgepack_core::profile::phase("optimize");
                 let graph_guard = engine.graph();
                 optimizer.optimize_with_config(
                     &entry_ids,
@@ -1399,7 +1473,10 @@ async fn run() -> Result<()> {
                 }
             }
 
-            engine.emit_with_chunks_hooks(&emit_chunks, plugin_hooks)?;
+            {
+                let _phase = pledgepack_core::profile::phase("emit_chunks");
+                engine.emit_with_chunks_hooks(&emit_chunks, plugin_hooks)?;
+            }
             let emit_ms = emit_start.elapsed().as_millis();
             pb.inc(1);
 
@@ -1559,7 +1636,8 @@ async fn run() -> Result<()> {
             };
             // History lives in the cache dir, never under the out dir: it
             // holds wall-clock data that would break reproducible builds.
-            let _ = pledgepack_core::telemetry::record_build(
+            #[cfg(feature = "extras")]
+            let _ = pledgepack_extras::telemetry::record_build(
                 &config.root.join(&config.cache.dir),
                 total_ms,
                 result.modules_built,
@@ -1572,7 +1650,7 @@ async fn run() -> Result<()> {
             );
 
             // Send build webhook (#105)
-            if config.webhooks.enabled {
+            if config.webhooks.enabled && !config.build.offline {
                 let event = pledgepack_core::webhooks::BuildEvent {
                     event: "build.complete".to_string(),
                     success: true,
@@ -1751,8 +1829,13 @@ async fn run() -> Result<()> {
                     println!("  \x1b[32m✓ SRI\x1b[0m integrity hashes injected into HTML");
                 }
 
-                if sec_cfg.csp == "auto" && html_path.exists() {
-                    let html = std::fs::read_to_string(&html_path)?;
+                if (sec_cfg.csp == "auto" || sec_cfg.csp == "strict-dynamic") && html_path.exists() {
+                    let mut html = std::fs::read_to_string(&html_path)?;
+                    // Goal 177: one hashed bootstrap loads the scripts.
+                    if sec_cfg.csp == "strict-dynamic" {
+                        html = pledgepack_core::security::strict_dynamic_bootstrap(&html);
+                        std::fs::write(&html_path, &html)?;
+                    }
                     // Inline `on*=` handlers can't run under CSP without
                     // 'unsafe-inline' — strict refuses to ship them, other
                     // presets warn loudly (SECURITY-100 goal 8).
@@ -1895,6 +1978,19 @@ async fn run() -> Result<()> {
                     "  \x1b[32m✓\x1b[0m Built {} modules ({} cached) in {}ms\n",
                     result.modules_built, result.modules_cached, total_ms
                 );
+            }
+            // ROADMAP-2 goal 127: identical copies are bundled once; a
+            // package bundled in several versions is reported.
+            for (name, versions) in engine.duplicate_package_versions() {
+                let list = versions
+                    .iter()
+                    .map(|(v, dir)| {
+                        let dir = dir.strip_prefix(&config.root).unwrap_or(dir);
+                        format!("{v} ({})", pledgepack_core::normalize_path(dir))
+                    })
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                eprintln!("  \x1b[33m⚠\x1b[0m Package {name} is bundled in {} versions: {list}", versions.len());
             }
 
             // Watch mode: monitor files and rebuild on change with debounce
@@ -2854,9 +2950,12 @@ export default defineConfig({
             }
         }
 
-        Commands::Init { force, framework } => {
+        Commands::Init {
+            force,
+            use_framework,
+        } => {
             let root = config.root.as_path();
-            let framework_override = framework.clone();
+            let framework_override = use_framework.clone();
 
             // Check if pledge.config.ts already exists
             let config_exists = root.join("pledge.config.ts").exists()
@@ -2874,7 +2973,7 @@ export default defineConfig({
             let detection = detect::detect_project(root);
 
             let framework_name =
-                framework.unwrap_or_else(|| detection.framework.as_str().to_string());
+                use_framework.unwrap_or_else(|| detection.framework.as_str().to_string());
 
             println!("\n  \x1b[36mpledgepack init\x1b[0m — adding Pledgepack to your project\n");
             println!("  \x1b[90mDetected:\x1b[0m");
@@ -3201,6 +3300,9 @@ export default defineConfig({
                         );
                     }
                 }
+                Err(_) if retired_keys > 0 => {
+                    println!("\n  \x1b[32m✓\x1b[0m Config updated; no other bundler config to migrate\n");
+                }
                 Err(e) => {
                     eprintln!("\n  \x1b[31m✗\x1b[0m {}\n", e);
                     eprintln!(
@@ -3396,6 +3498,15 @@ export default defineConfig({
                     println!("\n  \x1b[90mNo cache directory\x1b[0m\n");
                 }
             }
+            CacheAction::RotateKey => {
+                let cache_dir = config.root.join(&config.cache.dir);
+                let report = pledgepack_cache::rotate_local_integrity_key(&cache_dir)?;
+                println!(
+                    "\n  \x1b[32m✓\x1b[0m New cache key for {}\n  Invalidated {} file(s) signed with the old key\n",
+                    pledgepack_core::display_path(&cache_dir),
+                    report.invalidated.len()
+                );
+            }
         },
 
         Commands::Bench {
@@ -3489,7 +3600,41 @@ export default defineConfig({
             );
         }
 
-        Commands::Analyze { port, graph } => {
+        Commands::Analyze {
+            port,
+            graph,
+            manifest,
+            out,
+            json,
+        } => {
+            // ROADMAP-2 goal 192: the report of a CONTRACT-V3 build, from
+            // its manifest v3, raw and brotli.
+            if let Some(manifest) = manifest {
+                let report = pledgepack_core::bundle_report::report_from_manifest(&manifest)?;
+                if json {
+                    println!("{}", serde_json::to_string_pretty(&report)?);
+                    return Ok(());
+                }
+                let out = out.unwrap_or_else(|| {
+                    manifest
+                        .parent()
+                        .unwrap_or(std::path::Path::new("."))
+                        .join("bundle-report.html")
+                });
+                std::fs::write(&out, pledgepack_core::bundle_report::render_html(&report))?;
+                println!(
+                    "  \x1b[32m✓\x1b[0m bundle report: {} ({} files, {} routes; {} bytes raw, {} brotli)",
+                    pledgepack_core::display_path(&out),
+                    report.files.len(),
+                    report.routes.len(),
+                    report.totals.raw,
+                    report.totals.brotli
+                );
+                return Ok(());
+            }
+            if out.is_some() || json {
+                anyhow::bail!("--out and --json need --manifest <path to manifest v3>");
+            }
             println!("\n  \x1b[36mpledgepack analyze\x1b[0m — analyzing bundle...\n");
 
             // Same build + analysis as `pledge why` (production, minified).
@@ -3542,6 +3687,8 @@ export default defineConfig({
             visual,
             update_baselines,
         } => {
+            #[cfg(feature = "extras")]
+            {
             println!("\n  \x1b[36mpledgepack test\x1b[0m — running tests...\n");
 
             // `-p` overrides the configured `test.include` patterns.
@@ -3668,7 +3815,7 @@ export default defineConfig({
             if visual {
                 println!("  \x1b[36mVisual regression testing\x1b[0m — screenshot comparison\n");
 
-                let vr_config = pledgepack_core::visual_regression::VisualRegressionConfig {
+                let vr_config = pledgepack_extras::visual_regression::VisualRegressionConfig {
                     enabled: true,
                     update_baselines,
                     ..Default::default()
@@ -3677,17 +3824,17 @@ export default defineConfig({
                 // Use dev server port for capturing screenshots
                 let port = config.dev_server.port;
 
-                match pledgepack_core::visual_regression::run_visual_tests(&vr_config, port) {
+                match pledgepack_extras::visual_regression::run_visual_tests(&vr_config, port) {
                     Ok(report) => {
                         print!(
                             "\n{}",
-                            pledgepack_core::visual_regression::format_visual_report(&report)
+                            pledgepack_extras::visual_regression::format_visual_report(&report)
                         );
 
                         if report.failed > 0 {
                             // Generate HTML report
                             let html =
-                                pledgepack_core::visual_regression::generate_visual_html_report(
+                                pledgepack_extras::visual_regression::generate_visual_html_report(
                                     &report,
                                 );
                             let report_path =
@@ -3880,18 +4027,26 @@ export default defineConfig({
                 axum::serve(listener, app).await?;
             }
         }
+            #[cfg(not(feature = "extras"))]
+            {
+                let _ = (&config, pattern, watch, ui, visual, update_baselines);
+                return Err(extras_not_built("test"));
+            }
+        }
 
         Commands::Dashboard { port } => {
+            #[cfg(feature = "extras")]
+            {
             let port = port.unwrap_or(4300);
             println!("\n  \x1b[36mpledge dashboard\x1b[0m — build telemetry\n");
 
-            let mut history = pledgepack_core::telemetry::BuildHistory::load(
+            let mut history = pledgepack_extras::telemetry::BuildHistory::load(
                 &config.root.join(&config.cache.dir),
             )?;
             if history.builds.is_empty() {
                 // Pre-0.5.1 builds wrote history to `.pledge/history.json`.
                 history =
-                    pledgepack_core::telemetry::BuildHistory::load(&config.root.join(".pledge"))?;
+                    pledgepack_extras::telemetry::BuildHistory::load(&config.root.join(".pledge"))?;
             }
 
             if history.builds.is_empty() {
@@ -3921,7 +4076,7 @@ export default defineConfig({
                 );
             }
 
-            let html_output = pledgepack_core::telemetry::generate_dashboard_html(&history);
+            let html_output = pledgepack_extras::telemetry::generate_dashboard_html(&history);
             println!("\n  \x1b[90mDashboard: http://localhost:{}\x1b[0m\n", port);
 
             let app = axum::Router::new().route(
@@ -3934,6 +4089,12 @@ export default defineConfig({
             let addr = format!("127.0.0.1:{}", port);
             let listener = tokio::net::TcpListener::bind(&addr).await?;
             axum::serve(listener, app).await?;
+        }
+            #[cfg(not(feature = "extras"))]
+            {
+                let _ = (&config, port);
+                return Err(extras_not_built("dashboard"));
+            }
         }
 
         Commands::GenerateEnvTypes => {
@@ -4069,9 +4230,17 @@ export default defineConfig({
         }
 
         Commands::Playground { port } => {
+            #[cfg(feature = "extras")]
+            {
             let port = port.unwrap_or(8080);
             println!("\n  \x1b[36mpledge playground\x1b[0m — interactive transform REPL\n");
-            pledgepack_core::playground::serve_playground(port)?;
+            pledgepack_extras::playground::serve_playground(port)?;
+        }
+            #[cfg(not(feature = "extras"))]
+            {
+                let _ = (&config, port);
+                return Err(extras_not_built("playground"));
+            }
         }
 
         Commands::Plugin { action } => match action {
@@ -4099,6 +4268,19 @@ export default defineConfig({
                 println!("\n  \x1b[36mpledge plugin install\x1b[0m\n");
                 if let Err(e) = pledgepack_core::plugin_registry::install_plugin(&name, dev) {
                     anyhow::bail!("Install failed: {}", e);
+                }
+            }
+            PluginAction::Lock => {
+                if config.plugins.is_empty() {
+                    println!("No plugins configured; nothing to lock.");
+                } else {
+                    let path =
+                        pledgepack_core::plugin_lock::write_plugin_lock(&config.root, &config.plugins)?;
+                    println!(
+                        "  \x1b[32m✓\x1b[0m pinned {} plugin(s) in {}",
+                        config.plugins.len(),
+                        path.display()
+                    );
                 }
             }
             PluginAction::List => {
@@ -4422,6 +4604,21 @@ export default defineConfig({
                 }
                 let status = cmd.status();
                 if status.map(|s| s.success()).unwrap_or(false) {
+                    // ROADMAP-2 goal 175: the binary being replaced checks
+                    // that the new archive is in a trusted transparency log.
+                    let root = std::process::Command::new(npm_bin)
+                        .args(["root", "-g"])
+                        .output()
+                        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+                        .unwrap_or_default();
+                    let pkg_bin = PathBuf::from(root).join("pledgepack").join("bin");
+                    let n = verify_installed_release(&pkg_bin).map_err(|e| {
+                        anyhow::anyhow!(
+                            "pledgepack@{target_version} was installed but failed the transparency-log check: {e:#}. \
+                             Do not run it; reinstall a release whose inclusion verifies"
+                        )
+                    })?;
+                    println!("  \x1b[32m✓\x1b[0m transparency log: {n} archive(s) included");
                     println!(
                         "\n  \x1b[32m✓\x1b[0m Updated to pledgepack@{}\n",
                         target_version
@@ -4442,6 +4639,20 @@ export default defineConfig({
             println!("    cargo:  cargo install pledgepack\n");
         }
 
+        Commands::Explain { module, json } => {
+            let pol = policy.as_ref().filter(|p| p.is_v2()).ok_or_else(|| {
+                anyhow::anyhow!(
+                    "`pledge explain` needs a schema_version 2 build policy: \
+                     pass --policy <file> (PledgeStack writes .pledge/build-policy.json)"
+                )
+            })?;
+            let x = contract_v3::explain(&config, pol, &module)?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&x)?);
+            } else {
+                print!("{}", contract_v3::render_explanation(&x));
+            }
+        }
         Commands::VerifyDist {
             dir,
             against: Some(other),
@@ -4485,7 +4696,10 @@ export default defineConfig({
                     eprintln!("  \x1b[33m⚠ extra (not in manifest):\x1b[0m {}", f);
                 }
                 match report.signature_valid {
-                    Some(true) => println!("  \x1b[32m✓\x1b[0m signature valid"),
+                    Some(true) => match &report.signer_key_id {
+                        Some(id) => println!("  \x1b[32m✓\x1b[0m signature valid (key {id})"),
+                        None => println!("  \x1b[32m✓\x1b[0m signature valid"),
+                    },
                     Some(false) => {
                         eprintln!("  \x1b[31m✗\x1b[0m signature INVALID");
                         failed = true;
@@ -4912,6 +5126,30 @@ mod tests {
     use super::*;
     use clap::Parser;
 
+    /// ROADMAP-2 goal 166: clap's own consistency checks (unique long
+    /// names across global and local flags, valid defaults, …). `init`
+    /// once declared a local `--framework` next to the global one, and any
+    /// `pledge init --framework x` panicked.
+    #[test]
+    fn cli_definition_passes_clap_debug_assert() {
+        use clap::CommandFactory;
+        Cli::command().debug_assert();
+    }
+
+    #[test]
+    fn init_takes_a_framework_override_without_shadowing_the_global_flag() {
+        let cli = Cli::try_parse_from(["pledge", "init", "--force", "--use-framework", "react"]).unwrap();
+        match cli.command {
+            Commands::Init { force, use_framework } => {
+                assert!(force);
+                assert_eq!(use_framework.as_deref(), Some("react"));
+            }
+            _ => panic!("not init"),
+        }
+        let cli = Cli::try_parse_from(["pledge", "init", "--framework", "pledgestack"]).unwrap();
+        assert!(matches!(cli.framework, Some(contract::FrameworkFlag::Pledgestack)));
+    }
+
     /// Parse `pledge <args...>` the same way `main()` does (argv[0] is the
     /// program name clap expects but ignores for parsing purposes).
     fn parse(args: &[&str]) -> Result<Cli, clap::Error> {
@@ -5020,7 +5258,6 @@ mod tests {
                 verify,
                 type_check,
                 check_budgets,
-                codegen,
                 ..
             } => {
                 assert!(!no_sourcemap);
@@ -5029,7 +5266,6 @@ mod tests {
                 assert!(!verify);
                 assert!(!type_check);
                 assert!(!check_budgets);
-                assert!(!codegen);
             }
             _ => panic!("expected Commands::Build"),
         }
@@ -5143,6 +5379,43 @@ mod tests {
         ] {
             assert!(validate_project_name(bad).is_err(), "{bad:?}");
         }
+    }
+
+    #[test]
+    fn update_checks_transparency_log_inclusion_offline() {
+        // ROADMAP-2 goal 175: the update step verifies the installed
+        // archive's inclusion proof and signed checkpoint (mocked log).
+        use ed25519_dalek::SigningKey;
+        let key = SigningKey::from_bytes(&[3u8; 32]);
+        let tmp = tempfile::tempdir().unwrap();
+        let bin = tmp.path().join("win32-x64");
+        std::fs::create_dir_all(&bin).unwrap();
+        let archive = bin.join("pledge-x86_64-pc-windows-msvc.zip");
+        std::fs::write(&archive, b"release archive").unwrap();
+        let bundle = pledgepack_core::transparency::testing::bundle(
+            b"release archive",
+            2,
+            7,
+            "log.test/v1",
+            &key,
+        );
+        std::fs::write(bin.join("pledge-x86_64-pc-windows-msvc.zip.sigstore.json"), &bundle).unwrap();
+        use base64::Engine;
+        let trusted = format!(
+            "log.test/v1={}",
+            base64::engine::general_purpose::STANDARD.encode(key.verifying_key().as_bytes())
+        );
+        // SAFETY: test-only env mutation; this test owns the variable.
+        unsafe { std::env::set_var(pledgepack_core::transparency::TRUSTED_KEYS_ENV, &trusted) };
+        assert_eq!(verify_installed_release(tmp.path()).unwrap(), 1);
+        // A swapped archive fails; so does an install with no bundle.
+        std::fs::write(&archive, b"swapped archive").unwrap();
+        assert!(verify_installed_release(tmp.path()).is_err());
+        unsafe { std::env::remove_var(pledgepack_core::transparency::TRUSTED_KEYS_ENV) };
+        std::fs::write(&archive, b"release archive").unwrap();
+        assert!(verify_installed_release(tmp.path()).is_err(), "no trusted log must fail closed");
+        let empty = tempfile::tempdir().unwrap();
+        assert!(verify_installed_release(empty.path()).is_err());
     }
 
     #[test]

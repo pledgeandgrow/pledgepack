@@ -12,12 +12,17 @@ members = [
     "crates/task-system",
     "crates/task-system-macros",
     "crates/wasm-plugin-host",
+    "crates/extras",
     "native-sys",
 ]
 
 [workspace.package]
 version = "0.6.0"
 edition = "2024"
+# MSRV (ROADMAP-2 goal 188): the newest `rust-version` among the
+# dependencies (wasmtime 48 needs 1.95). CI job `msrv` checks the
+# workspace with exactly this toolchain; raise both together.
+rust-version = "1.95"
 license = "MIT"
 # None of these crates are published to crates.io today (see
 # PR-100 goal 62) — no workflow runs `cargo publish` or
@@ -66,8 +71,14 @@ oxc = { version = "0.141", features = ["transformer", "codegen", "minifier", "se
 # show 1.0.0-alpha.72 as the newest release; `cargo deny check advisories`
 # lists no advisory against it; the default-features=false mitigation still
 # keeps parcel_sourcemap/rkyv out of the tree. Risk stays accepted.
+# Re-reviewed 2026-12-12 (ROADMAP-2 goal 187): `cargo search lightningcss`
+# still lists 1.0.0-alpha.72 as the newest release, so there is no stable
+# version to move to. Decision: keep the alpha, pinned exactly by Cargo.lock,
+# with default-features = false. Reason: no replacement covers nesting,
+# prefixing, minify and CSS Modules, and the pinned version is the one the
+# CSS tests cover. Next review moves to 2027-06-12.
 # The test `lightningcss_risk_review_is_not_overdue` fails after this date.
-# review-by: 2027-03-15
+# review-by: 2027-06-12
 lightningcss = { version = "1.0.0-alpha.72", default-features = false }
 
 # Hashing (for cache keys and SRI)
@@ -80,7 +91,11 @@ hex = "0.4"
 base64 = "0.23"
 
 # Image processing (decode, resize, encode WebP/JPEG/PNG)
-image = { version = "0.25", features = ["jpeg", "png", "webp", "gif"] }
+# ROADMAP goal 28: only the codecs the image pipeline and favicons use.
+# The default features pulled AVIF encoding (rav1e, ravif), EXR, TIFF, HDR
+# and colour management — about a minute of cold compile for formats the
+# pipeline skips (it never encodes AVIF).
+image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp", "gif", "bmp", "ico"] }
 
 # Logging
 tracing = "0.1"
@@ -200,14 +215,12 @@ pledgepack-optimizer = { path = "crates/optimizer" }
 pledgepack-js-plugin-host = { path = "crates/js-plugin-host" }
 pledgepack-adapter-pledgestack = { path = "crates/adapter-pledgestack" }
 pledgepack-task-system = { path = "crates/task-system" }
-pledgepack-wasm-plugin-host = { path = "crates/wasm-plugin-host" }
 
 # WASM Component Model plugin host
 wasmtime = "48"
 wasmtime-wasi = "48"
 wasmtime-wasi-io = "48"
 parking_lot = "0.12"
-pledgepack-task-system-macros = { path = "crates/task-system-macros" }
 
 [profile.release]
 opt-level = 3

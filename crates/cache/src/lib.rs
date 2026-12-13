@@ -17,6 +17,7 @@ use std::sync::Arc;
 pub mod advanced;
 pub mod git_cache;
 pub mod remote;
+pub mod remote_tls;
 use tracing::debug;
 
 /// Unique key for a cached function result
@@ -52,7 +53,45 @@ pub struct CacheEntry {
 /// Current cache format version. Increment when the on-disk schema changes.
 /// v2: transform `deps` now includes CJS `require("x")` specifiers — v1
 /// entries would silently drop those edges from the module graph.
-pub const CACHE_FORMAT_VERSION: u32 = 2;
+/// v3: pack indexes record their format version inside the MAC'd header
+/// (ROADMAP goal 60 / SECURITY-100 #60).
+pub const CACHE_FORMAT_VERSION: u32 = 3;
+
+/// Oldest pack format a cache directory may hold (SECURITY-100 #60). Packs
+/// below it are pre-integrity formats (format 1: no MAC at all): a cache that
+/// holds one is refused with an error instead of being silently skipped, so a
+/// downgrade trick cannot resurrect an unauthenticated pack. Formats between
+/// the floor and [`CACHE_FORMAT_VERSION`] are older but authenticated: they
+/// are ignored and rebuilt. `cache.minFormatVersion` can raise the floor.
+pub const CACHE_FORMAT_FLOOR: u32 = 2;
+
+/// A cache directory holds packs older than the configured format floor.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CacheFormatRefused {
+    /// The cache directory.
+    pub dir: PathBuf,
+    /// The floor that was enforced.
+    pub floor: u32,
+    /// `(pack index file name, its format)` for every refused pack.
+    pub packs: Vec<(String, u32)>,
+}
+
+impl std::fmt::Display for CacheFormatRefused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let oldest = self.packs.iter().map(|p| p.1).min().unwrap_or(0);
+        write!(
+            f,
+            "cache directory {} holds {} pack(s) in format {} (oldest), below the cache format floor {}; \
+             refusing to use it. Run `pledge cache clear` to remove them.",
+            self.dir.display(),
+            self.packs.len(),
+            oldest,
+            self.floor
+        )
+    }
+}
+
+impl std::error::Error for CacheFormatRefused {}
 
 // ─── Local cache integrity ───────────────────────────────────────────
 //
@@ -75,7 +114,28 @@ pub const LOCAL_CACHE_KEY_ENV: &str = "PLEDGE_LOCAL_CACHE_KEY";
 
 /// Magic + MAC header prepended to integrity-protected files.
 const PROTECTED_MAGIC: &[u8; 8] = b"PLGMAC01";
+/// Pack index header from format 3 on: `PACK_MAGIC || format (u32 LE) ||
+/// MAC(format || dat || rows) || rows`. A `PROTECTED_MAGIC` index is format 2;
+/// an index with neither magic is format 1 (written before packs were MAC'd).
+const PACK_MAGIC: &[u8; 8] = b"PLGPACK3";
 const MAC_LEN: usize = 32;
+
+/// The key file holding the local-cache integrity key of `cache_dir`:
+/// `~/.pledge/keys/<blake3(canonical cache dir)>.key`. `None` without a home
+/// directory.
+pub fn local_key_path(cache_dir: &Path) -> Option<PathBuf> {
+    let canonical = std::fs::canonicalize(cache_dir).unwrap_or_else(|_| cache_dir.to_path_buf());
+    let keyid = blake3::hash(canonical.to_string_lossy().as_bytes())
+        .to_hex()
+        .to_string();
+    let home = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE"))?;
+    Some(
+        Path::new(&home)
+            .join(".pledge")
+            .join("keys")
+            .join(format!("{keyid}.key")),
+    )
+}
 
 /// Resolve the local-cache integrity key for a cache directory:
 /// `PLEDGE_LOCAL_CACHE_KEY` seed → per-cache key file under
@@ -91,30 +151,15 @@ pub fn local_integrity_key(cache_dir: &Path) -> [u8; 32] {
         return *blake3::hash(format!("pledge-local-cache\0{}", seed.as_str()).as_bytes())
             .as_bytes();
     }
-    let canonical = std::fs::canonicalize(cache_dir).unwrap_or_else(|_| cache_dir.to_path_buf());
-    let keyid = blake3::hash(canonical.to_string_lossy().as_bytes())
-        .to_hex()
-        .to_string();
-    if let Some(home) = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")) {
-        let dir = Path::new(&home).join(".pledge").join("keys");
-        let path = dir.join(format!("{keyid}.key"));
+    if let Some(path) = local_key_path(cache_dir) {
         if let Ok(b) = std::fs::read(&path)
             && b.len() == 32
         {
             let b = zeroize::Zeroizing::new(b);
             return b.as_slice().try_into().unwrap();
         }
-        if std::fs::create_dir_all(&dir).is_ok() {
-            let mut k = [0u8; 32];
-            rand::rngs::OsRng.fill_bytes(&mut k);
-            if std::fs::write(&path, k).is_ok() {
-                #[cfg(unix)]
-                {
-                    use std::os::unix::fs::PermissionsExt;
-                    let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
-                }
-                return k;
-            }
+        if let Ok(k) = write_new_key(&path) {
+            return k;
         }
     }
     // No persistent key available — ephemeral key: new entries verify within
@@ -122,6 +167,120 @@ pub fn local_integrity_key(cache_dir: &Path) -> [u8; 32] {
     let mut k = [0u8; 32];
     rand::rngs::OsRng.fill_bytes(&mut k);
     k
+}
+
+/// Generate a random key and write it to `path` (atomically, `0600` on unix),
+/// creating `~/.pledge/keys` with `0700`.
+fn write_new_key(path: &Path) -> std::io::Result<[u8; 32]> {
+    use rand::RngCore;
+    let dir = path.parent().unwrap_or_else(|| Path::new("."));
+    std::fs::create_dir_all(dir)?;
+    if let Some(pledge_home) = dir.parent() {
+        harden_dir_permissions(pledge_home);
+    }
+    harden_dir_permissions(dir);
+    let mut k = [0u8; 32];
+    rand::rngs::OsRng.fill_bytes(&mut k);
+    atomic_write(path, &k)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
+    }
+    Ok(k)
+}
+
+/// Restrict a cache or key directory to its owner (`0700`) on unix
+/// (SECURITY-100 #56). Other platforms rely on the profile directory's ACLs;
+/// this is a no-op there.
+pub fn harden_dir_permissions(dir: &Path) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if let Ok(meta) = std::fs::metadata(dir)
+            && meta.is_dir()
+            && meta.permissions().mode() & 0o077 != 0
+            && let Err(e) = std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))
+        {
+            tracing::warn!("Could not restrict {:?} to 0700: {}", dir, e);
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = dir;
+}
+
+/// A warning when `dir` is readable or writable by group or others (unix
+/// mode bits `0o077`); `None` when it is private, missing, or on platforms
+/// without mode bits. Used by `pledge doctor` (SECURITY-100 #56).
+pub fn audit_dir_permissions(dir: &Path) -> Option<String> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(dir).ok()?.permissions().mode() & 0o777;
+        if mode & 0o077 != 0 {
+            return Some(format!(
+                "{} has mode {:o}: other users can read or write it; run `chmod 700 {}`",
+                dir.display(),
+                mode,
+                dir.display()
+            ));
+        }
+        None
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = dir;
+        None
+    }
+}
+
+/// What [`rotate_local_integrity_key`] did.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct RotateReport {
+    /// The new key file, or `None` when the key comes from
+    /// `PLEDGE_LOCAL_CACHE_KEY` (rotate by changing that value).
+    pub key_file: Option<PathBuf>,
+    /// Files MAC'd under the old key that were removed.
+    pub invalidated: Vec<PathBuf>,
+}
+
+/// `pledge cache rotate-key` (SECURITY-100 #55): write a fresh local
+/// integrity key for `cache_dir` and remove everything MAC'd under the old
+/// one (pack files, `module_graph.bin`, `osv-cache.json`), so nothing signed
+/// with a possibly leaked key is ever read again. Fails when the key comes
+/// from `PLEDGE_LOCAL_CACHE_KEY`: the environment owns that key.
+pub fn rotate_local_integrity_key(cache_dir: &Path) -> Result<RotateReport> {
+    if std::env::var(LOCAL_CACHE_KEY_ENV).is_ok_and(|v| !v.is_empty()) {
+        anyhow::bail!(
+            "the local cache key comes from {LOCAL_CACHE_KEY_ENV}; rotate it by changing that value \
+             (and run `pledge cache clear`)"
+        );
+    }
+    std::fs::create_dir_all(cache_dir)?;
+    let mut report = RotateReport::default();
+    if let Ok(rd) = std::fs::read_dir(cache_dir) {
+        let mut files: Vec<PathBuf> = rd
+            .filter_map(|e| e.ok().map(|e| e.path()))
+            .filter(|p| {
+                p.is_file()
+                    && (p.extension().is_some_and(|x| x == "idx" || x == "dat")
+                        || p.file_name()
+                            .is_some_and(|n| n == "module_graph.bin" || n == "osv-cache.json"))
+            })
+            .collect();
+        files.sort();
+        // Indexes first: a pack without its index is never loaded.
+        files.sort_by_key(|p| !p.extension().is_some_and(|x| x == "idx"));
+        for f in files {
+            std::fs::remove_file(&f)?;
+            report.invalidated.push(f);
+        }
+    }
+    let path = local_key_path(cache_dir)
+        .ok_or_else(|| anyhow::anyhow!("no home directory to store the cache key in"))?;
+    write_new_key(&path)?;
+    report.key_file = Some(path);
+    Ok(report)
 }
 
 fn mac_bytes(key: &[u8; 32], parts: &[&[u8]]) -> [u8; 32] {
@@ -241,30 +400,61 @@ impl FunctionCache {
     ///
     /// Persisted entries are buffered and written as a single pack when the
     /// cache is [`flush`](Self::flush)ed or dropped.
+    ///
+    /// A directory holding packs below [`CACHE_FORMAT_FLOOR`] is not used:
+    /// this constructor logs the refusal and keeps only the memory tier.
+    /// Use [`open`](Self::open) to get the refusal as an error.
     pub fn new(cache_dir: PathBuf, persist: bool) -> Self {
+        match Self::open(cache_dir.clone(), persist, CACHE_FORMAT_FLOOR) {
+            Ok(c) => c,
+            Err(e) => {
+                tracing::error!("{e}");
+                Self::open(cache_dir, false, CACHE_FORMAT_FLOOR)
+                    .expect("a memory-only cache never reads the disk")
+            }
+        }
+    }
+
+    /// Like [`new`](Self::new), but a cache directory holding packs below
+    /// `floor` (at least [`CACHE_FORMAT_FLOOR`]) is refused with
+    /// [`CacheFormatRefused`] instead of being silently skipped.
+    pub fn open(
+        cache_dir: PathBuf,
+        persist: bool,
+        floor: u32,
+    ) -> std::result::Result<Self, CacheFormatRefused> {
+        let floor = floor.max(CACHE_FORMAT_FLOOR);
         let mut disk = DiskIndex::default();
         let mut integrity_key = [0u8; 32];
         if persist {
             if let Err(e) = std::fs::create_dir_all(&cache_dir) {
                 tracing::warn!("Failed to create cache directory {:?}: {}", cache_dir, e);
             }
+            harden_dir_permissions(&cache_dir);
             // The key is derived from the canonicalized cache dir — this
             // must run AFTER create_dir_all: canonicalize() fails on a
             // missing dir, and on Windows a successful canonicalize returns
             // a `\\?\`-prefixed path, so deriving before creation would
             // produce a different key than deriving after.
             integrity_key = local_integrity_key(&cache_dir);
-            load_packs(&cache_dir, &mut disk, &integrity_key);
+            let refused = load_packs(&cache_dir, &mut disk, &integrity_key, floor);
+            if !refused.is_empty() {
+                return Err(CacheFormatRefused {
+                    dir: cache_dir,
+                    floor,
+                    packs: refused,
+                });
+            }
         }
 
-        Self {
+        Ok(Self {
             memory: Arc::new(DashMap::new()),
             cache_dir,
             persist,
             disk: std::sync::RwLock::new(disk),
             pending: std::sync::Mutex::new((Vec::new(), 0)),
             integrity_key,
-        }
+        })
     }
 
     /// Get a cached entry
@@ -501,7 +691,8 @@ fn pack_stem() -> String {
 
 /// Write `data` and its index `rows` as a new pack in `dir`. The `.dat` goes
 /// first and the `.idx` last: a pack without an index is ignored. The `.idx`
-/// is `MAGIC || MAC(dat || rows) || rows` — the MAC authenticates both files.
+/// is `PACK_MAGIC || format || MAC(format || dat || rows) || rows` — the MAC
+/// authenticates both files and the format version.
 fn write_pack_files(
     dir: &std::path::Path,
     data: &[u8],
@@ -513,9 +704,11 @@ fn write_pack_files(
     let idx = dir.join(format!("{stem}.idx"));
     atomic_write(&dat, data)?;
     let rows_bytes = bincode::serde::encode_to_vec(rows, bincode::config::standard())?;
-    let mac = mac_bytes(key, &[data, &rows_bytes]);
-    let mut idx_bytes = Vec::with_capacity(8 + MAC_LEN + rows_bytes.len());
-    idx_bytes.extend_from_slice(PROTECTED_MAGIC);
+    let format = CACHE_FORMAT_VERSION.to_le_bytes();
+    let mac = mac_bytes(key, &[&format, data, &rows_bytes]);
+    let mut idx_bytes = Vec::with_capacity(12 + MAC_LEN + rows_bytes.len());
+    idx_bytes.extend_from_slice(PACK_MAGIC);
+    idx_bytes.extend_from_slice(&format);
     idx_bytes.extend_from_slice(&mac);
     idx_bytes.extend_from_slice(&rows_bytes);
     if let Err(e) = atomic_write(&idx, &idx_bytes) {
@@ -525,12 +718,37 @@ fn write_pack_files(
     Ok(Pack::new(dat, idx))
 }
 
+/// The format of a pack index file and, for format 3 and later, its MAC and
+/// rows. Format 1 = no magic (written before packs were MAC'd); format 2 =
+/// `PLGMAC01` header, version implied.
+/// `(MAC, rows)` of a pack index.
+type PackBody<'a> = (&'a [u8], &'a [u8]);
+
+fn pack_header(raw: &[u8]) -> (u32, Option<PackBody<'_>>) {
+    if raw.len() >= 12 + MAC_LEN && &raw[..8] == PACK_MAGIC {
+        let format = u32::from_le_bytes(raw[8..12].try_into().unwrap());
+        let (mac, rows) = raw[12..].split_at(MAC_LEN);
+        (format, Some((mac, rows)))
+    } else if raw.len() >= 8 + MAC_LEN && &raw[..8] == PROTECTED_MAGIC {
+        (2, None)
+    } else {
+        (1, None)
+    }
+}
+
 /// Load every committed pack (one that has both `.idx` and `.dat`) in the
-/// order they were written, so newer entries win. Packs whose MAC fails —
-/// unsigned legacy packs included — are skipped.
-fn load_packs(dir: &std::path::Path, disk: &mut DiskIndex, key: &[u8; 32]) {
+/// order they were written, so newer entries win. Packs whose MAC fails are
+/// skipped; authenticated packs of an older format are ignored (rebuilt).
+/// Returns the packs below `floor`: the caller refuses the directory.
+fn load_packs(
+    dir: &std::path::Path,
+    disk: &mut DiskIndex,
+    key: &[u8; 32],
+    floor: u32,
+) -> Vec<(String, u32)> {
+    let mut refused = Vec::new();
     let Ok(rd) = std::fs::read_dir(dir) else {
-        return;
+        return refused;
     };
     let mut idxs: Vec<PathBuf> = rd
         .filter_map(|e| e.ok().map(|e| e.path()))
@@ -545,16 +763,39 @@ fn load_packs(dir: &std::path::Path, disk: &mut DiskIndex, key: &[u8; 32]) {
         let Ok(raw) = std::fs::read(&idx) else {
             continue;
         };
-        if raw.len() < 8 + MAC_LEN || &raw[..8] != PROTECTED_MAGIC {
-            tracing::warn!("Cache pack index {:?} is unsigned — ignoring", idx);
+        let (format, body) = pack_header(&raw);
+        if format < floor {
+            let name = idx
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            tracing::error!(
+                "Cache pack {} is format {} — below the format floor {}",
+                name,
+                format,
+                floor
+            );
+            refused.push((name, format));
             continue;
         }
-        let (mac, rows_bytes) = raw[8..].split_at(MAC_LEN);
-        // The MAC covers the data file too — a tampered .dat never verifies.
+        let Some((mac, rows_bytes)) = body.filter(|_| format == CACHE_FORMAT_VERSION) else {
+            tracing::warn!(
+                "Cache pack {:?} is format {} (current {}) — ignoring; it will be rebuilt",
+                idx,
+                format,
+                CACHE_FORMAT_VERSION
+            );
+            continue;
+        };
+        // The MAC covers the format and the data file too — a tampered .dat
+        // or a rewritten version number never verifies.
         let Ok(dat_bytes) = std::fs::read(&dat) else {
             continue;
         };
-        if !ct_eq_32(mac, &mac_bytes(key, &[&dat_bytes, rows_bytes])) {
+        if !ct_eq_32(
+            mac,
+            &mac_bytes(key, &[&format.to_le_bytes(), &dat_bytes, rows_bytes]),
+        ) {
             tracing::warn!(
                 "Cache pack {:?} failed integrity verification — ignoring",
                 idx
@@ -580,6 +821,7 @@ fn load_packs(dir: &std::path::Path, disk: &mut DiskIndex, key: &[u8; 32]) {
             );
         }
     }
+    refused
 }
 
 /// A collision-free sibling temp path for `target`: unique per process,
@@ -850,6 +1092,136 @@ mod pack_tests {
         let c = FunctionCache::new(d.clone(), true);
         assert!(c.get(&make_key(2, "t", &"p")).is_none());
         drop(c);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// ROADMAP goal 60 / SECURITY-100 #60: a pre-MAC pack (format 1) is
+    /// refused loudly, an authenticated older pack is ignored and rebuilt,
+    /// and the floor can be raised.
+    #[test]
+    fn cache_format_floor_refuses_pre_mac_packs() {
+        let d = dir("floor");
+        let c = FunctionCache::new(d.clone(), true);
+        c.set(make_key(1, "t", &"p"), entry("current"));
+        drop(c);
+        // A current pack loads under the default floor.
+        let c = FunctionCache::open(d.clone(), true, CACHE_FORMAT_FLOOR).unwrap();
+        assert_eq!(c.get(&make_key(1, "t", &"p")).unwrap().code, "current");
+        drop(c);
+
+        // Format 2 (`PLGMAC01`) is authenticated but older: ignored, no error.
+        std::fs::write(d.join("pack-0-2.dat"), b"x").unwrap();
+        let mut v2 = PROTECTED_MAGIC.to_vec();
+        v2.extend_from_slice(&[0u8; MAC_LEN]);
+        std::fs::write(d.join("pack-0-2.idx"), &v2).unwrap();
+        let c = FunctionCache::open(d.clone(), true, CACHE_FORMAT_FLOOR).unwrap();
+        assert_eq!(c.get(&make_key(1, "t", &"p")).unwrap().code, "current");
+        drop(c);
+        // Raising the floor to 3 refuses the format-2 pack.
+        let err = FunctionCache::open(d.clone(), true, 3)
+            .err()
+            .expect("refused");
+        assert_eq!(err.packs, vec![("pack-0-2.idx".to_string(), 2)]);
+
+        // Format 1 (no MAC at all) is below the built-in floor.
+        let _ = std::fs::remove_file(d.join("pack-0-2.idx"));
+        std::fs::write(d.join("pack-0-1.dat"), b"x").unwrap();
+        std::fs::write(d.join("pack-0-1.idx"), b"legacy rows").unwrap();
+        let err = FunctionCache::open(d.clone(), true, 0)
+            .err()
+            .expect("refused");
+        assert_eq!(err.floor, CACHE_FORMAT_FLOOR);
+        assert_eq!(err.packs, vec![("pack-0-1.idx".to_string(), 1)]);
+        let msg = err.to_string();
+        assert!(
+            msg.contains("format 1") && msg.contains("pledge cache clear"),
+            "{msg}"
+        );
+        // `new` keeps working, memory-only, and never reads the refused pack.
+        let c = FunctionCache::new(d.clone(), true);
+        assert!(c.get(&make_key(1, "t", &"p")).is_none());
+        drop(c);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// A rewritten format number fails the MAC: the version is authenticated.
+    #[test]
+    fn pack_format_version_is_covered_by_the_mac() {
+        let d = dir("fmtmac");
+        let c = FunctionCache::new(d.clone(), true);
+        c.set(make_key(1, "t", &"p"), entry("x"));
+        drop(c);
+        let idx = std::fs::read_dir(&d)
+            .unwrap()
+            .filter_map(|e| e.ok().map(|e| e.path()))
+            .find(|p| p.extension().is_some_and(|x| x == "idx"))
+            .unwrap();
+        let mut raw = std::fs::read(&idx).unwrap();
+        assert_eq!(&raw[..8], PACK_MAGIC);
+        raw[8..12].copy_from_slice(&(CACHE_FORMAT_VERSION + 1).to_le_bytes());
+        std::fs::write(&idx, &raw).unwrap();
+        let c = FunctionCache::open(d.clone(), true, CACHE_FORMAT_FLOOR).unwrap();
+        assert!(c.get(&make_key(1, "t", &"p")).is_none());
+        drop(c);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// ROADMAP goal 59 / SECURITY-100 #55: rotating the key writes a new key
+    /// and removes everything MAC'd under the old one.
+    #[test]
+    fn cache_rotate_key_writes_a_new_key_and_invalidates_packs() {
+        if std::env::var(LOCAL_CACHE_KEY_ENV).is_ok() {
+            return; // the environment owns the key
+        }
+        let d = dir("rotate");
+        let c = FunctionCache::new(d.clone(), true);
+        c.set(make_key(1, "t", &"p"), entry("x"));
+        drop(c);
+        std::fs::write(d.join("module_graph.bin"), b"g").unwrap();
+        std::fs::write(d.join("osv-cache.json"), b"{}").unwrap();
+        std::fs::write(d.join("unrelated.txt"), b"keep").unwrap();
+        let old_key = local_integrity_key(&d);
+
+        let report = rotate_local_integrity_key(&d).unwrap();
+        let new_key = local_integrity_key(&d);
+        assert_ne!(old_key, new_key, "a new key was written");
+        assert_eq!(report.key_file, local_key_path(&d));
+        let names: Vec<String> = report
+            .invalidated
+            .iter()
+            .map(|p| p.file_name().unwrap().to_string_lossy().into_owned())
+            .collect();
+        assert!(names.iter().any(|n| n.ends_with(".idx")), "{names:?}");
+        assert!(names.iter().any(|n| n.ends_with(".dat")), "{names:?}");
+        assert!(names.contains(&"module_graph.bin".to_string()));
+        assert!(names.contains(&"osv-cache.json".to_string()));
+        assert!(d.join("unrelated.txt").exists());
+        let c = FunctionCache::new(d.clone(), true);
+        assert!(c.get(&make_key(1, "t", &"p")).is_none());
+        drop(c);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// ROADMAP goal 59 / SECURITY-100 #56: cache and key directories are
+    /// owner-only on unix, and the audit reports a group/world-open one.
+    #[cfg(unix)]
+    #[test]
+    fn cache_dirs_are_owner_only_on_unix() {
+        use std::os::unix::fs::PermissionsExt;
+        let d = dir("perms");
+        std::fs::create_dir_all(&d).unwrap();
+        std::fs::set_permissions(&d, std::fs::Permissions::from_mode(0o777)).unwrap();
+        assert!(audit_dir_permissions(&d).is_some());
+        let c = FunctionCache::new(d.clone(), true);
+        drop(c);
+        let mode = std::fs::metadata(&d).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o700);
+        assert!(audit_dir_permissions(&d).is_none());
+        if let Some(key) = local_key_path(&d) {
+            let keys = key.parent().unwrap();
+            let mode = std::fs::metadata(keys).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode & 0o077, 0, "~/.pledge/keys is owner-only");
+        }
         let _ = std::fs::remove_dir_all(&d);
     }
 }

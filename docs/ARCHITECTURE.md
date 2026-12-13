@@ -24,10 +24,10 @@ User source files (src/*.tsx, *.ts)
         ▼
    BuildEngine
    ├── Resolver ──► resolves import specifiers to file paths
-   ├── Zig I/O ────► read_file() via C ABI (mmap, thread pool)
+   ├── Zig I/O ────► pledge_io_read_file() via C ABI
    ├── Transform ──► Oxc: parse → semantic → transform → codegen
    ├── Cache ──────► memory (DashMap) → disk (bincode) → transform
-   └── Graph ──────► Zig arena-allocated module graph (0B/node)
+   └── Graph ──────► Zig arena-allocated module graph
         │
         ▼
    Optimizer
@@ -42,11 +42,12 @@ User source files (src/*.tsx, *.ts)
 ## Crate Dependency Graph
 
 ```
-pledgepack-cli
-├── pledgepack-core (engine, bundle, config, config_validate, transform/*, pipeline, env, html, compression, analyzer, edge, dep_bundler, polyfills, transform_optimizations, css_features, css_advanced, css_frameworks, css_in_js, tailwind_v4, postcss, asset_pipeline, image_pipeline, fonts, svg, favicons, plugin_system, plugin_hooks, plugin_registry, plugin_docs, plugin_schema, plugin_template, plugin_types, output_distribution, service_worker, lsp_server, migrate, module_graph, doctor, diagnostics, export_check, js_config, telemetry, budgets, bench, webhooks, i18n, rtl, a11y, encrypt, advanced, ecosystem, security, determinism, api, detect, drizzle, estree, examples_gallery, playground, prisma, router, sourcemap_compose, task_transform, type_check, visual_regression, module, paths, ast_pool, presets)
+pledgepack-cli (binary `pledge`)
+├── pledgepack-core (a11y, advanced, analyzer, api, asset_pipeline, ast_pool, bench, budgets, bundle, client_v3, compression, config, config_validate, css_advanced, css_features, css_frameworks, css_in_js, dep_bundler, detect, determinism, diagnostics, doctor, drizzle, ecosystem, edge, encrypt, engine, env, estree, examples_gallery, export_check, favicons, fonts, html, html_doc, i18n, image_pipeline, integrity, js_config, lsp_server, migrate, module, module_graph, output_distribution, performance, pipeline, plugin_docs, plugin_hooks, plugin_lock, plugin_registry, plugin_system, plugin_template, plugin_types, policy, policy_graph, polyfills, postcss, prisma, profile, refresh, router, rtl, security, service_worker, sourcemap_compose, svg, tailwind_v4, task_transform, transform/*, transform_optimizations, type_check, webhooks)
 │   ├── pledgepack-cache (function-level cache, memory + disk)
 │   ├── pledgepack-native-sys (FFI to Zig)
-│   ├── pledgepack-resolver (single resolution implementation — engine delegates to it)
+│   ├── pledgepack-resolver (tsconfig, exports, node_modules; single resolution implementation — engine delegates to it)
+│   ├── pledgepack-task-system (task graph behind task_transform.rs)
 │   ├── oxc (parser, semantic, transformer, codegen)
 │   ├── lightningcss (CSS minification, CSS Modules)
 │   ├── blake3 (content hashing for CSS Modules + cache keys)
@@ -56,90 +57,121 @@ pledgepack-cli
 │   └── dashmap (concurrent cache, concurrent plugin registry)
 ├── pledgepack-dev-server (axum, notify, tokio-tungstenite, reqwest, rustls; fs_guard, origin_guard, watcher, hmr_diff, lazy_pipeline, middleware, plugin_hooks, shell_generator)
 │   ├── pledgepack-core
-│   ├── pledgepack-native-sys
-│   └── oxc
+│   ├── pledgepack-resolver
+│   ├── pledgepack-js-plugin-host
+│   └── pledgepack-native-sys
 ├── pledgepack-cache (function-level cache, memory + disk; remote.rs S3/GCS/HTTP backends, git_cache.rs tree-hash invalidation)
 ├── pledgepack-optimizer (tree shaking, chunk splitting)
 │   └── pledgepack-core
-├── pledgepack-resolver (tsconfig, exports, node_modules)
-├── pledgepack-js-plugin-host (QuickJS/rquickjs JS runtime, Vite-compatible plugin API)
-├── pledgepack-adapter-react (Oxc JSX, Fast Refresh)
-├── pledgepack-adapter-solid (Oxc JSX, solid-js automatic runtime)
-├── pledgepack-adapter-next (App/Pages Router, SSR, API routes)
-├── pledgepack-adapter-tanstack (file-based routing, route tree)
-├── pledgepack-adapter-pledgestack (React frontend + Rust backend, .rs/.psx support)
+├── pledgepack-js-plugin-host (QuickJS/rquickjs JS runtime, Vite-compatible plugin API; test runner behind the `test-runner` feature)
+├── pledgepack-adapter-pledgestack (React frontend route discovery + manifest)
+├── pledgepack-extras (optional, CLI feature `extras`: playground, telemetry dashboard, visual regression)
 ├── axum + tower-http (serve/analyze commands)
 └── tokio (async runtime)
+
+pledgepack-task-system ── pledgepack-task-system-macros (#[task]), pledgepack-cache, pledgepack-native-sys (feature `zig-graph`)
+pledgepack-wasm-plugin-host ── pledgepack-core, wasmtime 48 (no other workspace crate depends on it)
 ```
+
+There is no React, Solid, Next.js or TanStack adapter crate; those were
+removed (ROADMAP goals 21–23).
 
 ## External Dependencies
 
-### Workspace Dependencies (shared across crates)
+### Workspace Dependencies (`[workspace.dependencies]` in `Cargo.toml`)
 
-| # | Crate | Version | Category | Used By |
+| # | Crate | Version | Features | Used By |
 |---|-------|---------|----------|---------|
-| 1 | `serde` | 1 (derive) | Serialization | core, cli, dev-server, cache, resolver, js-plugin-host, optimizer, adapter-react |
-| 2 | `serde_json` | 1 | Serialization | core, cli, dev-server, cache, resolver, js-plugin-host, optimizer, adapter-react |
-| 3 | `bincode` | 2 (serde) | Binary serialization | core, cache |
-| 4 | `tokio` | 1 (full) | Async runtime | core, cli, dev-server, cache |
-| 5 | `axum` | 0.8 | HTTP server | cli, dev-server |
-| 6 | `tower-http` | 0.6 (fs, cors) | HTTP middleware | cli, dev-server |
-| 7 | `tokio-tungstenite` | 0.26 | WebSocket (HMR) | dev-server |
-| 8 | `oxc` | 0.141 (full) | JS/TS/JSX compiler | core, dev-server, adapter-react |
-| 9 | `lightningcss` | 1.0.0-alpha.72 | CSS engine | core |
-| 10 | `blake3` | 1 | Hashing (cache keys) | core, cache |
-| 11 | `base64` | 0.22 | Base64 encoding | core |
-| 12 | `image` | 0.25 (jpeg, png, webp, gif) | Image processing | core |
-| 13 | `tracing` | 0.1 | Logging | all crates |
-| 14 | `tracing-subscriber` | 0.3 (env-filter) | Logging setup | cli |
-| 15 | `anyhow` | 1 | Error handling | core, cli, dev-server, cache, resolver, js-plugin-host, optimizer, adapter-react |
-| 16 | `thiserror` | 2 | Typed errors | core |
-| 17 | `clap` | 4 (derive) | CLI parsing | cli |
-| 18 | `clap_complete` | 4 | Shell completions | cli |
-| 19 | `indicatif` | 0.18 | Progress bars | cli |
-| 20 | `inquire` | 0.7 | Interactive prompts | cli |
-| 21 | `notify` | 8 | File watching | core, cli, dev-server |
-| 22 | `notify-debouncer-full` | 0.7 | Debounced file watching | core, dev-server |
-| 23 | `libc` | 0.2 | C library bindings (Linux) | dev-server |
-| 24 | `rayon` | 1 | Parallelism | core, cli, optimizer |
-| 25 | `dashmap` | 6 | Concurrent HashMap | core, cache, resolver |
-| 26 | `mimalloc` | 0.1 | Global allocator | cli |
-| 27 | `tikv-jemallocator` | 0.6 (profiling) | Alt allocator (jemalloc) | cli (optional) |
-| 28 | `camino` | 1 | Typed UTF-8 paths | cli |
-| 29 | `globset` | 0.4 | Glob pattern matching | core, cli, optimizer |
-| 30 | `regex` | 1 | Regex engine | core |
-| 31 | `memmap2` | 0.9 | Memory-mapped I/O | core, cache |
-| 32 | `comfy-table` | 7 | CLI tables | core, cli |
-| 33 | `serde_yml` | 0.0.12 | YAML parsing | core |
-| 34 | `miette` | 7 (fancy) | Error diagnostics | core, cli |
-| 35 | `clap_mangen` | 0.2 | Man page generation | cli |
-| 36 | `humansize` | 2 | File size formatting | core |
-| 37 | `similar` | 2 (text) | Diff algorithm (HMR patches) | dev-server |
-| 38 | `opener` | 0.7 | Cross-platform browser opening | dev-server |
-| 39 | `local-ip-address` | 0.6 | Network IP detection | dev-server |
-| 40 | `schemars` | 1 | JSON Schema generation (config) | core, cli |
-| 41 | `grass` | 0.13 | Pure Rust Sass/SCSS compiler | core |
-| 42 | `toml` | 0.8 | TOML parsing | core |
-| 43 | `ureq` | 2 (json) | HTTP client (plugin registry) | core |
+| 1 | `serde` | 1 | derive | adapter-pledgestack, cache, core, dev-server, extras, js-plugin-host, resolver, task-system, wasm-plugin-host |
+| 2 | `serde_json` | 1 |  | adapter-pledgestack, cache, cli, core, dev-server, extras, js-plugin-host, optimizer, resolver, task-system, wasm-plugin-host |
+| 3 | `bincode` | 2 | serde | cache, core, task-system |
+| 4 | `tokio` | 1 | rt-multi-thread, macros, fs, net, sync, signal | cache, cli, core, dev-server, task-system |
+| 5 | `futures` | 0.3 |  | task-system |
+| 6 | `axum` | 0.8 |  | cli, dev-server |
+| 7 | `tower-http` | 0.6 | fs, cors | cli, dev-server |
+| 8 | `tokio-tungstenite` | 0.26 |  | dev-server |
+| 9 | `oxc` | 0.141 | transformer, codegen, minifier, semantic, ast_visit | core, js-plugin-host, optimizer |
+| 10 | `lightningcss` | 1.0.0-alpha.72 |  | core |
+| 11 | `blake3` | 1 |  | cache, core, js-plugin-host, task-system, wasm-plugin-host |
+| 12 | `sha2` | 0.10 |  | cache, cli, core |
+| 13 | `hmac` | 0.12 |  | core |
+| 14 | `hex` | 0.4 |  | cache, core |
+| 15 | `base64` | 0.23 |  | cache, cli, core, dev-server |
+| 16 | `image` | 0.25 | jpeg, png, webp, gif, bmp, ico | core, extras |
+| 17 | `tracing` | 0.1 |  | cache, cli, core, dev-server, extras, js-plugin-host, optimizer, resolver, task-system, wasm-plugin-host |
+| 18 | `tracing-subscriber` | 0.3 | env-filter | cli |
+| 19 | `anyhow` | 1 |  | adapter-pledgestack, cache, cli, core, dev-server, extras, js-plugin-host, optimizer, resolver, task-system, wasm-plugin-host, native-sys |
+| 20 | `thiserror` | 2 |  | core, task-system |
+| 21 | `clap` | 4 | derive, env | cli |
+| 22 | `clap_complete` | 4 |  | cli |
+| 23 | `indicatif` | 0.18 |  | cli |
+| 24 | `inquire` | 0.9 |  | cli |
+| 25 | `notify` | 8 |  | cli, core, dev-server |
+| 26 | `notify-debouncer-full` | 0.7 |  | core, dev-server |
+| 27 | `libc` | 0.2 |  | core (unix), dev-server (unix) |
+| 28 | `windows-sys` | 0.61 | Win32_Foundation, Win32_Storage_FileSystem, Win32_System_IO, Win32_System_Threading, Win32_Security | dev-server (Windows) |
+| 29 | `rayon` | 1 |  | core, optimizer, task-system |
+| 30 | `dashmap` | 6 |  | cache, core, resolver, task-system |
+| 31 | `mimalloc` | 0.1 |  | cli |
+| 32 | `tikv-jemallocator` | 0.7 |  | cli (non-Windows) (optional) |
+| 33 | `camino` | 1 |  | cli |
+| 34 | `globset` | 0.4 |  | cli, core, optimizer |
+| 35 | `regex` | 1 |  | cli, core |
+| 36 | `memmap2` | 0.9 |  | cache, core, task-system |
+| 37 | `comfy-table` | 7 |  | cli, core |
+| 38 | `serde-saphyr` | 1.3 |  | core |
+| 39 | `miette` | 7 | fancy | cli |
+| 40 | `clap_mangen` | 0.3 |  | cli |
+| 41 | `humansize` | 2 |  | core |
+| 42 | `similar` | 2 | text | dev-server |
+| 43 | `opener` | 0.8 |  | dev-server |
+| 44 | `local-ip-address` | 0.6 |  | dev-server |
+| 45 | `schemars` | 1 |  | core |
+| 46 | `grass` | 0.13 |  | core |
+| 47 | `toml` | 1.1 |  | core |
+| 48 | `ureq` | 3 | json | core |
+| 49 | `scraper` | 0.22 |  | cli, core |
+| 50 | `reqwest` | 0.12 | blocking, rustls-tls | cache |
+| 51 | `tempfile` | 3 |  | dev-dependencies only |
+| 52 | `criterion` | 0.5 |  | dev-dependencies only |
+| 53 | `zstd` | 0.13 |  | cache, task-system |
+| 54 | `ed25519-dalek` | 2 | rand_core | cache, core |
+| 55 | `subtle` | 2 |  | core |
+| 56 | `zeroize` | 1 |  | cache, core |
+| 57 | `wasmtime` | 48 |  | wasm-plugin-host |
+| 58 | `wasmtime-wasi` | 48 |  | wasm-plugin-host |
+| 59 | `wasmtime-wasi-io` | 48 |  | wasm-plugin-host |
+| 60 | `parking_lot` | 0.12 |  | wasm-plugin-host |
 
 ### Sub-crate Local Dependencies (not in workspace)
 
-| # | Crate | Version | Used By | Purpose |
-|---|-------|---------|---------|---------|
-| 44 | `reqwest` | 0.12 (rustls-tls) | dev-server | HTTP client (proxy). Uses rustls-tls, no openssl dependency |
-| 45 | `rustls` | 0.23 | dev-server | TLS |
-| 46 | `rustls-pemfile` | 2 | dev-server | TLS cert parsing |
-| 47 | `tokio-rustls` | 0.26 | dev-server | Async TLS |
-| 48 | `futures-util` | 0.3 | dev-server | Async utilities |
-| 49 | `flate2` | 1 | core | Gzip compression |
-| 50 | `brotli` | 7 | core | Brotli compression |
-| 51 | `chrono` | 0.4 | core | Date/time formatting |
-| 52 | `dialoguer` | 0.11 | cli | Interactive dialogs |
-| 53 | `console` | 0.15 | cli | Terminal styling |
-| 54 | `atty` | 0.2 | cli | TTY detection |
-| 55 | `rquickjs` | 0.12.2 | js-plugin-host | QuickJS JS engine for plugins & tests |
-| 56 | `windows-sys` | 0.61 | dev-server (Windows only) | Win32 API |
-| 57 | `bytemuck` | 1.21 | dev-server (Windows only) | Byte casting |
+| # | Crate | Version | Features | Used By |
+|---|-------|---------|----------|---------|
+| 61 | `brotli` | 7 |  | core |
+| 62 | `bytemuck` | 1.21 |  | dev-server (Windows) |
+| 63 | `chrono` | 0.4 |  | extras |
+| 64 | `console` | 0.15 |  | cli |
+| 65 | `dialoguer` | 0.11 |  | cli |
+| 66 | `dirs` | 6 |  | cli |
+| 67 | `flate2` | 1 |  | core |
+| 68 | `futures-util` | 0.3 |  | dev-server |
+| 69 | `hyper` | 1 | http1, http2, server | dev-server |
+| 70 | `hyper-util` | 0.1 | server, server-auto, server-graceful, tokio, http1, http2, service | dev-server |
+| 71 | `json5` | 0.4 |  | core |
+| 72 | `proc-macro2` | 1 |  | task-system-macros |
+| 73 | `quote` | 1 |  | task-system-macros |
+| 74 | `rand` | 0.8 |  | cache, core |
+| 75 | `rcgen` | 0.14 |  | dev-server |
+| 76 | `reqwest` | 0.13 | rustls-no-provider, json, stream | dev-server |
+| 77 | `rquickjs` | 0.12 |  | js-plugin-host |
+| 78 | `rustls` | 0.23 | ring, logging, std, tls12 | cache, dev-server |
+| 79 | `rustls-pki-types` | 1 | alloc | dev-server |
+| 80 | `syn` | 2 | full, parsing, visit, extra-traits | task-system-macros |
+| 81 | `tokio-rustls` | 0.26 | ring, tls12 | dev-server |
+| 82 | `tower` | 0.5 | limit, buffer, util | dev-server |
+| 83 | `webpki-roots` | 1 |  | cache |
+
+`Cargo.toml` and each crate's `Cargo.toml` are the source of truth; this table is a snapshot.
 
 ### Build Profile
 
@@ -151,26 +183,44 @@ codegen-units = 1
 panic = "unwind"
 strip = true
 
+[profile.release-fast]
+inherits = "release"
+opt-level = 2
+lto = "thin"
+codegen-units = 16
+panic = "unwind"
+strip = false
+
 [profile.dev]
 opt-level = 0
 incremental = true
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+debug = false
 ```
 
-**Summary:** 57 external crates + 16 internal crates = 73 total packages. All additions are pure replacements of manual code or new capabilities. No dependency conflicts or version mismatches. Workspace uses resolver v2 for feature unification.
+The workspace has 13 member crates (12 under `crates/` plus `native-sys`) and
+uses resolver v2.
 
 ## Zig Native Layer (`native-sys/` + `native-sys/zig/*.zig`)
 
 ### C ABI Exports
-- `graph_create()`, `graph_add_module()`, `graph_add_dependency()` — Arena-allocated module graph
-- `read_file(path) → bytes` — Memory-mapped file I/O with thread pool fallback
-- `find_imports(source) → Vec<String>` — SIMD-accelerated import scanning
-- `hash_content(source) → u64` — Content hashing for cache keys
-- `___chkstk_ms` — Windows x86_64 stack probing, MSVC builds only (MinGW's runtime provides its own; `#[cfg(target_env = "msvc")]`-gated since 2026-09-15 after the GNU-toolchain segfault fix)
+All exports are in `native-sys/zig/lib.zig` and declared in `native-sys/src/lib.rs`:
+- `pledge_graph_create()`, `pledge_graph_add_module()`, `pledge_graph_add_dependency()`, `pledge_graph_get_dependents()`, `pledge_graph_get_dependencies()` — Arena-allocated module graph
+- `pledge_task_graph_*` — Arena-allocated task graph (128-bit task IDs) used by `pledgepack-task-system`
+- `pledge_io_read_file()`, `pledge_io_read_files_batch()`, `pledge_io_free()` — File reads into C-heap buffers that the caller frees
+- `pledge_simd_find_imports()` — SIMD import scanning
+- `pledge_simd_summarize_module()` — One-pass module summary: import offsets, flags, counts and a 128-bit content hash
+
+The Rust side (`native-sys/src/lib.rs`) defines `___chkstk_ms` (Windows x86_64
+stack probing) for MSVC builds only (`#[cfg(target_env = "msvc")]`); MinGW's
+runtime provides its own.
 
 ### Key Design Decisions
-- **Arena allocation**: Module graph nodes have zero per-node allocation overhead
-- **SIMD scanning**: Import specifiers found via 32-byte SIMD pattern matching
-- **io_uring / IOCP**: Async file I/O on Linux (io_uring) and Windows (IOCP via thread pool)
+- **Arena allocation**: Module graph nodes live in one arena; destroying the graph frees the arena
+- **SIMD scanning**: 32-byte vectors on x86_64, 16-byte on other targets (`simd.zig`)
+- **io_uring / IOCP**: Batched reads use io_uring on Linux; `io.zig` selects IOCP on Windows and a thread pool elsewhere
 - **Stack probing**: `___chkstk_ms` shim for MSVC builds only; MinGW toolchains use the runtime-provided symbol
 
 ## Rust Orchestration Layer
@@ -178,7 +228,7 @@ incremental = true
 ### BuildEngine (`crates/core/src/engine.rs`)
 - BFS module graph traversal from entry point
 - Per-module: resolve → read → transform → cache → enqueue dependencies
-- Two-tier cache: memory (`HashMap`) → disk (`FunctionCache` with bincode)
+- Two-tier cache: memory (`DashMap<u64, CachedOutput>`) → disk (`FunctionCache` with bincode)
 - Emits content-hashed `__pp` runtime chunks + `manifest.json` + `index.html` to `config.out_dir` (dev mode serves transformed modules on demand instead)
 
 ### Transform Pipeline (`crates/core/src/transform/`)
@@ -188,7 +238,7 @@ The transform module is split into focused submodules:
 - `js.rs` — JS/TS/JSX via Oxc, React Fast Refresh, dynamic import detection
 - `css.rs` — Lightning CSS, CSS Modules, PostCSS/Tailwind, Sass
 - `assets.rs` — JSON, static assets, WASM, shaders
-- `sfc.rs` — Vue, Svelte, Astro Single-File Components
+- `dynamic_import_vars.rs`, `import_attrs.rs` — dynamic `import()` with variables, import attributes
 - `env.rs` — Environment variables, define, import.meta.glob
 - `data.rs` — MDX, GraphQL, YAML, CSV, TSV, TOML
 - `utils.rs` — Source maps, Web Worker import transforms
@@ -201,10 +251,9 @@ Source string
     ├── Oxc SemanticBuilder
     │       → SymbolTable + ScopeTree
     │
-    ├── Oxc Transformer (framework-aware JSX, TS type stripping)
-    │       → React: JsxRuntime::Automatic (react/jsx-runtime)
-    │       → Solid: JsxRuntime::Automatic, import_source=solid-js
-    │       → Vue: JsxRuntime::Automatic, import_source=vue
+    ├── Oxc Transformer (JSX, TS type stripping)
+    │       → JsxRuntime::Automatic, import_source=react (react/jsx-runtime;
+    │         react/jsx-dev-runtime in development)
     │       → Transformed AST
     │
     ├── Oxc Minifier (production only)
@@ -219,57 +268,29 @@ Source string
             ├── import.meta.glob expansion (glob-based file imports for dynamic route/component discovery)
             ├── Dynamic import detection (Oxc AST ImportExpression visitor)
             ├── Web Worker transform (Worker + SharedWorker patterns, ?worker/?sharedworker suffixes)
-            ├── Web Component compilation (.wc.tsx → Custom Elements with Shadow DOM)
             └── React Fast Refresh injection (dev mode, React only)
 ```
 
 ### Framework Adapters
 
-#### Vue SFC (`transform/sfc.rs:transform_vue`)
-- Extracts `<template>`, `<script setup>`, `<style scoped>` blocks
-- TypeScript transform: `<script lang="ts">` blocks transformed with Oxc (type stripping)
-- Compiles template to render function
-- Extracts scoped CSS with `[data-v-pledge]` attribute selectors
-- HMR boundary: `import.meta.hot.accept()` injected in dev mode
-
-#### Svelte (`transform/sfc.rs:transform_svelte`)
-- Extracts `<script>`, `<style>`, and markup from `.svelte` files
-- TypeScript transform: `<script lang="ts">` blocks transformed with Oxc (type stripping)
-- Generates DOM render function with mount/unmount lifecycle
-- Scoped CSS with `[svelte-pledge]` attribute selectors
-- HMR boundary: `import.meta.hot.accept()` injected in dev mode
-
-#### Astro (`transform/sfc.rs:transform_astro`)
-- Parses `---` frontmatter delimiters
-- TypeScript transform: Frontmatter TS transformed with Oxc (type stripping)
-- Compiles template to async render function
-- Extracts `<style>` blocks as CSS
-- HMR boundary: `import.meta.hot.accept()` injected in dev mode
-
-#### Next.js (`crates/adapter-next/`)
-- App Router: scans `app/` for page.tsx, layout.tsx, loading.tsx, error.tsx
-- Pages Router: scans `pages/` for index.tsx, [param].tsx
-- Generates client-side router with lazy imports
-- Generates SSR manifest (JSON)
-
-#### TanStack (`crates/adapter-tanstack/`)
-- Scans `src/routes/` for file-based routes
-- `$param` files → dynamic route segments
-- Generates route tree with lazy imports
-- Generates route manifest with parent/child relationships
+PledgeStack is React only. Vue, Svelte and Astro single-file components were
+removed in 0.5.0: `transform()` in `transform/mod.rs` fails on `.vue`,
+`.svelte` and `.astro` files with an "unsupported" error. The CLI rejects
+`framework` values `vue`, `svelte`, `solid`, `next`, `tanstack` and `astro`
+(`unsupported_framework()` in `crates/cli/src/main.rs`). The Next.js and
+TanStack adapter crates no longer exist.
 
 #### PledgeStack (`crates/adapter-pledgestack/`)
-- React frontend + Rust backend framework adapter (like Next.js but backend in Rust)
+- React framework adapter (Next.js-style App Router)
 - Scans `app/` for React `.tsx` pages (file-based routing, dynamic `[slug]` segments)
-- Scans `server/api/` for Rust backend routes — recognizes both `.rs` and `.psx` files
-- Scans `server/middleware/` for middleware files (`.rs` or `.psx`)
-- Detects server entry point (`server/lib.rs`, `server/lib.psx`, `server/main.rs`, `server/main.psx`)
-- Parses `#[route(GET, "/api/users")]` and `#[pledge::route(...)]` macros to extract HTTP method, path, handler
-- Supports three macro formats: simple (`GET, "/path"`), qualified (`pledge::route(...)`), key-value (`method = "GET", path = "/path"`)
-- Generates `RouteManifest` (JSON) with all frontend + backend routes + middleware
-- `.psx` → `.rs` copy during build for `cargo build` compatibility
+- Scans `app/**/route.ts` for API routes and root or `app/` `middleware.ts`
+- Generates `RouteManifest` (JSON) with frontend + API routes + middleware
 - SSR/SSG detection from `getServerSideProps` / `getStaticProps` / `revalidate` exports
-- `.psx` extension: PledgeStack eXtension — brands backend files, parallel to `.tsx` for frontend
+- The `server/` Rust backend (`server/api/*.rs` with `#[route]` macros,
+  `server/middleware/*.rs`, `server/lib.rs`) and `.psx`/`.ps` files were removed.
+  The manifest keeps `backend: []` and `server_entry: null` for compatibility.
+  Native `route.rs` / `route.zig` handlers next to `route.ts` are only a
+  proposal (CONTRACT-V3 §9); nothing implements them.
 
 ### CSS Processing (`transform/css.rs:transform_css` + `process_postcss`)
 - Lightning CSS: minification, nesting, autoprefixing
@@ -291,11 +312,11 @@ Source string
 - DashMap cache per (importer, specifier) pair; results are canonicalized
 
 ### Cache (`crates/cache/src/lib.rs`)
-- `CacheKey`: blake3 hash of (content_hash, function_id, params)
+- `CacheKey`: struct of (`content_hash: u64`, `function_id`, `params_hash: u64`); the disk layer names entries by a blake3 hash of the bincode-encoded key
 - `CacheEntry`: { code, source_map, deps, created_at }
-- Memory: `DashMap<CacheKey, CacheEntry>` — lock-free concurrent reads
+- Memory: `DashMap<CacheKey, CacheEntry>` — sharded concurrent map
 - Disk: `bincode` serialization to `node_modules/.pledge-cache/`
-- `FunctionCache::new(dir, persist)` — controls disk persistence
+- `FunctionCache::new(dir, persist)` — controls disk persistence (`BuildEngine` uses `FunctionCache::open`)
 
 ### Optimizer (`crates/optimizer/src/lib.rs`)
 - **Reachability**: BFS from entry modules, mark all reachable
@@ -305,14 +326,14 @@ Source string
 - **Module wrapping**: emit lowers each module into `__pp.def`/`__pp.req` records in the `__pp` runtime — no raw ESM specifiers survive into output
 
 ### Dev Server (`crates/dev-server/src/lib.rs`)
-- **Axum** router: `/` → index.html, `/__pledge_hmr` → WebSocket, `/__pledge_error` → error overlay, `/*` → module handler
+- **Axum** router: `/` → index.html, `/__pledge_hmr` → WebSocket, `/__pledge_hmr_client.js` → HMR client, `/__pledge_error` → error overlay, `/{*path}` → `app_route_handler` (modules and app routes); each `proxy[].path` prefix is its own route
 - **On-demand transform**: Each HTTP request triggers full Oxc pipeline
 - **AST-based import rewriting**: Oxc parser rewrites imports with string fallback (`./utils` → `./utils.js`)
 - **Alias rewriting**: `@/components` → `/src/components` (resolve aliases)
 - **Extension fallback**: `/src/utils.js` → resolves to `utils.ts` on disk
 - **Import map injection**: Bare specifiers in `node_modules` resolved via import map in HTML
 - **HTTPS support**: TLS via rustls + tokio-rustls (config: `https: { cert, key }`)
-- **HMR**: `notify` crate watcher → debounce 150ms → WebSocket push to clients
+- **HMR**: native watcher (`watcher.rs`, `notify` fallback) → 100 ms debounce → WebSocket push to clients
 - **CSS HMR**: CSS file changes send content via WebSocket, `<style>` tags updated in-place
 - **Error overlay**: Transform errors sent via WebSocket with source context, file path, color-coded lines
 - **Runtime error overlay**: `window.addEventListener('error')` and `window.addEventListener('unhandledrejection')` catch runtime browser errors and display them in the overlay with stack traces
@@ -320,33 +341,32 @@ Source string
 - **Dev server proxy**: All HTTP methods (GET, POST, PUT, DELETE, PATCH) proxied via reqwest
 - **WebSocket proxy**: `ws: true` on proxy config enables bidirectional WS proxying
 - **Source maps**: `sourceMappingURL` comments appended to dev server responses
-- **React Fast Refresh**: Component state preservation via `window.__pledge_fast_refresh`
-- **React shim**: Minimal `React.createElement` injected in HTML (no React install needed)
+- **React Fast Refresh**: with the PledgeStack contract, modules that export only components register with `react-refresh/runtime` (served at `/__pledge_refresh_runtime.js`; boundaries from `crates/core/src/refresh.rs`). Otherwise a `window.__pledge_fast_refresh` hook re-imports the module
 - **Web Workers**: `new Worker(new URL(...))` patterns + `?worker`/`?sharedworker` import suffixes transformed for dev
 - **Dynamic imports**: Oxc AST `ImportExpression` visitor for accurate detection
 - **Network URL display**: Local network IP address shown alongside localhost URL via `local-ip-address` crate (e.g., `→ Network: http://192.168.x.x:3000`)
 
 ### WASM Plugin Host (`crates/wasm-plugin-host/src/lib.rs`)
-- **Wasmtime 48.0.2** engine loads `.wasm` plugin files (WASM Component Model, WIT contract currently at v0.1.3)
+- **Wasmtime 48.0.2** engine loads `.wasm` plugin files (WASM Component Model, WIT contract `wit/world.wit` at v0.1.3)
 - 10 hooks: `resolve-id`, `load`, `transform`, `transform-index-html`, `render-chunk`, `handle-hot-update`, `build-start`, `build-end`, `generate-bundle`, `configure-server`
-- WIT contract: 11 record types, `cache-key` in every output for task graph caching
-- Sandbox: restricted WASI context (no filesystem, no network, empty env)
-- `WasmPluginHostBridge` — thread-safe wrapper (Mutex) for build engine integration
-- All hooks wired into build pipeline via `wire_plugin_transform()`, `wire_plugin_resolve()`, `wire_plugin_load()`
+- WIT contract: 16 record types; every hook output record except `hot-update-output` carries a `cache-key`
+- Sandbox: restricted WASI context (no network, empty env and args, discarded stdio; filesystem only through preopens approved in the plugin's signed sidecar). Defaults: 10M fuel per hook call, 128 MB linear memory (`WasmLimits`)
+- `WasmPluginHostBridge` — thread-safe wrapper (one `Mutex`)
+- Not wired into `pledgepack build`: no other workspace crate depends on `pledgepack-wasm-plugin-host`. `wire_plugin_transform()` builds a closure for a `BuildEngine::wire_plugin_transform()` that does not exist in `crates/core`
 - Plugin ordering: `enforce: "pre"|"post"` for both WASM and JS plugins
-- Host imports: `get-config`, `emit-file`, `resolve-import` wired to engine resolver
+- Host imports: `get-config`, `emit-file`, `resolve-import` (STATUS.md: no `resolve-import` resolver is installed, so plugins see "unresolved")
 - Plugin signing verification: `PluginSigningVerifier` validates plugin signatures (G12.35)
 - Capability audit: `CapabilityAuditor` with approval/denial logic for plugin capabilities (G12.36)
 
 ### JS Plugin Host (`crates/js-plugin-host/src/lib.rs`)
-- **Vite-compatible hooks**: `resolveId`, `load`, `transform`, `transformIndexHtml`, `configureServer`, `buildStart`, `buildEnd`, `generateBundle`
-- **Embedded JS runtime**: **QuickJS** (rquickjs 0.12.2) — ES2020 compliant, 10-100x faster than Boa, ~500KB binary
-- **Console support**: `console.log()` injected for plugin debugging
+- **Vite-compatible hooks**: `resolveId`, `load`, `transform`, `transformIndexHtml`, `renderChunk`, `handleHotUpdate`, `configureServer`, `buildStart`, `buildEnd`, `generateBundle`
+- **Embedded JS runtime**: **QuickJS** (rquickjs 0.12.2)
+- **Console support**: `console.log()` injected for plugin debugging; the plugin realm exposes only the ECMAScript intrinsics plus `console`
 - **Plugin parsing**: Scans JS/TS source for hook definitions, evaluates source in JS context
 - **Hook execution**: `transform()` hook calls JS function and parses JSON result
 - **Build lifecycle**: `buildStart()` / `buildEnd()` / `generateBundle()` called during build
-- **Content-addressed transform caching**: `transform_cache: HashMap<[u8; 32], TransformResult>` with blake3 keys
-- **JsPluginHostBridge**: Thread-safe wrapper (dedicated thread, mpsc channels) for build engine integration
+- **Content-addressed transform caching**: `BuildEngine::plugin_transform_cache: HashMap<[u8; 32], …>` in `crates/core/src/engine.rs`, keyed by blake3 of (plugin fingerprint, module id, code)
+- **Build integration**: the CLI creates a `JsPluginHost` and passes it to the engine through the `PluginHooks` trait (`crates/core/src/plugin_hooks.rs`)
 
 ### Plugin System Security (`crates/core/src/plugin_system.rs`)
 - **Rich error messages** (G12.16): `SourceError` with source context, line numbers, caret pointers, and `SuggestedFix` suggestions
@@ -354,17 +374,18 @@ Source string
 - **Capability audit** (G12.36): `PluginCapability` + `CapabilityAuditor` — audits plugin capabilities with approval/denial logic
 
 ### Test Runner (`crates/js-plugin-host/src/test_runner.rs`)
+Built only with the `test-runner` feature (CLI feature `extras`).
 - **Vitest-compatible API**: `describe`, `it`, `test`, `expect` with matchers (`toBe`, `toEqual`, `toBeTruthy`, `toContain`, `toHaveLength`, `toThrow`, `not` inverse matchers)
 - **Lifecycle hooks**: `beforeAll`, `beforeEach`, `afterEach`, `afterAll`
 - **Embedded JS runtime**: Tests run in **QuickJS** with `console.log` and `require()` shim
-- **Test bundling** (`test_bundle.rs`): each test file is bundled with the project modules it imports — imports are resolved through the build resolver (aliases, tsconfig paths, `node_modules`, extensions), transformed by the same Oxc pipeline, and wrapped in a CommonJS-style registry. `vitest`/`@jest/globals` resolve to the harness globals; Node built-ins resolve to an empty object; unresolved imports throw only when executed. `test.setup_files` are bundled the same way.
-- **Mock support**: `vi.fn()`, `vi.mock()`, `vi.spyOn()`, `vi.stubGlobal()` for Vitest-compatible mocking
+- **Test bundling** (`test_bundle.rs`): each test file is bundled with the project modules it imports — imports are resolved through the build resolver (aliases, tsconfig paths, `node_modules`, extensions), transformed by the same Oxc pipeline, and wrapped in a CommonJS-style registry. `vitest`/`@jest/globals` resolve to the harness globals; Node built-ins resolve to an empty object; unresolved imports throw only when executed. `test.setupFiles` are bundled the same way.
+- **Mock support**: `vi.fn()` (wraps the implementation; `mock.calls` is not recorded), `vi.stubGlobal()`. `vi.mock()` is a no-op and `vi.spyOn()` returns the original method
 - **Snapshot testing**: `toMatchSnapshot()` and `toMatchInlineSnapshot()` with `SnapshotStore` for `.snap` file persistence, auto-update mode, and mismatch error reporting
-- **Coverage reporting**: `CoverageReport` with text, JSON, HTML, and LCOV output formats; line/function/branch coverage tracking
-- **Test setup files**: `test.setup_files` config for running setup code before each test file
+- **Coverage reporting**: `CoverageReport` has text, JSON, HTML and LCOV formatters, but test code is not instrumented and the CLI only prints a coverage header
+- **Test setup files**: `test.setupFiles` config for running setup code before each test file
 - **Test environments**: `test.environment` config — `node` (default), `jsdom` (DOM shims: document, window, navigator, location, customElements, MutationObserver, getComputedStyle), `happy-dom` (lighter DOM shims)
 - **Globals mode**: `test.globals: true` to run tests with global `describe`, `it`, `test`, `expect` without imports
-- **Test isolation**: `test.isolation` config — `file` (each file in own QuickJS context), `pool` (shared pool), `none` (no isolation)
+- **Test isolation**: each test file runs in a new QuickJS runtime. `test.isolation` (`file`/`pool`/`none`) is accepted by the config but the runner does not read it
 - **UI mode**: `pledgepack test --ui` generates HTML report with pass/fail/skip summary, per-test status, error details, and serves it at `localhost:5174` with auto-browser-open
 - **Config integration**: `run_test_file_with_config()` accepts `TestConfig` for full configuration support
 
@@ -401,8 +422,8 @@ Source string
 - **Batch**: All modules transformed in parallel, errors propagated
 
 ### Compression (`crates/core/src/compression.rs`)
-- **Gzip**: Real gzip compression via `flate2` — `.gz` files for JS, CSS, HTML, JSON, SVG, WASM
-- **Brotli**: Real Brotli compression via `brotli` crate — `.br` files generated alongside gzip
+- **Gzip**: gzip via `flate2` — `.gz` files for JS, MJS, CSS, HTML, JSON, SVG, WASM
+- **Brotli**: Brotli via the `brotli` crate — `.br` files generated alongside gzip
 - **Stats**: File count, original/compressed sizes, compression ratios
 
 ### Node.js Polyfills (`crates/core/src/polyfills.rs`)
@@ -466,8 +487,8 @@ Source string
 - **Template literal extraction**: Parses tagged template literals for CSS content
 
 ### Tailwind v4 (`crates/core/src/tailwind_v4.rs`)
-- **Oxide engine integration**: `@theme`, `@utility`, `@variant` directive support
-- **Theme detection**: `detect_tailwind_v4_theme()` identifies v4 config patterns
+- **Directive support**: `process_tailwind_v4()` handles `@theme`, `@utility`, `@variant` in Rust (it does not use Tailwind's Oxide engine)
+- **Theme detection**: `TailwindV4Theme::detect_in_project()` checks common CSS entry files for `@theme` or `@import "tailwindcss"`, and `package.json` for the v4 plugins
 - **Utility generation**: Dynamic utility class generation from theme tokens
 
 ### Asset Pipeline (`crates/core/src/asset_pipeline.rs`)
@@ -490,8 +511,8 @@ Source string
 - **Capability audit** (G12.36): `PluginCapability` + `CapabilityAuditor` with approval/denial logic
 
 ### Ecosystem & Extensibility (`crates/core/src/ecosystem.rs`)
-- **Plugin presets** (#94): `builtin_presets()` returns 6 built-in presets (react, tailwind, solid, vue, svelte, astro); `apply_presets()` merges plugin lists and config defaults; community presets via `pledgepack-preset-*` npm packages
-- **Custom transformer pipeline** (#97): `build_pipeline()` constructs ordered transform steps with custom insertion; `TransformStep` tracks built-in vs custom steps; `replace_default` flag for full pipeline replacement
+- **Plugin presets** (#94): `builtin_presets()` returns 2 built-in presets (react, tailwind); `apply_presets()` merges plugin lists and config defaults; community presets via `pledgepack-preset-*` npm packages
+- **Custom transformer pipeline** (#97): `build_pipeline()` constructs ordered transform steps with custom insertion; `TransformStep` tracks built-in vs custom steps; `replaceDefault` flag for full pipeline replacement
 - **Workspace-aware resolution** (#98): `detect_workspace()` auto-detects npm/pnpm/yarn workspaces from package.json, pnpm-workspace.yaml, or lerna.json; `resolve_workspace_import()` resolves bare specifiers to local packages via exports/module/main fields
 - **Cross-package HMR** (#99): `HmrDependencyMap` maps files↔packages; `build_hmr_map()` scans workspace source files; `compute_hmr_set()` computes HMR propagation set including reverse dependencies
 - **Shared build cache** (#100): `resolve_shared_cache_dir()` returns workspace root `.pledge/cache/` for cross-package cache sharing
@@ -508,9 +529,6 @@ Source string
 - **Web App Manifest**: `generate_manifest()` produces manifest.json with icons, theme, display mode
 
 ### Advanced Features (`crates/core/src/advanced.rs`)
-- **Web Components** (#110): `.wc.tsx`/`.wc.jsx` → Custom Elements with Shadow DOM, `customElements.define()` registration
-- **Module Federation** (#115): Host bootstrap + remote entry generation, shared modules with singleton/eager/requiredVersion
-- **GraphQL Code Generation** (#116): TypeScript types + React hooks from `.graphql` schema files via `--codegen`
 - **Environment-Specific Builds** (#117): `--env staging` loads `.env.staging`, injects `process.env.*` defines
 - **Post-Build Hooks** (#118): Sitemap generation, HTML meta tag injection (viewport, description, charset)
 - **Conditional Exports** (#119): Custom `package.json` exports conditions via `exports: { conditions: [...] }` config
@@ -550,23 +568,23 @@ Source string
 - **fs_guard / origin_guard**: dev-server file-serving security — deny-lists, symlink and 8.3-shortname tricks, and Origin header checks against DNS-rebinding
 
 ### Observability & Monitoring (#101–#105)
-- **Build telemetry dashboard** (`crates/core/src/telemetry.rs`): `pledgepack dashboard` command serves interactive web UI at `localhost:4300` with build history chart, cache hit rate, module counts, and build durations. Build records persisted to `.pledge/history.json` (max 100 entries).
-- **OpenTelemetry/OTLP export** (G12.26): `OtlpExporter` exports build spans via OTLP (gRPC/HTTP) to collectors like Jaeger, Zipkin, or Grafana. `TaskSpan` records with deterministic FNV-1a span IDs. `OtlpExportConfig` with endpoint, protocol, headers, timeout.
-- **Bundle size budget CI** (`crates/core/src/budgets.rs`): `pledgepack build --check-budgets` flag verifies total bundle size, per-chunk size, chunk count, and per-entry budgets. Exits non-zero on violations. Emits GitHub Actions `::error` annotations when `GITHUB_ACTIONS` env is set. Generates PR comment markdown with chunk size table.
-- **Performance regression detection** (`crates/core/src/bench.rs`): `pledgepack bench --baseline <ref>` compares median build time against stored baseline. `--threshold` flag sets regression percentage (default 10%). Baseline results persisted in `.pledge/bench.json` keyed by git ref.
-- **Module dependency graph** (`crates/core/src/analyzer.rs`): `pledgepack analyze --graph` generates interactive force-directed graph HTML with canvas-based physics simulation. Circular dependencies detected via DFS and highlighted in red. Legend distinguishes entry, CSS, module, and circular nodes.
+- **Build telemetry dashboard** (`crates/extras/src/telemetry.rs`, CLI feature `extras`): `pledgepack dashboard` command serves a web UI at `localhost:4300` with build history chart, cache hit rate, module counts, and build durations. Build records are written to `<cache dir>/history.json` (default `node_modules/.pledge-cache/history.json`, max 100 entries), never to the out dir.
+- **OpenTelemetry/OTLP export** (G12.26, `crates/extras/src/telemetry.rs`): stub only. `OtlpExporter` collects `TaskSpan` records (deterministic FNV-1a span IDs), but `export()` only logs the span count; it sends nothing. `OtlpExportConfig` holds endpoint, protocol (gRPC/HTTP), headers and batch size. The CLI does not call it.
+- **Bundle size budget CI** (`crates/core/src/budgets.rs`): `pledgepack build --check-budgets` flag verifies total bundle size, per-chunk size, chunk count, and per-entry budgets. Exits non-zero on violations. Emits GitHub Actions `::error` annotations when `GITHUB_ACTIONS` env is set.
+- **Performance regression detection** (`crates/core/src/bench.rs`): `pledgepack bench --baseline <ref>` compares the median of 5 production builds against the stored result for `<ref>` and prints a regression report. `--threshold` sets the regression percentage (default 10%). Every run records its median in `.pledge/bench.json` under the current short git commit hash.
+- **Module dependency graph** (`crates/core/src/analyzer.rs`): `pledgepack analyze --graph` generates force-directed graph HTML drawn on a canvas. Circular dependencies detected via DFS and highlighted in red. Legend distinguishes entry, CSS, module, and circular nodes.
 - **Build event webhooks** (`crates/core/src/webhooks.rs`): `webhooks: { onBuild: URL, onError: URL }` config sends POST requests after builds. Auto-detects Slack and Discord webhook URL formats and generates appropriate message payloads. Custom headers supported via `webhooks.headers`.
 
 ### Internationalization & Accessibility (#106–#109)
-- **i18n-aware bundling** (`crates/core/src/i18n.rs`): `i18n: { locales: [...], defaultLocale: 'en', messagePattern: './messages.${locale}.json' }` config enables locale-based bundle splitting. Transforms `${locale}` import patterns into runtime locale detection shims. Only the current locale's strings are loaded at runtime.
-- **RTL CSS auto-generation** (`crates/core/src/rtl.rs`): `css: { rtl: 'auto' }` config auto-generates RTL CSS from LTR stylesheets using CSS logical properties. Converts `margin-left` → `margin-inline-start`, `padding-right` → `padding-inline-end`, `text-align: left` → `text-align: start`, and 20+ other physical-to-logical mappings. Generated as `[dir="rtl"]` scoped CSS files alongside LTR output.
+- **i18n-aware bundling** (`crates/core/src/i18n.rs`, core feature `i18n`, enabled by the CLI feature `extras`): `i18n: { locales: [...], defaultLocale: 'en', messagePattern: './messages.${locale}.json' }` config enables locale-based bundle splitting. Transforms `${locale}` import patterns into runtime locale detection shims (`navigator.language`, falling back to `defaultLocale`).
+- **RTL CSS auto-generation** (`crates/core/src/rtl.rs`): `css: { rtl: 'auto' }` config auto-generates RTL CSS from LTR stylesheets using CSS logical properties. Converts `margin-left` → `margin-inline-start`, `padding-right` → `padding-inline-end`, `text-align: left` → `text-align: start`, and 20+ other physical-to-logical mappings. Written as `<name>.rtl.css` next to each CSS file, scoped with `[dir="rtl"]`.
 - **Accessibility linting** (`crates/core/src/a11y.rs`): `a11y: { enabled: true, failOnError: true }` config checks HTML output for missing `alt` attributes on images, missing ARIA labels on interactive elements, insufficient color contrast, missing `<html lang>`, missing `<title>`, and form inputs without labels. Exits non-zero when `failOnError` is true and errors are found.
-- **Build-time string encryption** (`crates/core/src/encrypt.rs`): `encrypt: { keys: ['API_KEY'], key: '<hex>' }` config encrypts sensitive string values at build time using XOR cipher with base64 encoding. Injects a runtime `__pledge_decrypt()` shim that decrypts values at runtime. Prevents plain-text secrets from appearing in bundle output.
+- **Build-time string obfuscation** (`crates/core/src/encrypt.rs`): `encrypt: { keys: ['API_KEY'], key: '<hex>' }` config XOR-obfuscates the configured string values and base64-encodes them. Injects a runtime `__pledge_decrypt()` shim. The key ships in the same bundle, so this is obfuscation, not encryption: it does not keep secrets.
 
 ### Advanced CSS, Security & Performance (#66–#84)
 - **Advanced CSS** (`crates/core/src/css_advanced.rs`): CSS Modules `composes` directive parsing and cross-file resolution (#66). Automatic dark mode CSS generation from `prefers-color-scheme` or custom property inversion (#67). CSS custom property optimization — inline static vars, remove unused, minify names in production (#68). Scoped CSS for React with `data-v-xxxxx` attribute selectors (#69). CSS nesting polyfill verification via lightningcss (#70).
 - **Performance** (`crates/core/src/performance.rs`): Route-based chunk splitting — `detect_routes()` scans app/pages, `split_by_routes()` in optimizer creates per-route chunks with shared extraction (#71). Module prefetch directives — `generate_prefetch_tags()` for `<link rel="modulepreload">` and `<link rel="prefetch">` (#72). CSS-in-JS runtime tree shaking — `strip_css_in_js_runtime()` removes styled-components/emotion/vanilla-extract runtime imports after static extraction (#73). WASM streaming compilation — `generate_wasm_streaming_code()` outputs `WebAssembly.instantiateStreaming()` with fallback (#74). Precompute module hash at transform time — `TransformOutput.content_hash` field (#75).
-- **Security** (`crates/core/src/security.rs`): Subresource Integrity (SRI) — `inject_sri_into_html()` generates SHA-384 `integrity` attributes for script/link tags (#81). Content Security Policy — `CspGenerator` analyzes HTML and generates `_headers` file with CSP (#82). Dependency vulnerability scanning — `scan_vulnerabilities()` checks package.json against CVE database, integrated in `pledgepack doctor` (#83). License compliance — `scan_licenses()` reads node_modules package.json license fields, `check_license_compliance()` validates against whitelist/blacklist, integrated in `pledgepack doctor` (#84).
+- **Security** (`crates/core/src/security.rs`): Subresource Integrity (SRI) — `inject_sri_into_html()` generates SHA-384 `integrity` attributes for script/link tags (#81). Content Security Policy — `CspGenerator` analyzes HTML and generates `_headers` file with CSP (#82). Dependency vulnerability scanning — `scan_vulnerabilities()` (`crates/core/src/doctor.rs`) checks dependencies against OSV.dev (results cached), integrated in `pledgepack doctor` (#83). License compliance — `scan_licenses()` reads node_modules package.json license fields, `check_license_compliance()` validates against whitelist/blacklist, integrated in `pledgepack doctor` (#84).
 
 ### Determinism & Verification (`crates/core/src/determinism.rs`)
 - **Provenance tracking** (G11.6): `ProvenanceRecord` tracks input sources, environment, and tool versions for each build artifact. Enables reproducible builds by recording exact inputs.
@@ -574,11 +592,11 @@ Source string
 - **Formal verification** (G11.8): `CreusotVerificationConfig` for cargo-creusot integration — formal verification of task determinism properties.
 
 ### Task System Advanced Features (`crates/task-system/`, `crates/task-system-macros/`)
-- **Zig-generated input hashing hot path** (G2.14): `#[task]` macro generates SIMD-accelerated hashing path using Zig native layer for 128-bit blake3 task IDs.
+- **Zig hashing flag** (G2.14): `#[task]` macro emits a `__<NAME>_USE_ZIG_HASH` const; nothing reads it yet. `TaskId` is a 128-bit blake3 hash.
 - **Generic task support** (G2.15): `#[task]` macro supports generic functions — type parameters included in TaskId computation via `type_to_string_generic()`.
 - **Trait method tasks** (G2.16): `#[task]` macro supports trait method implementations — `self`/`Receiver` parameters handled correctly, excluded from task inputs.
 - **Custom environment plugins** (G5.12): `EnvironmentPlugin` and `EnvironmentPluginRegistry` in `crates/task-system/src/environment.rs` — pluggable environment detection for task-aware builds.
-- **Asset pipeline enhancements**: Font subsetting already in `fonts.rs`, wired via `build.font_subsetting` (#76). SVG sprite `?sprite` suffix in `transform_asset()` (#77). Video poster frame extraction in `transform_video_asset()` — exports `poster` URL (#78). Responsive image srcset via `config.image.responsive_widths` (#79). Asset inlining threshold via `build.assets_inline_limit` (#80).
+- **Asset pipeline enhancements**: Font subsetting in `fonts.rs`, enabled via `build.fontSubsetting` (#76). SVG sprite `?sprite` suffix in `transform_asset()` (#77). Video poster frame extraction in `transform_video_asset()` — exports `poster` URL (#78). Responsive image srcset via `image.responsiveWidths` (#79). Asset inlining threshold via `build.assetsInlineLimit` (#80).
 
 ---
 
@@ -587,20 +605,22 @@ Source string
 ## `pledgepack build` Pipeline
 
 ```
-1. Load config (pledge.config.ts → pledge.config.js → pledge.config.mjs → pledge.json → defaults)
+1. Load config (pledge.config.ts → pledge.json → defaults; legacy pledge.config.js,
+   pledge.config.mjs, pledge.config.json and .pledge.json still load with a
+   deprecation warning)
 2. Create BuildEngine with config
 3. BuildEngine::build()
    ├── BFS from entry point (src/index.tsx)
    ├── For each module:
    │   ├── Resolve specifier → file path (Resolver)
-   │   ├── Read file content (Zig read_file via C ABI)
+   │   ├── Read file content (Zig pledge_io_read_file via C ABI)
    │   ├── Compute content hash (blake3)
-   │   ├── Check memory cache (HashMap<u64, CachedOutput>)
+   │   ├── Check memory cache (DashMap<u64, CachedOutput>)
    │   ├── If miss → check disk cache (FunctionCache/bincode)
    │   ├── If miss → transform:
    │   │   ├── Oxc Parser → AST
    │   │   ├── Oxc SemanticBuilder → symbols + scopes
-   │   │   ├── Oxc Transformer → strip types, JSX → React.createElement
+   │   │   ├── Oxc Transformer → strip types, JSX → react/jsx-runtime calls
    │   │   ├── Oxc Codegen → JavaScript string
    │   │   ├── Env injection (import.meta.env.PLEDGE_* replacement)
    │   │   └── Source map generation (V3 with sourcesContent)
@@ -623,16 +643,16 @@ Source string
    └── Scan emitted output for secrets (security.secretScan, on by default —
        recognized credentials fail the build)
 6. Post-build steps:
-   ├── Generate pledge-env.d.ts (if env_dts enabled)
+   ├── Generate pledge-env.d.ts (if envDts enabled)
    ├── Process HTML entry point
    ├── Load JS plugins (buildStart hooks)
-   ├── Generate edge bundle (if edge_target configured)
+   ├── Generate edge bundle (if edgeTarget configured)
    ├── Generate service worker (if configured)
    ├── Generate Web App Manifest (if configured)
    ├── Check performance budgets (if configured)
    ├── Generate bundle size diff (if previous snapshot exists)
    ├── Multi-format output (if library mode configured — ESM/CJS/IIFE/UMD)
-   ├── Record build telemetry (#101) — save to .pledge/history.json
+   ├── Record build telemetry (#101) — save to <cache dir>/history.json (CLI feature `extras`)
    ├── Check bundle size budgets (#102) — if --check-budgets flag or budgets.enabled
    ├── Lint HTML for accessibility (#108) — if a11y.enabled
    ├── Send build event webhooks (#105) — if webhooks.onBuild/onError configured
@@ -670,7 +690,7 @@ During step 3 (transform), the following optimizations are applied in order:
 8. Critical CSS — extract_critical_css() + inline_critical_css() for faster FCP
 9. CSS source maps — generate_css_source_map() maps to original source
 10. PostCSS plugin caching — blake3 content hash for incremental processing
-11. RTL CSS auto-generation (#107) — if css.rtl is 'auto' or 'manual', generates [dir="rtl"] scoped CSS from LTR output using logical property mappings
+11. RTL CSS auto-generation (#107) — if css.rtl is 'auto', generates [dir="rtl"] scoped CSS from LTR output using logical property mappings
 12. Dark mode CSS (#67) — generate_dark_mode_css() auto-generates dark variants from prefers-color-scheme or custom property inversion
 13. Custom property optimization (#68) — optimize_custom_properties() inlines static vars, removes unused, minifies names (production)
 14. Scoped CSS for React (#69) — scope_css_with_attribute() adds data-v-xxxxx attribute selectors
@@ -685,13 +705,13 @@ MDX files        → compile_mdx() — Markdown + JSX with frontmatter
 GraphQL files    → parse_graphql() + graphql_to_module() with TypeScript types
 YAML/CSV/TSV     → transform_yaml() / transform_csv() / transform_tsv() with typed exports
 Images           → select_image_format() — WebP/AVIF auto-selection, generate_picture_element()
-                   Responsive srcset (#79) — config.image.responsive_widths for custom breakpoints
-                   Asset inlining (#80) — assets under build.assets_inline_limit auto-inlined as base64
+                   Responsive srcset (#79) — image.responsiveWidths for custom breakpoints
+                   Asset inlining (#80) — assets under build.assetsInlineLimit auto-inlined as base64
 Audio/Video      → transform_audio_asset() / transform_video_asset() with URL exports
                    Video poster (#78) — transform_video_asset() exports poster URL alongside src
 PDF              → transform_pdf_asset() with inline base64 support
 SVG              → optimize_svg() + ?sprite suffix (#77) generates <symbol> sprite sheet
-Fonts            → optimize_fonts() (#76) with FontSubsetConfig, wired via build.font_subsetting
+Fonts            → optimize_fonts() (#76) with FontSubsetConfig, enabled via build.fontSubsetting
 WASM             → transform_wasm() (#74) with WebAssembly.instantiateStreaming() + SIMD auto-detection
 All assets       → AssetManifest with content-hashed output paths
 ```
@@ -700,7 +720,8 @@ All assets       → AssetManifest with content-hashed output paths
 
 ```
 1. Plugin discovery — scan configured plugin paths
-2. Plugin loading — WASM plugins via wasmtime 48.0.2, JS plugins via QuickJS (rquickjs 0.12.2)
+2. Plugin loading — JS plugins via QuickJS (rquickjs 0.12.2) in `pledgepack build`;
+   WASM plugins via wasmtime 48.0.2 in `pledgepack-wasm-plugin-host` (not wired into the build)
 3. Hot reload — PluginHotReloader watches for file changes, reloads without restart
 4. Sandboxing — SandboxLimits (memory, CPU time) + SandboxedFs (filesystem access)
 5. Dependency resolution — PluginDependencyResolver with import maps for npm packages
@@ -713,7 +734,7 @@ All assets       → AssetManifest with content-hashed output paths
 
 ## WIT Plugin Contract — Design Decisions
 
-> Contract at v0.1.3 (additive from v0.1.0: `render-chunk` in v0.1.2, `handle-hot-update` in v0.1.3) · WASM validation complete
+> Contract `wit/world.wit` at v0.1.3 (additive from v0.1.0: `enforce` and host imports in v0.1.1, `render-chunk` in v0.1.2, `handle-hot-update` in v0.1.3)
 
 The plugin ABI is the **one-way door**. Once plugins are written against this contract, breaking it nukes the ecosystem.
 
@@ -725,24 +746,24 @@ Both tiers implement the same hook shapes. The JS shim translates Vite/Rollup pl
 
 ### Decision 2: Mirror Vite/Rollup Hook Shapes
 
-The WIT hooks mirror `resolveId`, `load`, `transform`, `transformIndexHtml`, `buildStart`, `buildEnd`, `generateBundle`, `configureServer`. The JS shim must be a thin wrapper — if the WIT hooks differ significantly, the shim becomes a translation layer with semantic mismatches.
+The WIT hooks mirror `resolveId`, `load`, `transform`, `transformIndexHtml`, `renderChunk`, `handleHotUpdate`, `buildStart`, `buildEnd`, `generateBundle`, `configureServer`. The JS shim must be a thin wrapper — if the WIT hooks differ significantly, the shim becomes a translation layer with semantic mismatches.
 
 **Intentional differences:**
 1. No `config`/`configResolved` hooks — config is resolved before plugins load
 2. `configure-server` returns middleware source instead of receiving a server object — sandbox-friendly
-3. `cache-key` in every output — Vite/Rollup don't have this; it's the PledgePack moat
+3. `cache-key` in hook outputs (all except `hot-update-output`) — Vite/Rollup don't have this
 
 ### Decision 3: Cache Key in Every Hook Output
 
-Every hook output includes `cache-key: string` (blake3 hash of inputs). This is the core of the moat — every hook output is a cacheable task graph node.
+Every hook output record except `hot-update-output` includes `cache-key: string` (a hash of the inputs that affect the result), so the output can be cached as a task graph node.
 - **WASM plugins:** Fine-grained caching. The plugin knows its inputs and computes a precise cache key.
-- **JS shim plugins:** Coarse caching. The shim computes a coarse key (input hash + plugin path).
+- **JS plugins:** The JS host does not return a cache key. `BuildEngine` caches JS `transform` results itself, keyed by blake3 of (plugin fingerprint, module id, code).
 
-Same hash used by `TaskId` (128-bit blake3). Hex-encoded (64 chars).
+The contract does not fix the hash format. `TaskId` in `crates/task-system` is a 128-bit blake3 hash.
 
 ### Decision 4: AST Access via Optional `ast-json` Field
 
-The `transform` hook input includes `ast-json: option<string>`, always `none` in v0.1.0. Forward compatible — when AST serialization is implemented, plugins that declare `needs-ast: true` will receive the AST. Plugins must handle `none` gracefully.
+The `transform` hook input includes `ast-json: option<string>`, always `none` so far. Forward compatible — when AST serialization is implemented, plugins that declare `needs-ast: true` will receive the AST. Plugins must handle `none` gracefully.
 
 ### Decision 5: v0.1.0 Freeze, Additive-Only Changes
 
@@ -759,9 +780,9 @@ Plugins cannot read or modify PledgePack config in v0.1.0. Added in WIT v0.1.1: 
 
 Instead of receiving a server object to mutate, `configure-server` returns `server-middleware` (source code). The WASM sandbox boundary prevents passing object references. The JS shim can pass the server object directly and translates the middleware registration into the return type.
 
-### Decision 8: Lifecycle Hooks Are Parallel
+### Decision 8: Lifecycle Hook Order Is Not Guaranteed
 
-`build-start`, `build-end`, `generate-bundle` are parallel — all plugins are called, order is not guaranteed. Faster and avoids ordering bugs. Vite calls these sequentially; PledgePack calls them in parallel.
+For `build-start`, `build-end` and `generate-bundle`, every plugin is called and the contract does not guarantee an order, so plugins must not depend on one. Both hosts today call them one plugin at a time, in load order.
 
 ### Hook Semantics Summary
 
@@ -771,18 +792,20 @@ Instead of receiving a server object to mutate, `configure-server` returns `serv
 | `load` | First non-null wins | No | Per-plugin, keyed by id |
 | `transform` | Chain (each sees previous output) | Yes | Per-plugin, keyed by (code, id, ast-json) |
 | `transform-index-html` | Chain | Yes | Per-plugin, keyed by (html, path) |
-| `build-start` | All called (parallel) | No | Not cached (side effects only) |
-| `build-end` | All called (parallel) | No | Not cached (side effects only) |
-| `generate-bundle` | All called (parallel) | No | Not cached (side effects only) |
-| `configure-server` | All called (parallel) | No | Not cached (dev mode only) |
+| `render-chunk` | Chain | Yes | `cache-key` in output |
+| `handle-hot-update` | First non-null wins (dev only) | No | Not cached |
+| `build-start` | All called | No | Not cached (side effects only) |
+| `build-end` | All called | No | Not cached (side effects only) |
+| `generate-bundle` | All called | No | Not cached (side effects only) |
+| `configure-server` | All called | No | Not cached (dev mode only) |
 
 ### Resolved Open Questions
 
 1. **Plugin ordering:** Added in WIT v0.1.1: `enforce: option<string>` in `plugin-metadata`. Both JS and WASM plugins support `enforce: "pre"|"post"`.
-2. **Host imports:** Added in WIT v0.1.1: `get-config`, `emit-file`, `resolve-import` added for both WASM (wasmtime linker) and JS (`pledgepack` global).
-3. **Error handling:** Host catches the trap, logs it, treats the hook as returning `none`.
-4. **Resource limits:** Configurable in pledgepack.config, default 128MB memory, no CPU limit.
-5. **Plugin discovery:** `plugins: ["./my-plugin.wasm"]` in config, same as JS plugins.
+2. **Host imports:** Added in WIT v0.1.1: `get-config`, `emit-file`, `resolve-import`, provided to WASM plugins through the wasmtime linker. The JS host exposes no host imports (the plugin realm has only the ECMAScript intrinsics plus `console`).
+3. **Error handling:** A trap becomes a hook error that names the plugin and, for fuel or memory exhaustion, the limit it hit (`hook_error()` in `crates/wasm-plugin-host/src/lib.rs`).
+4. **Resource limits:** Defaults are 10M fuel per hook call and 128 MB linear memory (`WasmLimits`). `pledgepack plugin sign --wasi-limit KEY=VALUE` writes overrides into the plugin's sidecar; overrides can only tighten the defaults.
+5. **Plugin discovery:** `plugins: [...]` in config lists JS plugins for `pledgepack build`. The WASM host has `load_plugins()`, but the build does not call it.
 
 ## Oxc Transform Details
 
@@ -797,14 +820,12 @@ SourceType::from_path(path) →
 
 ### Transform Options
 ```rust
+// crates/core/src/transform/js.rs
 TransformOptions {
   jsx: {
-    // Framework-aware:
-    //   React → JsxRuntime::Classic (React.createElement, no react/jsx-runtime import)
-    //   Solid → JsxRuntime::Automatic, import_source = "solid-js"
-    //   Vue   → JsxRuntime::Automatic, import_source = "vue"
-    runtime: JsxRuntime::Classic,
-    development: false,
+    runtime: JsxRuntime::Automatic,
+    development: !is_production,
+    import_source: jsx_import_source(config), // "react" for PledgeStack
   },
   typescript: {
     only_remove_type_imports: false,
@@ -812,32 +833,13 @@ TransformOptions {
 }
 ```
 
-### Classic vs Automatic JSX Runtime
-- **Classic**: `React.createElement("div", null, "hello")` — requires `React` global
-- **Automatic**: `import { jsx } from "react/jsx-runtime"` — requires React installed
-- **Solid**: `import { createComponent } from "solid-js"` — automatic runtime with solid-js
-- **Vue**: `import { jsx } from "vue"` — automatic runtime with vue
-- Pledge defaults to **Classic** for React to avoid requiring React installation for simple projects
-
-### Framework-Specific Transforms
-
-#### Vue SFC (`.vue`)
-- Extracts `<template>`, `<script setup>`, `<style scoped>` blocks via `extract_sfc_block()`
-- Template compiled to render function
-- Scoped CSS: `[data-v-pledge]` attribute selectors injected
-- Output: JS module with render function + extracted CSS
-
-#### Svelte (`.svelte`)
-- Extracts `<script>`, `<style>`, and markup blocks
-- Markup compiled to DOM render function with mount/unmount
-- Scoped CSS: `[svelte-pledge]` attribute selectors
-- Output: JS module with render function + extracted CSS
-
-#### Astro (`.astro`)
-- Parses `---` frontmatter delimiters
-- Template compiled to async render function
-- `<style>` blocks extracted as CSS
-- Output: JS module with async render function + extracted CSS
+### JSX Runtime
+- PledgePack uses the **automatic** runtime: `import { jsx } from "react/jsx-runtime"`
+  (`react/jsx-dev-runtime` in development). React must be installed.
+- `jsx_import_source()` still maps `framework: solid` to `solid-js` and `vue`
+  to `vue`, but the CLI rejects those framework values.
+- `.vue`, `.svelte` and `.astro` files fail with an "unsupported" error; there
+  is no SFC compiler.
 
 ### PostCSS / Tailwind Processing
 - `@tailwind base` → Tailwind CSS reset (box-sizing, margins, borders)
@@ -855,34 +857,11 @@ TransformOptions {
 - Resolver strips `?worker`/`?sharedworker` suffixes during module resolution
 - `ModuleKind::SharedWorker` for shared worker modules
 
-### Web Components (#110)
-- `.wc.tsx` / `.wc.jsx` files compiled to Custom Elements via `compile_web_component()`
-- Automatic `customElements.define('tag-name', ClassName)` registration
-- Shadow DOM with `mode: 'open'` — CSS scoped inside shadow root
-- Component name extracted from `export function` / `export const` declarations
-- Tag name auto-generated as kebab-case from component name
-- `ModuleKind::WebComponent` for web component modules
-
 ### Service Worker Caching (#113)
 - Per-route caching strategy configuration via `sw: { caching: [...] }` config
 - Strategies: `cache-first`, `network-first`, `stale-while-revalidate`, `network-only`, `cache-only`
-- `sw: { cache_name: 'pledge-sw', offline_fallback: '/offline.html' }` config
+- `sw: { cacheName: 'pledge-sw', offlineFallback: '/offline.html' }` config
 - Generates `sw.js` in output directory during build
-
-### Module Federation (#115)
-- `federation: { name: 'host', remotes: { app1: 'http://cdn/app1.js' }, shared: ['react'] }` config
-- Host bootstrap: `__pledge_federation__` global with remotes/shared/init/loadRemote
-- Remote entry: `__pledge_remote__` with exposes/shared/get/init
-- Shared modules support `requiredVersion`, `singleton`, `eager` options
-- `parse_federation_config()` parses JSON config into `FederationConfig` struct
-
-### GraphQL Code Generation (#116)
-- `pledgepack build --codegen` generates TypeScript types from `.graphql` schema files
-- `graphql: { schema: 'schema.graphql', output: 'src/generated', react_hooks: true }` config
-- Generates TypeScript interfaces for all GraphQL types
-- Nullable fields typed as `T | null`, lists as `T[]`
-- React hooks generated for Query operations (`useXxx` pattern)
-- Output: `src/generated/graphql-types.ts`
 
 ### Environment-Specific Builds (#117)
 - `pledgepack build --env staging` loads `.env.staging` file
@@ -922,6 +901,7 @@ TransformOptions {
 - Injects `import.meta.hot.accept()` with component registration
 - Component state preserved via `window.__pledge_fast_refresh` registry
 - Only injected in development mode for React framework
+- With the PledgeStack contract (`fast_refresh`), the dev server instead registers component-only modules with `react-refresh/runtime` (`crates/core/src/refresh.rs`, `/__pledge_refresh_runtime.js`)
 
 ### Define / Compile-Time Constants
 - Replace identifiers with literal values at build time via `apply_define()`
@@ -938,7 +918,7 @@ TransformOptions {
 - Replaced at transform time in the JS transform pipeline after env variable replacement
 
 ### Node.js Polyfills
-- 20 built-in module polyfills available when `node_polyfills: true` in config
+- 20 built-in module polyfills available when `nodePolyfills: true` in config
 - Supports both `import 'path'` and `import 'node:path'` specifiers
 - Browser-safe ESM polyfills using Web APIs (Web Crypto, TextEncoder, fetch, etc.)
 - Modules: buffer, process, path, crypto, stream, util, events, url, os, fs, http, https, net, tls, zlib, querystring, string_decoder, timers, assert, child_process
@@ -947,7 +927,7 @@ TransformOptions {
 
 ### Two-Tier Architecture
 ```
-Request → Memory Cache (HashMap)
+Request → Memory Cache (DashMap)
               Hit? → return cached output
               Miss? → Disk Cache (bincode)
                         Hit? → load into memory, return
@@ -957,11 +937,16 @@ Request → Memory Cache (HashMap)
 
 ### Cache Key
 ```rust
-CacheKey = blake3(content_hash || function_id || params)
+// crates/cache/src/lib.rs
+pub struct CacheKey { content_hash: u64, function_id: String, params_hash: u64 }
+// crates/core/src/engine.rs
+make_key(content_hash, "transform", &(path, env_fingerprint))
 ```
-- `content_hash`: u64 hash of file source content
-- `function_id`: "transform" (currently single function)
-- `params`: file path string
+- `content_hash`: hash of the file source (blake3-based)
+- `function_id`: `"transform"` for module transforms
+- `params_hash`: hash of (file path, env fingerprint)
+- The in-memory cache uses `module_cache_key(content_hash, path, env_fingerprint)`,
+  which also mixes in the module kind
 
 ### Cache Location
 - Default: `node_modules/.pledge-cache/`
@@ -986,7 +971,7 @@ CacheKey = blake3(content_hash || function_id || params)
 ```
 
 ### Compression Output
-When `compress_gzip` and/or `compress_brotli` are enabled in config:
+When `compressGzip` and/or `compressBrotli` are enabled in config:
 ```
 .pledge/
 ├── index.html.gz           # Gzip compressed (flate2)
@@ -1007,7 +992,7 @@ Compressible file types: `.js`, `.mjs`, `.css`, `.html`, `.json`, `.svg`, `.wasm
 - Reports timing for each phase and total build duration
 
 ### Edge-Ready Output
-When `edge_target` is configured, generates edge-function-compatible bundles:
+When `edgeTarget` is configured, generates edge-function-compatible bundles:
 
 | Target | Output File | Format |
 |--------|-------------|--------|
@@ -1029,14 +1014,12 @@ The HTML processor (`crates/core/src/html.rs`) parses `index.html` as an entry p
 - `.ts` → `.js`
 - `.jsx` → `.js`
 - `.js` → `.js` (passthrough after transform)
-- `.wc.tsx` / `.wc.jsx` → `.js` (Web Component compiled, Custom Element registered)
-- `.vue` → `.js` (SFC compiled, CSS extracted)
-- `.svelte` → `.js` (SFC compiled, CSS extracted)
-- `.astro` → `.js` (compiled, CSS extracted)
+- `.wc.tsx` / `.wc.jsx` → `.js` (plain TSX/JSX; web-component compilation was removed in 0.6.0)
+- `.vue` / `.svelte` / `.astro` → rejected with an "unsupported" error (removed in 0.5.0)
 - `.css` → `.css` (Lightning CSS processed)
 - `.json` → `.js` (named + default exports)
 - `.wasm` → `.js` (async instantiation wrapper)
-- `.graphql` / `.gql` → `.js` (with `--codegen`: TypeScript types generated)
+- `.graphql` / `.gql` → `.js` (query string export)
 - `.png`/`.jpg`/`.svg`/etc. → URL string export (or base64 if `?inline`)
 
 ### Asset Hashing
@@ -1150,24 +1133,24 @@ interface ImportMeta {
 ## Test Runner (`crates/js-plugin-host/src/test_runner.rs`)
 
 ### Overview
-The built-in test runner provides a Vitest-compatible testing experience using the **QuickJS** (rquickjs 0.12.2) embedded JS runtime. Tests are run without external dependencies (no Node.js, Jest, or Vitest required).
+The built-in test runner provides a Vitest-compatible testing experience using the **QuickJS** (rquickjs 0.12.2) embedded JS runtime. Tests are run without external dependencies (no Node.js, Jest, or Vitest required). It is built only with the CLI feature `extras` (`pledgepack-js-plugin-host/test-runner`).
 
 ### Configuration
 In `pledge.config.ts`:
 ```typescript
 export default defineConfig({
   test: {
-    include: ['**/*.{test,spec}.{ts,tsx,js,jsx}'],
-    exclude: ['node_modules', '.pledge', 'dist'],
+    include: ['**/*.{test,spec}.{js,ts,jsx,tsx}'],
+    exclude: ['**/node_modules/**', '**/target/**', '**/.pledge/**'],
     environment: 'node', // 'node' | 'jsdom' | 'happy-dom'
     globals: false, // Global describe/it/expect without imports
-    setup_files: [], // e.g. ['./test/setup.ts']
-    isolation: 'file', // 'file' | 'pool' | 'none'
-    coverage: false, // Enable coverage collection
-    coverage_reporter: 'text', // 'text' | 'json' | 'html' | 'lcov'
+    setupFiles: [], // e.g. ['./test/setup.ts']
+    isolation: 'file', // accepted, not read by the runner
+    coverage: false, // accepted; code is not instrumented
+    coverageReporter: 'text', // 'text' | 'json' | 'html' | 'lcov'
     snapshot: true, // Enable snapshot testing
-    snapshot_dir: '__snapshots__',
-    update_snapshots: false, // Auto-update snapshots
+    snapshotDir: '__snapshots__',
+    updateSnapshots: false, // Auto-update snapshots
   },
 });
 ```
@@ -1176,7 +1159,7 @@ export default defineConfig({
 - **Test functions**: `describe`, `it`, `test`, `it.skip`, `test.skip`, `it.only`, `test.only`
 - **Assertions**: `expect()` with `toBe`, `toEqual`, `toBeTruthy`, `toBeFalsy`, `toBeNull`, `toBeUndefined`, `toBeDefined`, `toContain`, `toHaveLength`, `toThrow`, and `not` inverse matchers
 - **Lifecycle hooks**: `beforeAll`, `beforeEach`, `afterEach`, `afterAll`
-- **Mocking**: `vi.fn()`, `vi.mock()`, `vi.spyOn()`, `vi.stubGlobal()`
+- **Mocking**: `vi.fn()` and `vi.stubGlobal()`; `vi.mock()` is a no-op, `vi.spyOn()` returns the original method, and `vi.fn()` does not record `mock.calls`
 - **Snapshot testing**: `toMatchSnapshot()`, `toMatchInlineSnapshot()` with `.snap` file persistence
 
 ### Test Environments
@@ -1187,16 +1170,13 @@ export default defineConfig({
 | `happy-dom` | Lighter DOM shim: `document`, `window`, `navigator`, `location`, `customElements`, `MutationObserver` |
 
 ### Test Isolation
-| Mode | Description |
-|------|-------------|
-| `file` (default) | Each test file runs in its own QuickJS JS context |
-| `pool` | Shared pool of contexts for batch execution |
-| `none` | No isolation — all tests share a single context |
+Each test file runs in a new QuickJS runtime and context. The `test.isolation`
+values `file` (default), `pool` and `none` are accepted by the config schema,
+but the runner does not read the setting.
 
 ### Coverage Reporting
-- **Coverage tracking**: Line, function, and branch coverage via `__pledge_coverage` global
-- **Report formats**: `text` (console output), `json` (machine-readable), `html` (styled report), `lcov` (for CI integration)
-- **Config**: `test.coverage: true` to enable, `test.coverage_reporter` to select format
+- **Status**: not functional. The runner defines a `__pledge_coverage` global, but test code is not instrumented, and with `test.coverage: true` the CLI only prints a "Coverage report" header
+- **Report formats**: `CoverageReport` has `text`, `json`, `html` and `lcov` formatters (`test.coverageReporter`); nothing calls them yet
 
 ### UI Mode
 - `pledgepack test --ui` generates an HTML report with:
@@ -1210,23 +1190,27 @@ export default defineConfig({
 ### Snapshot Testing
 - **`toMatchSnapshot()`**: Serializes value to JSON, compares against stored `.snap` file
 - **`toMatchInlineSnapshot()`**: Compares against inline snapshot string
-- **Auto-update**: `test.update_snapshots: true` or `-u` flag updates stale snapshots
-- **Storage**: `.snap` files stored in `test.snapshot_dir` (default: `__snapshots__`)
+- **Auto-update**: `test.updateSnapshots: true` updates stale snapshots (`pledgepack test` has no `-u` flag)
+- **Storage**: `.snap` files stored in `test.snapshotDir` (default: `__snapshots__`)
 - **Mismatch reporting**: Detailed diff shown on snapshot mismatch
 
 ## Observability & Monitoring (#101–#105)
 
 ### Build Telemetry Dashboard (#101)
 
-`pledgepack dashboard` serves an interactive web UI at `localhost:4300` showing build history:
+`pledgepack dashboard` (CLI feature `extras`) serves a web UI at `localhost:4300` showing build history:
 
 ```
-.pledge/history.json — persistent build records (max 100 entries)
+<cache dir>/history.json — persistent build records (max 100 entries)
 ```
+
+The default cache dir is `node_modules/.pledge-cache/`. History is never
+written to the out dir, because it holds wall-clock data. The dashboard falls
+back to a pre-0.5.1 `.pledge/history.json` when the cache dir has none.
 
 Each build record includes:
-- Timestamp, duration (ms), success/failure status
-- Modules built vs cached, cache hit rate
+- Timestamp (Unix seconds), duration (ms), success/failure status, mode
+- Modules built vs cached, cache hit rate, chunk count
 - Bundle size (bytes)
 - Error message (if failed)
 
@@ -1252,7 +1236,7 @@ export default defineConfig({
 
 **CI integration**: When `GITHUB_ACTIONS` env is set, violations are emitted as `::error` annotations:
 ```
-::error file=.pledge/src/index.js::Bundle size budget exceeded: 320KB > 250KB
+::error file=pledge.config.ts::Budget violation: <message> (actual: <size>, limit: <size>)
 ```
 
 ### Performance Regression Detection (#103)
@@ -1263,17 +1247,16 @@ export default defineConfig({
 pledgepack bench --baseline main --threshold 10
 ```
 
-- Runs 5 build iterations, takes median duration
-- Compares against stored baseline in `.pledge/bench.json`
-- Exits non-zero if regression exceeds threshold (default: 10%)
-- Use `pledgepack bench --save-baseline <ref>` to store a new baseline
+- Runs 5 production builds and takes the median duration
+- Compares against the result stored for `<ref>` in `.pledge/bench.json` and prints a regression report when the median is slower by more than the threshold (default: 10%); the exit code does not change
+- Every run stores its median in `.pledge/bench.json` under the current short git commit hash (`git rev-parse --short HEAD`), so a later run can use that hash as `--baseline`
 
 ### Module Dependency Graph (#104)
 
 `pledgepack analyze --graph` generates an interactive force-directed dependency graph:
 
-- Canvas-based physics simulation (Verlet integration)
-- Nodes color-coded by type: entry (green), CSS (blue), module (gray), circular (red)
+- Canvas-based force-directed layout
+- Nodes color-coded by type: entry (indigo), CSS (green), module (gray), circular (red)
 - Edges represent import relationships
 - Circular dependencies detected via DFS and highlighted
 - Served at `localhost:4200`
@@ -1311,16 +1294,16 @@ export default defineConfig({
 });
 ```
 
-- Import patterns containing `${locale}` are transformed at build time
-- Only the default locale's messages are bundled; other locales loaded via dynamic import
-- Runtime shim detects `document.documentElement.lang` or `navigator.language`
+- Requires the core `i18n` feature (CLI feature `extras`); without it an enabled `i18n` config is refused at load
+- Import patterns containing `${locale}` are transformed at build time into a dynamic import that picks the locale at runtime
+- Runtime shim reads `navigator.language` and falls back to `defaultLocale` when the language is not in `locales`
 
 ### RTL CSS Auto-Generation (#107)
 
 ```typescript
 export default defineConfig({
   css: {
-    rtl: 'auto',  // 'auto' | 'manual' | 'off'
+    rtl: 'auto',  // 'auto' | 'manual' | 'off' (default 'off'; only 'auto' generates files)
   },
 });
 ```
@@ -1359,12 +1342,12 @@ export default defineConfig({
 Checks performed on HTML output:
 - **img-alt**: `<img>` tags missing `alt` attribute
 - **button-aria-label**: Interactive `<button>` without text content or `aria-label`
-- **input-label**: `<input>` without associated `<label>` or `aria-label`
+- **form-label**: `<input>` without associated `<label>` or `aria-label`
 - **html-lang**: `<html>` missing `lang` attribute
-- **html-title**: Document missing `<title>` element
+- **document-title**: Document missing `<title>` element
 - **color-contrast**: Insufficient contrast ratios (optional)
 
-### Build-Time String Encryption (#109)
+### Build-Time String Obfuscation (#109)
 
 ```typescript
 export default defineConfig({
@@ -1377,10 +1360,11 @@ export default defineConfig({
 ```
 
 - Scans code for string literals assigned to configured variable names
-- Encrypts values using XOR cipher with base64 encoding
+- Obfuscates values with XOR and base64 encoding
 - Injects `__pledge_decrypt()` runtime shim in bundle output
-- Encrypted values appear as `__pledge_decrypt("base64string")` in output
-- Prevents plain-text secrets from appearing in bundle source
+- Obfuscated values appear as `__pledge_decrypt("base64string")` in output
+- The key ships in the same bundle, so anyone can decode the values. This is
+  obfuscation, not encryption; do not use it for secrets (`crates/core/src/encrypt.rs`)
 
 ## JSON Schema Generation (`pledgepack schema`)
 
@@ -1392,66 +1376,47 @@ pledgepack schema --output schema.json  # Write to file
 ```
 
 - Uses `schemars` crate to derive `JsonSchema` from `PledgeConfig` and all sub-structs/enums
-- Schema covers all config fields: build, dev_server, cache, plugins, image, i18n, a11y, encrypt, etc.
+- Schema covers all config fields (camelCase keys): build, devServer, cache, plugins, image, i18n, a11y, encrypt, etc. The committed copy is `.pp-schema.json`
 - Can be used with VS Code JSON validation, JetBrains schema support, or any JSON Schema consumer
 
 ## PledgeStack Framework Adapter
 
 > **Boundary:** PledgePack is the bundler layer; PledgeStack is the framework
 > layer. PledgePack handles route discovery and manifest generation — it does
-> NOT handle SSR rendering, API route execution, middleware execution, or
-> `.psx` transpilation. See [CONNECTION.md](./CONNECTION.md) for the full
+> NOT handle SSR rendering, API route execution or middleware execution. See [CONNECTION.md](./CONNECTION.md) for the full
 > responsibility split.
 
-PledgeStack is a Next.js-like full-stack framework with React frontend and Rust backend:
+PledgeStack is a Next.js-like full-stack framework with a React frontend and
+TypeScript server code:
 
 ```
 my-app/
-├── app/                        # Frontend routes (React .tsx)
+├── app/                        # Routes (React .tsx pages, route.ts handlers)
 │   ├── page.tsx                # → GET /
 │   ├── about/page.tsx          # → GET /about
-│   └── blog/[slug]/page.tsx    # → GET /blog/:slug
-├── server/                     # Backend (Rust .rs or .psx)
-│   ├── api/
-│   │   ├── users.rs            # → /api/users
-│   │   └── auth.psx            # → /api/auth
-│   ├── middleware/
-│   │   └── auth.rs
-│   └── lib.rs                  # Server entry point
+│   ├── blog/[slug]/page.tsx    # → GET /blog/:slug
+│   └── api/users/route.ts      # → /api/users
+├── middleware.ts               # Root middleware
 ├── components/                 # Co-located React components
 ├── lib/                        # Shared utilities
-├── types/                      # TypeScript types
 ├── pledge.config.ts
-├── Cargo.toml                  # Rust deps for server/
-└── package.json                # JS deps for frontend
+└── package.json
 ```
 
 ### Route Discovery
-- `PledgeStackAdapter::discover()` scans `app/` and `server/` directories
-- Frontend routes: `page.tsx` files in `app/` directory
-- Backend routes: `#[route(GET, "/api/users")]` macros in `.rs` or `.psx` files
-- Middleware: files in `server/middleware/`
-- Server entry: `server/lib.rs`, `server/lib.psx`, `server/main.rs`, or `server/main.psx`
+- `PledgeStackAdapter::discover()` scans `app/` and the middleware files
+- Frontend routes: `page.tsx` files in `app/`
+- API routes: `route.ts` files in `app/`
+- Middleware: root `middleware.ts` or `app/middleware.ts`
 
-### `.psx` Extension
-- PledgeStack eXtension — brands backend files, parallel to `.tsx` for frontend
-- Treated as Rust source code (same syntax, same tooling with VS Code file association)
-- Copied to `.rs` during build for `cargo build` compatibility
+### Removed: Rust backend and `.psx`
+The `server/` Rust backend and the `.psx`/`.ps` extensions were removed on
+2026-12-12 (CONTRACT §8, ROADMAP goal 77). `server/` is no longer scanned and
+`page.psx` and the other `.psx` route files are ignored. The route manifest
+keeps `backend: []` and `server_entry: null` for compatibility only.
 
-### Route Macro Formats
-```rust
-// Simple
-#[route(GET, "/api/users")]
-pub async fn list_users() { }
-
-// Qualified
-#[pledge::route(POST, "/api/auth")]
-pub async fn login() { }
-
-// Key-value
-#[route(method = "DELETE", path = "/api/users/:id")]
-pub async fn delete_user() { }
-```
+CONTRACT-V3 §9 proposes native route handlers (`route.rs` / `route.zig` next
+to `route.ts`). This is a proposal only; PledgePack does not implement it.
 
 ## Plugin Presets (#94)
 
@@ -1464,7 +1429,7 @@ export default defineConfig({
 })
 ```
 
-**Built-in presets**: `react`, `tailwind`, `solid`, `vue`, `svelte`, `astro`
+**Built-in presets**: `react`, `tailwind`
 
 **Community presets**: Install `pledgepack-preset-{name}` from npm. The preset's `preset.json` is loaded automatically.
 
@@ -1473,32 +1438,34 @@ export default defineConfig({
 {
   "name": "remix",
   "plugins": ["./plugins/remix-router.js"],
-  "config_defaults": { "framework": "react" },
+  "configDefaults": { "framework": "react" },
   "description": "Remix preset with SSR routing"
 }
 ```
 
 ## Custom Transformer Pipeline (#97)
 
-Insert custom transform steps at any point in the pipeline.
+Describe custom transform steps for the pipeline. `build_pipeline()` in
+`crates/core/src/ecosystem.rs` computes the step list; neither the build nor
+the dev server reads `transformPipeline` yet.
 
 ```ts
 export default defineConfig({
-  transform_pipeline: {
+  transformPipeline: {
     pipeline: ['my-wasm-transform', 'minify'],
-    replace_default: false,  // insert into default pipeline
+    replaceDefault: false,  // insert into default pipeline
   }
 })
 ```
 
-When `replace_default: false` (default), custom steps are inserted after `oxc` and before `minify`:
+When `replaceDefault: false` (default), custom steps are inserted after `oxc` and before `minify`:
 ```
 oxc → [custom steps] → minify → tree-shake
 ```
 
-When `replace_default: true`, only the configured steps run:
+When `replaceDefault: true`, only the configured steps run, in the order given:
 ```
-oxc → my-wasm-transform → minify
+my-wasm-transform → minify
 ```
 
 ## Monorepo & Workspaces (#98–#100)
@@ -1512,8 +1479,8 @@ export default defineConfig({
   workspaces: {
     enabled: true,           // auto-detect workspace root
     root: './',              // explicit root (optional)
-    cross_package_hmr: true, // #99
-    shared_cache: true,      // #100
+    crossPackageHmr: true,   // #99
+    sharedCache: true,       // #100
   }
 })
 ```
@@ -1527,11 +1494,11 @@ Bare specifiers like `@myorg/ui` resolve to the local workspace package, not the
 
 ### Cross-Package HMR (#99)
 
-When a file in a workspace package changes, HMR propagates to all consuming packages. The `HmrDependencyMap` scans source files, detects cross-package imports, and computes the full HMR update set.
+`HmrDependencyMap` (`crates/core/src/ecosystem.rs`) scans source files, detects cross-package imports, and computes the HMR update set for a changed file. The dev server does not use it yet, and nothing reads `crossPackageHmr`.
 
 ### Shared Build Cache (#100)
 
-When `shared_cache: true`, the build cache is placed at `{workspace_root}/.pledge/cache/` instead of per-package `node_modules/.pledge-cache/`. This enables cache reuse across packages for faster incremental builds.
+When `sharedCache: true`, the build cache is placed at `{workspace_root}/.pledge/cache/` instead of per-package `node_modules/.pledge-cache/`. This enables cache reuse across packages for faster incremental builds.
 
 
 ---
@@ -1547,11 +1514,17 @@ The dev server serves source files from `src/` with on-demand Oxc transforms. Un
 
 | Route | Handler | Description |
 |-------|---------|-------------|
-| `GET /` | `index_handler` | Serves HTML shell with React shim + HMR client + error overlay |
+| `GET /` | `index_handler` | Serves HTML shell with HMR client + error overlay |
 | `GET /__pledge_hmr` | `hmr_websocket_handler` | WebSocket endpoint for HMR updates |
+| `GET /__pledge_hmr_client.js` | `hmr_client_handler` | HMR client (`crates/dev-server/src/hmr_client.js`) |
+| `GET /__pledge_refresh_runtime.js` | `refresh_runtime_handler` | React Refresh runtime glue |
 | `GET /__pledge_error` | `error_overlay_handler` | Error overlay endpoint |
-| `GET /*path` | `module_handler` | Transforms and serves any source file |
-| `GET /api/*` | `proxy_handler` | Proxied API requests (if proxy configured) |
+| `GET /__pledge_router` | `router_handler` | Virtual router module for file-based routing |
+| `GET /@fs/{*path}`, `/@id/{*path}` | `virtual_fs_handler`, `virtual_id_handler` | Files by absolute path, modules by virtual id (Vite-style) |
+| `GET /__pledge_public/{*path}` | `public_dir_handler` | Public dir files |
+| `POST /__pledge_csp_report` | `csp_report_handler` | CSP violation reports (logged) |
+| `GET /{*path}` | `app_route_handler` | Source modules (via `module_handler`) and app routes |
+| any method on `<proxy.path>` and `<proxy.path>/{*rest}` | `proxy_request` → `proxy_handler` / `ws_proxy_handler` | Proxied requests (one route per `proxy` entry) |
 
 ### On-Demand Transform Flow
 
@@ -1561,13 +1534,13 @@ Browser requests /src/index.tsx
         ▼
    module_handler
    ├── Resolve file on disk (with extension fallback)
-   │   └── /src/utils.js → tries .tsx, .ts, .jsx, .mjs, .json
-   ├── Read file content (Zig read_file)
+   │   └── /src/utils.js → tries .tsx, .ts, .jsx, .js, .mjs, .css, .json, .vue, .svelte
+   ├── Read file content
    ├── Determine ModuleKind from extension
    ├── Oxc Transform:
    │   ├── Parse (SourceType from extension)
    │   ├── Semantic analysis (symbols + scopes)
-   │   ├── Transform (JSX → React.createElement, TS → strip types)
+   │   ├── Transform (JSX → react/jsx-dev-runtime calls, TS → strip types)
    │   └── Codegen (JavaScript output)
    ├── Rewrite imports: "./utils" → "./utils.js"
    ├── Inject HMR boundary: import.meta.hot.accept()
@@ -1593,9 +1566,8 @@ When the browser requests `/src/utils.js` (because import rewriting added `.js`)
 2. Tries `utils.tsx` → no
 3. Tries `utils.ts` → yes! Serves transformed `utils.ts`
 
-Order: `.tsx` → `.ts` → `.jsx` → `.mjs` → `.json`
-
-Also supports: `.vue` → `.svelte` → `.astro` → `.css` → `.worker.js` → `.module.css`
+Order: `.tsx` → `.ts` → `.jsx` → `.js` → `.mjs` → `.css` → `.json` → `.vue` → `.svelte`
+(`.vue` and `.svelte` files are then rejected by the transform).
 
 ### Web Worker Support
 
@@ -1617,20 +1589,16 @@ The dev server transforms `new Worker(new URL('./worker.ts', import.meta.url))` 
 
 The dev server generates HTML with:
 - `<div id="root">` mount point
-- Inline React shim (`React.createElement` minimal implementation)
 - `<script type="module" src="/src/index.tsx">` entry point
 - WebSocket HMR client script
 - **Error overlay**: Full-screen overlay with error message, file path, source context, and color-coded line numbers
 - **CSS HMR**: `updatePledgeCSS()` and `fetchPledgeCSS()` functions for injecting/updating `<style>` tags
 - **Auto-reconnect**: WebSocket reconnects with exponential backoff on disconnect
 
-### React Shim
+### React
 
-Since React is not installed, a minimal `React.createElement` is injected:
-- Creates DOM elements for string types
-- Handles `children`, `className`, `style`, `onClick` props
-- Supports `React.Fragment` (renders as `<div>`)
-- No virtual DOM diffing (direct DOM manipulation)
+There is no React shim. JSX compiles to `react/jsx-runtime` imports, so the
+project must install `react`; bare imports resolve through the dev import map.
 
 ## HMR (Hot Module Replacement)
 
@@ -1640,10 +1608,10 @@ Since React is not installed, a minimal `React.createElement` is injected:
 File saved on disk
         │
         ▼
-   notify crate watcher (recursive, project root)
+   Native watcher (watcher.rs; notify crate fallback), recursive on project root
         │
         ▼
-   Debounce 150ms (batch rapid changes)
+   Debounce 100ms (batch rapid changes)
         │
         ▼
    Broadcast WebSocket message to all clients
@@ -1658,10 +1626,10 @@ File saved on disk
 ```
 
 ### File Watcher
-- **Crate**: `notify` (cross-platform file system notifications)
+- **Implementation**: `crates/dev-server/src/watcher.rs` — native OS APIs, falling back to the `notify` crate
 - **Scope**: Recursive watch on project root
-- **Debounce**: 150ms to batch rapid saves (e.g., format-on-save + content change)
-- **Filter**: Only triggers on `.ts`, `.tsx`, `.js`, `.jsx`, `.css`, `.json` files
+- **Debounce**: 100ms to batch rapid saves (e.g., format-on-save + content change)
+- **Filter**: `WatcherConfig::default()` watches `.ts`, `.tsx`, `.js`, `.jsx`, `.css`, `.json`, `.vue`, `.svelte`, `.scss`, `.less`, `.html`, `.astro`
 
 ### WebSocket Protocol
 - **Endpoint**: `ws://localhost:3000/__pledge_hmr`
@@ -1670,11 +1638,16 @@ File saved on disk
   - `{ "type": "connected", "message": "Pledge HMR connected" }` — on connect
   - `{ "type": "update", "path": "/src/index.tsx" }` — on JS/TS file change
   - `{ "type": "update", "path": "/src/style.css", "css": "..." }` — on CSS file change (with content)
+  - `update` messages may also carry `deps` (cascading updates), `diff` (line diff from `hmr_diff.rs`) and `moduleMap` (CSS Modules)
   - `{ "type": "error", "message": "...", "file": "...", "source": "..." }` — on transform error
   - `{ "type": "server-reload", "path": "...", "message": "Server code changed — reloading..." }` — on server-only file change
-  - `{ "type": "server-reload-complete", "path": "...", "message": "Server code reloaded successfully" }` — after server reload completes
+  - `{ "type": "server-reload-complete", "path": "...", "message": "Server code reloaded successfully" }` — sent 100 ms after `server-reload`
+  - `pledge:`-prefixed messages (for example `pledge:update`) — PledgeStack contract events
 
 ### Client-Side HMR
+Simplified; the full client is `crates/dev-server/src/hmr_client.js`. It also
+runs `import.meta.hot.accept` callbacks, handles CSS Modules and cascading
+`deps`, and shows the server-reload banner.
 ```javascript
 const ws = new WebSocket('ws://' + location.host + '/__pledge_hmr');
 ws.onmessage = (event) => {
@@ -1714,21 +1687,25 @@ This allows modules to accept updates without full page reloads.
 
 ### React Fast Refresh
 
-For React components in development mode, the dev server injects Fast Refresh code:
+For React components in development mode, there are two paths:
 
-1. **Component detection**: Scans for function declarations and arrow functions with capitalized names
-2. **Registration**: Components registered in `window.__pledge_fast_refresh` registry
-3. **State preservation**: On HMR update, component state is preserved via React's `useState` hooks
-4. **Boundary injection**: `import.meta.hot.accept()` with component list for targeted updates
+1. **PledgeStack contract (`fast_refresh`)**: `crates/core/src/refresh.rs`
+   decides whether a `.tsx`/`.jsx` module is a refresh boundary (it exports
+   only PascalCase components). Boundary modules register their components
+   with `react-refresh/runtime`, loaded from `/__pledge_refresh_runtime.js`.
+   React Refresh keeps component state. Other modules trigger a full reload.
+2. **Otherwise**: `transform/js.rs` appends a hook that, on update, calls
+   `window.__pledge_fast_refresh(name, reload)`, and `reload` re-imports the
+   module. This path does not preserve component state.
 
 ```javascript
-// Injected by Pledge for React Fast Refresh
+// Appended by crates/core/src/transform/js.rs (path 2)
 if (import.meta.hot) {
-    import.meta.hot.accept();
-    window.__pledge_fast_refresh = window.__pledge_fast_refresh || function(name, reload) {
-        (window.__pledge_fast_refresh_registry = window.__pledge_fast_refresh_registry || {})[name] = reload;
-    };
-    window.__pledge_fast_refresh[import.meta.url] = ['App', 'Header'];
+  import.meta.hot.accept(() => {
+    if (typeof window !== 'undefined' && window.__pledge_fast_refresh) {
+      window.__pledge_fast_refresh('App', () => import(import.meta.url));
+    }
+  });
 }
 ```
 
@@ -1736,11 +1713,9 @@ if (import.meta.hot) {
 
 | Framework | Dev Features |
 |-----------|-------------|
-| **React** | Fast Refresh, AST-based component detection, classic JSX shim |
-| **Solid** | Automatic JSX runtime, `development: true` mode, dedicated adapter crate |
-| **Vue** | SFC parsing, scoped CSS, render function compilation |
-| **Svelte** | SFC parsing, scoped CSS, DOM render functions |
-| **Astro** | Frontmatter parsing, async render, style extraction |
+| **React** | Fast Refresh, AST-based component detection, automatic JSX runtime (`react/jsx-dev-runtime`) |
+
+Solid, Vue, Svelte and Astro are not supported (removed in 0.5.0).
 
 ## Error Overlay
 
@@ -1777,7 +1752,7 @@ The dev server can automatically open the default browser when it starts:
 In `pledge.config.ts`:
 ```typescript
 export default defineConfig({
-  dev_server: {
+  devServer: {
     open: true, // Auto-open browser on dev server start
   },
 });
@@ -1801,22 +1776,22 @@ CSS file changes are handled without full page reloads:
 1. File watcher detects CSS file change
 2. CSS content is read and included in the HMR WebSocket message
 3. Client-side `updatePledgeCSS(path, css)` function:
-   - Finds existing `<style data-pledge-path="...">` tag
+   - Finds the existing `<style id="__pledge_style_<path>">` tag (non-alphanumerics in the path become `_`)
    - If found: replaces its `textContent` with new CSS
    - If not found: creates a new `<style>` tag and appends to `<head>`
 4. No page reload needed — styles update instantly
 
 ## Server-Only Hot Reload
 
-When `server_entry` is configured in `pledge.config.ts`, the dev server detects changes to server-only files and triggers a graceful reload while preserving WebSocket connections to connected clients.
+When `serverEntry` is set in config, or a common server directory exists, the dev server classifies changes to server-only files and shows a reload banner in connected clients. It only sends two WebSocket messages; it does not start, stop or restart any server process. This is separate from the PledgeStack route manifest, whose `server_entry` field is always `null`.
 
 ### Configuration
 
 In `pledge.config.ts`:
 ```typescript
 export default defineConfig({
-  server_entry: 'server/index.ts', // Path to your server entry point
-  dev_server: {
+  serverEntry: 'server/index.ts', // Path to your server entry point
+  devServer: {
     hmr: true,
   },
 });
@@ -1824,16 +1799,16 @@ export default defineConfig({
 
 ### How It Works
 
-1. **Server directory detection**: `compute_server_dirs()` derives server-only directories from the `server_entry` path (e.g., `server/index.ts` → `server/`). Common SSR/API directories (`api/`, `server/`, `src/api/`, `src/server/`, `app/api/`) are also checked.
+1. **Server directory detection**: `compute_server_dirs()` derives server-only directories from the `serverEntry` path (e.g., `server/index.ts` → `server/`). Common SSR/API directories (`api/`, `server/`, `src/api/`, `src/server/`, `app/api/`) are also checked.
 
 2. **File classification**: `is_server_file()` checks if a changed file is the server entry file itself or resides in a server-only directory.
 
 3. **HMR update sequence**:
    - `server-reload` message sent to all connected clients with a "Server code changed — reloading..." message
-   - Brief 100ms delay to let clients process the notification
-   - `server-reload-complete` message sent to signal the server is back
+   - 100ms delay
+   - `server-reload-complete` message sent
 
-4. **Client-side UI**: A banner appears at the top of the page showing "⟳ Server reloading..." and disappears when the reload completes. WebSocket connections are preserved throughout the reload.
+4. **Client-side UI**: A banner shows "⟳ " plus the message (default "Server reloading...") and is removed on `server-reload-complete`. The WebSocket connection stays open.
 
 ### Client-Side Handler
 ```javascript
@@ -1856,7 +1831,7 @@ export default defineConfig({
     cert: './cert.pem',
     key: './key.pem',
   },
-  dev_server: {
+  devServer: {
     port: 3000,
   },
 });
@@ -1880,23 +1855,21 @@ The dev server can proxy API requests to a backend server:
 In `pledge.config.ts`:
 ```typescript
 export default defineConfig({
-  dev_server: {
-    proxy: [
-      {
-        path: '/api',
-        target: 'http://localhost:8080',
-        rewrite: true, // Remove /api prefix when forwarding
-        ws: true, // Enable WebSocket proxy
-        headers: { 'X-Forwarded-Host': 'localhost:3000' }
-      }
-    ]
-  }
+  proxy: [               // top-level key, not under devServer
+    {
+      path: '/api',
+      target: 'http://localhost:8080',
+      rewrite: true, // Remove /api prefix when forwarding
+      ws: true, // Enable WebSocket proxy
+      headers: { 'X-Forwarded-Host': 'localhost:3000' }
+    }
+  ]
 });
 ```
 
 ### How It Works
 - Requests matching a proxy `path` prefix are forwarded to the `target` URL
-- All HTTP methods supported: GET, POST, PUT, DELETE, PATCH
+- Each proxy prefix is registered for any HTTP method
 - If `rewrite` is true, the path prefix is stripped (e.g., `/api/users` → `http://localhost:8080/users`)
 - If `rewrite` is false, the full path is preserved (e.g., `/api/users` → `http://localhost:8080/api/users`)
 - Uses `reqwest` for HTTP forwarding
@@ -1911,7 +1884,7 @@ export default defineConfig({
 
 The dev server appends `sourceMappingURL` comments to transformed modules:
 ```
-//# sourceMappingURL=data:application/json;charset=utf-8;base64,...
+//# sourceMappingURL=data:application/json;base64,...
 ```
 This enables browser DevTools to show original source code instead of transformed output.
 
@@ -1931,19 +1904,19 @@ pledgepack serve   # Serve .pledge/ on :4000
 ## Dev Server Optimizations (Features 9-15)
 
 ### Native File Watcher (`crates/dev-server/src/watcher.rs`)
-- Platform-specific native watchers for lower latency:
-  - **Linux**: `inotify` via `notify` crate
-  - **macOS**: `FSEvents` via `notify` crate
-  - **Windows**: `ReadDirectoryChangesW` via `notify` crate
-- Fallback to polling watcher if native APIs unavailable
-- 200ms debounce to batch rapid file changes
-- Filters out `node_modules`, `.pledge`, `target`, `.git` directories
+- Platform-specific watchers:
+  - **Linux**: raw `inotify` (via `libc`)
+  - **macOS**: `notify` crate (FSEvents backend)
+  - **Windows**: `ReadDirectoryChangesW` (via `windows-sys`)
+- Falls back to the `notify` crate if the native watcher fails
+- 100ms debounce to batch rapid file changes
+- Ignores `node_modules`, `.git`, `dist`, `.pledge-cache`, `target` directories inside the root
 
 ### HMR Partial Updates (`crates/dev-server/src/hmr_diff.rs`)
 - **Line-level diff**: Uses `similar` crate (Myers algorithm) to compute minimal diff between old and new module content
 - **No line limit**: Previous 200-line LCS cap removed — `similar` handles any file size efficiently
 - **`is_small()` heuristic**: Only sends diff for small changes, falls back to full replacement for large changes
-- **WebSocket transport**: Diff sent via WebSocket as JSON `{ type: "diff", path, additions, deletions }`
+- **WebSocket transport**: Diff sent as the `diff` field (`LineDiff { ops, old_lines, new_lines }`) of an `update` message
 - **Reduced bandwidth**: Only changed lines transmitted instead of full module
 
 ### Cold Boot Optimization (`crates/dev-server/src/lazy_pipeline.rs`)
@@ -1951,12 +1924,12 @@ pledgepack serve   # Serve .pledge/ on :4000
 - **Dirty dependency tracking**: Only re-transforms modules whose dependencies changed
 - **Lazy pipeline**: Transform pipeline components loaded on-demand
 
-### WebSocket Compression
-- `tower-http` `CompressionLayer` with gzip and `Fastest` quality level
-- Per-message deflate for HMR WebSocket to reduce bandwidth on large module updates
+### HTTP Compression
+- `tower-http` `CompressionLayer` with gzip and Brotli at the `Fastest` quality level, for HTTP responses
+- The HMR WebSocket has no per-message-deflate (axum's upgrade API does not negotiate it; see STATUS.md)
 
 ### Multi-Entry Dev Server
-- `detect_entries()` auto-detects HTML files in project root
+- `detect_entries()` uses `htmlEntry` from config, or auto-detects HTML files in the project root and `src/`
 - Each HTML entry gets independent HMR context
 - Per-entry routes registered dynamically
 
@@ -1986,28 +1959,31 @@ The dev server displays the local network URL alongside localhost, so you can te
 
 ## `pledgepack dashboard` — Build Telemetry (#101)
 
-The dashboard command serves an interactive web UI for build observability:
+The dashboard command (CLI feature `extras`) serves a web UI for build observability:
 
 ```
 pledgepack dashboard [--port 4300]
 ```
 
 - Serves at `localhost:4300` (configurable via `--port`)
-- Reads build history from `.pledge/history.json` (populated during `pledgepack build`)
+- Reads build history from `<cache dir>/history.json` (populated during `pledgepack build`; falls back to a pre-0.5.1 `.pledge/history.json`)
 - Displays SVG chart with build duration trends and cache hit rates
 - Shows recent build summary table with status, duration, module counts
-- No build history required to run — shows empty state if no builds recorded
+- With no recorded builds it prints "No build history found" and exits
 
 ### Build History Records
 Each `pledgepack build` records telemetry data:
 ```json
 {
-  "timestamp": "2024-01-15T10:30:00Z",
+  "timestamp": 1705314600,
   "duration_ms": 1234,
-  "success": true,
   "modules_built": 42,
   "modules_cached": 18,
+  "bundle_size": 245678,
+  "mode": "production",
   "cache_hit_rate": 0.3,
-  "bundle_size": 245678
+  "chunk_count": 4,
+  "success": true,
+  "error": null
 }
 ```

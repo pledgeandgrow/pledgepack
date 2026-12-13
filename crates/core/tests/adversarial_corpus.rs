@@ -66,6 +66,11 @@ fn router_codegen_parses_with_hostile_route_files() {
         if name.contains(['/', '\\', '\0']) || name.starts_with("..") {
             continue;
         }
+        // Dynamic segments with non-identifier names are refused by the
+        // scanner (`hostile_route_param_names_are_refused`).
+        if name.starts_with('[') && !matches!(name.as_str(), "[...slug]" | "[[...optional]]") {
+            continue;
+        }
         let d = app.join(&name);
         if std::fs::create_dir_all(&d).is_ok()
             && std::fs::write(d.join("page.tsx"), "export default () => null;\n").is_ok()
@@ -151,4 +156,43 @@ fn sfc_sources_are_rejected_as_unsupported() {
         };
         assert!(err.to_string().contains("not supported"), "{err}");
     }
+}
+
+/// ROADMAP goal 71 / SECURITY-100 #63: pathological dynamic segments are
+/// refused when the app directory is scanned, and the generated matcher
+/// builds no regular expression from route names.
+#[test]
+fn hostile_route_param_names_are_refused() {
+    let cases: &[(&[&str], &str)] = &[
+        (&["[a\";evil()//]"], "must be an identifier"),
+        (&["[__proto__]"], "prototype key"),
+        (&["[id]", "[id]"], "appears twice"),
+        (&["[...rest]", "tail"], "must be the last segment"),
+        (&["[...a]", "[...b]"], "must be the last segment"),
+    ];
+    for (dirs, expected) in cases {
+        let dir = tempfile::tempdir().unwrap();
+        let mut d = dir.path().join("app");
+        for part in *dirs {
+            d = d.join(part);
+        }
+        if std::fs::create_dir_all(&d).is_err() {
+            continue; // not a legal name on this filesystem
+        }
+        std::fs::write(d.join("page.tsx"), "export default () => null;\n").unwrap();
+        let err = pledgepack_core::router::scan_app_dir(dir.path(), "app")
+            .err()
+            .unwrap_or_else(|| panic!("{dirs:?} was accepted"))
+            .to_string();
+        assert!(err.contains(expected), "{dirs:?}: {err}");
+    }
+    // Valid dynamic routes still scan, and the matcher has no RegExp.
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path().join("app/blog/[slug]/[...rest]");
+    std::fs::create_dir_all(&d).unwrap();
+    std::fs::write(d.join("page.tsx"), "export default () => null;\n").unwrap();
+    let table = pledgepack_core::router::scan_app_dir(dir.path(), "app").unwrap();
+    let code = table.generate_router_module();
+    assert!(code.contains("/blog/:slug/*rest"), "{code}");
+    assert!(!code.contains("RegExp"), "{code}");
 }

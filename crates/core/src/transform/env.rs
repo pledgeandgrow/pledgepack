@@ -159,6 +159,162 @@ impl<'a> VisitMut<'a> for NodeEnvInliner<'a> {
     }
 }
 
+/// SECURITY-100 #70 / ROADMAP goal 43: in client builds, replace every read
+/// of an environment variable the client may not see with `undefined`, so
+/// its *name* does not ship either. `process.env.X` is kept only when `X`
+/// passes the same rule as [`inline_process_env`] (it is inlined later);
+/// `import.meta.env.X` only when `X` is one of `public` (the prefixed `.env`
+/// variables, inlined later) or a built-in (`DEV`, `PROD`, `MODE`, `SSR`,
+/// `BASE_URL`, `PLEDGE_DEV`, `PLEDGE_PROD`, `PLEDGE_MODE`). Without this a
+/// private name such as `DB_PASSWORD` stayed in the shipped JavaScript.
+///
+/// ROADMAP-2 goal 130: public reads are folded here too, before the
+/// minifier runs, so `if (import.meta.env.PLEDGE_FEATURE_X === "true")`
+/// becomes a literal comparison and the minifier drops the dead branch —
+/// and with it the `import()`/`require()` of the disabled feature, which
+/// then never reaches the module graph (the link phase skips deps whose
+/// specifier is gone from the output). Values are the same ones the later
+/// text passes would inline: `.env` values for `import.meta.env.X`, the
+/// build-time OS environment for `process.env.X`, and the built-ins.
+pub(super) fn fold_private_env_reads<'a>(
+    program: &mut Program<'a>,
+    ast: AstBuilder<'a>,
+    env_prefix: &[String],
+    public: &std::collections::HashMap<String, String>,
+    builtins: &[(&str, EnvLiteral)],
+) {
+    let mut visitor = PrivateEnvFolder {
+        ast,
+        env_prefix,
+        public,
+        builtins,
+    };
+    visitor.visit_program(program);
+}
+
+/// A literal an env read folds to.
+#[derive(Debug, Clone)]
+pub(super) enum EnvLiteral {
+    Bool(bool),
+    Str(String),
+}
+
+/// The `import.meta.env` built-ins for a client build, matching
+/// [`EnvVars::inject_into_code`].
+pub(super) fn meta_env_builtins(env: &EnvVars) -> Vec<(&'static str, EnvLiteral)> {
+    let dev = env.get("PLEDGE_DEV").unwrap_or("false") == "true";
+    let mode = env.get("PLEDGE_MODE").unwrap_or("development").to_string();
+    vec![
+        ("PLEDGE_DEV", EnvLiteral::Bool(dev)),
+        ("PLEDGE_PROD", EnvLiteral::Bool(!dev)),
+        ("DEV", EnvLiteral::Bool(dev)),
+        ("PROD", EnvLiteral::Bool(!dev)),
+        ("SSR", EnvLiteral::Bool(false)),
+        ("PLEDGE_MODE", EnvLiteral::Str(mode.clone())),
+        ("MODE", EnvLiteral::Str(mode)),
+    ]
+}
+
+struct PrivateEnvFolder<'a, 'b> {
+    ast: AstBuilder<'a>,
+    env_prefix: &'b [String],
+    public: &'b std::collections::HashMap<String, String>,
+    builtins: &'b [(&'b str, EnvLiteral)],
+}
+
+impl<'a> PrivateEnvFolder<'a, '_> {
+    // Deprecated pending oxc's new AstBuilder interface
+    // (oxc-project/oxc#23043); see `NodeEnvInliner`.
+    #[allow(deprecated)]
+    fn literal(&self, lit: &EnvLiteral) -> Expression<'a> {
+        match lit {
+            EnvLiteral::Bool(b) => self.ast.expression_boolean_literal(SPAN, *b),
+            EnvLiteral::Str(s) => {
+                let s = self.ast.str(s);
+                Expression::StringLiteral(self.ast.alloc_string_literal(SPAN, s, None))
+            }
+        }
+    }
+}
+
+const BUILTIN_META_ENV: &[&str] = &[
+    "DEV",
+    "PROD",
+    "MODE",
+    "SSR",
+    "BASE_URL",
+    "PLEDGE_DEV",
+    "PLEDGE_PROD",
+    "PLEDGE_MODE",
+];
+
+impl<'a> VisitMut<'a> for PrivateEnvFolder<'a, '_> {
+    fn visit_expression(&mut self, it: &mut Expression<'a>) {
+        if let Expression::StaticMemberExpression(outer) = &*it
+            && !outer.optional
+            && let Expression::StaticMemberExpression(inner) = &outer.object
+            && !inner.optional
+            && inner.property.name.as_str() == "env"
+        {
+            let name = outer.property.name.as_str();
+            // Public values fold to literals (goal 130).
+            let folded = match &inner.object {
+                Expression::ImportMeta(_) => self
+                    .public
+                    .get(name)
+                    .map(|v| EnvLiteral::Str(v.clone()))
+                    .or_else(|| {
+                        self.builtins
+                            .iter()
+                            .find(|(n, _)| *n == name)
+                            .map(|(_, l)| l.clone())
+                    }),
+                Expression::Identifier(id)
+                    if id.name.as_str() == "process"
+                        && name != "NODE_ENV"
+                        && !crate::env::is_internal_env(name)
+                        && self.env_prefix.iter().any(|p| name.starts_with(p.as_str())) =>
+                {
+                    // Same rule as `inline_process_env`: booleans stay
+                    // booleans; other values are strings (numbers keep the
+                    // later text pass, which writes them unquoted).
+                    std::env::var(name).ok().and_then(|v| match v.as_str() {
+                        "true" => Some(EnvLiteral::Bool(true)),
+                        "false" => Some(EnvLiteral::Bool(false)),
+                        _ if v.parse::<f64>().is_ok() => None,
+                        _ => Some(EnvLiteral::Str(v)),
+                    })
+                }
+                _ => None,
+            };
+            if let Some(lit) = folded {
+                *it = self.literal(&lit);
+                return;
+            }
+            let private = match &inner.object {
+                Expression::Identifier(id) if id.name.as_str() == "process" => {
+                    name != "NODE_ENV"
+                        && (crate::env::is_internal_env(name)
+                            || !self.env_prefix.iter().any(|p| name.starts_with(p.as_str())))
+                }
+                Expression::ImportMeta(_) => {
+                    !self.public.contains_key(name) && !BUILTIN_META_ENV.contains(&name)
+                }
+                _ => false,
+            };
+            if private {
+                // Deprecated pending oxc's new AstBuilder interface
+                // (oxc-project/oxc#23043); see `NodeEnvInliner`.
+                #[allow(deprecated)]
+                let undefined = self.ast.expression_identifier(SPAN, "undefined");
+                *it = undefined;
+                return;
+            }
+        }
+        walk_mut::walk_expression(self, it);
+    }
+}
+
 /// True for the AST shape of `process.env.NODE_ENV` (a plain, non-optional
 /// member-access chain — `process?.env.NODE_ENV` and friends are left alone,
 /// since rewriting through optional chaining would change its short-circuit

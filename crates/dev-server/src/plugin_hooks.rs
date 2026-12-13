@@ -31,6 +31,11 @@ enum Job {
         id: String,
         reply: Reply<Option<CodeResult>>,
     },
+    TransformPost {
+        code: String,
+        id: String,
+        reply: Reply<Option<CodeResult>>,
+    },
 }
 
 /// `Send + Sync` handle to a plugin host running on its own thread.
@@ -75,6 +80,9 @@ impl PluginHookService {
                         }
                         Job::Transform { code, id, reply } => {
                             let _ = reply.send(runner.transform(&code, &id));
+                        }
+                        Job::TransformPost { code, id, reply } => {
+                            let _ = reply.send(runner.transform_post(&code, &id));
                         }
                     }
                 }
@@ -121,6 +129,19 @@ impl PluginHookService {
     /// anything. The returned map (if any) is already composed across the chain.
     pub async fn transform(&self, code: &str, id: &str) -> Result<Option<CodeResult>> {
         self.ask(|reply| Job::Transform {
+            code: code.to_string(),
+            id: id.to_string(),
+            reply,
+        })
+        .await
+    }
+}
+
+impl PluginHookService {
+    /// `transform` of the `enforce: 'post'` plugins, over the compiled
+    /// JavaScript (ROADMAP goal 68); `None` when none changed anything.
+    pub async fn transform_post(&self, code: &str, id: &str) -> Result<Option<CodeResult>> {
+        self.ask(|reply| Job::TransformPost {
             code: code.to_string(),
             id: id.to_string(),
             reply,

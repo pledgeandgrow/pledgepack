@@ -84,39 +84,43 @@ pub(super) fn transform_worker_imports(code: &str, file_path: &str, root: &Path)
     let worker_patterns = ["new Worker(new URL(", "new SharedWorker(new URL("];
 
     for worker_pattern in &worker_patterns {
-        while let Some(start) = result.find(worker_pattern) {
+        let mut from = 0;
+        while let Some(found) = result[from..].find(worker_pattern) {
+            let start = from + found;
+            // `new URL(` starts after the constructor's own `(`.
+            let url_start = start + worker_pattern.len() - "new URL(".len();
             let after = &result[start + worker_pattern.len()..];
-            if let Some(_end_quote) = after.find(['"', '\'']) {
-                let quote_char = after.as_bytes()[0] as char;
-                let spec_start = 1;
-                let spec_rest = &after[spec_start..];
-                if let Some(end) = spec_rest.find(quote_char) {
-                    let specifier = &spec_rest[..end];
-                    let clean_spec = specifier
-                        .trim_end_matches("?worker")
-                        .trim_end_matches("?sharedworker");
-                    let url = worker_url(clean_spec, file_path, root);
-                    let full_end = start + worker_pattern.len() + end + 2;
-                    if let Some(close) = result[full_end..].find("))") {
-                        let abs_end = full_end + close + 2;
-                        let worker_type = if worker_pattern.starts_with("new Shared") {
-                            "new SharedWorker"
-                        } else {
-                            "new Worker"
-                        };
-                        result.replace_range(
-                            start..abs_end,
-                            &format!("{}(\"{}\")", worker_type, url),
-                        );
-                    } else {
-                        break;
-                    }
-                } else {
-                    break;
-                }
-            } else {
-                break;
+            // Minified output prints the literal as a template (`...`).
+            let Some(quote_char) = after
+                .chars()
+                .next()
+                .filter(|c| matches!(c, '"' | '\'' | '`'))
+            else {
+                from = start + 1;
+                continue;
+            };
+            let Some(end) = after[1..].find(quote_char) else { break };
+            let specifier = &after[1..1 + end];
+            if quote_char == '`' && specifier.contains("${") {
+                from = start + 1;
+                continue;
             }
+            // `new URL("spec", import.meta.url)` ends at its first `)`
+            // (the base has no parentheses); any options argument after it
+            // (`{ type: 'module' }`) is kept.
+            let rest_at = start + worker_pattern.len() + 1 + end + 1;
+            let Some(close) = result[rest_at..].find(')') else { break };
+            if !result[rest_at..rest_at + close].contains("import.meta.url") {
+                from = start + 1;
+                continue;
+            }
+            let clean_spec = specifier
+                .trim_end_matches("?worker")
+                .trim_end_matches("?sharedworker");
+            let url = worker_url(clean_spec, file_path, root);
+            let replacement = trusted_worker_url(&url);
+            result.replace_range(url_start..rest_at + close + 1, &replacement);
+            from = url_start + replacement.len();
         }
     }
 
@@ -140,8 +144,10 @@ pub(super) fn transform_worker_imports(code: &str, file_path: &str, root: &Path)
                         let var_name = between.trim().trim_end_matches("from").trim();
                         if !var_name.is_empty() {
                             let replacement = format!(
-                                "const {} = function() {{ return {}(\"{}\"); }}",
-                                var_name, constructor, url
+                                "const {} = function(o) {{ return {}({}, o); }}",
+                                var_name,
+                                constructor,
+                                trusted_worker_url(&url)
                             );
                             result.replace_range(import_start..import_end, &replacement);
                             search_pos = import_start + replacement.len();
@@ -155,6 +161,17 @@ pub(super) fn transform_worker_imports(code: &str, file_path: &str, root: &Path)
     }
 
     result
+}
+
+/// The worker URL as a Trusted Types `TrustedScriptURL` when the page
+/// enforces Trusted Types (`new Worker(url)` is a TT sink, ROADMAP-2 goal
+/// 162): a `pledge#worker` policy that accepts only this build-time URL,
+/// created at the call site and never exposed. Without Trusted Types the
+/// plain string is used.
+fn trusted_worker_url(url: &str) -> String {
+    format!(
+        "(function(u){{var t=globalThis.trustedTypes;return t&&t.createPolicy?t.createPolicy(\"pledge#worker\",{{createScriptURL:function(x){{if(x!==u)throw new TypeError(\"pledge#worker: \"+x);return x}}}}).createScriptURL(u):u}})(\"{url}\")"
+    )
 }
 
 /// Dev-server URL for a worker specifier: resolved relative to the importing
@@ -208,10 +225,25 @@ mod tests {
         let root = Path::new("/proj");
         let code = r#"const w = new Worker(new URL("./worker.ts", import.meta.url));"#;
         let out = transform_worker_imports(code, "/proj/src/app.tsx", root);
-        assert!(out.contains(r#"new Worker("/src/worker.js")"#), "{out}");
+        assert!(out.starts_with("const w = new Worker((function(u){"), "{out}");
+        assert!(out.ends_with(r#"})("/src/worker.js"));"#), "{out}");
 
         let code = r#"const w = new Worker(new URL("../lib/w.js", import.meta.url));"#;
         let out = transform_worker_imports(code, "/proj/src/app/main.ts", root);
-        assert!(out.contains(r#"new Worker("/src/lib/w.js")"#), "{out}");
+        assert!(out.ends_with(r#"})("/src/lib/w.js"));"#), "{out}");
+    }
+
+    #[test]
+    fn worker_options_are_kept_and_the_url_goes_through_a_pinned_tt_policy() {
+        let root = Path::new("/proj");
+        let code = r#"new Worker(new URL('./job.worker.ts', import.meta.url), { type: "module" }); new SharedWorker(new URL(`./s.ts`,import.meta.url));"#;
+        let out = transform_worker_imports(code, "/proj/src/app.ts", root);
+        assert!(out.contains(r#"})("/src/job.worker.js"), { type: "module" });"#), "{out}");
+        assert!(out.contains(r#"new SharedWorker((function(u){"#) && out.contains(r#"})("/src/s.js"));"#), "{out}");
+        assert!(out.contains("pledge#worker") && out.contains("if(x!==u)throw"), "{out}");
+        assert!(!out.contains("import.meta.url"), "{out}");
+        // A `new URL` without `import.meta.url` is not a bundled worker.
+        let code = r#"new Worker(new URL("./w.js", location.href));"#;
+        assert_eq!(transform_worker_imports(code, "/proj/src/app.ts", root), code);
     }
 }

@@ -145,6 +145,118 @@ pub struct ManifestIcon {
     pub purpose: String,
 }
 
+/// Check a user-supplied service-worker URL pattern and return the regular
+/// expression source the worker will run (SECURITY-100 #64, ROADMAP goal 72).
+///
+/// The worker runs patterns in the browser's backtracking regex engine, so a
+/// pattern such as `(a+)+$` would hang every fetch on a crafted URL. Two
+/// forms are accepted:
+///
+/// - `glob:<glob>`: `**` matches anything, `*` anything but `/`, `?` one
+///   character other than `/`; every other character is literal. Globs
+///   compile to linear-time expressions.
+/// - a regular expression in a linear-time subset: no backreferences, no
+///   lookaround, and no quantifier applied to a group that itself contains
+///   a quantifier or an alternation (the shapes that backtrack
+///   exponentially). It must also compile as a Rust `regex`, which has no
+///   backtracking constructs at all, and be at most 256 bytes.
+pub fn safe_pattern_source(pattern: &str) -> Result<String, String> {
+    if let Some(glob) = pattern.strip_prefix("glob:") {
+        let mut re = String::from("^");
+        let mut chars = glob.chars().peekable();
+        while let Some(c) = chars.next() {
+            match c {
+                '*' if chars.peek() == Some(&'*') => {
+                    chars.next();
+                    re.push_str(".*");
+                }
+                '*' => re.push_str("[^/]*"),
+                '?' => re.push_str("[^/]"),
+                c => re.push_str(&regex::escape(&c.to_string())),
+            }
+        }
+        re.push('$');
+        return Ok(re);
+    }
+    if pattern.is_empty() {
+        return Err("empty pattern".into());
+    }
+    if pattern.len() > 256 {
+        return Err("pattern is longer than 256 bytes".into());
+    }
+    for bad in ["(?=", "(?!", "(?<=", "(?<!"] {
+        if pattern.contains(bad) {
+            return Err(format!("lookaround `{bad}` is not allowed"));
+        }
+    }
+    // Walk the pattern: track, per open group, whether it contains a
+    // quantifier or `|`; a quantifier right after a `)` of such a group is a
+    // nested quantifier.
+    let bytes = pattern.as_bytes();
+    let mut stack: Vec<bool> = Vec::new();
+    let mut last_group_risky = false;
+    let mut in_class = false;
+    let mut i = 0;
+    while i < bytes.len() {
+        let c = bytes[i];
+        let after_group = std::mem::take(&mut last_group_risky);
+        match c {
+            b'\\' => {
+                if let Some(&n) = bytes.get(i + 1)
+                    && !in_class
+                    && ((b'1'..=b'9').contains(&n) || n == b'k')
+                {
+                    return Err("backreferences are not allowed".into());
+                }
+                i += 2;
+                continue;
+            }
+            _ if in_class => {
+                if c == b']' {
+                    in_class = false;
+                }
+            }
+            b'[' => in_class = true,
+            b'(' => stack.push(false),
+            b')' => {
+                last_group_risky = stack.pop().ok_or("unbalanced `)`")?;
+            }
+            b'|' => {
+                if let Some(top) = stack.last_mut() {
+                    *top = true;
+                }
+            }
+            b'*' | b'+' | b'?' | b'{' => {
+                let is_quantifier = c != b'?' || i == 0 || !matches!(bytes[i - 1], b'(');
+                if is_quantifier {
+                    if after_group {
+                        return Err(
+                            "a quantified group may not contain a quantifier or `|` \
+                             (nested quantifiers backtrack exponentially)"
+                                .into(),
+                        );
+                    }
+                    if let Some(top) = stack.last_mut() {
+                        *top = true;
+                    }
+                }
+                if c == b'{' {
+                    while i < bytes.len() && bytes[i] != b'}' {
+                        i += 1;
+                    }
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    if !stack.is_empty() || in_class {
+        return Err("unbalanced `(` or `[`".into());
+    }
+    regex::Regex::new(pattern).map_err(|e| format!("not a valid regular expression: {e}"))?;
+    Ok(pattern.to_string())
+}
+
 /// Generate a service worker JavaScript file
 pub fn generate_service_worker(config: &ServiceWorkerConfig) -> String {
     let precache_array = config
@@ -163,7 +275,9 @@ pub fn generate_service_worker(config: &ServiceWorkerConfig) -> String {
             // terminate the literal and inject JS into the generated worker.
             format!(
                 r#"  {{ pattern: new RegExp({pattern}), strategy: {strategy} }}"#,
-                pattern = crate::bundle::js_str_pub(&rule.pattern),
+                pattern = crate::bundle::js_str_pub(
+                    &safe_pattern_source(&rule.pattern).unwrap_or_else(|_| "(?!)".into())
+                ),
                 strategy = crate::bundle::js_str_pub(rule.strategy.as_str())
             )
         })
@@ -370,5 +484,48 @@ mod tests {
         assert!(tags.contains("rel=\"manifest\""));
         assert!(tags.contains("serviceWorker"));
         assert!(tags.contains("/sw.js"));
+    }
+
+    /// ROADMAP goal 72 / SECURITY-100 #64.
+    #[test]
+    fn service_worker_patterns_must_be_linear_time_safe() {
+        for ok in [
+            r"\.(?:js|ts|jsx|tsx|css|woff2?)$",
+            r"\.(?:png|jpg|jpeg|gif|webp|avif|svg)$",
+            "/api/*",
+            r"^/static/[a-z0-9]+\.js$",
+            "(abc)+",
+            "a{2,5}b",
+        ] {
+            assert!(safe_pattern_source(ok).is_ok(), "{ok}: {:?}", safe_pattern_source(ok));
+        }
+        for bad in [
+            "(a+)+$",
+            "(a*)*",
+            "(a|aa)+",
+            "(x+x+)+y",
+            r"(a)\1",
+            "(?=a)a",
+            "(?<!a)b",
+            "(a{1,9}){2,}",
+            "(unclosed",
+            "",
+        ] {
+            assert!(safe_pattern_source(bad).is_err(), "{bad} was accepted");
+        }
+        assert!(safe_pattern_source(&"a".repeat(300)).is_err());
+        assert_eq!(
+            safe_pattern_source("glob:/assets/**/*.png").unwrap(),
+            r"^/assets/.*/[^/]*\.png$"
+        );
+        // An unsafe rule never reaches the generated worker.
+        let sw = generate_service_worker(&ServiceWorkerConfig {
+            runtime_caching: vec![RuntimeCacheRule {
+                pattern: "(a+)+$".into(),
+                strategy: CacheStrategy::CacheFirst,
+            }],
+            ..Default::default()
+        });
+        assert!(!sw.contains("(a+)+"), "{sw}");
     }
 }

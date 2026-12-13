@@ -1,531 +1,187 @@
-# Pledgepack
+<div align="center">
 
-A Rust + Zig bundler and dev server. Built with Oxc for transforms, Lightning CSS for styles, Axum for the dev server, and a Zig C ABI for hot-path file I/O and SIMD scanning.
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/assets/logo-dark.svg">
+  <img src="docs/assets/logo-light.svg" alt="PledgePack" width="96" height="96">
+</picture>
 
-> **npm package:** `pledgepack` · **CLI command:** `pledgepack` · **Rust crates:** `pledgepack-*`
->
-> **Note:** earlier versions also registered a `pledge` alias. It's been
-> removed — `pledgestack` (the separate full-stack framework this bundler
-> can serve as a backend for) also registers a `pledge` command, and having
-> both packages claim the same global bin name meant which binary actually
-> ran was non-deterministic depending on install order. Use `pledgepack`
-> unambiguously from here on.
+# PledgePack
 
-## Architecture
+**The Rust + Zig build engine of PledgeStack.**
 
-```
-┌─────────────────────────────────────────────────────┐
-│                pledgepack CLI                         │
-│              (dev / build / serve / bench)            │
-├─────────────────────────────────────────────────────┤
-│                                                      │
-│  ┌─────────────┐    ┌──────────────────────┐        │
-│  │   RUST      │    │      ZIG             │        │
-│  │ (Orchestrator)│   │  (Hot Paths)         │        │
-│  │              │    │                       │        │
-│  │ • Engine     │    │ • File I/O           │        │
-│  │ • Resolver   │    │ • Module graph       │        │
-│  │ • Cache      │    │ • SIMD scanning      │        │
-│  │ • Dev server │    │ • Hashing            │        │
-│  │ • Optimizer  │    │ • Memory-mapped I/O  │        │
-│  │ • JS plugin  │    │                       │        │
-│  │   host       │    │                       │        │
-│  │ • Oxc transform│  │                       │        │
-│  └──────┬───────┘    └──────────┬───────────┘        │
-│         │     C ABI (zero-cost)  │                   │
-│         └──────────┬─────────────┘                   │
-│                    │                                 │
-└─────────────────────────────────────────────────────┘
-```
+Incremental builds, signed plugins, and output that is checked against a security policy:<br>
+capabilities, secrets, CSP, SRI and per-route JS budgets.
 
-## Project Structure
+[![npm](https://img.shields.io/npm/v/pledgepack?color=111&label=npm)](https://www.npmjs.com/package/pledgepack)
+[![Rust](https://img.shields.io/badge/Rust-stable%20·%202024-111)](rust-toolchain.toml)
+[![Zig](https://img.shields.io/badge/Zig-%E2%89%A50.16-111)](build.zig.zon)
+[![License: MIT](https://img.shields.io/badge/license-MIT-111)](LICENSE)
 
-```
-pledgepack/
-├── Cargo.toml              # Rust workspace
-├── build.zig               # Zig build script
-├── build.zig.zon           # Zig config
-├── package.json            # npm package (bin: pledgepack only — the `pledge` alias was removed)
-├── native-sys/             # Rust FFI bindings to Zig
-│   ├── src/lib.rs          # C ABI bindings (Graph, read_file, find_imports)
-│   └── zig/                # Zig native library
-│       ├── lib.zig         # C ABI exports
-│       ├── io.zig          # File I/O (mmap, thread pool)
-│       ├── graph.zig       # Arena-allocated module graph
-│       ├── simd.zig        # SIMD source scanning
-│       └── bench.zig       # Benchmarks
-├── crates/
-│   ├── cli/                # CLI entry point (binary: pledge)
-│   ├── core/               # Engine, config, transform pipeline, HTML, compression, analyzer
-│   ├── cache/              # Function-level incremental cache (memory + disk/bincode)
-│   ├── resolver/           # Module resolution (node_modules, tsconfig, exports)
-│   ├── dev-server/         # Dev server + HMR + CSS HMR + error overlay + proxy
-│   ├── optimizer/          # Tree shaking, code splitting, vendor/shared chunks
-│   ├── js-plugin-host/     # Vite-compatible JS plugin API (QuickJS via rquickjs)
-│   ├── wasm-plugin-host/   # WebAssembly plugin host (WASM module loading)
-│   ├── adapter-react/      # React JSX + Fast Refresh adapter (Oxc-based)
-│   ├── adapter-solid/      # Solid.js JSX adapter (Oxc-based)
-│   ├── adapter-next/       # Next.js adapter (App/Pages Router, SSR, API routes)
-│   ├── adapter-tanstack/   # TanStack Router adapter (file-based routing)
-│   ├── adapter-pledgestack/ # PledgeStack adapter (React + Rust backend)
-│   ├── task-system/        # Parallel task execution engine
-│   └── task-system-macros/ # Procedural macros for task-system
-└── docs/
-    ├── ARCHITECTURE.md     # System architecture deep dive
-    ├── CHANGELOG.md        # Development history
-    ├── STATUS.md           # Generated counts + known limitations
-    ├── BENCHMARK.md        # Benchmark docs
-    └── CONNECTION.md       # Connection docs
-```
+[Install](#install) · [Usage](#usage) · [Policy checks](#policy-checks) · [Architecture](#architecture) · [Status](docs/STATUS.md) · [Roadmap](ROADMAP.md)
 
-## Prerequisites
+</div>
 
-- [Rust](https://rustup.rs/) (stable, edition 2024)
-- [Zig](https://ziglang.org/) (0.16.0+)
+<br>
 
-## Building from Source
+## What it is
+
+PledgePack bundles and serves React and TypeScript apps. It does two jobs:
+
+- **Plain bundler.** `pledgepack dev` and `pledgepack build` handle TS/TSX, CSS, assets and code splitting for any React project.
+- **PledgeStack's build engine.** With `--framework pledgestack --policy <file>`, it reads a build policy from the [PledgeStack](https://github.com/pledgeandgrow/pledgejs) framework. It enforces the policy on the module graph, writes a route manifest (signed when you set a key) and fails with exit code 3 when the policy is broken.
+
+It's built on [Oxc](https://oxc.rs) for JS/TS, [Lightning CSS](https://lightningcss.dev) for styles, [Axum](https://github.com/tokio-rs/axum) for the dev server, and Zig behind a C ABI for hot-path file I/O, hashing and SIMD scanning.
+
+> PledgePack makes **no speed claims**. The benchmark harness is in [`bench/`](bench/README.md), and results get published only once they can be reproduced ([ROADMAP](ROADMAP.md) goal 66).
+
+## Install
 
 ```bash
-git clone https://github.com/pledgeandgrow/pledgepack
-cd pledgepack
-
-# Build Zig native library
-zig build -Doptimize=ReleaseFast
-
-# Build Rust
-cargo build --release
+npm install --save-dev pledgepack     # or: npm install -g pledgepack
 ```
 
-The binary is at `target/release/pledge`.
-
-## Installation
-
-```bash
-# Global install
-npm install -g pledgepack
-
-# Or as a dev dependency
-npm install --save-dev pledgepack
-```
+The npm package is a launcher. `postinstall` downloads the native binary for your platform and checks its SHA-256 checksum, failing closed on a mismatch. To build from source instead, see [Building from source](#building-from-source).
 
 ## Usage
 
 ```bash
-# Development server with HMR
-pledgepack dev                    # Start on port 3000
-pledgepack dev --port 8080        # Custom port
-pledgepack dev --open             # Auto-open browser
-pledgepack dev --https            # HTTPS with self-signed certs
-
-# Production build
-pledgepack build                  # Build to .pledge/ (configurable via out_dir)
-pledgepack build --watch          # Watch mode
-pledgepack build --profile        # Profile build phases
-pledgepack build --type-check     # TypeScript type checking
-pledgepack build --check-budgets  # Bundle size budgets
-
-# Serve production build
-pledgepack serve                  # Static files on port 4000
-pledgepack preview                # Alias for serve
-
-# `serve`/`preview` are verification tools, not a production server.
-# On a non-loopback bind (--host 0.0.0.0 or a LAN address) they require an
-# access token (?token= / X-Pledge-Token / cookie) and enforce a Host
-# allowlist — the startup banner prints the gated URL.
-
-# Project scaffolding
-pledgepack create react my-app
-pledgepack create vue my-app
-pledgepack create svelte my-app
-pledgepack create solid my-app
-pledgepack create next my-app
-pledgepack create tanstack my-app
-pledgepack create pledgestack my-app
-pledgepack create vanilla my-app
-pledgepack create my-app          # Defaults to pledgestack
-
-# Other commands
-pledgepack test                   # Run tests (Vitest-compatible API)
-pledgepack test --watch            # Watch mode tests
-pledgepack test --ui               # Browser UI test mode
-pledgepack bench                   # Benchmark build performance
-pledgepack analyze                 # Bundle analyzer
-pledgepack analyze --graph         # Dependency graph
-pledgepack why <module>            # Trace why a module is in the bundle
-pledgepack dashboard               # Build telemetry dashboard
-pledgepack cache clear             # Clear disk cache
-pledgepack cache stats             # Show cache statistics
-pledgepack doctor                  # Diagnose build issues
-pledgepack config                  # Validate config + show effective values
-pledgepack init                    # Add PledgePack to existing project
-pledgepack migrate                 # Migrate config from Vite/webpack/CRA/Next.js
-pledgepack clean [--deep]          # Remove build artifacts and caches
-pledgepack update [--version <v>]  # Self-update to latest (or a specific version)
-pledgepack schema                  # Generate JSON Schema for config
-pledgepack generate-env-types      # Generate pledge-env.d.ts
-pledgepack playground              # Interactive transform REPL
-pledgepack completions --shell bash  # Shell completions
-pledgepack manpages                # Man pages
-pledgepack plugin search [query]   # Search the npm registry for plugins
-pledgepack plugin install <name>   # Install a plugin (uses your package manager)
-pledgepack plugin list             # List installed plugins
-pledgepack plugin create <name>    # Scaffold a new plugin project
-pledgepack plugin docs <file>      # Generate API docs from a plugin source file
-pledgepack plugin keygen           # Generate an Ed25519 keypair for plugin signing
-pledgepack plugin sign <file> --identity <id>  # Write a <file>.sig.json trust sidecar
+pledgepack dev                 # dev server with HMR and React Fast Refresh (port 3000)
+pledgepack build               # production build into .pledge/
+pledgepack preview             # check a build locally (not a production server)
+pledgepack create my-app       # new project (templates: pledge, react, vanilla)
 ```
 
-Global flag: `--strict` treats config-file problems (unknown/misspelled keys,
-invalid values, missing entry) as errors instead of warnings — also settable
-as `strict: true` in `pledge.config.ts`.
+<details>
+<summary><b>All commands</b></summary>
 
-## Configuration
+| Command | What it does |
+|---|---|
+| `pledgepack dev` · `build` · `preview` · `serve` | Develop, build, preview a build |
+| `pledgepack create` · `init` · `migrate` | Scaffold, add to an existing project, migrate a Vite/webpack/CRA/Next.js config |
+| `pledgepack doctor` · `config` · `schema` | Diagnose problems, validate config, generate a JSON Schema for the config |
+| `pledgepack analyze` · `why` · `explain` | Bundle treemap; why a module is in the bundle; which chunk a module lands in, and why |
+| `pledgepack verify-dist` | Recompute every file hash and check the Ed25519 signature of a build |
+| `pledgepack env` · `hooks` | Audit environment variables; install a pre-commit secret scanner |
+| `pledgepack plugin` | Search, install, create, sign and document plugins |
+| `pledgepack test` | Run tests with a Vitest-compatible API |
+| `pledgepack cache` · `clean` · `update` | Cache stats and clearing, cleanup, self-update |
+| `pledgepack bench` · `dashboard` · `playground` | Benchmarks, build telemetry, a transform REPL |
+| `pledgepack generate-env-types` · `completions` · `manpages` | Typed env vars, shell completions, man pages |
 
-### `pledge.config.ts`
+Add `--help` to any command to see its flags. The help text is snapshot-tested, and every command named in these docs is checked against the real CLI ([`cli_help_docs.rs`](crates/cli/tests/cli_help_docs.rs)).
 
-```typescript
-// pledge.config.ts — config file for PledgePack
-// `defineConfig` is shipped by the npm package (index.js + generated
-// index.d.ts) purely for typed autocompletion. The binary never executes
-// this file — it is parsed and evaluated statically, so only literal values
-// are read; calls like `path.resolve()` are ignored (use plain strings).
+</details>
 
+### Configuration
+
+```ts
+// pledge.config.ts
 import { defineConfig } from 'pledgepack';
 
 export default defineConfig({
-  // App directory for file-based routing (auto-discovers pages)
   app_dir: 'app',
-  // Explicit entry points (optional — use app_dir instead)
-  entry: ['src/index.tsx'],
-  framework: 'react',
   source_maps: true,
-  strict: false,  // true → unknown/misspelled config keys become errors (see also --strict)
-  env_prefix: 'PLEDGE_',
-  env_dts: true,
-  html_entry: 'index.html',
-  compress_gzip: true,
-  compress_brotli: true,
-  edge_target: 'cloudflare',
-  plugins: ['./plugins/my-plugin.ts'],
-  image: {
-    quality: 80,
-    webp: true,
-    avif: false,
-    max_width: 1920,
-    max_height: 1080,
-  },
-  library: {
-    entry: 'src/index.ts',
-    formats: ['esm', 'cjs'],
-    name: 'MyLib',
-    external: ['react'],
-    declarations: true,
-  },
-  https: {
-    cert: './cert.pem',
-    key: './key.pem',
-  },
+  strict: true,                 // unknown or misspelled keys are errors
   security: {
-    sri: false,          // emit integrity="sha256-…" on script/link tags
-    csp: 'off',          // 'auto' generates a _headers CSP from build output
-    secretScan: true,    // refuse to emit recognized credentials / non-public .env values
+    sri: true,                  // integrity="sha384-…" on script and link tags
+    csp: 'auto',                // generate a CSP from the build output
+    secretScan: true,           // refuse to emit credentials or private .env values
   },
-  server_entry: 'server/index.ts',
-  node_polyfills: true,
-  define: {
-    'process.env.NODE_ID': '"production"',
-    '__VERSION__': '"1.0.0"',
-  },
-  watch: {
-    enabled: false,
-    debounce_ms: 300,
-  },
-  dev_server: {
-    port: 3000,
-    host: 'localhost',
-    hmr: true,
-    open: false,
-    proxy: [
-      { path: '/api', target: 'http://localhost:8080', rewrite: true, ws: true }
-    ],
-  },
-  test: {
-    include: ['**/*.{test,spec}.{ts,tsx,js,jsx}'],
-    exclude: ['node_modules', '.pledge', 'dist'],
-    environment: 'node',
-    globals: false,
-    setup_files: [],
-    isolation: 'file',
-    coverage: false,
-    coverage_reporter: 'text',
-    snapshot: true,
-    snapshot_dir: '__snapshots__',
-    update_snapshots: false,
-  },
+  dev_server: { port: 3000, proxy: [{ path: '/api', target: 'http://localhost:8080' }] },
 });
 ```
 
-Config resolution order: `pledge.config.ts` → `pledge.config.js` → `pledge.config.mjs` → `pledge.json` → defaults.
+The binary never runs this file. It reads literal values statically, so `path.resolve()` and other calls are ignored. `defineConfig` only gives you typed autocompletion. Config is looked up as `pledge.config.ts` → `.js` → `.mjs` → `pledge.json`. `pledgepack schema` prints every key.
 
-### `.env` Files
+## Policy checks
 
-PledgePack loads environment variables from `.env` files with the following precedence (highest first):
+When PledgeStack drives the build, each policy rule maps to a diagnostic code. Every code has its own page:
 
-1. `.env.[mode].local`
-2. `.env.[mode]`
-3. `.env.local`
-4. `.env`
+| Code | Fails the build when… |
+|---|---|
+| [`PP-CAP-001`](docs/diagnostics/PP-CAP-001.md) | a module or package uses a capability it wasn't granted (`db`, `net:<host>`, `fs`, `env`, …) |
+| [`PP-SEC-001`](docs/diagnostics/PP-SEC-001.md) · [`002`](docs/diagnostics/PP-SEC-002.md) · [`003`](docs/diagnostics/PP-SEC-003.md) | a secret module, a private env var or a secret-looking token reaches client output |
+| [`PP-BND-001`](docs/diagnostics/PP-BND-001.md) · [`002`](docs/diagnostics/PP-BND-002.md) | client code imports server-only code |
+| [`PP-BUD-001`](docs/diagnostics/PP-BUD-001.md) | a route ships more JS than its budget |
+| [`PP-CSP-001`](docs/diagnostics/PP-CSP-001.md) | output needs an inline script the CSP forbids |
+| [`PP-INT-001`](docs/diagnostics/PP-INT-001.md) | a `node_modules` package doesn't match its lockfile integrity |
+| [`PP-ENT-001`](docs/diagnostics/PP-ENT-001.md) · [`PP-POL-001`](docs/diagnostics/PP-POL-001.md) | a build entry or the policy itself is invalid |
 
-Variables are injected via `import.meta.env.*`:
+Diagnostics go to `.pledge/build-diagnostics.json`, with file, line, column and a code frame. PledgeStack shows them in its CLI and its dev overlay. Exit codes: [docs/EXIT-CODES.md](docs/EXIT-CODES.md).
 
-```typescript
-const apiUrl = import.meta.env.PLEDGE_API_URL;
-const isDev = import.meta.env.PLEDGE_DEV;
+## Architecture
+
+```mermaid
+flowchart LR
+  CLI["pledgepack CLI"] --> Core
+  subgraph Rust
+    Core["core<br/>engine · Oxc · Lightning CSS · policy"]
+    Core --- Res["resolver"]
+    Core --- Opt["optimizer"]
+    Core --- Cache["cache<br/>memory · disk · signed remote"]
+    Dev["dev-server<br/>Axum · HMR"] --> Core
+    Plug["js-plugin-host (QuickJS)<br/>wasm-plugin-host"] --> Core
+    Ad["adapter-pledgestack<br/>routes · manifest"] --> Core
+  end
+  Core -- "C ABI" --> Zig["native-sys (Zig)<br/>file I/O · hashing · SIMD scan"]
 ```
 
-Built-in variables: `PLEDGE_DEV`, `PLEDGE_PROD`, `PLEDGE_MODE`, `MODE`, `DEV`, `PROD`, `SSR`.
-
-## Supported Frameworks
-
-| Framework | Status | File Types |
-|-----------|--------|------------|
-| **React** | Full | `.tsx`, `.jsx`, Fast Refresh, automatic JSX runtime |
-| **Solid** | Full | `.tsx`, `.jsx`, automatic JSX with `solid-js` |
-| **Vue** | Transform | `.vue` (SFC), scoped CSS, script setup |
-| **Svelte** | Transform | `.svelte` (SFC), scoped CSS, render functions |
-| **Astro** | Transform | `.astro`, frontmatter, islands-ready |
-| **Next.js** | Adapter | App Router, Pages Router, API routes, SSR manifest |
-| **TanStack** | Adapter | File-based routing, route tree generation |
-| **PledgeStack** | Adapter (route discovery + scaffolding) | React frontend + Rust backend, `.rs`/`.psx` |
-| **Vanilla TS/JS** | Full | `.ts`, `.js`, `.mjs` |
-
-## Transform Pipeline
-
-The transform pipeline lives in `crates/core/src/transform/` and is split into focused submodules:
-
-- `mod.rs` — `TransformOutput` struct + `transform()` dispatcher (dispatches by `ModuleKind`)
-- `js.rs` — JS/TS/JSX via Oxc, React Fast Refresh, dynamic import detection
-- `css.rs` — Lightning CSS, CSS Modules, PostCSS/Tailwind, Sass/SCSS
-- `assets.rs` — JSON, static assets, WASM, shaders
-- `sfc.rs` — Vue, Svelte, Astro Single-File Components
-- `env.rs` — Environment variables, define, import.meta.glob
-- `data.rs` — MDX, GraphQL, YAML, CSV, TSV, TOML
-- `utils.rs` — Source maps, Web Worker import transforms
-
-### CSS Processing
-
-- **Lightning CSS**: Production minification, CSS nesting transpilation, autoprefixing
-- **CSS Modules**: `*.module.css` scoped class names with blake3 content hashing
-- **PostCSS/Tailwind**: `@tailwind` directives, `@apply` expansion, base reset, utility classes
-- **Sass/SCSS**: Compilation via `grass` crate (pure Rust)
-- **Advanced CSS**: `composes` cross-file resolution, dark mode generation, custom property optimization, scoped CSS for React, nesting polyfill
-
-### Asset Handling
-
-- **Static assets**: `import logo from './logo.png'` → URL or base64 data URI (with `?inline`)
-- **JSON**: Named exports + default export
-- **WASM**: `import wasm from './module.wasm'` → `WebAssembly.instantiateStreaming`
-- **Web Workers**: `new Worker(new URL('./worker.ts', import.meta.url))` patterns
-
-### Code Splitting
-
-- AST-based dynamic import detection via Oxc
-- Modules reachable only through `import()` are moved into one async chunk per dynamic-import root
-- Async chunks load on demand through the `__pp.dyn` runtime + `__pp_manifest.js`; static chunks load before the entry so `__pp.req` never hits an unregistered module
-
-## Dev Server
-
-- On-demand transforms (each request triggers Oxc transform)
-- AST-based import rewriting with string fallback
-- Alias rewriting (`@/components` → `/src/components`)
-- Extension fallback (`/src/utils.js` resolves to `utils.ts`)
-- Import map injection for bare specifiers
-- Error overlay with source context and stack traces
-- CSS HMR (style tags updated without page reload)
-- HTTPS support via rustls
-- Dev server proxy (HTTP + WebSocket)
-- Source maps in dev responses
-- Auto-open browser, network URL display
-
-## HMR
-
-- File watcher via `notify` crate with 200ms debounce
-- WebSocket endpoint at `/__pledge_hmr`
-- React Fast Refresh (component state preservation)
-- CSS HMR (in-place style tag updates)
-- Error reporting via WebSocket
-- Server-only hot reload (for SSR/API routes)
-
-## Optimizer
-
-- Tree shaking (reachability analysis from entry points)
-- Side-effect detection (heuristic-based)
-- Vendor splitting (`node_modules` → separate chunk)
-- Shared splitting (modules used by 2+ entries → shared chunk)
-- Scope hoisting (ESM imports preserved, modules share scope)
-
-## Cache
-
-- Two-tier: in-memory `DashMap` + disk `bincode` (persistent)
-- Cache key: content hash + function ID + params hash (via `blake3`)
-- Automatic persistence to `node_modules/.pledge-cache/`
-- Cache invalidation by content hash
-- Optional remote cache (HTTP/S3/GCS) for CI/team sharing — entries are
-  Ed25519-signed (`PLEDGE_CACHE_SIGN_KEY`), Bearer-authenticated
-  (`PLEDGE_CACHE_AUTH_TOKEN`), HTTPS-required, and the cache disables
-  itself rather than consume unauthenticated entries. See
-  [docs/SECURITY.md](docs/SECURITY.md).
-
-## Resolver
-
-One shared implementation (`crates/resolver`) used by the build engine, dev server, and tooling — `BuildEngine::resolve` delegates to it (a conformance suite pins the contract).
-
-- Relative paths, bare specifiers, recursive `node_modules` lookup
-- `tsconfig.json`/`jsconfig.json` `paths`/`baseUrl`/`extends`
-- `resolve.alias` (including bare `@` aliases without a trailing slash)
-- Package `exports` field with conditions (`browser` > `import` > `module` > `require` > `default`), subpath patterns, unlisted-subpath rejection
-- Package `imports` (`#subpath`) with Node package-scope semantics
-- `browser` field remapping (object map and string forms) under the browser runtime
-- Workspace packages (`with_workspace`), pnpm-style layouts
-- Extension resolution: `.tsx` → `.ts` → `.jsx` → `.js` → `index.*`
-- `module`, `main`, `browser` field fallbacks
-- Per-(importer, specifier) DashMap caching; results canonicalized
-
-## JS Plugin Host
-
-- Vite-compatible API: `resolveId`, `load`, `transform`, `transformIndexHtml`, `configureServer`, `buildStart`, `buildEnd`, `generateBundle`
-- Embedded JS runtime via `rquickjs` (QuickJS bindings)
-- Console support for plugin debugging
-- Build integration with lifecycle hooks
-
-## Production Output
-
-- Writes chunks to `.pledge/` (default; configurable via `out_dir` in `pledge.config.ts`) — each chunk wraps its modules as `__pp.def`/`__pp.req` records inside a small `__pp` module runtime, so specifiers are fully resolved at build time
-- Dynamic `import()` loads async chunks on demand via `__pp.dyn` + `__pp_manifest.js` (module key → chunk URL)
-- Content-hashed filenames for cache busting + per-chunk source maps merged from module maps
-- Generates `index.html` with the manifest + `<script type="module">` entry
-- `manifest.json` maps chunk ids to output files
-- Post-build secret scan (`security.secretScan`, on by default): recognized credential shapes and non-public `.env` values found in emitted output fail the build; high-entropy literals warn
-- Optional integrity checks (`build.verifyOutput`) and SRI attributes (`security.sri`)
-- Single-file bundle mode (`emit_single_file()`)
-- Gzip + Brotli compression output
-- Edge-ready output (Cloudflare Workers, Vercel Edge, Deno Deploy)
-
-## Programmatic API
-
-The native binary can be used programmatically via Rust crates:
-
-- `pledgepack_core::BuildEngine` — Create a build engine instance
-- `pledgepack_core::transform()` — Transform a single module
-- `pledgepack_resolver::Resolver` — Resolve module specifiers
-- `pledgepack_dev_server::serve()` — Start a dev server
-
-> **Note:** The npm package is a binary launcher. Its only JS export is
-> `defineConfig` — an identity helper that gives `pledge.config.ts` typed
-> autocompletion (types are generated from `pledgepack schema` into
-> `index.d.ts`). There is no JS build API; for programmatic use, use the CLI
-> commands or write a Rust integration against the crates above.
-
-## Testing
-
-- Vitest-compatible API: `describe`, `it`, `test`, `expect` with matchers
-- Lifecycle hooks: `beforeEach`, `afterEach`, `beforeAll`, `afterAll`
-- Real JS execution via `rquickjs` (QuickJS) with `console.log` and `require()` shim
-- Test files are **bundled before execution**: imports of project modules are
-  resolved through the real resolver (relative paths, aliases, tsconfig paths,
-  `node_modules`) and transformed by the same Oxc pipeline the build uses —
-  `import { x } from './utils'` and `import { describe } from 'vitest'` both
-  work. Node built-ins resolve to an empty object.
-- Discovery scans the whole project root for `test.include`/`exclude` matches
-  (`node_modules`, `target`, hidden dirs and the build output are skipped)
-- Watch mode, UI mode, snapshot testing, coverage reporting
-- Mock support: `vi.fn()`, `vi.mock()`, `vi.spyOn()`, `vi.stubGlobal()`
-
-## Other Features
-
-- **Security**: SRI hashes, CSP generation, vulnerability scanning, license compliance
-- **Node.js Polyfills**: 20 built-in modules (buffer, process, path, crypto, stream, etc.)
-- **Define/Compile-time constants**: Replace identifiers with literal values at build time
-- **Library mode**: ESM, CJS, UMD, IIFE output formats with external dependencies
-- **Bundle analyzer**: Interactive HTML report with module sizes and chunk breakdown
-- **Build profiling**: Per-phase timing (parse, transform, optimize, emit)
-- **Build telemetry dashboard**: Web UI with build history and metrics
-- **JSON Schema generation**: For `pledge.config.ts` IDE autocompletion
-- **Service worker generation**: With caching strategies
-- **i18n**: Translation catalog extraction
-- **GraphQL code generation**: TypeScript types from `.graphql` schema files
-
-## Crate Integrations
-
-- **oxc** — JS/TS/JSX parsing, transformation, codegen, minification
-- **lightningcss** — CSS minification, nesting, autoprefixing, CSS Modules
-- **grass** — Pure Rust Sass/SCSS compiler
-- **axum** — Dev server with WebSocket support
-- **tokio** — Async runtime
-- **rayon** — Parallel module transforms
-- **blake3** — Content hashing for cache keys and asset hashing
-- **rquickjs** — Embedded JS runtime (QuickJS bindings) for plugins and tests
-- **notify** — File watcher for HMR and watch mode
-- **similar** — Line-level diff for HMR
-- **miette** — Graphical error diagnostics with source spans
-- **schemars** — JSON Schema generation for config
-- **dashmap** — Concurrent hashmap for cache and resolver
-- **bincode** — Binary serialization for disk cache
-- **flate2** / **brotli** — Compression output
-- **reqwest** — Dev server proxy
-- **rustls** / **tokio-rustls** — HTTPS dev server
-- **noyalib** — YAML config parsing
-
-## npm Scripts
-
-```json
-{
-  "scripts": {
-    "dev": "pledgepack dev",
-    "build": "pledgepack build",
-    "build:profile": "pledgepack build --profile",
-    "build:watch": "pledgepack build --watch",
-    "preview": "pledgepack preview",
-    "serve": "pledgepack serve",
-    "cache:clear": "pledgepack cache clear",
-    "bench": "pledgepack bench",
-    "analyze": "pledgepack analyze",
-    "test": "pledgepack test",
-    "test:watch": "pledgepack test --watch",
-    "gen:env": "pledgepack generate-env-types"
-  }
-}
+```
+crates/
+├── cli/                   the `pledge` binary (clap)
+├── core/                  build engine, transforms, policy, diagnostics
+├── resolver/              Node resolution: exports/imports, tsconfig paths, pnpm layouts
+├── optimizer/             tree shaking, vendor and shared chunks
+├── cache/                 two-tier cache plus a signed, authenticated remote cache
+├── dev-server/            Axum dev server, HMR WebSocket, error overlay
+├── js-plugin-host/        Vite-style plugin hooks on embedded QuickJS
+├── wasm-plugin-host/      WASM component plugins (see wit/)
+├── adapter-pledgestack/   PledgeStack route discovery and manifest
+├── task-system/           incremental task graph (+ task-system-macros)
+└── extras/                optional side features, kept out of the core binary
+native-sys/                Zig hot paths behind a C ABI
 ```
 
-## Distribution
+Deep dive: [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) · How it connects to PledgeStack: [docs/CONNECTION.md](docs/CONNECTION.md) · Contract: [docs/CONTRACT.md](docs/CONTRACT.md) · Plugins: [docs/PLUGINS.md](docs/PLUGINS.md)
 
-PledgePack is distributed via **npm only** (`npm install -g pledgepack`); the
-Rust crates in this workspace are deliberately **not published to crates.io**
-(`publish = false`). See [CONTRIBUTING.md](CONTRIBUTING.md#distribution--publish-policy).
+## Supply chain
 
-## Security
+- Release binaries are verified at install against SHA-256 checksums, failing closed.
+- Release artifacts carry Sigstore/cosign keyless signatures, with a CycloneDX SBOM per release.
+- The npm package is published with `--provenance`.
+- Plugins are signed with Ed25519 (`pledgepack plugin keygen`, `plugin sign`).
+- Remote cache entries are Ed25519-signed and Bearer-authenticated over HTTPS. The cache turns itself off rather than use unverified entries.
 
-Install-time and supply-chain security: SHA-256 checksums verified
-fail-closed, Sigstore/cosign keyless signatures on release artifacts,
-CycloneDX SBOM per release, `npm publish --provenance`, and signed remote
-cache entries. Full details: [docs/SECURITY.md](docs/SECURITY.md).
+Details: [docs/SECURITY.md](docs/SECURITY.md). To report a vulnerability, see [SECURITY.md](SECURITY.md).
 
-## License
+## Building from source
 
-MIT License ([LICENSE](LICENSE)).
+Requires [Rust](https://rustup.rs/) stable (edition 2024) and [Zig](https://ziglang.org/) ≥ 0.16.0.
+
+```bash
+git clone https://github.com/pledgeandgrow/pledgepack
+cd pledgepack
+zig build -Doptimize=ReleaseFast    # Zig native library
+cargo build --release               # → target/release/pledge
+cargo test --workspace
+```
+
+To test a local build with PledgeStack, point `PLEDGEPACK_BINARY` at it.
+
+The Rust crates aren't published to crates.io (`publish = false`). npm is the only distribution channel. See [CONTRIBUTING.md](CONTRIBUTING.md).
 
 ## Status
 
-Repo version: **0.5.0** (unpublished; the latest npm release is 0.4.x).
-0.5.0 implements contract v2 with PledgeStack
-([docs/CONTRACT.md](docs/CONTRACT.md)): `--framework pledgestack`,
-`--policy`, build diagnostics with exit code 3, route manifest v2, SRI by
-default, and `verify-dist --against` for reproducible builds.
+**0.6.0** in this repo implements [contract v3](docs/CONTRACT.md) with PledgeStack, and isn't on npm yet; the latest npm release is 0.4.x. Contract v3 covers per-route and island entries, a manifest with sizes and preload order, server bundles, and the dev server with live diagnostics.
 
-The authoritative status is [ROADMAP.md](ROADMAP.md): a goal is `[x]` only
-when a named test or CI command proves it, and its "Current state" section
-is regenerated from real `cargo build` / `cargo test` / `cargo clippy` runs.
+- [ROADMAP.md](ROADMAP.md) and [ROADMAP-2.md](ROADMAP-2.md) list the goals. A goal is ticked only when a named test proves it.
+- [docs/STATUS.md](docs/STATUS.md) has generated counts and the known limitations, such as module-registry output instead of scope-hoisted ESM, and no published benchmarks yet.
+- Supported: React and TypeScript. Vue, Svelte, Astro and Solid sources are rejected as unsupported.
 
-See [ROADMAP.md](ROADMAP.md) for the 100 goals.
-See [docs/STATUS.md](docs/STATUS.md) for generated counts and known limitations.
-See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for the full architecture deep dive.
+## License
+
+[MIT](LICENSE)
+
+<div align="center">
+<sub>Built by <a href="https://github.com/pledgeandgrow">Pledge and Grow</a></sub>
+</div>

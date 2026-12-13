@@ -8,7 +8,7 @@ Generated HTML contains an inline `<script>` while `csp.inline_scripts` is `forb
 
 ## Fix
 
-Move the code into a module script, or set `csp.inline_scripts` to `hash` so its hash is listed in `csp.script_hashes`.
+Move the code into a module script, or set `csp.inline_scripts` to `hash` so its hash is listed in the route manifest's `csp.script_hashes`.
 
 ## Example
 

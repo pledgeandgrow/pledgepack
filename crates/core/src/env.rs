@@ -29,6 +29,7 @@ pub const INTERNAL_ENV_DENYLIST: &[&str] = &[
     "PLEDGEPACK_DEV_TOKEN",
     // Trust pins + binary resolution — operator-side only.
     "PLEDGE_DIST_TRUSTED_KEYS",
+    "PLEDGE_DIST_REVOKED_KEYS",
     "PLEDGE_MANIFEST_TRUSTED_KEYS",
     "PLEDGEPACK_BINARY",
 ];
@@ -132,8 +133,11 @@ impl EnvVars {
                 let mut value = line[eq_pos + 1..].trim().to_string();
 
                 // Remove surrounding quotes
-                if (value.starts_with('"') && value.ends_with('"'))
-                    || (value.starts_with('\'') && value.ends_with('\''))
+                // (A lone `"` both starts and ends with a quote: it used to be
+                // sliced as `[1..0]` and panicked the build.)
+                if value.len() >= 2
+                    && ((value.starts_with('"') && value.ends_with('"'))
+                        || (value.starts_with('\'') && value.ends_with('\'')))
                 {
                     value = value[1..value.len() - 1].to_string();
                 }
@@ -146,36 +150,48 @@ impl EnvVars {
         }
     }
 
-    /// Expand ${VAR} and $VAR references in a value
+    /// Expand `${VAR}` references in a value, in one left-to-right pass:
+    /// substituted text is never scanned again, so a value that itself
+    /// contains `${` cannot make expansion loop. (It did: `A=${` followed by
+    /// `C=${A}A}` re-created `${A}` on every substitution and hung the build.)
     fn expand_vars(
         value: &str,
         vars: &HashMap<String, String>,
         key: &str,
         expanded_from: &mut HashMap<String, Vec<String>>,
     ) -> String {
-        let mut result = value.to_string();
-
-        // Expand ${VAR} patterns
-        while let Some(start) = result.find("${") {
-            if let Some(end) = result[start..].find('}') {
-                let var_name = &result[start + 2..start + end];
-                let env_val = std::env::var(var_name).ok();
-                let replacement = vars
-                    .get(var_name)
-                    .map(|s| s.as_str())
-                    .or(env_val.as_deref())
-                    .unwrap_or("");
-                expanded_from
-                    .entry(key.to_string())
-                    .or_default()
-                    .push(var_name.to_string());
-                result.replace_range(start..start + end + 1, replacement);
-            } else {
+        let mut out = String::with_capacity(value.len());
+        let mut rest = value;
+        while let Some(start) = rest.find("${") {
+            let Some(end) = rest[start + 2..].find('}') else {
                 break;
-            }
+            };
+            out.push_str(&rest[..start]);
+            let var_name = &rest[start + 2..start + 2 + end];
+            let env_val = std::env::var(var_name).ok();
+            let replacement = vars
+                .get(var_name)
+                .map(|s| s.as_str())
+                .or(env_val.as_deref())
+                .unwrap_or("");
+            expanded_from
+                .entry(key.to_string())
+                .or_default()
+                .push(var_name.to_string());
+            out.push_str(replacement);
+            rest = &rest[start + 2 + end + 1..];
         }
+        out.push_str(rest);
+        out
+    }
 
-        result
+    /// Parse `.env` file content on its own (no process environment, no
+    /// built-ins). Used by fuzzing and tests.
+    pub fn parse_env_content(content: &str) -> HashMap<String, String> {
+        let mut vars = HashMap::new();
+        let mut expanded_from = HashMap::new();
+        Self::parse_env_file(content, &mut vars, &mut expanded_from);
+        vars
     }
 
     /// Get a variable value
@@ -428,5 +444,26 @@ mod tests {
         let out = env.inject_into_code(code, &prefixes);
         assert!(out.contains("import.meta.env.PLEDGE_DIST_SIGN_KEY"));
         assert!(out.contains("\"https://api\""));
+    }
+
+    /// ROADMAP goal 70 / SECURITY-100 #62: the `.env` parser. A value whose
+    /// expansion re-creates `${…}` used to loop forever.
+    #[test]
+    fn env_expansion_is_single_pass_and_terminates() {
+        let vars = EnvVars::parse_env_content("A=${\nC=${A}A}\nB=x\nD=${B}-${B}\n");
+        assert_eq!(vars["A"], "${");
+        assert_eq!(vars["C"], "${A}");
+        assert_eq!(vars["D"], "x-x");
+        // A lone quote is a value, not an empty quoted string (used to panic).
+        assert_eq!(EnvVars::parse_env_content("Q=\"\nR='\n")["Q"], "\"");
+    }
+
+    proptest::proptest! {
+        /// Mirrors fuzz/fuzz_targets/env_file.rs: any input parses without
+        /// panicking or hanging.
+        #[test]
+        fn env_parser_never_panics(content in "(\\$|\\{|\\}|=|#|\n|'|\"|[A-C]| |é){0,80}") {
+            let _ = EnvVars::parse_env_content(&content);
+        }
     }
 }

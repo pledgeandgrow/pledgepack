@@ -17,7 +17,7 @@ If you don't have a reason to pick one, use `wasm-plugin-host` — it's the
 one PledgePack is consolidating on (see "Which host should I target?"
 below).
 
-> ✅ **Update 2026-09-17:** `wasm-plugin-host` compiles and is fully green —
+> **Update 2026-09-17:** `wasm-plugin-host` compiles and is fully green —
 > the `task_transform`/`ast_pool` wiring gap was closed, the WASI code was
 > migrated to the wasmtime-48 API, and the crate passes 40 unit + 20 e2e
 > tests on wasmtime 48.0.2 (sandboxed component instantiation verified). It
@@ -105,8 +105,8 @@ for your own build rather than trusting this document.
 
 PledgePack is consolidating on `wasm-plugin-host` (the WASM Component Model
 host) as the primary target, because:
-- It has stronger sandboxing by design (once the wasmtime CVE issue above is
-  resolved).
+- It has stronger sandboxing by design (the wasmtime advisories noted above
+  were cleared by the wasmtime 48 upgrade).
 - It had full hook parity with `js-plugin-host` first, and both hosts'
   parity is now mechanically checked (see above) rather than hoped for.
 

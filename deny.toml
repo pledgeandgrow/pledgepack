@@ -8,11 +8,14 @@ ignore = [
     # bincode 2.0.1 — flagged as unmaintained. This is the latest major version
     # and is stable/feature-complete. No viable drop-in replacement with serde support.
     # Will revisit if a maintained fork emerges.
-    # review-by: 2026-12-15
+    # decision: 2026-12-12 keep — only decodes our own MAC'd, version-checked
+    # cache files; revisit with the next cache format bump.
+    # review-by: 2027-06-12
     "RUSTSEC-2025-0141",
     # paste 1.0.15 — compile-time macro crate, no runtime code. Transitive via
     # oxc and lightningcss. Zero security risk.
-    # review-by: 2026-12-15
+    # decision: 2026-12-12 keep — transitive, drops out with oxc/lightningcss.
+    # review-by: 2027-06-12
     "RUSTSEC-2024-0436",
     # fxhash 0.2.1 — flagged unmaintained (not a vulnerability: no CVE, just an
     # abandoned repo). Transitive via scraper -> selectors; the latest scraper
@@ -21,7 +24,8 @@ ignore = [
     # available!". Non-cryptographic hasher only, not used with untrusted
     # keys in a way that would enable a HashDoS. Will revisit once selectors
     # moves off fxhash upstream.
-    # review-by: 2026-12-15
+    # decision: 2026-12-12 keep — no upgrade path; revisit when selectors moves.
+    # review-by: 2027-06-12
     "RUSTSEC-2025-0057",
 ]
 

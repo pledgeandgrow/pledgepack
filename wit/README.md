@@ -1,6 +1,6 @@
-# PledgePack Plugin ABI — WIT Contract v0.1.2
+# PledgePack Plugin ABI — WIT Contract v0.1.3
 
-> **FROZEN**: This contract is frozen at v0.1.2. Breaking changes require a new world (`pledgepack-plugin-v1`). Additive changes (new hooks, new optional fields) are allowed within v0.1.x.
+> **FROZEN**: This contract is frozen at v0.1.3 (`package pledgepack:plugin@0.1.3`). Breaking changes require a new world (`pledgepack-plugin-v1`). Additive changes (new hooks, new optional fields) are allowed within v0.1.x.
 
 ## What This Is
 
@@ -11,7 +11,7 @@ The WIT (WASM Interface Type) contract defines the plugin ABI for PledgePack. Th
 | Tier | ABI | Cache | Sandbox | Target |
 |---|---|---|---|---|
 | **First-class** | WASM component (this WIT contract) | Fine-grained — hook output is a cached task node | Yes (WASM sandbox) | Plugin authors who want speed + cache + portability |
-| **Second-class** | JS shim (QuickJS/V8) | Coarse — opaque blob cached at module level | No (JS runtime) | Existing Vite/Rollup plugin ecosystem |
+| **Second-class** | JS shim (QuickJS via rquickjs) | Coarse — opaque blob cached at module level | No (JS runtime) | Existing Vite/Rollup plugin ecosystem |
 
 Both tiers implement the same hook shapes. The JS shim wraps Vite/Rollup plugins and translates their output to the WIT contract's types.
 
@@ -22,8 +22,8 @@ Both tiers implement the same hook shapes. The JS shim wraps Vite/Rollup plugins
 | Hook | Input | Output | Semantics |
 |---|---|---|---|
 | `resolve-id` | source, importer, is-entry, kind | id, external, cache-key | First non-null wins |
-| `load` | id | code, map, cache-key | First non-null wins |
-| `transform` | code, id, ast-json? | code, map, cache-key | Chain — each plugin sees previous output |
+| `load` | id | code, source-map, cache-key | First non-null wins |
+| `transform` | code, id, ast-json? | code, source-map, cache-key | Chain — each plugin sees previous output |
 
 ### HTML Transform (sequential)
 
@@ -35,7 +35,7 @@ Both tiers implement the same hook shapes. The JS shim wraps Vite/Rollup plugins
 
 | Hook | Input | Output | Semantics |
 |---|---|---|---|
-| `render-chunk` | code, filename, chunk-type | code, map, cache-key | Chain — each plugin sees previous output |
+| `render-chunk` | code, filename, chunk-type | code, source-map, cache-key | Chain — each plugin sees previous output |
 
 ### Lifecycle (parallel)
 
@@ -50,6 +50,22 @@ Both tiers implement the same hook shapes. The JS shim wraps Vite/Rollup plugins
 | Hook | Input | Output | Semantics |
 |---|---|---|---|
 | `configure-server` | — | server-middleware? | Returns middleware to register |
+| `handle-hot-update` | file, timestamp | module-ids? | Custom HMR update handling (added in v0.1.3) |
+
+### Metadata
+
+`plugin-metadata` returns the plugin name, ABI version, `hook-flags` (which
+hooks the plugin implements), and optional `apply` and `enforce` fields.
+
+### Host imports
+
+Plugins can call three functions the host provides:
+
+| Import | Signature | Purpose |
+|---|---|---|
+| `get-config` | `() -> string` | The PledgePack config as JSON |
+| `emit-file` | `(name, content) -> bool` | Write an extra file to the output directory |
+| `resolve-import` | `(specifier, importer) -> option<string>` | Resolve a specifier through the host's module graph |
 
 ## Cache Contract
 
@@ -71,17 +87,19 @@ In v0.1.x, `ast-json` is always `none`. This field is a forward-compatible exten
 
 ## Versioning Policy
 
-### v0.1.2 (this version) — FROZEN
+### v0.1.3 (this version) — FROZEN
 
-- 9 hooks: resolve-id, load, transform, transform-index-html, render-chunk, build-start, build-end, generate-bundle, configure-server
-- All outputs include cache-key and `schema-version`
+- 10 hooks: resolve-id, load, transform, transform-index-html, render-chunk, handle-hot-update, build-start, build-end, generate-bundle, configure-server
+- 3 host imports: get-config, emit-file, resolve-import (added in v0.1.1)
+- Code-producing outputs include cache-key and `schema-version`
 - AST access via `ast-json` field (always `none` in v0.1.x)
-- `render-chunk` hook added (additive, backward-compatible)
-- `schema-version: option<u32>` field on all output records (G7.6)
+- v0.1.1 added the optional `enforce` field on `plugin-metadata`
+- v0.1.2 added `render-chunk`; v0.1.3 added `handle-hot-update` (both additive)
+- `schema-version: option<u32>` field on output records (G7.6)
 
 ### Additive changes allowed in v0.1.x
 
-- New hooks (e.g., `render-chunk`, `write-bundle`, `close-bundle`)
+- New hooks (e.g., `write-bundle`, `close-bundle`)
 - New optional fields on existing records
 - New hook flags in `hook-flags`
 
@@ -105,12 +123,13 @@ In v0.1.x, `ast-json` is always `none`. This field is a forward-compatible exten
 | `buildEnd()` | `build-end()` | Same |
 | `generateBundle()` | `generate-bundle()` | Same |
 | `configureServer(server)` | `configure-server()` | Returns middleware source (no server object passed) |
+| `handleHotUpdate(ctx)` | `handle-hot-update(input)` | Added in v0.1.3 — `ctx.file` → `file`, returns affected module ids |
 
 ### Intentional differences from Vite
 
-1. **No `config`/`configResolved` hooks** — PledgePack config is resolved before plugins load. Plugins read config via a future `get-config` host import (not in v0.1.0).
+1. **No `config`/`configResolved` hooks** — PledgePack config is resolved before plugins load. Plugins read config through the `get-config` host import.
 2. **No `writeBundle`/`closeBundle`** — deferred to v0.1.x (additive). `renderChunk` was added in v0.1.2.
-3. **No `handleHotUpdate`/`watchChange`** — HMR is handled internally by PledgePack's dev server. Plugin HMR hooks may be added in v0.1.x.
+3. **No `watchChange`** — HMR is handled by PledgePack's dev server. `handle-hot-update` (v0.1.3) is the one plugin HMR hook.
 4. **`configure-server` returns middleware source** — instead of receiving a server object to mutate, the plugin returns middleware source code. This is sandbox-friendly (no object references cross the WASM boundary).
 5. **`cache-key` in every output** — Vite/Rollup don't have this. It's the PledgePack moat: every hook output is a cacheable task node.
 
@@ -139,10 +158,10 @@ wit/
 
 The WIT contract can be validated with:
 ```bash
-wit-parser wit/ --feature plugin
+wasm-tools component wit wit/
 ```
 
-Or using `wasm-tools component`:
+To wrap a core module as a component:
 ```bash
 wasm-tools component new plugin.wasm -d wit/ --output plugin-component.wasm
 ```

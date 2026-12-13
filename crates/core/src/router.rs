@@ -18,9 +18,6 @@
 //   app/route.ts              → API route handler (GET, POST, etc.)
 //   app/api/hello/route.ts    → /api/hello (API route handler)
 //   app/middleware.ts         → middleware (applies to all routes)
-//
-// PledgeStack extensions:
-//   .psx files are treated like .tsx (PledgeStack's Rust+JSX extension)
 
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
@@ -113,52 +110,22 @@ pub struct RouteTable {
 }
 
 /// Page file names that define a route
-const PAGE_FILES: &[&str] = &["page.tsx", "page.ts", "page.jsx", "page.js", "page.psx"];
+const PAGE_FILES: &[&str] = &["page.tsx", "page.ts", "page.jsx", "page.js"];
 
 /// Route handler file names (API endpoints)
-const ROUTE_FILES: &[&str] = &[
-    "route.tsx",
-    "route.ts",
-    "route.jsx",
-    "route.js",
-    "route.psx",
-];
+const ROUTE_FILES: &[&str] = &["route.tsx", "route.ts", "route.jsx", "route.js"];
 
 /// Layout file names
-const LAYOUT_FILES: &[&str] = &[
-    "layout.tsx",
-    "layout.ts",
-    "layout.jsx",
-    "layout.js",
-    "layout.psx",
-];
+const LAYOUT_FILES: &[&str] = &["layout.tsx", "layout.ts", "layout.jsx", "layout.js"];
 
 /// Template file names (like layout but re-renders on navigation)
-const TEMPLATE_FILES: &[&str] = &[
-    "template.tsx",
-    "template.ts",
-    "template.jsx",
-    "template.js",
-    "template.psx",
-];
+const TEMPLATE_FILES: &[&str] = &["template.tsx", "template.ts", "template.jsx", "template.js"];
 
 /// Loading file names
-const LOADING_FILES: &[&str] = &[
-    "loading.tsx",
-    "loading.ts",
-    "loading.jsx",
-    "loading.js",
-    "loading.psx",
-];
+const LOADING_FILES: &[&str] = &["loading.tsx", "loading.ts", "loading.jsx", "loading.js"];
 
 /// Error boundary file names
-const ERROR_FILES: &[&str] = &[
-    "error.tsx",
-    "error.ts",
-    "error.jsx",
-    "error.js",
-    "error.psx",
-];
+const ERROR_FILES: &[&str] = &["error.tsx", "error.ts", "error.jsx", "error.js"];
 
 /// Not-found file names
 const NOT_FOUND_FILES: &[&str] = &[
@@ -166,7 +133,6 @@ const NOT_FOUND_FILES: &[&str] = &[
     "not-found.ts",
     "not-found.jsx",
     "not-found.js",
-    "not-found.psx",
 ];
 
 /// Global error boundary file names
@@ -175,11 +141,10 @@ const GLOBAL_ERROR_FILES: &[&str] = &[
     "global-error.ts",
     "global-error.jsx",
     "global-error.js",
-    "global-error.psx",
 ];
 
 /// Head file names (per-segment head metadata)
-const HEAD_FILES: &[&str] = &["head.tsx", "head.ts", "head.jsx", "head.js", "head.psx"];
+const HEAD_FILES: &[&str] = &["head.tsx", "head.ts", "head.jsx", "head.js"];
 
 /// Middleware file names
 const MIDDLEWARE_FILES: &[&str] = &[
@@ -187,7 +152,6 @@ const MIDDLEWARE_FILES: &[&str] = &[
     "middleware.tsx",
     "middleware.js",
     "middleware.jsx",
-    "middleware.psx",
 ];
 
 /// Scan the app directory and build a route table
@@ -305,6 +269,7 @@ fn scan_dir_for_routes(
     // Check if this directory has a page file
     if let Some(page_path) = find_file(dir, PAGE_FILES) {
         let segments = parse_route_segments(dir, app_path);
+        validate_route_segments(&segments, &relative_path(root, dir))?;
         let pattern = build_pattern(&segments);
         let file = relative_path(root, &page_path);
 
@@ -325,6 +290,7 @@ fn scan_dir_for_routes(
     // Check if this directory has a route handler file (API endpoint)
     if let Some(route_path) = find_file(dir, ROUTE_FILES) {
         let segments = parse_route_segments(dir, app_path);
+        validate_route_segments(&segments, &relative_path(root, dir))?;
         let pattern = build_pattern(&segments);
         let file = relative_path(root, &route_path);
 
@@ -358,6 +324,46 @@ fn scan_dir_for_routes(
         }
     }
 
+    Ok(())
+}
+
+/// Refuse route directories whose dynamic segments are pathological
+/// (SECURITY-100 #63, ROADMAP goal 71): a param name must be a JavaScript
+/// identifier that is not a prototype key, a name may appear once per route,
+/// and a route has at most one catch-all, as its last URL segment. With
+/// these rules every route is matched segment by segment in linear time.
+pub fn validate_route_segments(segments: &[RouteSegment], dir: &str) -> anyhow::Result<()> {
+    fn is_ident(name: &str) -> bool {
+        let mut chars = name.chars();
+        chars
+            .next()
+            .is_some_and(|c| c.is_ascii_alphabetic() || c == '_' || c == '$')
+            && chars.all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '$')
+            && name.len() <= 64
+    }
+    let url: Vec<&RouteSegment> = segments.iter().filter(|s| s.is_url_segment()).collect();
+    let mut seen = std::collections::HashSet::new();
+    for (i, seg) in url.iter().enumerate() {
+        let (name, catch_all) = match seg {
+            RouteSegment::Param(n) => (n, false),
+            RouteSegment::CatchAll(n) | RouteSegment::OptionalCatchAll(n) => (n, true),
+            _ => continue,
+        };
+        if !is_ident(name) || matches!(name.as_str(), "__proto__" | "constructor" | "prototype") {
+            anyhow::bail!(
+                "route directory {dir}: parameter name `{name}` must be an identifier \
+                 (letters, digits, `_`, `$`; not a prototype key)"
+            );
+        }
+        if !seen.insert(name.as_str()) {
+            anyhow::bail!("route directory {dir}: parameter `{name}` appears twice");
+        }
+        if catch_all && i + 1 != url.len() {
+            anyhow::bail!(
+                "route directory {dir}: catch-all `{name}` must be the last segment of the route"
+            );
+        }
+    }
     Ok(())
 }
 
@@ -467,19 +473,29 @@ const notFound = {not_found_var};
 const globalError = {global_error_var};
 const middleware = {middleware_var};
 
-// Simple path matcher: converts "/blog/:slug" to a regex
+// Segment-by-segment matcher: "/blog/:slug" matches one non-empty segment,
+// "*rest" (last segment only) the remainder. No regular expression is built
+// from route names, so matching is linear in the path (SECURITY-100 #63).
 function matchRoute(pattern, pathname) {{
-  if (pattern === "/" && pathname === "/") return {{}};
-  const paramNames = [];
-  const regexStr = pattern
-    .replace(/:[^/]+/g, (m) => {{ paramNames.push(m.slice(1)); return "([^/]+)"; }})
-    .replace(/\*[^/]+/g, (m) => {{ paramNames.push(m.slice(1)); return "(.*)"; }});
-  const regex = new RegExp("^" + regexStr + "$");
-  const match = pathname.match(regex);
-  if (!match) return null;
+  if (pattern === "/") return pathname === "/" ? {{}} : null;
+  const pp = pattern.split("/");
+  const sp = pathname.split("/");
   const params = {{}};
-  paramNames.forEach((name, i) => {{ params[name] = match[i + 1]; }});
-  return params;
+  for (let i = 1; i < pp.length; i++) {{
+    const p = pp[i];
+    if (p[0] === "*") {{
+      params[p.slice(1)] = sp.slice(i).join("/");
+      return params;
+    }}
+    if (i >= sp.length) return null;
+    if (p[0] === ":") {{
+      if (sp[i] === "") return null;
+      params[p.slice(1)] = sp[i];
+    }} else if (p !== sp[i]) {{
+      return null;
+    }}
+  }}
+  return sp.length === pp.length ? params : null;
 }}
 
 export function render(pathname) {{
@@ -1129,10 +1145,11 @@ mod tests {
                 "React.createElement(React.Suspense, { fallback: React.createElement(route.loading) }, element)"
             ));
             assert!(!module.contains("React.createElement(route.loading, { children: element })"));
-            // Param segments must be capture groups, or `match[i + 1]` is
-            // always undefined and every dynamic page sees empty params.
-            assert!(module.contains(r#"return "([^/]+)";"#));
-            assert!(module.contains(r#"return "(.*)";"#));
+            // Params come from the segment matcher (no RegExp built from
+            // route text): `:name` takes one segment, `*name` the rest.
+            assert!(module.contains("params[p.slice(1)] = sp[i];"));
+            assert!(module.contains(r#"params[p.slice(1)] = sp.slice(i).join("/");"#));
+            assert!(!module.contains("new RegExp"));
         }
     }
 
@@ -1188,14 +1205,14 @@ mod tests {
     }
 
     #[test]
-    fn test_psx_file_support() {
+    fn psx_files_are_not_routes() {
+        // `.psx` was removed (CONTRACT §8): a stray page.psx is ignored.
         let dir = tempfile::tempdir().unwrap();
         let table = create_app_dir(
             dir.path(),
             &[("page.psx", "export default function Home() {}")],
         );
-        assert_eq!(table.routes.len(), 1);
-        assert_eq!(table.routes[0].file, "app/page.psx");
+        assert!(table.routes.is_empty());
     }
 
     #[test]
