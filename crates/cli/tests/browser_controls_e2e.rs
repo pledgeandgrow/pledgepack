@@ -1,7 +1,8 @@
-//! ROADMAP goal 93: the security controls of a standalone `pledge build`
-//! (CSP `<meta>`, SRI, Trusted Types) proven in a real browser (Chromium
-//! through Playwright, `tests/browser/harness.mjs`). Skips with a message
-//! when node, Playwright or a browser is missing.
+//! ROADMAP goal 93 (SECURITY-100 #93): the security controls of a
+//! standalone `pledge build` (CSP `<meta>`, SRI, Trusted Types) and the dev
+//! server's access-token gate proven in a real browser (Chromium through
+//! Playwright, `tests/browser/harness.mjs`). Skips with a message when
+//! node, Playwright or a browser is missing.
 
 use serde_json::Value;
 use std::path::Path;
@@ -329,4 +330,124 @@ try {
     assert_eq!(r["timed_out"], false, "{r:#}");
     assert_eq!(r["result"], "worker:42", "{r:#}");
     assert_eq!(r["violations"], serde_json::json!([]), "{r:#}");
+}
+
+/// What the browser sees of the token gate: each navigation's status and
+/// whether the page's module ran.
+const TOKEN_GATE_STEPS: &str = r#"export default async (page, { until }) => {
+  const base = process.env.GATE_BASE;
+  const tok = process.env.GATE_TOKEN;
+  const visit = async (url, expectRun) => {
+    const res = await page.goto(url, { waitUntil: 'load' });
+    if (expectRun) await until('window.__ok === 1', 15000);
+    return { status: res.status(), ran: await page.evaluate('window.__ok === 1') };
+  };
+  const r = {};
+  r.no_token = await visit(base + '/', false);
+  r.wrong_token = await visit(base + '/?token=x' + tok, false);
+  r.with_token = await visit(base + '/?token=' + tok, true);
+  // The token URL sets an HttpOnly cookie: the page and its module
+  // requests load without the query from then on.
+  r.cookie = await visit(base + '/', true);
+  r.cookie_http_only = await page.evaluate("!document.cookie.includes('" + tok + "')");
+  // Another browser profile, without the cookie, is still refused, for the
+  // page and for a module URL.
+  const other = await page.context().browser().newContext();
+  const p2 = await other.newPage();
+  r.other_profile_page = (await p2.goto(base + '/')).status();
+  r.other_profile_module = (await p2.goto(base + '/src/index.ts')).status();
+  await other.close();
+  return r;
+};
+"#;
+
+/// SECURITY-100 #93 (token gate): `pledge dev` with an access token refuses
+/// a browser without it (401, the page's code never runs), accepts
+/// `?token=`, keeps working through the HttpOnly cookie it sets, and still
+/// refuses a second browser profile.
+#[test]
+fn dev_token_gate_denies_the_browser_without_the_token() {
+    let t = tempfile::tempdir().unwrap();
+    let dir = t.path();
+    write(dir, "pledge.json", r#"{ "entry": ["src/index.ts"] }"#);
+    write(
+        dir,
+        "index.html",
+        r#"<!DOCTYPE html><html><head><title>gate</title></head><body>
+<script type="module" src="/src/index.ts"></script></body></html>"#,
+    );
+    write(dir, "src/index.ts", "(window as any).__ok = 1;\n");
+    let port = std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    let token = "gate-token-5f1c2e9a";
+    let mut child = Command::new(env!("CARGO_BIN_EXE_pledge"))
+        .current_dir(dir)
+        .args(["dev", "--port", &port.to_string(), "--host", "127.0.0.1"])
+        .env("PLEDGEPACK_DEV_TOKEN", token)
+        .env("NO_COLOR", "1")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn pledge dev");
+    struct Kill(std::process::Child);
+    impl Drop for Kill {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while std::net::TcpStream::connect(("127.0.0.1", port)).is_err() {
+        if let Ok(Some(status)) = child.try_wait() {
+            panic!("pledge dev exited: {status}");
+        }
+        assert!(Instant::now() < deadline, "pledge dev did not start");
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    let _dev = Kill(child);
+    let steps = dir.join("steps.mjs");
+    std::fs::write(&steps, TOKEN_GATE_STEPS).unwrap();
+    let base = format!("http://127.0.0.1:{port}");
+    let harness = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/browser/harness.mjs");
+    let o = match Command::new("node")
+        .arg(&harness)
+        .args([
+            "--url",
+            &format!("{base}/"),
+            "--steps",
+            steps.to_str().unwrap(),
+            "--timeout",
+            "20000",
+        ])
+        .env("GATE_BASE", &base)
+        .env("GATE_TOKEN", token)
+        .output()
+    {
+        Ok(o) => o,
+        Err(_) => {
+            eprintln!("node not installed; skipping the browser check");
+            return;
+        }
+    };
+    let stdout = String::from_utf8_lossy(&o.stdout);
+    let line = stdout.lines().last().unwrap_or_default();
+    if o.status.code() == Some(2) {
+        eprintln!("skipping the browser check: {line}");
+        return;
+    }
+    assert!(o.status.success(), "harness failed: {}", text(&o));
+    let r: Value = serde_json::from_str(line).unwrap_or_else(|e| panic!("{e}: {stdout}"));
+    let s = &r["steps"];
+    assert_eq!(r["timed_out"], false, "{r:#}");
+    assert_eq!(s["no_token"], serde_json::json!({"status": 401, "ran": false}), "{r:#}");
+    assert_eq!(s["wrong_token"], serde_json::json!({"status": 401, "ran": false}), "{r:#}");
+    assert_eq!(s["with_token"], serde_json::json!({"status": 200, "ran": true}), "{r:#}");
+    assert_eq!(s["cookie"], serde_json::json!({"status": 200, "ran": true}), "{r:#}");
+    assert_eq!(s["cookie_http_only"], true, "{r:#}");
+    assert_eq!(s["other_profile_page"], 401, "{r:#}");
+    assert_eq!(s["other_profile_module"], 401, "{r:#}");
 }
