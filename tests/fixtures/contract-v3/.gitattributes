@@ -1,0 +1,4 @@
+# Golden files are compared byte for byte with pledgejs (CONTRACT-V3 §8,
+# ROADMAP-2 goal 196): no end-of-line conversion on any OS.
+*.json -text
+SHA256SUMS -text

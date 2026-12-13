@@ -1,0 +1,700 @@
+{
+  "about": "ROADMAP-2 goal 155: corpus for bench/differential/run.mjs. Widely used packages that run in browsers, chosen from memory of npm's most-downloaded lists on 2026-12-13 (no network was available to fetch the live top-200). The weekly job installs them; `probe` is an expression over the import namespace `ns` whose JSON result both bundles must agree on.",
+  "packages": [
+    {
+      "name": "react",
+      "probe": "ns.createElement('div', { id: 'x' }, 'hi').props"
+    },
+    {
+      "name": "react-dom",
+      "probe": "typeof ns.createPortal"
+    },
+    {
+      "name": "lodash",
+      "probe": "[ns.default.chunk([1, 2, 3, 4, 5], 2), ns.default.kebabCase('Foo Bar')]"
+    },
+    {
+      "name": "axios"
+    },
+    {
+      "name": "tslib"
+    },
+    {
+      "name": "classnames",
+      "probe": "ns.default('a', { b: true, c: false })"
+    },
+    {
+      "name": "prop-types"
+    },
+    {
+      "name": "uuid",
+      "probe": "ns.validate('6ba7b810-9dad-11d1-80b4-00c04fd430c8')"
+    },
+    {
+      "name": "dayjs",
+      "probe": "ns.default('2020-01-02T03:04:05Z').year()"
+    },
+    {
+      "name": "moment"
+    },
+    {
+      "name": "date-fns",
+      "probe": "ns.format(new Date(2020, 0, 2), 'yyyy-MM-dd')"
+    },
+    {
+      "name": "clsx",
+      "probe": "ns.default('a', { b: true, c: false }, ['d'])"
+    },
+    {
+      "name": "zod",
+      "probe": "ns.z.object({ a: ns.z.number() }).safeParse({ a: 'x' }).success"
+    },
+    {
+      "name": "immer",
+      "probe": "ns.produce({ a: 1 }, (d) => { d.a = 2; })"
+    },
+    {
+      "name": "redux",
+      "probe": "ns.createStore((s = 0, a) => (a.type === 'inc' ? s + 1 : s)).getState()"
+    },
+    {
+      "name": "@reduxjs/toolkit"
+    },
+    {
+      "name": "react-redux"
+    },
+    {
+      "name": "zustand",
+      "probe": "typeof ns.create"
+    },
+    {
+      "name": "rxjs",
+      "probe": "(() => { let v = []; ns.of(1, 2, 3).pipe(ns.map((x) => x * 2)).subscribe((x) => v.push(x)); return v; })()"
+    },
+    {
+      "name": "qs",
+      "probe": "ns.default.stringify({ a: [1, 2], b: { c: 'd' } })"
+    },
+    {
+      "name": "query-string",
+      "probe": "ns.default.parse('a=1&b=2&b=3')"
+    },
+    {
+      "name": "nanoid",
+      "probe": "ns.nanoid(10).length"
+    },
+    {
+      "name": "ms",
+      "probe": "[ns.default('2 days'), ns.default(60000)]"
+    },
+    {
+      "name": "debug"
+    },
+    {
+      "name": "semver",
+      "probe": "[ns.default.satisfies('1.2.3', '^1.0.0'), ns.default.inc('1.2.3', 'minor')]"
+    },
+    {
+      "name": "lodash-es",
+      "probe": "[ns.chunk([1, 2, 3, 4, 5], 2), ns.kebabCase('Foo Bar')]"
+    },
+    {
+      "name": "lodash.merge"
+    },
+    {
+      "name": "lodash.debounce"
+    },
+    {
+      "name": "lodash.throttle"
+    },
+    {
+      "name": "lodash.isequal"
+    },
+    {
+      "name": "lodash.startcase"
+    },
+    {
+      "name": "core-js"
+    },
+    {
+      "name": "regenerator-runtime"
+    },
+    {
+      "name": "@babel/runtime"
+    },
+    {
+      "name": "object-assign"
+    },
+    {
+      "name": "scheduler"
+    },
+    {
+      "name": "react-is"
+    },
+    {
+      "name": "hoist-non-react-statics"
+    },
+    {
+      "name": "react-router"
+    },
+    {
+      "name": "react-router-dom"
+    },
+    {
+      "name": "history"
+    },
+    {
+      "name": "@tanstack/react-query"
+    },
+    {
+      "name": "@tanstack/query-core"
+    },
+    {
+      "name": "swr"
+    },
+    {
+      "name": "react-hook-form"
+    },
+    {
+      "name": "yup"
+    },
+    {
+      "name": "formik"
+    },
+    {
+      "name": "styled-components"
+    },
+    {
+      "name": "@emotion/react"
+    },
+    {
+      "name": "@emotion/styled"
+    },
+    {
+      "name": "@emotion/cache"
+    },
+    {
+      "name": "framer-motion"
+    },
+    {
+      "name": "react-transition-group"
+    },
+    {
+      "name": "@floating-ui/dom"
+    },
+    {
+      "name": "@floating-ui/react"
+    },
+    {
+      "name": "@popperjs/core"
+    },
+    {
+      "name": "tippy.js"
+    },
+    {
+      "name": "react-select"
+    },
+    {
+      "name": "react-dropzone"
+    },
+    {
+      "name": "react-intersection-observer"
+    },
+    {
+      "name": "react-use"
+    },
+    {
+      "name": "chart.js"
+    },
+    {
+      "name": "d3"
+    },
+    {
+      "name": "d3-scale"
+    },
+    {
+      "name": "d3-array"
+    },
+    {
+      "name": "d3-shape"
+    },
+    {
+      "name": "d3-selection"
+    },
+    {
+      "name": "three"
+    },
+    {
+      "name": "gsap"
+    },
+    {
+      "name": "animejs"
+    },
+    {
+      "name": "popmotion"
+    },
+    {
+      "name": "vue",
+      "probe": "ns.ref(1).value"
+    },
+    {
+      "name": "vue-router"
+    },
+    {
+      "name": "pinia"
+    },
+    {
+      "name": "@vue/reactivity"
+    },
+    {
+      "name": "@vue/shared"
+    },
+    {
+      "name": "svelte"
+    },
+    {
+      "name": "solid-js",
+      "probe": "ns.createRoot((dispose) => { const [g] = ns.createSignal(3); dispose(); return g(); })"
+    },
+    {
+      "name": "preact"
+    },
+    {
+      "name": "preact-render-to-string"
+    },
+    {
+      "name": "lit"
+    },
+    {
+      "name": "lit-html"
+    },
+    {
+      "name": "@lit/reactive-element"
+    },
+    {
+      "name": "alpinejs"
+    },
+    {
+      "name": "htmx.org"
+    },
+    {
+      "name": "jquery"
+    },
+    {
+      "name": "mobx"
+    },
+    {
+      "name": "mobx-react-lite"
+    },
+    {
+      "name": "valtio"
+    },
+    {
+      "name": "jotai"
+    },
+    {
+      "name": "recoil"
+    },
+    {
+      "name": "xstate"
+    },
+    {
+      "name": "@xstate/fsm"
+    },
+    {
+      "name": "effector"
+    },
+    {
+      "name": "nanostores"
+    },
+    {
+      "name": "fast-deep-equal",
+      "probe": "ns.default({ a: [1, 2] }, { a: [1, 2] })"
+    },
+    {
+      "name": "deep-equal"
+    },
+    {
+      "name": "dequal"
+    },
+    {
+      "name": "fast-json-stable-stringify"
+    },
+    {
+      "name": "json-stable-stringify"
+    },
+    {
+      "name": "flatted",
+      "probe": "ns.stringify({ a: [1, { b: 2 }] })"
+    },
+    {
+      "name": "superjson"
+    },
+    {
+      "name": "devalue",
+      "probe": "ns.stringify({ a: new Date(0), b: [1n] })"
+    },
+    {
+      "name": "seroval",
+      "probe": "ns.serialize({ a: new Map([[1, 2]]) })"
+    },
+    {
+      "name": "serialize-javascript"
+    },
+    {
+      "name": "picomatch",
+      "probe": "[ns.default('*.js')('a.js'), ns.default('*.js')('a.ts')]"
+    },
+    {
+      "name": "minimatch",
+      "probe": "ns.minimatch('src/a.ts', 'src/**/*.ts')"
+    },
+    {
+      "name": "micromatch"
+    },
+    {
+      "name": "braces"
+    },
+    {
+      "name": "fill-range"
+    },
+    {
+      "name": "to-regex-range"
+    },
+    {
+      "name": "is-number"
+    },
+    {
+      "name": "is-glob"
+    },
+    {
+      "name": "escape-string-regexp",
+      "probe": "ns.default('a.b*c')"
+    },
+    {
+      "name": "path-to-regexp"
+    },
+    {
+      "name": "url-parse"
+    },
+    {
+      "name": "whatwg-url",
+      "probe": "new ns.URL('https://a.b/c?d#e').pathname"
+    },
+    {
+      "name": "tldts",
+      "probe": "ns.parse('https://www.example.co.uk/x').domain"
+    },
+    {
+      "name": "punycode",
+      "probe": "ns.default.toASCII('mañana.com')"
+    },
+    {
+      "name": "fast-uri",
+      "probe": "ns.default.parse('http://a.b:8080/c?d').port"
+    },
+    {
+      "name": "uri-js",
+      "probe": "ns.parse('http://a.b:8080/c?d').port"
+    },
+    {
+      "name": "entities",
+      "probe": "[ns.decodeHTML('&amp;&lt;'), ns.encodeHTML('<a>')]"
+    },
+    {
+      "name": "parse5",
+      "probe": "ns.serialize(ns.parseFragment('<b>x</b>'))"
+    },
+    {
+      "name": "htmlparser2"
+    },
+    {
+      "name": "dompurify"
+    },
+    {
+      "name": "sanitize-html"
+    },
+    {
+      "name": "marked"
+    },
+    {
+      "name": "markdown-it"
+    },
+    {
+      "name": "remark-parse"
+    },
+    {
+      "name": "unified"
+    },
+    {
+      "name": "mdast-util-from-markdown"
+    },
+    {
+      "name": "micromark"
+    },
+    {
+      "name": "highlight.js"
+    },
+    {
+      "name": "prismjs"
+    },
+    {
+      "name": "shiki"
+    },
+    {
+      "name": "acorn",
+      "probe": "ns.parse('let a = 1', { ecmaVersion: 2020 }).body[0].type"
+    },
+    {
+      "name": "esprima",
+      "probe": "ns.default.parseScript('var a = 1').body[0].type"
+    },
+    {
+      "name": "@babel/parser"
+    },
+    {
+      "name": "js-tokens",
+      "probe": "Array.from(ns.default('a + 1'), (t) => t.type)"
+    },
+    {
+      "name": "postcss",
+      "probe": "ns.default.parse('a{color:red}').first.selector"
+    },
+    {
+      "name": "css-tree",
+      "probe": "ns.generate(ns.parse('a{color:red}'))"
+    },
+    {
+      "name": "csstype"
+    },
+    {
+      "name": "source-map-js",
+      "probe": "typeof ns.SourceMapGenerator"
+    },
+    {
+      "name": "magic-string",
+      "probe": "new ns.default('abc').overwrite(1, 2, 'X').toString()"
+    },
+    {
+      "name": "estree-walker",
+      "probe": "typeof ns.walk"
+    },
+    {
+      "name": "ajv",
+      "probe": "new ns.default().validate({ type: 'number' }, 1)"
+    },
+    {
+      "name": "yaml"
+    },
+    {
+      "name": "js-yaml",
+      "probe": "ns.load('a: 1\\nb: [x, y]')"
+    },
+    {
+      "name": "toml"
+    },
+    {
+      "name": "smol-toml"
+    },
+    {
+      "name": "papaparse"
+    },
+    {
+      "name": "xlsx"
+    },
+    {
+      "name": "jszip"
+    },
+    {
+      "name": "fflate"
+    },
+    {
+      "name": "pako"
+    },
+    {
+      "name": "crypto-js"
+    },
+    {
+      "name": "js-cookie"
+    },
+    {
+      "name": "universal-cookie"
+    },
+    {
+      "name": "decimal.js",
+      "probe": "new ns.default('0.1').plus('0.2').toString()"
+    },
+    {
+      "name": "big.js"
+    },
+    {
+      "name": "bignumber.js"
+    },
+    {
+      "name": "fraction.js",
+      "probe": "new ns.default(1, 3).add(1, 6).toFraction()"
+    },
+    {
+      "name": "mathjs"
+    },
+    {
+      "name": "numeral"
+    },
+    {
+      "name": "accounting"
+    },
+    {
+      "name": "i18next"
+    },
+    {
+      "name": "react-i18next"
+    },
+    {
+      "name": "intl-messageformat"
+    },
+    {
+      "name": "@formatjs/intl-localematcher"
+    },
+    {
+      "name": "color"
+    },
+    {
+      "name": "color-convert",
+      "probe": "ns.default.rgb.hsl(140, 200, 100)"
+    },
+    {
+      "name": "color-name"
+    },
+    {
+      "name": "chroma-js"
+    },
+    {
+      "name": "tinycolor2"
+    },
+    {
+      "name": "polished"
+    },
+    {
+      "name": "events",
+      "probe": "(() => { const e = new ns.default(); let n = 0; e.on('x', () => n++); e.emit('x'); e.emit('x'); return n; })()"
+    },
+    {
+      "name": "eventemitter3"
+    },
+    {
+      "name": "mitt"
+    },
+    {
+      "name": "tiny-emitter"
+    },
+    {
+      "name": "nanoevents"
+    },
+    {
+      "name": "p-limit",
+      "probe": "typeof ns.default(2)"
+    },
+    {
+      "name": "p-queue"
+    },
+    {
+      "name": "yocto-queue",
+      "probe": "(() => { const q = new ns.default(); q.enqueue(1); q.enqueue(2); return [q.dequeue(), q.size]; })()"
+    },
+    {
+      "name": "p-retry"
+    },
+    {
+      "name": "async"
+    },
+    {
+      "name": "lru-cache",
+      "probe": "(() => { const c = new ns.LRUCache({ max: 2 }); c.set('a', 1); c.set('b', 2); c.set('c', 3); return [c.has('a'), c.size]; })()"
+    },
+    {
+      "name": "quick-lru"
+    },
+    {
+      "name": "sprintf-js",
+      "probe": "ns.sprintf('%05.1f|%s', 3.14159, 'x')"
+    },
+    {
+      "name": "printf"
+    },
+    {
+      "name": "string-width"
+    },
+    {
+      "name": "strip-ansi",
+      "probe": "ns.default('\\u001b[31mx\\u001b[39m')"
+    },
+    {
+      "name": "ansi-regex",
+      "probe": "'\\u001b[31mx\\u001b[39m'.replace(ns.default(), '')"
+    },
+    {
+      "name": "picocolors",
+      "probe": "typeof ns.default.red"
+    },
+    {
+      "name": "kleur",
+      "probe": "ns.default.enabled !== undefined"
+    },
+    {
+      "name": "chalk"
+    },
+    {
+      "name": "idb"
+    },
+    {
+      "name": "localforage"
+    },
+    {
+      "name": "dexie"
+    },
+    {
+      "name": "socket.io-client"
+    },
+    {
+      "name": "ws"
+    },
+    {
+      "name": "graphql"
+    },
+    {
+      "name": "graphql-tag"
+    },
+    {
+      "name": "@apollo/client"
+    },
+    {
+      "name": "urql"
+    },
+    {
+      "name": "fuse.js"
+    },
+    {
+      "name": "lunr"
+    },
+    {
+      "name": "flexsearch"
+    },
+    {
+      "name": "mri",
+      "probe": "ns.default(['--a', '1', 'b'])"
+    },
+    {
+      "name": "minimist"
+    },
+    {
+      "name": "yargs-parser"
+    },
+    {
+      "name": "bidi-js",
+      "probe": "typeof ns.default"
+    },
+    {
+      "name": "zimmerframe"
+    }
+  ]
+}

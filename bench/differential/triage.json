@@ -1,0 +1,4 @@
+{
+  "about": "ROADMAP-2 goal 155: decisions on differences and pledgepack-only failures found by bench/differential/run.mjs. Each entry: decision (pledgepack-bug, expected-difference, esbuild-difference, harness-limit), note, date. --gate fails on any difference without an entry here.",
+  "packages": {}
+}
