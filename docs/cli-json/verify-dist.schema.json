@@ -1,0 +1,81 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "pledgepack-cli/verify-dist.schema.json",
+  "title": "pledgepack verify-dist --json: data",
+  "description": "The `data` of a successful `pledgepack verify-dist --json` (envelope: envelope.schema.json).",
+  "oneOf": [
+    {
+      "type": "object",
+      "properties": {
+        "identical": {
+          "type": "boolean"
+        },
+        "differing_files": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        }
+      },
+      "required": [
+        "identical",
+        "differing_files"
+      ],
+      "additionalProperties": false
+    },
+    {
+      "type": "object",
+      "properties": {
+        "manifest_found": {
+          "type": "boolean"
+        },
+        "changed_files": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "missing_files": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "extra_files": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "signature_valid": {
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "signer_key_id": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "errors": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        }
+      },
+      "required": [
+        "manifest_found",
+        "changed_files",
+        "missing_files",
+        "extra_files",
+        "signature_valid",
+        "signer_key_id",
+        "errors"
+      ],
+      "additionalProperties": false
+    }
+  ]
+}

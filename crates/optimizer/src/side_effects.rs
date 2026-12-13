@@ -265,6 +265,79 @@ pub struct ParsedEdge {
     pub side_effect_only: bool,
     /// `import * as ns` / `export *` — opaque to name-level analysis.
     pub all: bool,
+    /// `module.exports = require("x")` in a CommonJS module that does
+    /// nothing else (the React entry pattern, ROADMAP-2 goal 124): every
+    /// name demanded of this module is demanded of the target.
+    pub forward: bool,
+}
+
+/// `module.exports = require("<lit>")` → the literal.
+fn forwarded_require(stmt: &Statement) -> Option<String> {
+    let Statement::ExpressionStatement(e) = stmt else {
+        return None;
+    };
+    let Expression::AssignmentExpression(a) = &e.expression else {
+        return None;
+    };
+    if a.operator != AssignmentOperator::Assign {
+        return None;
+    }
+    let AssignmentTarget::StaticMemberExpression(m) = &a.left else {
+        return None;
+    };
+    let Expression::Identifier(obj) = &m.object else {
+        return None;
+    };
+    if obj.name != "module" || m.property.name != "exports" {
+        return None;
+    }
+    let Expression::CallExpression(c) = &a.right else {
+        return None;
+    };
+    let Expression::Identifier(callee) = &c.callee else {
+        return None;
+    };
+    if callee.name != "require" || c.arguments.len() != 1 {
+        return None;
+    }
+    match &c.arguments[0] {
+        Argument::StringLiteral(s) => Some(s.value.to_string()),
+        _ => None,
+    }
+}
+
+/// The specifiers of a CommonJS module whose only statements are
+/// `module.exports = require("x")`, possibly under `if` branches (React's
+/// `if (process.env.NODE_ENV === 'production') module.exports = require(…)
+/// else …`). `None` for any other module.
+pub fn forwarding_targets(program: &Program) -> Option<Vec<String>> {
+    fn walk(stmt: &Statement, out: &mut Vec<String>) -> bool {
+        if let Some(s) = forwarded_require(stmt) {
+            out.push(s);
+            return true;
+        }
+        match stmt {
+            Statement::BlockStatement(b) => b.body.iter().all(|s| walk(s, out)),
+            Statement::IfStatement(i) => {
+                // The test only reads (`process.env.NODE_ENV === "…"`).
+                matches!(
+                    &i.test,
+                    Expression::BinaryExpression(_)
+                        | Expression::StaticMemberExpression(_)
+                        | Expression::Identifier(_)
+                        | Expression::BooleanLiteral(_)
+                ) && walk(&i.consequent, out)
+                    && i.alternate.as_ref().is_none_or(|a| walk(a, out))
+            }
+            Statement::EmptyStatement(_) => true,
+            _ => false,
+        }
+    }
+    let mut out = Vec::new();
+    if program.body.is_empty() || !program.body.iter().all(|s| walk(s, &mut out)) {
+        return None;
+    }
+    (!out.is_empty()).then_some(out)
 }
 
 /// Per-module static analysis shared by the side-effect pass and the
@@ -307,6 +380,14 @@ pub fn analyze_module(source: &str, source_type: SourceType) -> ModuleAnalysis {
     detector.visit_program(&program);
 
     let mut edges: Vec<ParsedEdge> = Vec::new();
+    // Goal 124: a CommonJS module that only forwards `module.exports`.
+    for spec in forwarding_targets(&program).unwrap_or_default() {
+        edges.push(ParsedEdge {
+            specifier: spec,
+            forward: true,
+            ..Default::default()
+        });
+    }
     for stmt in &program.body {
         match stmt {
             Statement::ImportDeclaration(d) => {
@@ -408,6 +489,29 @@ mod tests {
         assert!(has_sx("export class A extends mixin(B) {}"));
         assert!(has_sx("class A { static { init(); } }"));
         assert!(!has_sx("class A extends B { m() { init(); } }"));
+    }
+
+    #[test]
+    fn react_style_forwarders_are_recognised() {
+        let src = "'use strict';\nif (process.env.NODE_ENV === 'production') {\n  module.exports = require('./cjs/a.production.js');\n} else {\n  module.exports = require('./cjs/a.development.js');\n}\n";
+        let a = analyze_module(src, SourceType::cjs());
+        let fwd: Vec<&str> = a
+            .edges
+            .iter()
+            .filter(|e| e.forward)
+            .map(|e| e.specifier.as_str())
+            .collect();
+        assert_eq!(fwd, ["./cjs/a.production.js", "./cjs/a.development.js"]);
+        // Anything else in the module: not a forwarder.
+        for other in [
+            "module.exports = require('./x'); module.exports.extra = 1;",
+            "module.exports = require(name);",
+            "exports.a = 1;",
+            "if (f()) { module.exports = require('./x'); }",
+        ] {
+            let a = analyze_module(other, SourceType::cjs());
+            assert!(a.edges.iter().all(|e| !e.forward), "{other}");
+        }
     }
 
     #[test]

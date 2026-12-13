@@ -1,0 +1,53 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "pledgepack-cli/explain.schema.json",
+  "title": "pledgepack explain --json: data",
+  "description": "The `data` of a successful `pledgepack explain --json` (envelope: envelope.schema.json).",
+  "type": "object",
+  "properties": {
+    "module": {
+      "type": "string"
+    },
+    "chunk": {
+      "type": "string"
+    },
+    "vendor": {
+      "type": "boolean"
+    },
+    "stubbed": {
+      "type": "boolean"
+    },
+    "reached_by": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "properties": {
+          "entry": {
+            "type": "string"
+          },
+          "lazy": {
+            "type": "boolean"
+          },
+          "chain": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          }
+        },
+        "required": [
+          "entry",
+          "lazy",
+          "chain"
+        ]
+      }
+    }
+  },
+  "required": [
+    "module",
+    "chunk",
+    "vendor",
+    "stubbed",
+    "reached_by"
+  ]
+}

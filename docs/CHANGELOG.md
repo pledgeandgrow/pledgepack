@@ -6,6 +6,26 @@ Development history of the Pledge build system enhancements.
 
 ## [Unreleased]
 
+### Added (2026-12-13, output roadmap)
+- **`--json` for every command** (ROADMAP-2 goal 193): stdout holds one
+  envelope (`schema_version`, `command`, `ok`, `exit_code`, `data`,
+  `error`), everything else goes to stderr; schemas in `docs/cli-json/`.
+  `explain --json` and `analyze --manifest ... --json` now put their report
+  in `data` instead of printing it as the whole document.
+- **Server bundle report** (goal 122): `<out>/server/report.json` and
+  `build --json` give each server entry's files, bytes and module count;
+  the build prints them.
+- **Server bundles follow `engines.node`** (goal 120): without
+  `build.target`, server code is lowered to the lowest Node version the
+  project's `engines.node` allows. The syntax target is now part of the
+  transform cache key (`TRANSFORM_REVISION` 7); before, changing
+  `build.target` or the browserslist could reuse cached output.
+- **CommonJS tree-shaking** (goal 124): `exports.X = ...` assignments of a
+  CommonJS module that no importer reads are dropped when it is safe
+  (named imports only, no whole-object use of `exports`); React-style
+  `module.exports = require(...)` entries forward the demand.
+
+
 ### Fixed (2026-12-12, roadmap conformance suites)
 - **ESM imports are live bindings.** Named and default imports used to be
   copied once (`const {a:e}=__pp.req(...)`), so a value read across an

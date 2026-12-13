@@ -1,0 +1,19 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "pledgepack-cli/manpages.schema.json",
+  "title": "pledgepack manpages --json: data",
+  "description": "The `data` of a successful `pledgepack manpages --json` (envelope: envelope.schema.json).",
+  "type": "object",
+  "properties": {
+    "files": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      }
+    }
+  },
+  "required": [
+    "files"
+  ],
+  "additionalProperties": false
+}

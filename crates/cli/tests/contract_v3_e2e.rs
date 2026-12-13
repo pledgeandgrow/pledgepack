@@ -1643,7 +1643,11 @@ fn explain_shows_chunk_and_import_chain_for_vendor_and_island_modules() {
             ],
         );
         assert!(out.status.success(), "{}", text(&out));
-        serde_json::from_slice(&out.stdout).unwrap_or_else(|e| panic!("{e}: {}", text(&out)))
+        // Goal 193: the explanation is the `--json` envelope's `data`.
+        let doc: Value =
+            serde_json::from_slice(&out.stdout).unwrap_or_else(|e| panic!("{e}: {}", text(&out)));
+        assert_eq!(doc["command"], "explain", "{doc:#}");
+        doc["data"].clone()
     };
 
     let vendor = explain("node_modules/tiny/index.js");
@@ -2095,4 +2099,332 @@ fn v3_combined_build_flags_server_only_module_in_client_graph() {
                 .is_some_and(|m| m.ends_with("lib/db.server.ts"))),
         "PP-BND-001 does not name lib/db.server.ts: {d:#}"
     );
+}
+
+/// Import each server entry in a fresh `node` and return the milliseconds
+/// the `import()` took (goal 122), or `None` without node.
+fn node_cold_start_ms(dir: &Path, file: &str) -> Option<f64> {
+    let script = format!(
+        "const t = performance.now();\nawait import('./.pledge/{file}');\nconsole.log(String(performance.now() - t));\n"
+    );
+    write(dir, "cold.mjs", &script);
+    let o = Command::new("node")
+        .arg("cold.mjs")
+        .current_dir(dir)
+        .output()
+        .ok()?;
+    assert!(o.status.success(), "{file}: {}", text(&o));
+    String::from_utf8_lossy(&o.stdout).trim().parse().ok()
+}
+
+/// ROADMAP-2 goal 122: every server entry's bundle size and module count
+/// are reported (`server/report.json`, `build --json`), and importing each
+/// one in a fresh Node stays under the cold-start threshold. CI job
+/// `output-gates` prints the `METRIC` lines into the job summary.
+#[test]
+fn server_bundle_report_and_cold_start_are_under_thresholds() {
+    /// Cold start limit per server entry (one `import()` in a fresh node).
+    const COLD_START_LIMIT_MS: f64 = 500.0;
+    let t = tempfile::tempdir().unwrap();
+    let dir = t.path();
+    app(dir);
+    let out = build(dir);
+    assert!(out.status.success(), "{}", text(&out));
+    let report: Value = serde_json::from_str(
+        &std::fs::read_to_string(dir.join(".pledge/server/report.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(report["schema_version"], 1);
+    let entries = report["entries"].as_object().unwrap();
+    assert_eq!(
+        entries.keys().cloned().collect::<Vec<_>>(),
+        ["server:api:/api/orders", "server:route:/orders"]
+    );
+    let m = manifest(dir);
+    for (id, e) in entries {
+        let own = e["file"].as_str().unwrap();
+        assert_eq!(m["server"]["entries"][id]["file"], own, "{id}");
+        let files = strs(&e["files"]);
+        assert_eq!(
+            files.last().map(String::as_str),
+            Some(own),
+            "{id}: own file last"
+        );
+        let bytes: u64 = files
+            .iter()
+            .map(|f| {
+                std::fs::metadata(dir.join(".pledge").join(f))
+                    .unwrap()
+                    .len()
+            })
+            .sum();
+        assert_eq!(e["bytes"].as_u64(), Some(bytes), "{id}");
+        assert!(e["modules"].as_u64().unwrap() >= 1, "{id}");
+        println!("METRIC server_bundle_bytes{{entry=\"{id}\"}} {bytes}");
+        println!(
+            "METRIC server_bundle_modules{{entry=\"{id}\"}} {}",
+            e["modules"]
+        );
+    }
+    // The build output names them too.
+    let summary = text(&out);
+    assert!(summary.contains("server:route:/orders: "), "{summary}");
+
+    for (id, e) in entries {
+        let Some(ms) = node_cold_start_ms(dir, e["file"].as_str().unwrap()) else {
+            eprintln!("node not installed; skipping the cold-start measurement");
+            return;
+        };
+        println!("METRIC server_cold_start_ms{{entry=\"{id}\"}} {ms:.1}");
+        assert!(
+            ms < COLD_START_LIMIT_MS,
+            "{id}: cold start {ms:.1} ms ≥ {COLD_START_LIMIT_MS} ms"
+        );
+    }
+}
+
+/// ROADMAP-2 goal 120: server bundles are lowered to the oldest Node that
+/// `engines.node` allows, and the output runs. Optional chaining, `??`
+/// and logical assignment are newer than Node 12, so a `>=12` range
+/// removes them; `>=20` (PledgeStack's
+/// oldest supported Node) keeps them. CI job `output-gates` runs this on
+/// Node 20; locally it runs on whatever `node` is installed.
+#[test]
+fn v3_server_bundles_lower_syntax_to_engines_node_and_run() {
+    const MODERN: &str = "export function GET(o?: { deep?: { v?: number } }, seed?: number | null) {\n  let n = seed;\n  n ||= 40;\n  let z = seed;\n  z ??= 7;\n  return [o?.deep?.v ?? n, z].join(',');\n}\n";
+    for (range, target, lowered) in [(">=12", "node12", true), (">=20.0.0", "node20", false)] {
+        let t = tempfile::tempdir().unwrap();
+        let dir = t.path();
+        app(dir);
+        write(
+            dir,
+            "package.json",
+            &format!(r#"{{"name":"app","version":"1.0.0","engines":{{"node":"{range}"}}}}"#),
+        );
+        write(dir, "app/api/orders/route.ts", MODERN);
+        let out = build(dir);
+        assert!(out.status.success(), "{range}: {}", text(&out));
+        let report: Value = serde_json::from_str(
+            &std::fs::read_to_string(dir.join(".pledge/server/report.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(report["node_target"], target, "{range}");
+        let file = report["entries"]["server:api:/api/orders"]["files"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|f| {
+                std::fs::read_to_string(dir.join(".pledge").join(f.as_str().unwrap())).unwrap()
+            })
+            .collect::<String>();
+        let newer = ["?.", "??", "||=", "??="]
+            .into_iter()
+            .filter(|s| file.contains(s))
+            .collect::<Vec<_>>();
+        if lowered {
+            assert!(newer.is_empty(), "{range}: {newer:?} survived in\n{file}");
+        } else {
+            assert!(!newer.is_empty(), "{range}: everything was lowered\n{file}");
+        }
+        if Command::new("node").arg("--version").output().is_err() {
+            eprintln!("node not installed; skipping the run");
+            return;
+        }
+        write(
+            dir,
+            "srv.mjs",
+            "const api = await import('./.pledge/server/api-api-orders.js');\nconsole.log(api.GET() + '|' + api.GET({ deep: { v: 1 } }, 0));\n",
+        );
+        let o = Command::new("node")
+            .arg("srv.mjs")
+            .current_dir(dir)
+            .output()
+            .unwrap();
+        assert!(o.status.success(), "{range}: {}", text(&o));
+        assert_eq!(
+            String::from_utf8_lossy(&o.stdout).trim(),
+            "40,7|1,0",
+            "{range}"
+        );
+    }
+}
+
+/// Run a policy build's `/orders` route entries in node and return
+/// `globalThis.__log` (or `None` without node).
+fn run_orders_route(dir: &Path) -> Option<Vec<String>> {
+    if Command::new("node").arg("--version").output().is_err() {
+        return None;
+    }
+    let m = manifest(dir);
+    let files: Vec<String> = strs(&route(&m, "/orders")["entries"])
+        .iter()
+        .map(|id| m["entries"][id]["file"].as_str().unwrap().to_string())
+        .collect();
+    let script = format!(
+        "globalThis.__log = [];\nconst base = {:?};\nfor (const f of {:?}) await import(new URL(f, base).href);\nconsole.log(JSON.stringify(globalThis.__log));\n",
+        format!(
+            "file:///{}/",
+            dir.join(".pledge")
+                .to_string_lossy()
+                .replace('\\', "/")
+                .trim_start_matches('/')
+        ),
+        files
+    );
+    write(dir, "run.mjs", &script);
+    let o = Command::new("node")
+        .arg("run.mjs")
+        .current_dir(dir)
+        .output()
+        .unwrap();
+    assert!(o.status.success(), "{}", text(&o));
+    Some(serde_json::from_str(String::from_utf8_lossy(&o.stdout).trim()).unwrap())
+}
+
+/// Bytes of every client `.js` file and their concatenated text.
+fn client_js_bytes(dir: &Path) -> (u64, String) {
+    let mut total = 0;
+    let mut all = String::new();
+    for e in std::fs::read_dir(dir.join(".pledge/client")).unwrap() {
+        let p = e.unwrap().path();
+        if p.extension().is_some_and(|x| x == "js") {
+            let t = std::fs::read_to_string(&p).unwrap();
+            total += t.len() as u64;
+            all.push_str(&t);
+        }
+    }
+    (total, all)
+}
+
+/// ROADMAP-2 goal 124: a CommonJS package in the React shape (an entry
+/// that forwards `module.exports = require(...)` per `NODE_ENV`, and a
+/// build that assigns `exports.X = …`) loses the exports no importer
+/// reads. The same app importing the package as a namespace (which needs
+/// every export) is the baseline: the client output is smaller by at least
+/// the dead exports' size and both run the same in node. Exports the
+/// package reads itself (`exports.inner()`), impure assignments and
+/// module-level effects stay.
+#[test]
+fn cjs_exports_no_importer_reads_are_dropped_with_behaviour_unchanged() {
+    const DEAD: usize = 3000;
+    let pad = |tag: &str| format!("{tag} {}", "z".repeat(DEAD));
+    let lib = format!(
+        "'use strict';\nfunction helper(n) {{ return 'used:' + n; }}\nfunction register() {{ globalThis.__reg = 'REGISTERED'; return 1; }}\nexports.used = function (n) {{ return helper(n); }};\nexports.inner = function () {{ return 'inner'; }};\nexports.viaInner = function () {{ return exports.inner() + '!'; }};\nexports.registered = register();\nexports.deadFn = function () {{ return '{}'; }};\nexports.deadObj = {{ big: '{}' }};\nexports.deadStr = '{}';\n",
+        pad("DEAD_MARKER_FN"),
+        pad("DEAD_MARKER_OBJ"),
+        pad("DEAD_MARKER_STR")
+    );
+    let build_with = |route_src: &str| {
+        let t = tempfile::tempdir().unwrap();
+        let dir = t.path().to_path_buf();
+        app(&dir);
+        write(
+            &dir,
+            "node_modules/cjslib/package.json",
+            r#"{"name":"cjslib","version":"1.0.0","main":"index.js"}"#,
+        );
+        write(
+            &dir,
+            "node_modules/cjslib/index.js",
+            "'use strict';\n\nif (process.env.NODE_ENV === 'production') {\n  module.exports = require('./cjs/cjslib.production.js');\n} else {\n  module.exports = require('./cjs/cjslib.development.js');\n}\n",
+        );
+        write(&dir, "node_modules/cjslib/cjs/cjslib.production.js", &lib);
+        write(
+            &dir,
+            "node_modules/cjslib/cjs/cjslib.development.js",
+            "'use strict';\nexports.used = function () { return 'DEVELOPMENT_BUILD'; };\n",
+        );
+        write(&dir, ".pledge/gen/client/routes/orders.tsx", route_src);
+        let out = build(&dir);
+        assert!(out.status.success(), "{}", text(&out));
+        (t, dir)
+    };
+    let (_a, named) = build_with(
+        "import { used, viaInner } from 'cjslib';\n(globalThis as any).__log.push(used(1), viaInner(), (globalThis as any).__reg);\n",
+    );
+    let (_b, whole) = build_with(
+        "import * as lib from 'cjslib';\n(globalThis as any).__log.push(lib.used(1), lib.viaInner(), (globalThis as any).__reg);\n",
+    );
+    let (named_bytes, named_js) = client_js_bytes(&named);
+    let (whole_bytes, whole_js) = client_js_bytes(&whole);
+    for marker in ["DEAD_MARKER_FN", "DEAD_MARKER_OBJ", "DEAD_MARKER_STR"] {
+        assert!(whole_js.contains(marker), "baseline keeps {marker}");
+        assert!(!named_js.contains(marker), "{marker} survived");
+    }
+    assert!(!named_js.contains("DEVELOPMENT_BUILD"));
+    assert!(
+        named_bytes + 3 * DEAD as u64 <= whole_bytes,
+        "named {named_bytes} B vs whole {whole_bytes} B"
+    );
+    println!("METRIC cjs_tree_shaking_bytes{{build=\"named\"}} {named_bytes}");
+    println!("METRIC cjs_tree_shaking_bytes{{build=\"namespace\"}} {whole_bytes}");
+    let (Some(a), Some(b)) = (run_orders_route(&named), run_orders_route(&whole)) else {
+        eprintln!("node not installed; skipping the run");
+        return;
+    };
+    assert_eq!(a, b);
+    assert!(
+        a.contains(&"used:1".to_string())
+            && a.contains(&"inner!".to_string())
+            && a.contains(&"REGISTERED".to_string()),
+        "{a:?}"
+    );
+}
+
+/// ROADMAP-2 goal 128: client chunks are lowered to the project's
+/// browserslist. With `chrome 60` (2017: no optional chaining, `??` or
+/// logical assignment) none of that syntax is left in the route's chunks
+/// (class fields and private members lower through `@oxc-project/runtime`
+/// helpers, which the app must install, so they are not part of this
+/// fixture), and they still run (in node here; the
+/// oldest browser engine itself is not available to the test).
+#[test]
+fn v3_client_output_is_lowered_to_the_browserslist() {
+    let t = tempfile::tempdir().unwrap();
+    let dir = t.path();
+    app(dir);
+    write(dir, ".browserslistrc", "chrome 60\n");
+    write(
+        dir,
+        "lib/fmt.ts",
+        "export const fmt = (n: number, o?: { v?: number }) => {\n  let k: number | undefined = o?.v;\n  k ??= n;\n  let j = 0;\n  j ||= k;\n  return 'n=' + (o?.v ?? j);\n};\n",
+    );
+    let out = build(dir);
+    assert!(out.status.success(), "{}", text(&out));
+    let (_, js) = client_js_bytes(dir);
+    let newer: Vec<&str> = ["?.", "??", "||=", "??="]
+        .into_iter()
+        .filter(|s| js.contains(s))
+        .collect();
+    assert!(newer.is_empty(), "{newer:?} survived for chrome 60");
+    let Some(log) = run_orders_route(dir) else {
+        eprintln!("node not installed; skipping the run");
+        return;
+    };
+    assert!(log.contains(&"orders-page:n=1:1505".to_string()), "{log:?}");
+}
+
+/// Goals 120, 122 and 124 are CI metrics: the `output-gates` job runs
+/// their tests on Node 20 and puts the METRIC lines in the job summary.
+#[test]
+fn output_gates_ci_job_runs_the_output_metric_tests() {
+    let ci = std::fs::read_to_string(
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.github/workflows/ci.yml"),
+    )
+    .unwrap()
+    .replace("\r\n", "\n");
+    let job = ci
+        .split("\n  output-gates:\n")
+        .nth(1)
+        .expect("ci.yml has an output-gates job");
+    let job = job.split("\n  # ──").next().unwrap();
+    for needle in [
+        "node-version: 20",
+        "server_bundle_report_and_cold_start_are_under_thresholds",
+        "v3_server_bundles_lower_syntax_to_engines_node_and_run",
+        "cjs_exports_no_importer_reads_are_dropped_with_behaviour_unchanged",
+        "GITHUB_STEP_SUMMARY",
+    ] {
+        assert!(job.contains(needle), "output-gates job lacks {needle}");
+    }
 }

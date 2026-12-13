@@ -1,0 +1,118 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "pledgepack-cli/config.schema.json",
+  "title": "pledgepack config --json: data",
+  "description": "The `data` of a successful `pledgepack config --json` (envelope: envelope.schema.json).",
+  "type": "object",
+  "properties": {
+    "config_file": {
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "issues": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "properties": {
+          "field": {
+            "type": "string"
+          },
+          "message": {
+            "type": "string"
+          },
+          "suggestion": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "field",
+          "message",
+          "suggestion"
+        ]
+      }
+    },
+    "entry_missing": {
+      "type": "boolean"
+    },
+    "effective": {
+      "type": "object",
+      "properties": {
+        "entry": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "framework": {
+          "type": "string"
+        },
+        "out_dir": {
+          "type": "string"
+        },
+        "dev_server": {
+          "type": "object",
+          "properties": {
+            "host": {
+              "type": "string"
+            },
+            "port": {
+              "type": "integer",
+              "minimum": 0
+            }
+          },
+          "required": [
+            "host",
+            "port"
+          ]
+        },
+        "hmr": {
+          "type": "boolean"
+        },
+        "source_maps": {
+          "type": "boolean"
+        },
+        "cache": {
+          "type": "object",
+          "properties": {
+            "enabled": {
+              "type": "boolean"
+            },
+            "dir": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "enabled",
+            "dir"
+          ]
+        },
+        "plugins": {
+          "type": "integer",
+          "minimum": 0
+        }
+      },
+      "required": [
+        "entry",
+        "framework",
+        "out_dir",
+        "dev_server",
+        "hmr",
+        "source_maps",
+        "cache",
+        "plugins"
+      ]
+    }
+  },
+  "required": [
+    "config_file",
+    "issues",
+    "entry_missing",
+    "effective"
+  ],
+  "additionalProperties": false
+}

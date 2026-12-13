@@ -286,6 +286,55 @@ fn split_stubs(mods: &[ModuleId], stubbed: &HashSet<ModuleId>) -> (Vec<ModuleId>
     mods.iter().partition(|m| !stubbed.contains(m))
 }
 
+/// The oldest Node version a `package.json` `engines.node` range allows,
+/// as a transform target (`node18`, `node18.17`), for server builds
+/// (ROADMAP-2 goal 120). `None` when there is no `engines.node`, or it
+/// has no lower bound (`*`, `x`, `<20`).
+pub fn node_target_from_engines(root: &std::path::Path) -> Option<String> {
+    let text = std::fs::read_to_string(root.join("package.json")).ok()?;
+    let pkg: serde_json::Value = serde_json::from_str(&text).ok()?;
+    node_target_from_range(pkg.get("engines")?.get("node")?.as_str()?)
+}
+
+/// See [`node_target_from_engines`]: the smallest lower bound over the
+/// range's `||` alternatives.
+pub fn node_target_from_range(range: &str) -> Option<String> {
+    let mut best: Option<(u32, Option<u32>)> = None;
+    for alt in range.split("||") {
+        let alt = alt.trim();
+        // "18 - 22" (hyphen range): the lower end.
+        let alt = alt.split(" - ").next().unwrap_or(alt);
+        let mut lower: Option<(u32, Option<u32>)> = None;
+        let mut bounded = true;
+        for tok in alt.split_whitespace() {
+            if tok.starts_with('<') {
+                continue;
+            }
+            let v = tok.trim_start_matches(['>', '=', '^', '~', 'v', 'V']);
+            let mut parts = v.split('.');
+            let Some(Ok(major)) = parts.next().map(|m| m.parse::<u32>()) else {
+                bounded = false;
+                break;
+            };
+            let minor = parts.next().and_then(|m| m.parse::<u32>().ok());
+            lower = Some((major, minor.filter(|&m| m > 0)));
+            break;
+        }
+        let Some(l) = lower.filter(|_| bounded) else {
+            // An alternative with no lower bound allows any Node.
+            return None;
+        };
+        best = Some(match best {
+            Some(b) if (b.0, b.1.unwrap_or(0)) <= (l.0, l.1.unwrap_or(0)) => b,
+            _ => l,
+        });
+    }
+    best.map(|(major, minor)| match minor {
+        Some(m) => format!("node{major}.{m}"),
+        None => format!("node{major}"),
+    })
+}
+
 /// Which packages a server build leaves in `node_modules` (CONTRACT-V3 §2
 /// `server.externals`, ROADMAP-2 goal 114).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -555,6 +604,26 @@ mod tests {
             .chain(std::iter::once(&p.own_chunk[e]))
             .flat_map(|&c| p.chunks[c].modules.iter().copied())
             .collect()
+    }
+
+    #[test]
+    fn node_targets_come_from_the_lowest_engines_bound() {
+        for (range, want) in [
+            (">=18", Some("node18")),
+            (">=18.17.0", Some("node18.17")),
+            ("^20.0.0", Some("node20")),
+            ("~16.14", Some("node16.14")),
+            ("18.x", Some("node18")),
+            (">=14 <21", Some("node14")),
+            ("^20 || ^18.19", Some("node18.19")),
+            ("16 - 22", Some("node16")),
+            ("*", None),
+            ("<20", None),
+            ("x", None),
+            (">=20 || *", None),
+        ] {
+            assert_eq!(node_target_from_range(range).as_deref(), want, "{range}");
+        }
     }
 
     #[test]

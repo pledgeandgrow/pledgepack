@@ -201,6 +201,9 @@ struct Edge {
     /// while `exported` is in `used_exports(source)`.
     reexports: Vec<(String, String)>,
     all: bool,
+    /// CommonJS `module.exports = require(target)`: the source's whole
+    /// demand flows to the target (goal 124).
+    forward: bool,
 }
 
 /// Full export-demand analysis: which modules must be emitted for real,
@@ -274,6 +277,7 @@ pub fn analyze_demand(
                         import_names: pe.import_names.clone(),
                         reexports: pe.reexports.clone(),
                         all: pe.all,
+                        forward: pe.forward,
                     });
                 }
                 // Unmatched specifiers (aliases, externals) simply don't
@@ -310,6 +314,12 @@ pub fn analyze_demand(
                 if e.all && all_used.insert(e.target) {
                     changed = true;
                 }
+                if e.forward {
+                    if src_all && all_used.insert(e.target) {
+                        changed = true;
+                    }
+                    names.extend(u.into_iter().flatten().cloned());
+                }
                 let entry = used.entry(e.target).or_default();
                 for n in names {
                     if entry.insert(n) {
@@ -326,7 +336,7 @@ pub fn analyze_demand(
             }
             let src_all = all_used.contains(&src);
             for e in edges {
-                let keeps = if e.all {
+                let keeps = if e.all || e.forward {
                     true
                 } else {
                     let demanded = !e.import_names.is_empty()
@@ -362,6 +372,23 @@ pub fn analyze_demand(
             opaque.extend(rest.iter().copied());
         }
     }
+    // A forwarder's demand is its target's demand: when the forwarder's
+    // own demand is unknown, so is the target's (goal 124).
+    loop {
+        let mut grew = false;
+        for (&src, edges) in &edges_of {
+            if !opaque.contains(&src) || !needed.contains(&src) {
+                continue;
+            }
+            for e in edges.iter().filter(|e| e.forward) {
+                grew |= opaque.insert(e.target);
+            }
+        }
+        if !grew {
+            break;
+        }
+    }
+
     // Only needed modules' export sets are meaningful to callers.
     used.retain(|id, _| needed.contains(id));
     opaque.retain(|id| needed.contains(id));

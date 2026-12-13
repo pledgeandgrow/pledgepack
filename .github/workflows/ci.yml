@@ -865,3 +865,36 @@ jobs:
         run: bash scripts/setup --check
       - name: Tests
         run: cargo test --workspace --locked -j 2
+
+  # ── Output metrics (ROADMAP-2 goals 120, 122, 124) ────────────────────
+  # ENFORCED: server bundle size/module count per route and the server
+  # cold start (under 500 ms per entry), on Node 20 (PledgeStack's oldest
+  # supported Node) so the engines.node lowering test runs its output
+  # there; CommonJS tree-shaking size drop. The METRIC lines go to the job
+  # summary.
+  output-gates:
+    name: Output metrics
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+      - run: rustup override unset || true
+      - name: Install Zig (pinned, sha256-verified; goal 178)
+        shell: bash
+        run: scripts/install-zig.sh
+      - name: Setup Node.js (oldest supported)
+        uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5
+        with:
+          node-version: 20
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+      - name: Server bundle size, cold start, Node lowering, CJS tree-shaking
+        shell: bash
+        run: |
+          set -o pipefail
+          cargo test -p pledgepack-cli --test contract_v3_e2e -- --nocapture \
+            server_bundle_report_and_cold_start_are_under_thresholds \
+            v3_server_bundles_lower_syntax_to_engines_node_and_run \
+            cjs_exports_no_importer_reads_are_dropped_with_behaviour_unchanged \
+            v3_client_output_is_lowered_to_the_browserslist \
+            | tee output-metrics.log
+          { echo '### Output metrics'; echo '```'; grep '^METRIC' output-metrics.log; echo '```'; } >> "$GITHUB_STEP_SUMMARY"

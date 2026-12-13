@@ -1035,6 +1035,30 @@ where
         expr_edits.extend(ref_edits);
     }
 
+    // Pass 1c — CommonJS export pruning (ROADMAP-2 goal 124).
+    let has_module_syntax = program.body.iter().any(|s| {
+        matches!(
+            s,
+            Statement::ImportDeclaration(_)
+                | Statement::ExportAllDeclaration(_)
+                | Statement::ExportNamedDeclaration(_)
+                | Statement::ExportDefaultDeclaration(_)
+        )
+    });
+    if !has_module_syntax
+        && let Some(keep) = keep_exports
+        && let Some(spans) = cjs_dead_export_statements(&program, &semantic, keep)
+    {
+        for span in spans {
+            expr_edits.retain(|e| !(span.start <= e.start && e.end <= span.end));
+            expr_edits.push(Edit {
+                start: span.start,
+                end: span.end,
+                text: String::new(),
+            });
+        }
+    }
+
     // Pass 2 — top-level module declarations.
     // When export pruning is on, we need the set of identifiers referenced
     // anywhere in the module to decide whether a dead export's declaration
@@ -1354,6 +1378,211 @@ where
         has_top_level_await: has_top_level_await || awaits_import,
         shifts,
     }
+}
+
+/// One element of a top-level statement (goal 124): its span, and
+/// `Some((NAME, rhs is pure))` when it is an `exports.NAME = …` assignment.
+type CjsElement = (Span, Option<(String, bool)>);
+
+/// ROADMAP-2 goal 124: top-level `exports.NAME = <pure>;` statements of a
+/// CommonJS module whose `NAME` no importer reads, when it is safe to drop
+/// them: the module touches `exports` / `module.exports` only as
+/// `exports.NAME` reads and writes and `Object.defineProperty(exports,
+/// "__esModule", …)`, never as a whole object, has no top-level `this`
+/// and no `eval`, and no importer takes the default (the whole
+/// `module.exports`). `None` when nothing may be dropped.
+fn cjs_dead_export_statements(
+    program: &Program,
+    semantic: &oxc::semantic::Semantic,
+    keep: &std::collections::HashSet<String>,
+) -> Option<Vec<Span>> {
+    if keep.contains("default") {
+        return None;
+    }
+    // `exports.NAME` or `module.exports.NAME` as a static member target:
+    // (span of the `exports`/`module` identifier, NAME).
+    fn export_member(m: &StaticMemberExpression) -> Option<(Span, String)> {
+        match &m.object {
+            Expression::Identifier(id) if id.name == "exports" => {
+                Some((id.span, m.property.name.to_string()))
+            }
+            Expression::StaticMemberExpression(inner) if inner.property.name == "exports" => {
+                match &inner.object {
+                    Expression::Identifier(id) if id.name == "module" => {
+                        Some((id.span, m.property.name.to_string()))
+                    }
+                    _ => None,
+                }
+            }
+            _ => None,
+        }
+    }
+    struct ThisOrEval {
+        depth: usize,
+        found: bool,
+    }
+    impl<'a> Visit<'a> for ThisOrEval {
+        fn visit_this_expression(&mut self, _: &ThisExpression) {
+            if self.depth == 0 {
+                self.found = true;
+            }
+        }
+        fn visit_identifier_reference(&mut self, it: &IdentifierReference<'a>) {
+            if it.name == "eval" || (it.name == "arguments" && self.depth == 0) {
+                self.found = true;
+            }
+        }
+        fn visit_function(&mut self, f: &Function<'a>, flags: oxc::syntax::scope::ScopeFlags) {
+            self.depth += 1;
+            oxc::ast_visit::walk::walk_function(self, f, flags);
+            self.depth -= 1;
+        }
+        fn visit_class(&mut self, c: &Class<'a>) {
+            self.depth += 1;
+            oxc::ast_visit::walk::walk_class(self, c);
+            self.depth -= 1;
+        }
+    }
+    let mut v = ThisOrEval {
+        depth: 0,
+        found: false,
+    };
+    v.visit_program(program);
+    if v.found {
+        return None;
+    }
+
+    // Candidates and the `exports` identifiers they own. The minifier
+    // joins consecutive statements into one sequence (`exports.a=…,
+    // exports.b=…;`), so each top-level statement is a list of elements:
+    // (element span, Some((NAME, pure rhs)) for an `exports.NAME = …`).
+    let mut allowed: std::collections::HashSet<u32> = std::collections::HashSet::new();
+    let mut statements: Vec<(Span, Vec<CjsElement>)> = Vec::new();
+    let classify = |expr: &Expression, allowed: &mut std::collections::HashSet<u32>| {
+        match expr {
+            Expression::AssignmentExpression(a) if a.operator == AssignmentOperator::Assign => {
+                if let AssignmentTarget::StaticMemberExpression(m) = &a.left
+                    && let Some((ident, name)) = export_member(m)
+                {
+                    allowed.insert(ident.start);
+                    return Some((name, pure_expr(&a.right)));
+                }
+            }
+            // Object.defineProperty(exports, "__esModule", { value: true })
+            Expression::CallExpression(c) => {
+                let is_define = matches!(&c.callee, Expression::StaticMemberExpression(m)
+                    if m.property.name == "defineProperty"
+                        && matches!(&m.object, Expression::Identifier(o) if o.name == "Object"));
+                if is_define
+                    && let (Some(Argument::Identifier(t)), Some(Argument::StringLiteral(k))) =
+                        (c.arguments.first(), c.arguments.get(1))
+                    && t.name == "exports"
+                    && k.value == "__esModule"
+                {
+                    allowed.insert(t.span.start);
+                }
+            }
+            _ => {}
+        }
+        None
+    };
+    for stmt in &program.body {
+        let Statement::ExpressionStatement(e) = stmt else {
+            continue;
+        };
+        let elements: Vec<CjsElement> = match &e.expression {
+            Expression::SequenceExpression(seq) => seq
+                .expressions
+                .iter()
+                .map(|x| (x.span(), classify(x, &mut allowed)))
+                .collect(),
+            x => vec![(x.span(), classify(x, &mut allowed))],
+        };
+        if elements.iter().any(|(_, c)| c.is_some()) {
+            statements.push((e.span, elements));
+        }
+    }
+    let candidates = statements.len();
+    if candidates == 0 {
+        return None;
+    }
+
+    // Every other use of `exports` / `module` must be an `exports.NAME`
+    // read (that NAME stays) — anything else keeps the whole module.
+    let scoping = semantic.scoping();
+    let nodes = semantic.nodes();
+    let mut read: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut global_starts: std::collections::HashSet<u32> = std::collections::HashSet::new();
+    let unresolved = scoping.root_unresolved_references();
+    for global in ["exports", "module"] {
+        let Some(refs) = unresolved.get(global) else {
+            continue;
+        };
+        for &rid in refs.iter() {
+            let node_id = scoping.get_reference(rid).node_id();
+            let oxc::ast::AstKind::IdentifierReference(ident) = nodes.kind(node_id) else {
+                return None;
+            };
+            global_starts.insert(ident.span.start);
+            if allowed.contains(&ident.span.start) {
+                continue;
+            }
+            let parent = nodes.parent_id(node_id);
+            let oxc::ast::AstKind::StaticMemberExpression(m) = nodes.kind(parent) else {
+                return None;
+            };
+            if m.object.span() != ident.span {
+                return None;
+            }
+            let member = if global == "module" {
+                if m.property.name != "exports" {
+                    return None;
+                }
+                let gp = nodes.parent_id(parent);
+                match nodes.kind(gp) {
+                    oxc::ast::AstKind::StaticMemberExpression(outer)
+                        if outer.object.span() == m.span =>
+                    {
+                        outer
+                    }
+                    _ => return None,
+                }
+            } else {
+                m
+            };
+            read.insert(member.property.name.to_string());
+        }
+    }
+    // A candidate whose `exports`/`module` is a local binding is not the
+    // CommonJS object: keep everything.
+    if !allowed.is_subset(&global_starts) {
+        return None;
+    }
+    let dead = |c: &Option<(String, bool)>| {
+        c.as_ref()
+            .is_some_and(|(name, pure)| *pure && !keep.contains(name) && !read.contains(name))
+    };
+    let mut drop: Vec<Span> = Vec::new();
+    for (stmt_span, elements) in &statements {
+        let Some(last_kept) = elements.iter().rposition(|(_, c)| !dead(c)) else {
+            drop.push(*stmt_span);
+            continue;
+        };
+        for (i, (span, c)) in elements.iter().enumerate() {
+            if i < last_kept && dead(c) {
+                // `a=…,` up to the next element.
+                drop.push(Span::new(span.start, elements[i + 1].0.start));
+            }
+        }
+        if last_kept + 1 < elements.len() {
+            // `,b=…,c=…` after the last element that stays.
+            drop.push(Span::new(
+                elements[last_kept].0.end,
+                elements[elements.len() - 1].0.end,
+            ));
+        }
+    }
+    (!drop.is_empty()).then_some(drop)
 }
 
 /// Goal 156: does lowering `code` need the interop helpers — a namespace

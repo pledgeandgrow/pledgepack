@@ -25,7 +25,7 @@ use anyhow::Result;
 
 pub use env::generate_env_dts;
 pub use js::detect_dynamic_imports_from_program;
-pub use js::{derived_inputs, template_import_specifiers};
+pub use js::{derived_inputs, effective_js_target, template_import_specifiers};
 pub use js::{jsx_import_source, jsx_runtime_import};
 
 /// Output of transforming a single module

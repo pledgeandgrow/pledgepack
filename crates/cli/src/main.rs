@@ -45,6 +45,7 @@ mod contract;
 mod contract_v3;
 mod crash;
 mod env_cmds;
+mod json_out;
 mod redact;
 
 mod template_versions {
@@ -257,6 +258,11 @@ struct Cli {
     #[arg(long, global = true)]
     policy: Option<PathBuf>,
 
+    /// Print one JSON document on stdout (schemas in docs/cli-json/);
+    /// everything printed for people goes to stderr instead
+    #[arg(long, global = true)]
+    json: bool,
+
     #[command(subcommand)]
     command: Commands,
 }
@@ -422,10 +428,6 @@ enum Commands {
         /// With --manifest: write the treemap HTML here instead of serving it
         #[arg(long)]
         out: Option<PathBuf>,
-
-        /// With --manifest: print the report data as JSON
-        #[arg(long)]
-        json: bool,
     },
 
     /// Run tests (Vitest-compatible API)
@@ -543,10 +545,6 @@ enum Commands {
     Explain {
         /// Module path, relative to the project root
         module: PathBuf,
-
-        /// Print the explanation as JSON
-        #[arg(long)]
-        json: bool,
     },
 
     /// Verify a build output directory against its signed .pledge-manifest.json
@@ -804,14 +802,52 @@ fn verify_installed_release(dir: &std::path::Path) -> Result<usize> {
 /// `--profile` output path (goal 147).
 static PROFILE_OUT: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
 
-#[tokio::main]
-async fn main() {
+/// Stack of the thread the CLI runs on. Windows gives the main thread
+/// 1 MiB; debug builds of the command dispatcher (one large `match`) plus
+/// deep recursion such as man-page rendering overflowed it now and then.
+const MAIN_STACK_BYTES: usize = 16 * 1024 * 1024;
+
+fn main() {
+    let worker = std::thread::Builder::new()
+        .name("pledgepack".into())
+        .stack_size(MAIN_STACK_BYTES)
+        .spawn(|| {
+            tokio::runtime::Builder::new_multi_thread()
+                .enable_all()
+                .build()
+                .expect("tokio runtime")
+                .block_on(async_main())
+        })
+        .expect("spawn the CLI thread");
+    if worker.join().is_err() {
+        // The panic hook already reported it; same code as a main-thread panic.
+        std::process::exit(101);
+    }
+}
+
+async fn async_main() {
     // ROADMAP-2 goal 195: a panic writes a redacted local crash report.
     crash::install();
     crash::maybe_force_panic();
+    // ROADMAP-2 goal 197: a flag removed since 0.5.0 is refused with a
+    // pointer to `pledge migrate` instead of clap's generic error.
+    let raw_args: Vec<String> = std::env::args_os()
+        .skip(1)
+        .map(|a| a.to_string_lossy().into_owned())
+        .collect();
+    if let Some(msg) = pledgepack_core::migrate::retired_flag_error(&raw_args) {
+        eprintln!("error: {msg}");
+        std::process::exit(2);
+    }
+    let cli = Cli::parse();
+    // ROADMAP-2 goal 193: `--json` puts one envelope on stdout.
+    let command = command_name(&cli.command);
+    if cli.json {
+        json_out::enable();
+    }
     // `run()`'s future is large (every subcommand's locals); keep it on the
     // heap so debug builds don't overflow Windows' 1 MiB main-thread stack.
-    let result = Box::pin(run()).await;
+    let result = Box::pin(run(cli)).await;
     if let Some(p) = PROFILE_OUT.get()
         && let Err(e) = pledgepack_core::profile::write(p)
     {
@@ -823,6 +859,16 @@ async fn main() {
         if let Some(v) = e.downcast_ref::<pledgepack_core::policy::PolicyViolation>() {
             eprint!("{}", v.diagnostics.render());
             eprintln!("error: {v}");
+            json_out::finish(
+                command,
+                pledgepack_core::policy::DIAGNOSTICS_EXIT_CODE,
+                Some(serde_json::json!({
+                    "kind": "policy",
+                    "message": v.to_string(),
+                    "diagnostics": serde_json::to_value(&v.diagnostics.diagnostics)
+                        .unwrap_or_default(),
+                })),
+            );
             std::process::exit(pledgepack_core::policy::DIAGNOSTICS_EXIT_CODE);
         }
         // SECURITY-100 goal 15: error chains can embed env values (e.g. a
@@ -835,11 +881,118 @@ async fn main() {
         } else {
             eprintln!("error: {}", msg);
         }
+        json_out::finish(
+            command,
+            1,
+            Some(serde_json::json!({
+                "kind": "error",
+                "message": msg.strip_prefix("error: ").unwrap_or(&msg),
+            })),
+        );
         std::process::exit(1);
+    }
+    json_out::finish(command, 0, None);
+}
+
+/// The command path the `--json` envelope names (`cache stats`, `build`).
+fn command_name(c: &Commands) -> &'static str {
+    match c {
+        Commands::Dev { .. } => "dev",
+        Commands::Build { .. } => "build",
+        Commands::Preview { .. } => "preview",
+        Commands::Serve { .. } => "serve",
+        Commands::Create { .. } => "create",
+        Commands::Init { .. } => "init",
+        Commands::Doctor => "doctor",
+        Commands::Migrate { .. } => "migrate",
+        Commands::Config => "config",
+        Commands::Analyze { .. } => "analyze",
+        Commands::Test { .. } => "test",
+        Commands::Cache { action } => match action {
+            CacheAction::Clear => "cache clear",
+            CacheAction::Stats => "cache stats",
+            CacheAction::RotateKey => "cache rotate-key",
+        },
+        Commands::Bench { .. } => "bench",
+        Commands::Dashboard { .. } => "dashboard",
+        Commands::GenerateEnvTypes => "generate-env-types",
+        Commands::Completions { .. } => "completions",
+        Commands::Manpages { .. } => "manpages",
+        Commands::Schema { .. } => "schema",
+        Commands::Playground { .. } => "playground",
+        Commands::Plugin { action } => match action {
+            PluginAction::Search { .. } => "plugin search",
+            PluginAction::Install { .. } => "plugin install",
+            PluginAction::List => "plugin list",
+            PluginAction::Lock => "plugin lock",
+            PluginAction::Create { .. } => "plugin create",
+            PluginAction::Docs { .. } => "plugin docs",
+            PluginAction::Sign { .. } => "plugin sign",
+            PluginAction::Keygen { .. } => "plugin keygen",
+            PluginAction::Revoke { .. } => "plugin revoke",
+        },
+        Commands::Why { .. } => "why",
+        Commands::Clean { .. } => "clean",
+        Commands::Update { .. } => "update",
+        Commands::Explain { .. } => "explain",
+        Commands::VerifyDist { .. } => "verify-dist",
+        Commands::Env { action } => match action {
+            EnvAction::Audit => "env audit",
+            EnvAction::Example => "env example",
+        },
+        Commands::Hooks { action } => match action {
+            HooksAction::Install => "hooks install",
+            HooksAction::Run => "hooks run",
+        },
     }
 }
 
-async fn run() -> Result<()> {
+/// Every command path [`command_name`] can return; the schema test checks
+/// each has a documented schema.
+#[cfg(test)]
+const ALL_COMMANDS: &[&str] = &[
+    "dev",
+    "build",
+    "preview",
+    "serve",
+    "create",
+    "init",
+    "doctor",
+    "migrate",
+    "config",
+    "analyze",
+    "test",
+    "cache clear",
+    "cache stats",
+    "cache rotate-key",
+    "bench",
+    "dashboard",
+    "generate-env-types",
+    "completions",
+    "manpages",
+    "schema",
+    "playground",
+    "plugin search",
+    "plugin install",
+    "plugin list",
+    "plugin lock",
+    "plugin create",
+    "plugin docs",
+    "plugin sign",
+    "plugin keygen",
+    "plugin revoke",
+    "why",
+    "clean",
+    "update",
+    "explain",
+    "verify-dist",
+    "env audit",
+    "env example",
+    "hooks install",
+    "hooks run",
+];
+
+async fn run(cli: Cli) -> Result<()> {
     // Install miette's graphical error handler for rich diagnostics
     miette::set_hook(Box::new(|_| {
         Box::new(miette::MietteHandlerOpts::new().build())
@@ -856,17 +1009,6 @@ async fn run() -> Result<()> {
         .with_writer(redact::RedactingMakeWriter)
         .init();
 
-    // ROADMAP-2 goal 197: a flag removed since 0.5.0 is refused with a
-    // pointer to `pledge migrate` instead of clap's generic error.
-    let raw_args: Vec<String> = std::env::args_os()
-        .skip(1)
-        .map(|a| a.to_string_lossy().into_owned())
-        .collect();
-    if let Some(msg) = pledgepack_core::migrate::retired_flag_error(&raw_args) {
-        eprintln!("error: {msg}");
-        std::process::exit(2);
-    }
-    let cli = Cli::parse();
     // Goal 147: `build --profile=<file>` records the build phases; the
     // trace is written when the command ends, also when it fails.
     if let Commands::Build {
@@ -1310,11 +1452,29 @@ async fn run() -> Result<()> {
                     "  \x1b[32m✓ pledgestack\x1b[0m __pledge_ps_manifest.json (schema v3) written: {} client chunk(s)",
                     summary.chunks
                 );
+                // ROADMAP-2 goal 122: server bundle size per entry.
+                for (id, e) in summary.server_report.iter().flat_map(|r| &r.entries) {
+                    println!(
+                        "  \x1b[90mserver\x1b[0m {id}: {} bytes in {} file(s), {} module(s)",
+                        e.bytes,
+                        e.files.len(),
+                        e.modules
+                    );
+                }
                 println!(
                     "  \x1b[32m✓\x1b[0m Built {} modules in {}ms",
                     summary.modules,
                     start.elapsed().as_millis()
                 );
+                json_out::set_data(serde_json::json!({
+                    "out_dir": pledgepack_core::display_path(&out_dir_full),
+                    "manifest_schema_version": 3,
+                    "modules": summary.modules,
+                    "chunks": summary.chunks,
+                    "duration_ms": start.elapsed().as_millis() as u64,
+                    "warnings": serde_json::to_value(&summary.warnings)?,
+                    "server": summary.server_report.as_ref().map(serde_json::to_value).transpose()?,
+                }));
                 return Ok(());
             }
 
@@ -1996,6 +2156,13 @@ async fn run() -> Result<()> {
                     result.modules_built, result.modules_cached, total_ms
                 );
             }
+            json_out::set_data(serde_json::json!({
+                "out_dir": pledgepack_core::display_path(&config.root.join(&config.out_dir)),
+                "manifest_schema_version": if pledgestack_mode { serde_json::json!(2) } else { serde_json::Value::Null },
+                "modules": result.modules_built,
+                "modules_cached": result.modules_cached,
+                "duration_ms": total_ms as u64,
+            }));
             // ROADMAP-2 goal 127: identical copies are bundled once; a
             // package bundled in several versions is reported.
             for (name, versions) in engine.duplicate_package_versions() {
@@ -3190,6 +3357,21 @@ export default defineConfig({
 
             let root = std::path::Path::new(".");
             let report = doctor::run_diagnostics(root, &config);
+            json_out::set_data(serde_json::json!({
+                "checks": report.checks.iter().map(|c| serde_json::json!({
+                    "category": c.category.label().to_lowercase(),
+                    "status": format!("{:?}", c.status).to_lowercase(),
+                    "name": c.name,
+                    "message": c.message,
+                    "suggestion": c.suggestion,
+                })).collect::<Vec<_>>(),
+                "summary": {
+                    "passed": report.summary.passed,
+                    "warnings": report.summary.warnings,
+                    "failed": report.summary.failed,
+                    "info": report.summary.info,
+                },
+            }));
 
             // Group by category
             let categories = [
@@ -3339,6 +3521,8 @@ export default defineConfig({
             println!("\n  \x1b[36mpledge config\x1b[0m — validating configuration\n");
 
             let mut problems = 0usize;
+            let mut json_issues: Vec<serde_json::Value> = Vec::new();
+            let mut json_file: Option<String> = None;
 
             // Validate the config file's *raw* object (not the deserialized
             // struct, which has already dropped any key it did not recognise).
@@ -3349,6 +3533,7 @@ export default defineConfig({
             match config_file {
                 Some(config_path) => {
                     let content = std::fs::read_to_string(&config_path)?;
+                    json_file = Some(pledgepack_core::display_path(&config_path));
                     match PledgeConfig::raw_config_value(&content, &config_path) {
                         Some(json) => {
                             // Unknown keys come from the JSON schema via
@@ -3358,6 +3543,16 @@ export default defineConfig({
                             // of truth for which fields exist.
                             let mut errors = config_issues.clone();
                             errors.extend(config_validate::validate_config_values(&json));
+                            json_issues = errors
+                                .iter()
+                                .map(|e| {
+                                    serde_json::json!({
+                                        "field": e.field,
+                                        "message": e.message,
+                                        "suggestion": e.suggestion,
+                                    })
+                                })
+                                .collect();
                             if errors.is_empty() {
                                 println!("  \x1b[32m✓\x1b[0m Config is valid — no issues found\n");
                             } else {
@@ -3387,6 +3582,21 @@ export default defineConfig({
             }
 
             let entry_guidance = config_validate::missing_entry_guidance(&config);
+            json_out::set_data(serde_json::json!({
+                "config_file": json_file,
+                "issues": json_issues,
+                "entry_missing": entry_guidance.is_some(),
+                "effective": {
+                    "entry": &config.entry,
+                    "framework": serde_json::to_value(config.framework)?,
+                    "out_dir": pledgepack_core::display_path(&config.out_dir),
+                    "dev_server": { "host": &config.dev_server.host, "port": config.dev_server.port },
+                    "hmr": config.dev_server.hmr,
+                    "source_maps": config.source_maps,
+                    "cache": { "enabled": config.cache.enabled, "dir": pledgepack_core::display_path(&config.cache.dir) },
+                    "plugins": config.plugins.len(),
+                },
+            }));
             if let Some(g) = &entry_guidance {
                 eprintln!("  \x1b[31m✗\x1b[0m {}\n", g);
             }
@@ -3495,6 +3705,10 @@ export default defineConfig({
         Commands::Cache { action } => match action {
             CacheAction::Clear => {
                 let cache_dir = config.cache.dir.clone();
+                json_out::set_data(serde_json::json!({
+                    "cache_dir": pledgepack_core::display_path(&cache_dir),
+                    "cleared": cache_dir.exists(),
+                }));
                 if cache_dir.exists() {
                     std::fs::remove_dir_all(&cache_dir)?;
                     println!(
@@ -3511,18 +3725,32 @@ export default defineConfig({
                     let entries = std::fs::read_dir(&cache_dir)?
                         .filter_map(|e| e.ok())
                         .count();
+                    json_out::set_data(serde_json::json!({
+                        "cache_dir": pledgepack_core::display_path(&cache_dir),
+                        "exists": true,
+                        "entries": entries,
+                    }));
                     println!(
                         "\n  Cache: {}\n  Entries: {}\n",
                         pledgepack_core::display_path(&cache_dir),
                         entries
                     );
                 } else {
+                    json_out::set_data(serde_json::json!({
+                        "cache_dir": pledgepack_core::display_path(&cache_dir),
+                        "exists": false,
+                        "entries": 0,
+                    }));
                     println!("\n  \x1b[90mNo cache directory\x1b[0m\n");
                 }
             }
             CacheAction::RotateKey => {
                 let cache_dir = config.root.join(&config.cache.dir);
                 let report = pledgepack_cache::rotate_local_integrity_key(&cache_dir)?;
+                json_out::set_data(serde_json::json!({
+                    "cache_dir": pledgepack_core::display_path(&cache_dir),
+                    "invalidated": report.invalidated.len(),
+                }));
                 println!(
                     "\n  \x1b[32m✓\x1b[0m New cache key for {}\n  Invalidated {} file(s) signed with the old key\n",
                     pledgepack_core::display_path(&cache_dir),
@@ -3627,14 +3855,14 @@ export default defineConfig({
             graph,
             manifest,
             out,
-            json,
         } => {
+            let json = cli.json;
             // ROADMAP-2 goal 192: the report of a CONTRACT-V3 build, from
             // its manifest v3, raw and brotli.
             if let Some(manifest) = manifest {
                 let report = pledgepack_core::bundle_report::report_from_manifest(&manifest)?;
                 if json {
-                    println!("{}", serde_json::to_string_pretty(&report)?);
+                    json_out::set_data(serde_json::to_value(&report)?);
                     return Ok(());
                 }
                 let out = out.unwrap_or_else(|| {
@@ -3654,8 +3882,8 @@ export default defineConfig({
                 );
                 return Ok(());
             }
-            if out.is_some() || json {
-                anyhow::bail!("--out and --json need --manifest <path to manifest v3>");
+            if out.is_some() {
+                anyhow::bail!("--out needs --manifest <path to manifest v3>");
             }
             println!("\n  \x1b[36mpledgepack analyze\x1b[0m — analyzing bundle...\n");
 
@@ -4139,6 +4367,9 @@ export default defineConfig({
 
             let dts_path = config.root.join("pledge-env.d.ts");
             std::fs::write(&dts_path, &dts)?;
+            json_out::set_data(serde_json::json!({
+                "file": pledgepack_core::normalize_path(&dts_path),
+            }));
 
             println!(
                 "  \x1b[32m✓\x1b[0m Generated {}\n",
@@ -4193,7 +4424,16 @@ export default defineConfig({
                 "\n  \x1b[36mpledgepack completions\x1b[0m — generating {} completions\n",
                 shell_name
             );
-            clap_complete::generate(shell_enum, &mut cmd, bin_name, &mut std::io::stdout());
+            if json_out::active() {
+                let mut script: Vec<u8> = Vec::new();
+                clap_complete::generate(shell_enum, &mut cmd, bin_name, &mut script);
+                json_out::set_data(serde_json::json!({
+                    "shell": shell_name,
+                    "script": String::from_utf8_lossy(&script),
+                }));
+            } else {
+                clap_complete::generate(shell_enum, &mut cmd, bin_name, &mut std::io::stdout());
+            }
             eprintln!(
                 "\n  \x1b[32m✓\x1b[0m Add the output to your shell's completion directory or source it in your rc file.\n"
             );
@@ -4220,6 +4460,7 @@ export default defineConfig({
             man.render(&mut buffer)?;
             let man_path = out_dir.join(format!("{}.1", bin_name));
             std::fs::write(&man_path, &buffer)?;
+            let mut written = vec![pledgepack_core::display_path(&man_path)];
             println!(
                 "  \x1b[32m✓\x1b[0m {}",
                 pledgepack_core::display_path(&man_path)
@@ -4233,6 +4474,7 @@ export default defineConfig({
                 if sub_man.render(&mut sub_buffer).is_ok() {
                     let sub_path = out_dir.join(format!("{}-{}.1", bin_name, name));
                     if std::fs::write(&sub_path, &sub_buffer).is_ok() {
+                        written.push(pledgepack_core::display_path(&sub_path));
                         println!(
                             "  \x1b[32m✓\x1b[0m {}",
                             pledgepack_core::display_path(&sub_path)
@@ -4244,6 +4486,7 @@ export default defineConfig({
             println!(
                 "\n  \x1b[32m✓\x1b[0m Man pages generated. Install to /usr/local/share/man/man1/\n"
             );
+            json_out::set_data(serde_json::json!({ "files": written }));
         }
 
         Commands::Schema { output } => {
@@ -4252,10 +4495,15 @@ export default defineConfig({
 
             if let Some(path) = output {
                 std::fs::write(&path, &pretty)?;
+                json_out::set_data(serde_json::json!({
+                    "output": pledgepack_core::display_path(&path),
+                }));
                 println!(
                     "  \x1b[32m✓\x1b[0m JSON Schema written to {}",
                     pledgepack_core::display_path(&path)
                 );
+            } else if json_out::active() {
+                json_out::set_data(serde_json::json!({ "schema": schema }));
             } else {
                 println!("{}", pretty);
             }
@@ -4673,7 +4921,7 @@ export default defineConfig({
             println!("    cargo:  cargo install pledgepack\n");
         }
 
-        Commands::Explain { module, json } => {
+        Commands::Explain { module } => {
             let pol = policy.as_ref().filter(|p| p.is_v2()).ok_or_else(|| {
                 anyhow::anyhow!(
                     "`pledge explain` needs a schema_version 2 build policy: \
@@ -4681,8 +4929,8 @@ export default defineConfig({
                 )
             })?;
             let x = contract_v3::explain(&config, pol, &module)?;
-            if json {
-                println!("{}", serde_json::to_string_pretty(&x)?);
+            if cli.json {
+                json_out::set_data(serde_json::to_value(&x)?);
             } else {
                 print!("{}", contract_v3::render_explanation(&x));
             }
@@ -4692,6 +4940,10 @@ export default defineConfig({
             against: Some(other),
         } => {
             let diff = contract::compare_trees(&dir, &other)?;
+            json_out::set_data(serde_json::json!({
+                "identical": diff.is_empty(),
+                "differing_files": &diff,
+            }));
             if diff.is_empty() {
                 println!(
                     "  \x1b[32m✓\x1b[0m {} and {} are byte-identical",
@@ -4703,12 +4955,29 @@ export default defineConfig({
                     eprintln!("  \x1b[31m✗ differs:\x1b[0m {f}");
                 }
                 eprintln!("{} file(s) differ", diff.len());
+                json_out::finish(
+                    "verify-dist",
+                    1,
+                    Some(serde_json::json!({
+                        "kind": "error",
+                        "message": format!("{} file(s) differ", diff.len()),
+                    })),
+                );
                 std::process::exit(1);
             }
         }
 
         Commands::VerifyDist { dir, against: None } => {
             let report = pledgepack_core::security::verify_dist_manifest(&dir)?;
+            json_out::set_data(serde_json::json!({
+                "manifest_found": !report.missing_manifest,
+                "changed_files": &report.changed_files,
+                "missing_files": &report.missing_files,
+                "extra_files": &report.extra_files,
+                "signature_valid": report.signature_valid,
+                "signer_key_id": &report.signer_key_id,
+                "errors": &report.errors,
+            }));
             let mut failed = false;
             if report.missing_manifest {
                 eprintln!(
@@ -5168,6 +5437,55 @@ mod tests {
     fn cli_definition_passes_clap_debug_assert() {
         use clap::CommandFactory;
         Cli::command().debug_assert();
+    }
+
+    /// ROADMAP-2 goal 193: every leaf command has a name for the `--json`
+    /// envelope and a documented `data` schema in `docs/cli-json/`.
+    #[test]
+    fn every_command_has_a_documented_json_schema() {
+        use clap::CommandFactory;
+        let mut leaves = Vec::new();
+        for sub in Cli::command().get_subcommands() {
+            if sub.has_subcommands() {
+                for s in sub.get_subcommands() {
+                    leaves.push(format!("{} {}", sub.get_name(), s.get_name()));
+                }
+            } else {
+                leaves.push(sub.get_name().to_string());
+            }
+        }
+        leaves.retain(|l| l != "help" && !l.ends_with(" help"));
+        let mut all: Vec<String> = ALL_COMMANDS.iter().map(|s| s.to_string()).collect();
+        leaves.sort();
+        all.sort();
+        assert_eq!(leaves, all);
+        let docs = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/cli-json");
+        let envelope: serde_json::Value = serde_json::from_str(
+            &std::fs::read_to_string(docs.join("envelope.schema.json")).unwrap(),
+        )
+        .unwrap();
+        let mut named: Vec<String> = envelope["properties"]["command"]["enum"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_str().unwrap().to_string())
+            .collect();
+        named.sort();
+        assert_eq!(named, all, "envelope.schema.json command enum");
+        for c in ALL_COMMANDS {
+            let f = docs.join(format!("{}.schema.json", c.replace(' ', "-")));
+            let v: serde_json::Value = serde_json::from_str(
+                &std::fs::read_to_string(&f).unwrap_or_else(|e| panic!("{}: {e}", f.display())),
+            )
+            .unwrap();
+            assert!(v["title"].as_str().unwrap().contains(c), "{c}");
+        }
+        // Each parsed command maps to its own name.
+        let cli = Cli::try_parse_from(["pledge", "cache", "rotate-key"]).unwrap();
+        assert_eq!(command_name(&cli.command), "cache rotate-key");
+        let cli = Cli::try_parse_from(["pledge", "explain", "--json", "x.ts"]).unwrap();
+        assert!(cli.json);
+        assert_eq!(command_name(&cli.command), "explain");
     }
 
     #[test]

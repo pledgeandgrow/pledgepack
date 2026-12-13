@@ -37,6 +37,9 @@ Options:
       --token-file <TOKEN_FILE>
           Read the dev access token from this file instead of the CLI/env — keeps it out of shell history (0600 recommended)
 
+      --json
+          Print one JSON document on stdout (schemas in docs/cli-json/); everything printed for people goes to stderr instead
+
       --socket <SOCKET>
           Unix socket path to listen on (Unix only, overrides --port/--host)
 

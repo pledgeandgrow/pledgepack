@@ -78,6 +78,19 @@ fn load_root_settings(root: &Path) -> RootSettings {
     settings
 }
 
+/// The JS syntax target a transform lowers to: `build.target`, else the
+/// project's browserslist for browser builds. Part of the transform cache
+/// key (a target change must not reuse lowered output).
+pub fn effective_js_target(config: &PledgeConfig) -> Option<String> {
+    if let Some(t) = config.build.target.as_ref() {
+        return Some(t.clone());
+    }
+    if targets_browser(&config.target) {
+        return root_settings(&config.root).browserslist_target;
+    }
+    None
+}
+
 /// Whether the build produces browser output (browserslist targets apply).
 fn targets_browser(target: &TargetConfig) -> bool {
     match target {
@@ -250,16 +263,18 @@ pub(super) fn transform_js(
     // `build.target` accepts esbuild-style targets ("es2020", "chrome90",
     // "node18", "esnext") or a browserslist query. When unset, the project's
     // browserslist config is used for browser builds.
-    let browserslist_target = if targets_browser(&config.target) {
-        settings.browserslist_target.as_deref()
-    } else {
-        None
-    };
-    if let Some(target) = config.build.target.as_deref().or(browserslist_target) {
-        match EnvOptions::from_target(target)
-            .or_else(|_| EnvOptions::from_browserslist_query(target))
+    // The minifier gets the same engines: without them it re-introduces
+    // syntax the transformer just lowered (`a ?? b`, `a ||= b`; goals
+    // 120, 128).
+    let mut engine_targets: Option<oxc::transformer::EngineTargets> = None;
+    if let Some(target) = effective_js_target(config).as_deref() {
+        match oxc::transformer::EngineTargets::from_target(target)
+            .or_else(|_| oxc::transformer::EngineTargets::try_from_query(target))
         {
-            Ok(env_options) => options.env = env_options,
+            Ok(targets) => {
+                options.env = EnvOptions::from(targets.clone());
+                engine_targets = Some(targets);
+            }
             Err(err) => warn!("Ignoring invalid JS target {:?}: {}", target, err),
         }
     }
@@ -379,6 +394,7 @@ pub(super) fn transform_js(
                 } else {
                     oxc::minifier::CompressOptionsKeepNames::all_false()
                 },
+                target: engine_targets.clone().unwrap_or_default(),
                 ..Default::default()
             }),
         });

@@ -1412,6 +1412,8 @@ fn config_hash(config: &PledgeConfig) -> u64 {
     config.source_maps.hash(&mut hasher);
     config.build.env_inline.hash(&mut hasher);
     config.build.dynamic_import_globs.hash(&mut hasher);
+    crate::transform::effective_js_target(config).hash(&mut hasher);
+
     if let Some(opt) = &config.optimize {
         opt.minify.hash(&mut hasher);
         opt.tree_shake.hash(&mut hasher);

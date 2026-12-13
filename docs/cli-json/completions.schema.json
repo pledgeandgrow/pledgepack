@@ -1,0 +1,20 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "pledgepack-cli/completions.schema.json",
+  "title": "pledgepack completions --json: data",
+  "description": "The `data` of a successful `pledgepack completions --json` (envelope: envelope.schema.json).",
+  "type": "object",
+  "properties": {
+    "shell": {
+      "type": "string"
+    },
+    "script": {
+      "type": "string"
+    }
+  },
+  "required": [
+    "shell",
+    "script"
+  ],
+  "additionalProperties": false
+}

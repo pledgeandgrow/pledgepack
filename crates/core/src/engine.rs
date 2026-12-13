@@ -60,7 +60,9 @@ fn remove_entry_script_tags(html: &str, entries: &[String]) -> String {
 /// 5: client builds replace private `process.env.X` / `import.meta.env.X`
 ///    reads with `undefined` (SECURITY-100 #70).
 /// 6: `with { type: 'css' }` imports become constructed stylesheets.
-pub(crate) const TRANSFORM_REVISION: u32 = 6;
+/// 7: server builds lower syntax to `engines.node` (ROADMAP-2 goal 120);
+///    the syntax target is part of the transform cache key.
+pub(crate) const TRANSFORM_REVISION: u32 = 7;
 
 const MAX_MODULES: usize = 50_000;
 
@@ -5100,6 +5102,12 @@ pub fn transform_env_fingerprint(config: &PledgeConfig) -> u64 {
     // A server (Node) build and a client build of the same file, or
     // builds with and without source maps, must not share entries.
     h.update(format!("{:?}|{}", config.target, config.source_maps).as_bytes());
+    // Goals 120/128: the syntax target (`build.target`, `engines.node`
+    // for server builds, browserslist) decides what is lowered.
+    if let Some(t) = crate::transform::effective_js_target(config) {
+        h.update(b"|target:");
+        h.update(t.as_bytes());
+    }
     if config.build.strip_legal_comments {
         h.update(b"|legal:none");
     }
