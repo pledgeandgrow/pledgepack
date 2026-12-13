@@ -904,7 +904,11 @@ pub fn validate_base(base: &str) -> anyhow::Result<()> {
         .chars()
         .find(|c| c.is_whitespace() || c.is_control() || "\"'<>`\\{}|^".contains(*c));
     if let Some(c) = bad {
-        anyhow::bail!("base `{}` contains the character {:?}", base.escape_debug(), c);
+        anyhow::bail!(
+            "base `{}` contains the character {:?}",
+            base.escape_debug(),
+            c
+        );
     }
     let ok_shape = base.is_empty()
         || base.starts_with('/') && !base.starts_with("//")
@@ -1733,7 +1737,10 @@ impl PledgeConfig {
             out.push(format!("remote cache {}", self.cache.remote.endpoint));
         }
         if self.webhooks.enabled {
-            for url in [&self.webhooks.on_build, &self.webhooks.on_error].into_iter().flatten() {
+            for url in [&self.webhooks.on_build, &self.webhooks.on_error]
+                .into_iter()
+                .flatten()
+            {
                 out.push(format!("webhook {url}"));
             }
         }
@@ -2418,9 +2425,18 @@ mod base_path_tests {
             ..Default::default()
         });
         assert!(config.is_security_strict());
-        let e = config.validate_strict_plugin_policy().unwrap_err().to_string();
-        assert!(e.contains("network") && e.contains("acknowledge_capabilities"), "{e}");
-        assert!(!e.contains("cache"), "low-risk capabilities need no ack: {e}");
+        let e = config
+            .validate_strict_plugin_policy()
+            .unwrap_err()
+            .to_string();
+        assert!(
+            e.contains("network") && e.contains("acknowledge_capabilities"),
+            "{e}"
+        );
+        assert!(
+            !e.contains("cache"),
+            "low-risk capabilities need no ack: {e}"
+        );
         config.plugin_security.acknowledge_capabilities = vec!["network".into()];
         config.validate_strict_plugin_policy().unwrap();
         config.plugin_security.require_signed = false;
@@ -2447,8 +2463,12 @@ mod raw_input_tests {
         let a = serde_json::to_value(PledgeConfig::load(json.path()).unwrap()).unwrap();
         let b = serde_json::to_value(PledgeConfig::load(ts.path()).unwrap()).unwrap();
         assert_eq!(a, b);
-        assert!(PledgeConfig::legacy_config_warning(std::path::Path::new("x/.pledge.json")).is_some());
-        assert!(PledgeConfig::legacy_config_warning(std::path::Path::new("x/pledge.json")).is_none());
+        assert!(
+            PledgeConfig::legacy_config_warning(std::path::Path::new("x/.pledge.json")).is_some()
+        );
+        assert!(
+            PledgeConfig::legacy_config_warning(std::path::Path::new("x/pledge.json")).is_none()
+        );
     }
 
     use super::PledgeConfig;
@@ -2475,9 +2495,7 @@ mod raw_input_tests {
     #[test]
     fn config_rejects_unsafe_sw_patterns_and_hostile_base() {
         use serde_json::json;
-        let sw = |pattern: &str, strategy: &str| {
-            json!({ "sw": { "caching": [ { "pattern": pattern, "strategy": strategy } ] } })
-        };
+        let sw = |pattern: &str, strategy: &str| json!({ "sw": { "caching": [ { "pattern": pattern, "strategy": strategy } ] } });
         PledgeConfig::validate_raw_input(&sw("glob:/api/**", "network-first")).unwrap();
         PledgeConfig::validate_raw_input(&sw(r"\.css$", "cache-first")).unwrap();
         let e = PledgeConfig::validate_raw_input(&sw("(a+)+$", "cache-first")).unwrap_err();

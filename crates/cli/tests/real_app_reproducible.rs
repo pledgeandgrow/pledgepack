@@ -169,9 +169,15 @@ fn cold_warm_and_relocated_builds_of_a_real_shaped_app_are_identical() {
         "real-shaped app: cold {cold_time:?} ({cold_built} modules transformed), \
          warm {warm_time:?} ({warm_built} transformed, {warm_cached} reused)"
     );
-    assert!(cold_built >= 15, "cold build transformed only {cold_built} modules");
+    assert!(
+        cold_built >= 15,
+        "cold build transformed only {cold_built} modules"
+    );
     assert_eq!(warm_built, 0, "warm build re-transformed modules");
-    assert!(warm_cached >= cold_built, "warm build reused {warm_cached} of {cold_built}");
+    assert!(
+        warm_cached >= cold_built,
+        "warm build reused {warm_cached} of {cold_built}"
+    );
 
     // Local telemetry never lands in the deployable output.
     assert!(

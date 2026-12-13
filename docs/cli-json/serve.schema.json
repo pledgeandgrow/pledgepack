@@ -1,0 +1,7 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "pledgepack-cli/serve.schema.json",
+  "title": "pledgepack serve --json: data",
+  "description": "The `data` of a successful `pledgepack serve --json` (envelope: envelope.schema.json). Runs until stopped (or until its run ends); the envelope is written when the command exits. No command-specific fields yet: an object, empty today. Fields added later are additive.",
+  "type": "object"
+}

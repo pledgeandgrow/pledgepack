@@ -30,7 +30,11 @@ pub struct MigrationResult {
 /// `pledge migrate`; [`retire_keys`] removes them.
 pub const RETIRED_KEYS: &[(&str, &str, &str)] = &[
     ("federation", "0.6.0", "module federation"),
-    ("graphql", "0.6.0", "GraphQL type generation (`build --codegen`)"),
+    (
+        "graphql",
+        "0.6.0",
+        "GraphQL type generation (`build --codegen`)",
+    ),
 ];
 
 /// Remove [`RETIRED_KEYS`] from the project's JSON config file
@@ -72,7 +76,9 @@ pub fn retire_keys(root: &Path, dry_run: bool) -> Result<Vec<String>> {
     let mut removed = Vec::new();
     for (key, version, what) in RETIRED_KEYS {
         if obj.remove(*key).is_some() {
-            removed.push(format!("removed `{key}` from {name} ({what}, removed in {version})"));
+            removed.push(format!(
+                "removed `{key}` from {name} ({what}, removed in {version})"
+            ));
         }
     }
     if !removed.is_empty() && !dry_run {
@@ -97,7 +103,9 @@ pub fn rename_legacy_config(root: &Path, dry_run: bool) -> Result<Vec<String>> {
             continue;
         }
         if to.exists() {
-            lines.push(format!("kept {old}: {new} already exists — merge them by hand"));
+            lines.push(format!(
+                "kept {old}: {new} already exists — merge them by hand"
+            ));
             continue;
         }
         if !dry_run {
@@ -1104,7 +1112,9 @@ module.exports = {
                 "pledge.json",
                 &format!(r#"{{ "entry": ["src/main.ts"], "{key}": {{ "x": 1 }} }}"#),
             )]);
-            let err = crate::config::PledgeConfig::load(dir.path()).unwrap_err().to_string();
+            let err = crate::config::PledgeConfig::load(dir.path())
+                .unwrap_err()
+                .to_string();
             assert!(err.contains(key) && err.contains("pledge migrate"), "{err}");
             assert!(err.contains(version), "{err}");
             // Dry run reports and writes nothing.
@@ -1118,7 +1128,10 @@ module.exports = {
             assert!(dir.path().join("pledge.json.bak").exists());
         }
         // A TS config is not rewritten; the user is told to edit it.
-        let dir = project(&[("pledge.config.ts", "export default { graphql: { schema: 'x' } }")]);
+        let dir = project(&[(
+            "pledge.config.ts",
+            "export default { graphql: { schema: 'x' } }",
+        )]);
         let err = retire_keys(dir.path(), false).unwrap_err().to_string();
         assert!(err.contains("graphql") && err.contains("by hand"), "{err}");
     }

@@ -36,8 +36,6 @@ pub mod budgets;
 pub mod bundle;
 /// Bundle analyzer from manifest v3 (ROADMAP-2 goal 192).
 pub mod bundle_report;
-/// Transparency-log inclusion checks for releases (ROADMAP-2 goal 175).
-pub mod transparency;
 pub mod client_v3;
 pub mod compression;
 pub mod config;
@@ -80,6 +78,8 @@ pub mod module;
 pub mod module_graph;
 pub mod output_distribution;
 pub mod refresh;
+/// Transparency-log inclusion checks for releases (ROADMAP-2 goal 175).
+pub mod transparency;
 // `package_map` lives in `pledgepack-resolver` (the single resolution
 // implementation); re-exported so `pledgepack_core::package_map` keeps working.
 pub use pledgepack_resolver::package_map;

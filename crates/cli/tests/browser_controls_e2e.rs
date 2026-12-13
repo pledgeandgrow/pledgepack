@@ -125,10 +125,7 @@ fn built_csp_sri_and_trusted_types_hold_in_the_browser() {
     assert!(html.contains("integrity=\"sha"), "{html}");
 
     // An attacker's inline script lands in the page after the build.
-    let injected = html.replace(
-        "</body>",
-        "<script>window.__pwned = 1</script></body>",
-    );
+    let injected = html.replace("</body>", "<script>window.__pwned = 1</script></body>");
     std::fs::write(dist.join("index.html"), &injected).unwrap();
     let root = dist.to_str().unwrap();
     let Some(r) = browser(&[
@@ -217,7 +214,11 @@ routes[name]().then((m) => { w.__route = m.render(); }, (e) => { w.__route = 'fa
 "#,
         );
         for r in ["home", "about", "settings"] {
-            write(dir, &format!("src/routes/{r}.ts"), &format!("export const render = () => 'route:{r}';\n"));
+            write(
+                dir,
+                &format!("src/routes/{r}.ts"),
+                &format!("export const render = () => 'route:{r}';\n"),
+            );
         }
         let out = pledge(dir, &["build"]);
         assert!(out.status.success(), "{}", text(&out));
@@ -228,42 +229,68 @@ routes[name]().then((m) => { w.__route = m.render(); }, (e) => { w.__route = 'fa
     let csp = meta_csp(&html);
     assert!(csp.contains("'strict-dynamic'"), "{csp}");
     assert!(csp.contains("'sha"), "bootstrap hash missing: {csp}");
-    assert!(!html.contains("<script type=\"module\" src="), "parser-inserted script left: {html}");
+    assert!(
+        !html.contains("<script type=\"module\" src="),
+        "parser-inserted script left: {html}"
+    );
     assert!(html.contains("integrity"), "SRI dropped: {html}");
     // The policy as a header too: 'self' is ignored under 'strict-dynamic'.
-    let header = format!("script-src 'strict-dynamic' {}", csp
-        .split("; ")
-        .find(|d| d.starts_with("script-src"))
-        .unwrap()
-        .split_whitespace()
-        .filter(|w| w.starts_with("'sha"))
-        .collect::<Vec<_>>()
-        .join(" "));
+    let header = format!(
+        "script-src 'strict-dynamic' {}",
+        csp.split("; ")
+            .find(|d| d.starts_with("script-src"))
+            .unwrap()
+            .split_whitespace()
+            .filter(|w| w.starts_with("'sha"))
+            .collect::<Vec<_>>()
+            .join(" ")
+    );
     let root = dir.join("dist");
     let root = root.to_str().unwrap();
     for r in ["home", "about", "settings"] {
         let page = format!("index.html#{r}");
         let Some(res) = browser(&[
-            "--root", root, "--page", &page, "--csp", &header,
-            "--until", "window.__route !== undefined",
-            "--result", "window.__route",
+            "--root",
+            root,
+            "--page",
+            &page,
+            "--csp",
+            &header,
+            "--until",
+            "window.__route !== undefined",
+            "--result",
+            "window.__route",
         ]) else {
             return;
         };
         assert_eq!(res["timed_out"], false, "{res:#}");
         assert_eq!(res["result"], format!("route:{r}"), "{res:#}");
-        assert_eq!(res["violations"].as_array().map(|v| v.len()), Some(0), "{res:#}");
+        assert_eq!(
+            res["violations"].as_array().map(|v| v.len()),
+            Some(0),
+            "{res:#}"
+        );
     }
 
     // Negative control: the default build under the same header is blocked.
     app("auto");
     let res = browser(&[
-        "--root", root, "--csp", &header,
-        "--until", "window.__route !== undefined", "--timeout", "3000",
-        "--result", "window.__route === undefined",
+        "--root",
+        root,
+        "--csp",
+        &header,
+        "--until",
+        "window.__route !== undefined",
+        "--timeout",
+        "3000",
+        "--result",
+        "window.__route === undefined",
     ])
     .unwrap();
-    assert_eq!(res["result"], true, "a plain build ran under 'strict-dynamic': {res:#}");
+    assert_eq!(
+        res["result"], true,
+        "a plain build ran under 'strict-dynamic': {res:#}"
+    );
 }
 
 #[test]
@@ -304,12 +331,19 @@ try {
         "src/job.worker.ts",
         "import { double } from './math';\nself.onmessage = (e: MessageEvent<number>) => { postMessage('worker:' + double(e.data)); };\n",
     );
-    write(dir, "src/math.ts", "export const double = (n: number) => n * 2 + 2;\n");
+    write(
+        dir,
+        "src/math.ts",
+        "export const double = (n: number) => n * 2 + 2;\n",
+    );
     let out = pledge(dir, &["build"]);
     assert!(out.status.success(), "{}", text(&out));
     let html = std::fs::read_to_string(dir.join("dist/index.html")).unwrap();
     let csp = meta_csp(&html);
-    assert!(!csp.contains("'unsafe-inline'") && !csp.contains("blob:"), "{csp}");
+    assert!(
+        !csp.contains("'unsafe-inline'") && !csp.contains("blob:"),
+        "{csp}"
+    );
     assert!(csp.contains("require-trusted-types-for 'script'"), "{csp}");
     let root = dir.join("dist");
     // The same policy as a response header (a `<meta>` CSP does not reach

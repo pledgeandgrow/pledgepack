@@ -367,7 +367,11 @@ fn preview_spa_fallback_headers_and_asset_404s() {
 fn pre_mac_cache_pack_fails_the_build_until_cleared() {
     let t = tempfile::tempdir().unwrap();
     let r = t.path();
-    write(r, "pledge.json", r#"{"entry":["src/index.ts"],"outDir":"dist"}"#);
+    write(
+        r,
+        "pledge.json",
+        r#"{"entry":["src/index.ts"],"outDir":"dist"}"#,
+    );
     write(r, "src/index.ts", "export const a: number = 1;\n");
     write(r, "node_modules/.pledge-cache/pack-0-1.dat", "x");
     write(r, "node_modules/.pledge-cache/pack-0-1.idx", "legacy rows");
@@ -391,16 +395,26 @@ fn cache_rotate_key_invalidates_and_the_next_build_passes() {
     }
     let t = tempfile::tempdir().unwrap();
     let r = t.path();
-    write(r, "pledge.json", r#"{"entry":["src/index.ts"],"outDir":"dist"}"#);
+    write(
+        r,
+        "pledge.json",
+        r#"{"entry":["src/index.ts"],"outDir":"dist"}"#,
+    );
     write(r, "src/index.ts", "export const a: number = 1;\n");
     let o = pledge(r, &["build"]);
     assert!(o.status.success(), "{}", text(&o));
-    assert!(r.join("node_modules/.pledge-cache/module_graph.bin").exists());
+    assert!(
+        r.join("node_modules/.pledge-cache/module_graph.bin")
+            .exists()
+    );
     let o = pledge(r, &["cache", "rotate-key"]);
     let out = text(&o);
     assert!(o.status.success(), "{out}");
     assert!(out.contains("Invalidated"), "{out}");
-    assert!(!r.join("node_modules/.pledge-cache/module_graph.bin").exists());
+    assert!(
+        !r.join("node_modules/.pledge-cache/module_graph.bin")
+            .exists()
+    );
     let o = pledge(r, &["build"]);
     assert!(o.status.success(), "{}", text(&o));
 }
@@ -420,7 +434,10 @@ fn removed_config_keys_fail_until_migrate_removes_them() {
     let o = pledge(r, &["build"]);
     let out = text(&o);
     assert!(!o.status.success(), "{out}");
-    assert!(out.contains("`federation` was removed") && out.contains("pledge migrate"), "{out}");
+    assert!(
+        out.contains("`federation` was removed") && out.contains("pledge migrate"),
+        "{out}"
+    );
     let o = pledge(r, &["migrate"]);
     let out = text(&o);
     assert!(o.status.success(), "{out}");
@@ -470,8 +487,14 @@ fn forced_panic_writes_a_redacted_crash_report() {
         assert!(!report.contains(&user_dir), "home dir leaked:\n{report}");
     }
     assert!(report.contains("command: build"), "{report}");
-    assert!(report.contains("location: crates/cli/src/crash.rs:"), "{report}");
-    assert!(report.contains("<path>") && report.contains("<text>"), "{report}");
+    assert!(
+        report.contains("location: crates/cli/src/crash.rs:"),
+        "{report}"
+    );
+    assert!(
+        report.contains("<path>") && report.contains("<text>"),
+        "{report}"
+    );
 }
 
 /// ROADMAP-2 goal 184: `pledge plugin lock` pins the configured plugins;
@@ -505,7 +528,11 @@ fn modified_plugin_fails_the_build_against_the_lockfile() {
     assert!(lock.contains("plugins/banner.js"), "{lock}");
     let out = pledge(r, &["build"]);
     assert!(out.status.success(), "locked build: {}", text(&out));
-    assert!(text(&out).contains("match pledge-plugins.lock"), "{}", text(&out));
+    assert!(
+        text(&out).contains("match pledge-plugins.lock"),
+        "{}",
+        text(&out)
+    );
 
     write(
         r,
@@ -513,7 +540,10 @@ fn modified_plugin_fails_the_build_against_the_lockfile() {
         "export default { name: 'banner', transform(code) { return code + '/*x*/'; } };\n",
     );
     let out = pledge(r, &["build"]);
-    assert!(!out.status.success(), "a modified plugin must fail the build");
+    assert!(
+        !out.status.success(),
+        "a modified plugin must fail the build"
+    );
     assert!(
         text(&out).contains("plugins/banner.js: file changed"),
         "{}",
@@ -533,7 +563,11 @@ fn modified_plugin_fails_the_build_against_the_lockfile() {
 fn import_attributes_build_json_css_and_refuse_unknown_types() {
     let t = tempfile::tempdir().unwrap();
     let r = t.path();
-    write(r, "pledge.config.json", r#"{"entry":["src/main.ts"],"outDir":"dist"}"#);
+    write(
+        r,
+        "pledge.config.json",
+        r#"{"entry":["src/main.ts"],"outDir":"dist"}"#,
+    );
     write(
         r,
         "index.html",
@@ -563,7 +597,10 @@ fn import_attributes_build_json_css_and_refuse_unknown_types() {
     assert!(js.contains("42"), "JSON module bundled: {js}");
     assert!(js.contains("new CSSStyleSheet"), "{js}");
     assert!(js.contains(".only-in-sheet{color:red}"), "{js}");
-    assert!(!css.contains("only-in-sheet"), "CSS module script leaked into page CSS: {css}");
+    assert!(
+        !css.contains("only-in-sheet"),
+        "CSS module script leaked into page CSS: {css}"
+    );
 
     // The sheet's CSS is an input of the importing module: editing it must
     // reach the next (cached) build.
@@ -577,7 +614,10 @@ fn import_attributes_build_json_css_and_refuse_unknown_types() {
         .filter(|p| p.extension().is_some_and(|x| x == "js"))
         .map(|p| std::fs::read_to_string(p).unwrap())
         .collect();
-    assert!(rebuilt.contains(".edited-sheet{color:blue}"), "stale sheet: {rebuilt}");
+    assert!(
+        rebuilt.contains(".edited-sheet{color:blue}"),
+        "stale sheet: {rebuilt}"
+    );
 
     write(
         r,
@@ -606,7 +646,9 @@ fn counting_listener() -> (u16, std::sync::Arc<std::sync::atomic::AtomicUsize>) 
             let _ = s.set_read_timeout(Some(std::time::Duration::from_millis(500)));
             let mut buf = [0u8; 4096];
             let _ = s.read(&mut buf);
-            let _ = s.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+            let _ = s.write_all(
+                b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+            );
         }
     });
     (port, hits)
@@ -636,7 +678,11 @@ fn offline_build_makes_no_network_request() {
     assert!(o.status.success(), "{out}");
     assert!(out.contains("offline: no network requests"), "{out}");
     std::thread::sleep(std::time::Duration::from_millis(300));
-    assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 0, "offline build connected:\n{out}");
+    assert_eq!(
+        hits.load(std::sync::atomic::Ordering::SeqCst),
+        0,
+        "offline build connected:\n{out}"
+    );
 
     // Control: the same build online names its network inputs and does
     // contact them, so the zero above is meaningful.
@@ -644,13 +690,28 @@ fn offline_build_makes_no_network_request() {
     let o = pledge(r, &["build"]);
     let out = text(&o);
     assert!(o.status.success(), "{out}");
-    assert!(out.contains(&format!("network input: remote cache http://127.0.0.1:{port}")), "{out}");
-    assert!(out.contains(&format!("network input: webhook http://127.0.0.1:{port}/hook")), "{out}");
+    assert!(
+        out.contains(&format!(
+            "network input: remote cache http://127.0.0.1:{port}"
+        )),
+        "{out}"
+    );
+    assert!(
+        out.contains(&format!(
+            "network input: webhook http://127.0.0.1:{port}/hook"
+        )),
+        "{out}"
+    );
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-    while hits.load(std::sync::atomic::Ordering::SeqCst) == 0 && std::time::Instant::now() < deadline {
+    while hits.load(std::sync::atomic::Ordering::SeqCst) == 0
+        && std::time::Instant::now() < deadline
+    {
         std::thread::sleep(std::time::Duration::from_millis(50));
     }
-    assert!(hits.load(std::sync::atomic::Ordering::SeqCst) > 0, "online build never connected:\n{out}");
+    assert!(
+        hits.load(std::sync::atomic::Ordering::SeqCst) > 0,
+        "online build never connected:\n{out}"
+    );
 }
 
 #[test]
@@ -661,9 +722,18 @@ fn side_features_are_not_in_the_default_binary() {
     // binary names the feature instead of half-working.
     let t = tempfile::tempdir().unwrap();
     let r = t.path();
-    write(r, "pledge.json", r#"{"entry":["src/main.ts"],"outDir":"dist"}"#);
+    write(
+        r,
+        "pledge.json",
+        r#"{"entry":["src/main.ts"],"outDir":"dist"}"#,
+    );
     write(r, "src/main.ts", "console.log(1);\n");
-    for args in [&["test"][..], &["dashboard"], &["playground"], &["test", "--visual"]] {
+    for args in [
+        &["test"][..],
+        &["dashboard"],
+        &["playground"],
+        &["test", "--visual"],
+    ] {
         let o = pledge(r, args);
         let out = text(&o);
         assert!(!o.status.success(), "{args:?}: {out}");
@@ -677,7 +747,10 @@ fn side_features_are_not_in_the_default_binary() {
     let o = pledge(r, &["build"]);
     let out = text(&o);
     assert!(!o.status.success(), "{out}");
-    assert!(out.contains("i18n is not built into this pledgepack binary"), "{out}");
+    assert!(
+        out.contains("i18n is not built into this pledgepack binary"),
+        "{out}"
+    );
 }
 
 /// Every emitted `.js` file under `dir`, concatenated.
@@ -722,8 +795,16 @@ fn disabled_env_feature_modules_are_absent_from_the_build() {
             "src/beta/panel.ts",
             "import { heavy } from './heavy';\nexport function mount() { console.log('BETA_PANEL_MARKER', heavy()); }\n",
         );
-        write(r, "src/beta/heavy.ts", "export const heavy = () => 'BETA_HEAVY_MARKER';\n");
-        write(r, "src/beta/devtools.ts", "console.log('DEVTOOLS_MARKER');\n");
+        write(
+            r,
+            "src/beta/heavy.ts",
+            "export const heavy = () => 'BETA_HEAVY_MARKER';\n",
+        );
+        write(
+            r,
+            "src/beta/devtools.ts",
+            "console.log('DEVTOOLS_MARKER');\n",
+        );
         let o = pledge(r, &["build"]);
         assert!(o.status.success(), "{}", text(&o));
         let js = all_js(&r.join("dist"));
@@ -731,14 +812,22 @@ fn disabled_env_feature_modules_are_absent_from_the_build() {
     };
     let (_off_dir, off) = build("false");
     assert!(off.contains("APP_CORE_MARKER"), "{off}");
-    for m in ["BETA_PANEL_MARKER", "BETA_HEAVY_MARKER", "DEVTOOLS_MARKER", "PLEDGE_FEATURE_BETA"] {
+    for m in [
+        "BETA_PANEL_MARKER",
+        "BETA_HEAVY_MARKER",
+        "DEVTOOLS_MARKER",
+        "PLEDGE_FEATURE_BETA",
+    ] {
         assert!(!off.contains(m), "{m} shipped with the feature off");
     }
     let (_on_dir, on) = build("true");
     for m in ["BETA_PANEL_MARKER", "BETA_HEAVY_MARKER"] {
         assert!(on.contains(m), "{m} missing with the feature on");
     }
-    assert!(!on.contains("DEVTOOLS_MARKER"), "dev-only module shipped in production");
+    assert!(
+        !on.contains("DEVTOOLS_MARKER"),
+        "dev-only module shipped in production"
+    );
 }
 
 /// Every emitted `.css` file under `dir`, concatenated.
@@ -770,31 +859,59 @@ fn css_is_deduped_across_chunks_and_unused_removal_is_opt_in() {
         write(
             r,
             "pledge.json",
-            &format!(r#"{{"entry":["src/index.ts"],"cache":{{"enabled":false}},"outDir":"dist"{extra}}}"#),
+            &format!(
+                r#"{{"entry":["src/index.ts"],"cache":{{"enabled":false}},"outDir":"dist"{extra}}}"#
+            ),
         );
         write(
             r,
             "src/index.ts",
             "import './base.css';\nimport('./a').then((m) => m.a());\nimport('./b').then((m) => m.b());\n",
         );
-        write(r, "src/base.css", "@import './reset.css';\n@import './reset.css';\n.card { color: rebeccapurple }\n.ghost { color: hotpink }\n");
+        write(
+            r,
+            "src/base.css",
+            "@import './reset.css';\n@import './reset.css';\n.card { color: rebeccapurple }\n.ghost { color: hotpink }\n",
+        );
         write(r, "src/reset.css", ".resetmark { margin: 0 }\n");
         write(r, "src/shared.css", ".sharedmark { padding: 3px }\n");
-        write(r, "src/a.ts", "import './shared.css';\nexport function a() { document.body.className = 'card sharedmark resetmark'; }\n");
-        write(r, "src/b.ts", "import './shared.css';\nexport function b() { console.log('b'); }\n");
+        write(
+            r,
+            "src/a.ts",
+            "import './shared.css';\nexport function a() { document.body.className = 'card sharedmark resetmark'; }\n",
+        );
+        write(
+            r,
+            "src/b.ts",
+            "import './shared.css';\nexport function b() { console.log('b'); }\n",
+        );
         let o = pledge(r, &["build"]);
         assert!(o.status.success(), "{}", text(&o));
         let css = all_css(&r.join("dist"));
         (t, css)
     };
     let (_d, css) = build("");
-    assert_eq!(css.matches(".sharedmark").count(), 1, "shared stylesheet duplicated across chunks:\n{css}");
-    assert_eq!(css.matches(".resetmark").count(), 1, "@import-ed rule duplicated:\n{css}");
-    assert!(css.contains(".ghost"), "unused-selector removal must be off by default:\n{css}");
+    assert_eq!(
+        css.matches(".sharedmark").count(),
+        1,
+        "shared stylesheet duplicated across chunks:\n{css}"
+    );
+    assert_eq!(
+        css.matches(".resetmark").count(),
+        1,
+        "@import-ed rule duplicated:\n{css}"
+    );
+    assert!(
+        css.contains(".ghost"),
+        "unused-selector removal must be off by default:\n{css}"
+    );
     let (_d2, pruned) = build(r#","css":{"removeUnusedSelectors":true}"#);
     assert!(!pruned.contains(".ghost"), "{pruned}");
     for keep in [".card", ".sharedmark", ".resetmark"] {
-        assert!(pruned.contains(keep), "{keep} was used but removed:\n{pruned}");
+        assert!(
+            pruned.contains(keep),
+            "{keep} was used but removed:\n{pruned}"
+        );
     }
 }
 
@@ -811,14 +928,25 @@ fn dev_get(port: u16, path: &str) -> (u16, String) {
     let mut buf = Vec::new();
     let _ = s.read_to_end(&mut buf);
     let raw = String::from_utf8_lossy(&buf).to_string();
-    let status = raw.split_whitespace().nth(1).and_then(|c| c.parse().ok()).unwrap_or(0);
-    let body = raw.split_once("\r\n\r\n").map(|x| x.1.to_string()).unwrap_or_default();
+    let status = raw
+        .split_whitespace()
+        .nth(1)
+        .and_then(|c| c.parse().ok())
+        .unwrap_or(0);
+    let body = raw
+        .split_once("\r\n\r\n")
+        .map(|x| x.1.to_string())
+        .unwrap_or_default();
     (status, body)
 }
 
 /// Run `pledge dev` in `root` until the returned guard drops.
 fn start_dev(root: &Path) -> (u16, impl Drop) {
-    let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+    let port = std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
     let child = Command::new(env!("CARGO_BIN_EXE_pledge"))
         .arg("--root")
         .arg(root)
@@ -852,11 +980,27 @@ fn dev_server_restart_reuses_persistent_transforms_with_identical_output() {
     // edit or a `.env` change is a miss, never a stale hit.
     let t = tempfile::tempdir().unwrap();
     let r = t.path();
-    write(r, "pledge.json", r#"{"entry":["src/index.ts"],"cache":{"enabled":true,"dir":".cache"}}"#);
-    write(r, "index.html", "<!doctype html><script type=\"module\" src=\"/src/index.ts\"></script>\n");
+    write(
+        r,
+        "pledge.json",
+        r#"{"entry":["src/index.ts"],"cache":{"enabled":true,"dir":".cache"}}"#,
+    );
+    write(
+        r,
+        "index.html",
+        "<!doctype html><script type=\"module\" src=\"/src/index.ts\"></script>\n",
+    );
     write(r, ".env", "PLEDGE_GREETING=hello\n");
-    write(r, "src/index.ts", "import { two } from './two';\nconst n: number = two();\nconsole.log(n, import.meta.env.PLEDGE_GREETING);\n");
-    write(r, "src/two.tsx", "export const two = (): number => 2;\nexport const View = () => <b>two</b>;\n");
+    write(
+        r,
+        "src/index.ts",
+        "import { two } from './two';\nconst n: number = two();\nconsole.log(n, import.meta.env.PLEDGE_GREETING);\n",
+    );
+    write(
+        r,
+        "src/two.tsx",
+        "export const two = (): number => 2;\nexport const View = () => <b>two</b>;\n",
+    );
     let stats = |port| {
         let (s, b) = dev_get(port, "/__pledge_dev_cache");
         assert_eq!(s, 200, "{b}");
@@ -882,12 +1026,20 @@ fn dev_server_restart_reuses_persistent_transforms_with_identical_output() {
     assert_eq!(cold, warm, "warm restart output differs from cold");
 
     // An edit and an env change are misses, and serve the new output.
-    write(r, "src/two.tsx", "export const two = (): number => 22;\nexport const View = () => <b>two</b>;\n");
+    write(
+        r,
+        "src/two.tsx",
+        "export const two = (): number => 22;\nexport const View = () => <b>two</b>;\n",
+    );
     write(r, ".env", "PLEDGE_GREETING=bonjour\n");
     let (port, _g) = start_dev(r);
     let a = dev_get(port, "/src/index.ts");
     let b = dev_get(port, "/src/two.tsx");
-    assert_eq!(stats(port), (0, 2), "a changed input was served from the cache");
+    assert_eq!(
+        stats(port),
+        (0, 2),
+        "a changed input was served from the cache"
+    );
     assert!(b.1.contains("22"), "{}", b.1);
     assert!(a.1.contains("bonjour"), "{}", a.1);
 }

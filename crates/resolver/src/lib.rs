@@ -1080,7 +1080,10 @@ impl Resolver {
                 // `null` target there excludes the subpath (no fallthrough
                 // to later conditions), anything unresolved falls through.
                 let active = self.condition_list();
-                let pairs = obj[ORDERED_CONDITIONS].as_array().map(Vec::as_slice).unwrap_or(&[]);
+                let pairs = obj[ORDERED_CONDITIONS]
+                    .as_array()
+                    .map(Vec::as_slice)
+                    .unwrap_or(&[]);
                 for pair in pairs {
                     let (Some(key), Some(value)) =
                         (pair.get(0).and_then(|k| k.as_str()), pair.get(1))
@@ -1275,7 +1278,9 @@ impl Ordered {
             Ordered::Array(items) => items.into_iter().map(|i| i.into_value(in_map)).collect(),
             Ordered::Object(pairs) => {
                 let conditions = in_map
-                    && !pairs.iter().any(|(k, _)| k.starts_with('.') || k.starts_with('#'));
+                    && !pairs
+                        .iter()
+                        .any(|(k, _)| k.starts_with('.') || k.starts_with('#'));
                 if conditions {
                     let list = pairs
                         .into_iter()

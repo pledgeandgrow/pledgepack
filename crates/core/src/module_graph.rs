@@ -255,7 +255,10 @@ impl SerializableModuleGraph {
             std::fs::create_dir_all(parent)?;
         }
         let mut data = graph_binding_header(binding);
-        data.extend(bincode::serde::encode_to_vec(self, bincode::config::standard())?);
+        data.extend(bincode::serde::encode_to_vec(
+            self,
+            bincode::config::standard(),
+        )?);
         let key =
             pledgepack_cache::local_integrity_key(path.parent().unwrap_or_else(|| Path::new(".")));
         let data = pledgepack_cache::protect_blob(&key, &data);
@@ -393,14 +396,25 @@ mod tests {
         let path = dir.join("module_graph.bin");
         let mut graph = SerializableModuleGraph::new();
         graph.add_module(0, PathBuf::from("/src/a.ts"), ModuleKind::TypeScript, 100);
-        graph.save_to_disk_bound(&path, "pledgepack 0.6.0 config A").unwrap();
-        assert!(SerializableModuleGraph::load_from_disk_bound(&path, "pledgepack 0.6.0 config A").is_ok());
+        graph
+            .save_to_disk_bound(&path, "pledgepack 0.6.0 config A")
+            .unwrap();
+        assert!(
+            SerializableModuleGraph::load_from_disk_bound(&path, "pledgepack 0.6.0 config A")
+                .is_ok()
+        );
         let err = SerializableModuleGraph::load_from_disk_bound(&path, "pledgepack 0.7.0 config A")
             .err()
             .unwrap()
             .to_string();
-        assert!(err.contains("another pledgepack version or config"), "{err}");
-        assert!(SerializableModuleGraph::load_from_disk_bound(&path, "pledgepack 0.6.0 config B").is_err());
+        assert!(
+            err.contains("another pledgepack version or config"),
+            "{err}"
+        );
+        assert!(
+            SerializableModuleGraph::load_from_disk_bound(&path, "pledgepack 0.6.0 config B")
+                .is_err()
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -27,15 +27,36 @@ use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
 const VALID_FILES: &[(&str, &str)] = &[
-    ("pledge.json", r#"{ "entry": ["src/index.ts"], "outDir": "dist", "security": { "sri": true } }"#),
-    ("package.json", r#"{ "name": "fz", "version": "1.0.0", "type": "module", "dependencies": {} }"#),
-    ("index.html", "<!doctype html><html><head><title>t</title></head><body><script type=\"module\" src=\"/src/index.ts\"></script></body></html>"),
-    ("src/index.ts", "import { x } from './x';\nconst y: number = x + 1;\nconsole.log(y, import.meta.env.MODE);\nexport default y;\n"),
+    (
+        "pledge.json",
+        r#"{ "entry": ["src/index.ts"], "outDir": "dist", "security": { "sri": true } }"#,
+    ),
+    (
+        "package.json",
+        r#"{ "name": "fz", "version": "1.0.0", "type": "module", "dependencies": {} }"#,
+    ),
+    (
+        "index.html",
+        "<!doctype html><html><head><title>t</title></head><body><script type=\"module\" src=\"/src/index.ts\"></script></body></html>",
+    ),
+    (
+        "src/index.ts",
+        "import { x } from './x';\nconst y: number = x + 1;\nconsole.log(y, import.meta.env.MODE);\nexport default y;\n",
+    ),
     ("src/x.ts", "export const x = 41;\n"),
     (".env", "PUBLIC_A=1\nSECRET_B=two\n"),
-    ("tsconfig.json", r#"{ "compilerOptions": { "baseUrl": ".", "paths": { "@/*": ["src/*"] } } }"#),
-    (".pledge/build-policy.json", r#"{ "schema_version": 2, "mode": "strict", "framework": "pledgestack", "entries": [ { "id": "route:/", "kind": "route", "file": "src/index.ts", "routes": ["/"] } ] }"#),
-    ("pledge.config.ts", "export default { entry: ['src/index.ts'], outDir: 'dist' };\n"),
+    (
+        "tsconfig.json",
+        r#"{ "compilerOptions": { "baseUrl": ".", "paths": { "@/*": ["src/*"] } } }"#,
+    ),
+    (
+        ".pledge/build-policy.json",
+        r#"{ "schema_version": 2, "mode": "strict", "framework": "pledgestack", "entries": [ { "id": "route:/", "kind": "route", "file": "src/index.ts", "routes": ["/"] } ] }"#,
+    ),
+    (
+        "pledge.config.ts",
+        "export default { entry: ['src/index.ts'], outDir: 'dist' };\n",
+    ),
 ];
 
 /// What becomes of one project file.
@@ -88,14 +109,35 @@ fn apply(valid: &str, case: &FileCase) -> Option<Vec<u8>> {
 }
 
 /// Flags every project command accepts (`=` marks one that takes a value).
-const COMMON: &[&str] = &["--root=", "--config=", "--framework=", "--policy=", "--strict"];
+const COMMON: &[&str] = &[
+    "--root=",
+    "--config=",
+    "--framework=",
+    "--policy=",
+    "--strict",
+];
 
 /// Subcommands safe to run unattended (see the module docs), with the
 /// flags each accepts; `--watch`, `--port` and other blocking flags are
 /// left out.
 const COMMANDS: &[(&[&str], &[&str])] = &[
-    (&["build"], &["--out-dir=", "--no-sourcemap", "--profile", "--verify", "--type-check", "--check-budgets", "--offline", "--env="]),
-    (&["analyze", "--json"], &["--manifest=", "--graph", "--out="]),
+    (
+        &["build"],
+        &[
+            "--out-dir=",
+            "--no-sourcemap",
+            "--profile",
+            "--verify",
+            "--type-check",
+            "--check-budgets",
+            "--offline",
+            "--env=",
+        ],
+    ),
+    (
+        &["analyze", "--json"],
+        &["--manifest=", "--graph", "--out="],
+    ),
     (&["doctor"], &[]),
     (&["why", "src/x.ts"], &[]),
     (&["config"], &[]),
@@ -116,7 +158,17 @@ const COMMANDS: &[(&[&str], &[&str])] = &[
 
 /// Flags from other commands and nonsense, for the minority of cases that
 /// exercise argument errors.
-const FOREIGN: &[&str] = &["--json", "--help", "-h", "--version", "--unknown-flag", "-x", "--shell", "--against", "--deep"];
+const FOREIGN: &[&str] = &[
+    "--json",
+    "--help",
+    "-h",
+    "--version",
+    "--unknown-flag",
+    "-x",
+    "--shell",
+    "--against",
+    "--deep",
+];
 
 /// Values never form a path outside the project: no separators, no `..`.
 fn value() -> impl Strategy<Value = String> {
@@ -279,9 +331,13 @@ fn cli_entry_points_never_panic_on_generated_inputs() {
         };
         *codes.borrow_mut().entry(code).or_default() += 1;
         if code == 0 {
-            succeeded
-                .borrow_mut()
-                .insert(args.iter().take_while(|a| !a.starts_with('-')).cloned().collect::<Vec<_>>().join(" "));
+            succeeded.borrow_mut().insert(
+                args.iter()
+                    .take_while(|a| !a.starts_with('-'))
+                    .cloned()
+                    .collect::<Vec<_>>()
+                    .join(" "),
+            );
         }
         Ok(())
     });
@@ -291,7 +347,10 @@ fn cli_entry_points_never_panic_on_generated_inputs() {
     let codes = codes.into_inner();
     let ok = codes.get(&0).copied().unwrap_or(0);
     let total: u32 = codes.values().sum();
-    eprintln!("cli fuzz: {total} runs, exit codes {codes:?}, succeeded: {:?}", succeeded.borrow());
+    eprintln!(
+        "cli fuzz: {total} runs, exit codes {codes:?}, succeeded: {:?}",
+        succeeded.borrow()
+    );
     // Coverage is judged on a real sample (CI runs 1500 cases).
     assert!(
         total < 100 || ok * 10 >= total,

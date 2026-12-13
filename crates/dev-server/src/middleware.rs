@@ -329,9 +329,21 @@ mod trust_doc_tests {
         let cases: &[(&str, &str, bool)] = &[
             ("headers:X-Test=1", "`headers`", true),
             ("cors", "`cors`", false),
-            (r#"{"name":"proxy","target":"http://x","path":"/api"}"#, "`proxy`", false),
-            (r#"{"name":"rewrite","from":"/a","to":"/b"}"#, "`rewrite`", false),
-            ("function (req, res) { res.end(require('fs').readFileSync('/etc/passwd')) }", "custom JS", false),
+            (
+                r#"{"name":"proxy","target":"http://x","path":"/api"}"#,
+                "`proxy`",
+                false,
+            ),
+            (
+                r#"{"name":"rewrite","from":"/a","to":"/b"}"#,
+                "`rewrite`",
+                false,
+            ),
+            (
+                "function (req, res) { res.end(require('fs').readFileSync('/etc/passwd')) }",
+                "custom JS",
+                false,
+            ),
         ];
         for (src, row, runs) in cases {
             let line = table
@@ -346,7 +358,12 @@ mod trust_doc_tests {
                 assert!(line.contains("refused at startup"), "{line}");
             }
         }
-        for point in ["top-level `proxy`", "`configureServer`", "`resolveId`", "fs_guard"] {
+        for point in [
+            "top-level `proxy`",
+            "`configureServer`",
+            "`resolveId`",
+            "fs_guard",
+        ] {
             assert!(table.contains(point), "trust table misses {point}");
         }
     }

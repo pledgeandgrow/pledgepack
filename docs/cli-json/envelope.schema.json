@@ -1,0 +1,128 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "pledgepack-cli/envelope.schema.json",
+  "title": "pledgepack --json envelope",
+  "description": "With the global --json flag, stdout holds exactly this document; everything else goes to stderr. `data` follows <command>.schema.json when ok is true.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema_version",
+    "command",
+    "ok",
+    "exit_code",
+    "data",
+    "error"
+  ],
+  "properties": {
+    "schema_version": {
+      "const": 1
+    },
+    "command": {
+      "enum": [
+        "dev",
+        "build",
+        "preview",
+        "serve",
+        "create",
+        "init",
+        "doctor",
+        "migrate",
+        "config",
+        "analyze",
+        "test",
+        "cache clear",
+        "cache stats",
+        "cache rotate-key",
+        "bench",
+        "dashboard",
+        "generate-env-types",
+        "completions",
+        "manpages",
+        "schema",
+        "playground",
+        "plugin search",
+        "plugin install",
+        "plugin list",
+        "plugin lock",
+        "plugin create",
+        "plugin docs",
+        "plugin sign",
+        "plugin keygen",
+        "plugin revoke",
+        "why",
+        "clean",
+        "update",
+        "explain",
+        "verify-dist",
+        "env audit",
+        "env example",
+        "hooks install",
+        "hooks run"
+      ]
+    },
+    "ok": {
+      "type": "boolean"
+    },
+    "exit_code": {
+      "type": "integer",
+      "minimum": 0
+    },
+    "data": {
+      "type": [
+        "object",
+        "null"
+      ]
+    },
+    "error": {
+      "oneOf": [
+        {
+          "type": "null"
+        },
+        {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "enum": [
+                "error",
+                "policy"
+              ]
+            },
+            "message": {
+              "type": "string"
+            },
+            "diagnostics": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "properties": {
+                  "code": {
+                    "type": "string"
+                  },
+                  "severity": {
+                    "enum": [
+                      "warning",
+                      "error"
+                    ]
+                  },
+                  "message": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "code",
+                  "severity",
+                  "message"
+                ]
+              }
+            }
+          },
+          "required": [
+            "kind",
+            "message"
+          ],
+          "additionalProperties": false
+        }
+      ]
+    }
+  }
+}

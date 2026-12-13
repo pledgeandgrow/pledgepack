@@ -482,7 +482,12 @@ fn production_client_output_has_no_private_env_names_or_stack_traces() {
             all.push_str(&String::from_utf8_lossy(&std::fs::read(e.path()).unwrap()));
         }
     }
-    for leak in ["DB_PASSWORD_INTERNAL", "hunter2-secret", "OTHER_PRIVATE_NAME", ".stack"] {
+    for leak in [
+        "DB_PASSWORD_INTERNAL",
+        "hunter2-secret",
+        "OTHER_PRIVATE_NAME",
+        ".stack",
+    ] {
         assert!(!all.contains(leak), "{leak} shipped to the client:\n{all}");
     }
     // Inlined as a string literal (the minifier may print it as a template).

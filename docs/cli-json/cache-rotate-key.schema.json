@@ -1,0 +1,21 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "pledgepack-cli/cache-rotate-key.schema.json",
+  "title": "pledgepack cache rotate-key --json: data",
+  "description": "The `data` of a successful `pledgepack cache rotate-key --json` (envelope: envelope.schema.json).",
+  "type": "object",
+  "properties": {
+    "cache_dir": {
+      "type": "string"
+    },
+    "invalidated": {
+      "type": "integer",
+      "minimum": 0
+    }
+  },
+  "required": [
+    "cache_dir",
+    "invalidated"
+  ],
+  "additionalProperties": false
+}

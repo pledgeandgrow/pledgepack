@@ -171,11 +171,16 @@ pub fn verify_checkpoint(note: &str, trusted: &[TrustedLog]) -> Result<Checkpoin
         let Some((name, sig_b64)) = rest.rsplit_once(' ') else {
             continue;
         };
-        let Ok(raw) = B64.decode(sig_b64) else { continue };
+        let Ok(raw) = B64.decode(sig_b64) else {
+            continue;
+        };
         if raw.len() != 4 + 64 {
             continue;
         }
-        for log in trusted.iter().filter(|l| l.origin == name && l.origin == origin) {
+        for log in trusted
+            .iter()
+            .filter(|l| l.origin == name && l.origin == origin)
+        {
             if raw[..4] != note_key_hash(name, &log.key) {
                 continue;
             }
@@ -196,7 +201,8 @@ fn b64_32(v: &serde_json::Value, what: &str) -> Result<[u8; 32]> {
 }
 
 fn as_u64(v: &serde_json::Value) -> Option<u64> {
-    v.as_u64().or_else(|| v.as_str().and_then(|s| s.parse().ok()))
+    v.as_u64()
+        .or_else(|| v.as_str().and_then(|s| s.parse().ok()))
 }
 
 /// Check that `artifact` is recorded in a trusted transparency log, using
@@ -219,7 +225,9 @@ pub fn verify_bundle(
     let digest = hex::encode(Sha256::digest(artifact));
     let body_json: serde_json::Value =
         serde_json::from_slice(&body).context("entry body is not JSON")?;
-    let recorded = body_json["spec"]["data"]["hash"]["value"].as_str().unwrap_or("");
+    let recorded = body_json["spec"]["data"]["hash"]["value"]
+        .as_str()
+        .unwrap_or("");
     if !recorded.eq_ignore_ascii_case(&digest) {
         bail!("the transparency-log entry is for sha256 {recorded}, not this file ({digest})");
     }
@@ -303,7 +311,13 @@ pub mod testing {
 
     /// A Sigstore-shaped bundle recording `artifact` at `index` in a log of
     /// `size` entries signed by `key`.
-    pub fn bundle(artifact: &[u8], index: usize, size: usize, origin: &str, key: &SigningKey) -> String {
+    pub fn bundle(
+        artifact: &[u8],
+        index: usize,
+        size: usize,
+        origin: &str,
+        key: &SigningKey,
+    ) -> String {
         let body = serde_json::json!({
             "apiVersion": "0.0.1",
             "kind": "hashedrekord",
@@ -354,11 +368,18 @@ mod tests {
             let leaves: Vec<[u8; 32]> = (0..size).map(|i| leaf_hash(&[i as u8])).collect();
             let r = root(&leaves);
             for i in 0..size {
-                let got = root_from_inclusion_proof(i as u64, size as u64, leaves[i], &path(i, &leaves)).unwrap();
+                let got =
+                    root_from_inclusion_proof(i as u64, size as u64, leaves[i], &path(i, &leaves))
+                        .unwrap();
                 assert_eq!(got, r, "size {size} index {i}");
                 // A wrong index or leaf never reaches the root.
                 if size > 1 {
-                    let wrong = root_from_inclusion_proof(((i + 1) % size) as u64, size as u64, leaves[i], &path(i, &leaves));
+                    let wrong = root_from_inclusion_proof(
+                        ((i + 1) % size) as u64,
+                        size as u64,
+                        leaves[i],
+                        &path(i, &leaves),
+                    );
                     assert!(wrong.map(|w| w != r).unwrap_or(true));
                 }
             }
@@ -374,20 +395,26 @@ mod tests {
         assert_eq!((r.log_index, r.tree_size), (5, 11));
 
         // Another file: its digest is not the entry's.
-        let e = verify_bundle(&bundle, b"tampered", &trusted).unwrap_err().to_string();
+        let e = verify_bundle(&bundle, b"tampered", &trusted)
+            .unwrap_err()
+            .to_string();
         assert!(e.contains("not this file"), "{e}");
 
         // An untrusted log key (a forged log) is refused.
         let other = SigningKey::from_bytes(&[9u8; 32]);
         let forged = super::testing::bundle(artifact, 5, 11, "log.test/v1", &other);
-        let e = verify_bundle(&forged, artifact, &trusted).unwrap_err().to_string();
+        let e = verify_bundle(&forged, artifact, &trusted)
+            .unwrap_err()
+            .to_string();
         assert!(e.contains("not signed by a trusted"), "{e}");
 
         // A proof edited to point at another root is refused.
         let mut v: serde_json::Value = serde_json::from_str(&bundle).unwrap();
         v["verificationMaterial"]["tlogEntries"][0]["inclusionProof"]["hashes"][0] =
             serde_json::json!(B64.encode([0u8; 32]));
-        let e = verify_bundle(&v.to_string(), artifact, &trusted).unwrap_err().to_string();
+        let e = verify_bundle(&v.to_string(), artifact, &trusted)
+            .unwrap_err()
+            .to_string();
         assert!(e.contains("does not lead to the stated root"), "{e}");
 
         // No trusted logs at all: refused, never skipped.

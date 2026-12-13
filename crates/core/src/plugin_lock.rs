@@ -144,7 +144,10 @@ mod tests {
         std::fs::write(root.join("plugins/b.js.sig.json"), "{}").unwrap();
         let plugins = vec!["plugins/a.js".to_string(), "plugins/b.js".to_string()];
 
-        assert_eq!(check_plugin_lock(root, &plugins).unwrap(), LockStatus::Absent);
+        assert_eq!(
+            check_plugin_lock(root, &plugins).unwrap(),
+            LockStatus::Absent
+        );
         write_plugin_lock(root, &plugins).unwrap();
         assert_eq!(
             check_plugin_lock(root, &plugins).unwrap(),
@@ -161,7 +164,11 @@ mod tests {
         assert!(e.contains("plugins/b.js: signature sidecar changed"), "{e}");
 
         write_plugin_lock(root, &plugins).unwrap();
-        let more = vec![plugins[0].clone(), plugins[1].clone(), "plugins/c.js".into()];
+        let more = vec![
+            plugins[0].clone(),
+            plugins[1].clone(),
+            "plugins/c.js".into(),
+        ];
         std::fs::write(root.join("plugins/c.js"), "x").unwrap();
         let e = check_plugin_lock(root, &more).unwrap_err().to_string();
         assert!(e.contains("plugins/c.js: not in the lockfile"), "{e}");

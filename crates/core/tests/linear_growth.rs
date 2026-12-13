@@ -22,7 +22,10 @@ fn fastest(mut f: impl FnMut() -> Duration) -> Duration {
 fn assert_linear(what: &str, small: Duration, large: Duration) {
     let ratio = large.as_secs_f64() / small.as_secs_f64().max(1e-6);
     eprintln!("{what}: {small:?} → {large:?} for 10× the input (×{ratio:.1}, limit ×{LIMIT})");
-    assert!(ratio < LIMIT, "{what} grew ×{ratio:.1} for 10× the input (limit ×{LIMIT}): quadratic?");
+    assert!(
+        ratio < LIMIT,
+        "{what} grew ×{ratio:.1} for 10× the input (limit ×{LIMIT}): quadratic?"
+    );
 }
 
 /// One entry reaching `n` modules (a chain with extra back edges).
@@ -50,7 +53,10 @@ fn write_app(root: &Path, n: usize) {
     }
     std::fs::write(
         src.join("index.ts"),
-        format!("import {{ v{l} }} from './m{l}';\nconsole.log(v{l});\n", l = n - 1),
+        format!(
+            "import {{ v{l} }} from './m{l}';\nconsole.log(v{l});\n",
+            l = n - 1
+        ),
     )
     .unwrap();
 }
@@ -66,11 +72,17 @@ fn emit_time(n: usize) -> Duration {
         mode: BuildMode::Production,
         framework: Framework::Pledge,
         out_dir: tmp.path().join("dist"),
-        cache: pledgepack_core::config::CacheConfig { enabled: false, ..Default::default() },
+        cache: pledgepack_core::config::CacheConfig {
+            enabled: false,
+            ..Default::default()
+        },
         ..Default::default()
     };
     let mut engine = BuildEngine::new(Arc::new(cfg));
-    let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
     let built = rt.block_on(engine.build()).expect("build");
     assert_eq!(built.modules_built + built.modules_cached, n + 1);
     fastest(|| {
@@ -106,7 +118,9 @@ fn html_time(n: usize) -> Duration {
         std::fs::write(out.join(format!("c{i}.js")), format!("console.log({i});")).unwrap();
         std::fs::write(out.join(format!("s{i}.css")), format!(".a{i}{{color:red}}")).unwrap();
         links.push_str(&format!("<link rel=\"stylesheet\" href=\"/s{i}.css\">\n<link rel=\"modulepreload\" href=\"/c{i}.js\">\n"));
-        scripts.push_str(&format!("<script type=\"module\" src=\"/c{i}.js\"></script>\n"));
+        scripts.push_str(&format!(
+            "<script type=\"module\" src=\"/c{i}.js\"></script>\n"
+        ));
     }
     fastest(|| {
         let t = Instant::now();
