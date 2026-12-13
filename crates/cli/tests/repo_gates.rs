@@ -138,6 +138,15 @@ fn reproducible_jobs_build_twice_on_two_oses() {
     assert!(build.contains("os: [ubuntu-latest, windows-latest]"), "{build}");
     assert!(build.contains("repro/run1") && build.contains("repro/run2"), "{build}");
     assert!(build.contains("verify-dist repro/run1 --against repro/run2"), "{build}");
+    // The fixture builds with its policy; `.pledge/` is ignored elsewhere,
+    // so the file must stay tracked (it was missing before 2026-12-13).
+    let tracked = Command::new("git")
+        .current_dir(repo_root())
+        .args(["ls-files", "--error-unmatch", "tests/fixtures/repro/.pledge/build-policy.json"])
+        .output();
+    if let Ok(o) = tracked {
+        assert!(o.status.success(), "tests/fixtures/repro/.pledge/build-policy.json is not tracked");
+    }
     let cmp = job(&ci, "reproducible-compare");
     assert_blocking(&cmp, "reproducible-compare");
     assert!(cmp.contains("needs: reproducible"), "{cmp}");
