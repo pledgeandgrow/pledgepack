@@ -84,6 +84,9 @@ What to do:
 - Cap the WSL VM in `%UserProfile%\.wslconfig` (`[wsl2]` `memory=4GB`).
 - After a crash, delete the half-written metadata before rebuilding:
   `cargo clean -p <crate named in the error>` (or the whole `target/`).
+  The same cleanup fixes `only metadata stub found for rlib dependency`,
+  seen after an abort on 2026-12-13 (`cargo clean -p proptest -p
+  pledgepack-cli`).
 
 CI's hosted Windows runners build with the same `jobs = 4`; goal 150 is
 done when 20 consecutive Windows CI builds pass with it.
