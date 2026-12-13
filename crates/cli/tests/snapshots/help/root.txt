@@ -52,6 +52,9 @@ Options:
       --policy <POLICY>
           PledgeStack build policy (`.pledge/build-policy.json`). Enables the capability, secret, boundary, budget and CSP checks; violations exit with code 3 and are written to `.pledge/build-diagnostics.json`
 
+      --json
+          Print one JSON document on stdout (schemas in docs/cli-json/); everything printed for people goes to stderr instead
+
   -h, --help
           Print help (see a summary with '-h')
 

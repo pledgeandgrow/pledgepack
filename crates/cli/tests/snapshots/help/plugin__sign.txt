@@ -41,6 +41,9 @@ Options:
       --wasi-preopen <WASI_PREOPENS>
           Directory a WASM plugin may read as a WASI preopen, relative to the plugin file's directory (repeatable). Requires --capability fs:read or fs:write
 
+      --json
+          Print one JSON document on stdout (schemas in docs/cli-json/); everything printed for people goes to stderr instead
+
       --wasi-limit <KEY=VALUE>
           WASM resource limit override as key=value (repeatable): one of fuel_per_call, lifetime_fuel, memory_bytes, table_elements. Overrides can only tighten the host defaults
 

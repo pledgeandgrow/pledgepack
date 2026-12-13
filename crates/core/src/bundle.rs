@@ -1380,6 +1380,10 @@ where
     }
 }
 
+/// One element of a top-level statement (goal 124): its span, and
+/// `Some((NAME, rhs is pure))` when it is an `exports.NAME = …` assignment.
+type CjsElement = (Span, Option<(String, bool)>);
+
 /// ROADMAP-2 goal 124: top-level `exports.NAME = <pure>;` statements of a
 /// CommonJS module whose `NAME` no importer reads, when it is safe to drop
 /// them: the module touches `exports` / `module.exports` only as
@@ -1453,7 +1457,7 @@ fn cjs_dead_export_statements(
     // exports.b=…;`), so each top-level statement is a list of elements:
     // (element span, Some((NAME, pure rhs)) for an `exports.NAME = …`).
     let mut allowed: std::collections::HashSet<u32> = std::collections::HashSet::new();
-    let mut statements: Vec<(Span, Vec<(Span, Option<(String, bool)>)>)> = Vec::new();
+    let mut statements: Vec<(Span, Vec<CjsElement>)> = Vec::new();
     let classify = |expr: &Expression, allowed: &mut std::collections::HashSet<u32>| {
         match expr {
             Expression::AssignmentExpression(a) if a.operator == AssignmentOperator::Assign => {
@@ -1486,7 +1490,7 @@ fn cjs_dead_export_statements(
         let Statement::ExpressionStatement(e) = stmt else {
             continue;
         };
-        let elements: Vec<(Span, Option<(String, bool)>)> = match &e.expression {
+        let elements: Vec<CjsElement> = match &e.expression {
             Expression::SequenceExpression(seq) => seq
                 .expressions
                 .iter()
@@ -1582,7 +1586,6 @@ fn cjs_dead_export_statements(
 }
 
 /// Goal 156: does lowering `code` need the interop helpers — a namespace
-
 /// import, or (in Node-interop mode) a default import?
 pub fn needs_interop_helpers(code: &str, node_interop: bool) -> bool {
     let b = code.as_bytes();

@@ -114,7 +114,7 @@ These are the PledgePack halves of PledgeStack's secure-core goals.
 
 ## F. Output quality and performance (61–68)
 
-61. [ ] **Scope-hoisted ESM output.** Replace the `__pp.def/__pp.req` registry for production builds.
+61. [ ] **Scope-hoisted ESM output.** Replace the `__pp.def/__pp.req` registry for production builds. — Not started (2026-12-13): not attempted in the output-roadmap pass. A safe version needs per-chunk renaming of every top-level binding, live-binding rewrites for cycles and `export let`, and a CommonJS fallback (React and most npm packages stay registry-wrapped), behind an opt-in policy key with conformance tests that run the registry and hoisted builds of the existing fixtures (`conformance_e2e`, the real-package fixtures) side by side. The default output and Contract v3 keep the registry.
 62. [x] **Tree-shaking measurement.** Fixtures with known dead code; output size asserted. — Done: a fixture with an unused barrel member, a pure module behind it, an unused export and a dead branch emits within 200 bytes of the same app with the dead code deleted (1989 vs 1893 bytes), and no dead marker survives (`tree_shaking_fixture_output_size_matches_the_live_code_only_build`).
 63. [x] **Chunking strategy.** Shared-chunk splitting for multi-island dashboard pages, with a JS budget report per route. — `v3_multi_island_dashboard_splits_shared_chunks_and_reports_route_js`: three islands on one page share chunk code emitted once, with per-route preload lists and `js_transfer` equal to the preloaded bytes.
 64. [x] **Per-route JS budget enforcement.** Fail or warn when a route exceeds its budget (PledgeStack islands). — PP-BUD-001 (error in strict, warning in standard). Test: `js_budget_is_error_in_strict_and_warning_in_standard`.

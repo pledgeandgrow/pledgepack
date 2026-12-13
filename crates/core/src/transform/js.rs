@@ -92,7 +92,6 @@ pub fn effective_js_target(config: &PledgeConfig) -> Option<String> {
 }
 
 /// Whether the build produces browser output (browserslist targets apply).
-
 fn targets_browser(target: &TargetConfig) -> bool {
     match target {
         TargetConfig::Single(t) => *t == Target::Browser,

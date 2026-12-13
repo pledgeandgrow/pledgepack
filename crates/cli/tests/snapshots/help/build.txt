@@ -37,6 +37,9 @@ Options:
       --verify
           Verify build output integrity after emit
 
+      --json
+          Print one JSON document on stdout (schemas in docs/cli-json/); everything printed for people goes to stderr instead
+
       --type-check
           Run TypeScript type checking during build (#71)
 
