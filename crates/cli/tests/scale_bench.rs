@@ -32,7 +32,10 @@ fn routes() -> usize {
 }
 
 fn env_or(name: &str, default: u64) -> u64 {
-    std::env::var(name).ok().and_then(|v| v.parse().ok()).unwrap_or(default)
+    std::env::var(name)
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(default)
 }
 
 /// Write the dashboard fixture; returns its module count.
@@ -61,7 +64,9 @@ fn write_app(root: &Path, routes: usize, parallel: Option<usize>) -> usize {
                 ),
             )
             .unwrap();
-            body.push_str(&format!("import {{ f{i}_{k} }} from '../features/f{i}_{k}';\n"));
+            body.push_str(&format!(
+                "import {{ f{i}_{k} }} from '../features/f{i}_{k}';\n"
+            ));
             calls.push(format!("f{i}_{k}({{ id: {i} }})"));
         }
         body.push_str(&format!(
@@ -76,7 +81,11 @@ fn write_app(root: &Path, routes: usize, parallel: Option<usize>) -> usize {
         cfg["build"] = serde_json::json!({ "parallel": p });
     }
     std::fs::write(root.join("pledge.json"), cfg.to_string()).unwrap();
-    std::fs::write(root.join("package.json"), r#"{"name":"scale","private":true,"type":"module"}"#).unwrap();
+    std::fs::write(
+        root.join("package.json"),
+        r#"{"name":"scale","private":true,"type":"module"}"#,
+    )
+    .unwrap();
     routes + routes * PER_ROUTE + shared
 }
 
@@ -84,7 +93,9 @@ fn write_app(root: &Path, routes: usize, parallel: Option<usize>) -> usize {
 #[cfg(windows)]
 fn peak_bytes(child: &std::process::Child) -> u64 {
     use std::os::windows::io::AsRawHandle;
-    use windows_sys::Win32::System::ProcessStatus::{K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
+    use windows_sys::Win32::System::ProcessStatus::{
+        K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS,
+    };
     let mut c: PROCESS_MEMORY_COUNTERS = unsafe { std::mem::zeroed() };
     c.cb = std::mem::size_of::<PROCESS_MEMORY_COUNTERS>() as u32;
     let ok = unsafe { K32GetProcessMemoryInfo(child.as_raw_handle() as _, &mut c, c.cb) };
@@ -97,9 +108,16 @@ fn peak_bytes(child: &std::process::Child) -> u64 {
 #[cfg(unix)]
 fn peak_bytes(_child: &std::process::Child) -> u64 {
     let mut ru: libc::rusage = unsafe { std::mem::zeroed() };
-    assert_eq!(unsafe { libc::getrusage(libc::RUSAGE_CHILDREN, &mut ru) }, 0);
+    assert_eq!(
+        unsafe { libc::getrusage(libc::RUSAGE_CHILDREN, &mut ru) },
+        0
+    );
     let kb_or_b = ru.ru_maxrss as u64;
-    if cfg!(target_os = "macos") { kb_or_b } else { kb_or_b * 1024 }
+    if cfg!(target_os = "macos") {
+        kb_or_b
+    } else {
+        kb_or_b * 1024
+    }
 }
 
 /// Build the app in `root`: (wall time, peak memory, modules built).
@@ -133,7 +151,14 @@ fn build(root: &Path) -> (Duration, u64, usize) {
     let peak = peak_bytes(&child);
     let built = stdout
         .lines()
-        .find_map(|l| l.split("Built ").nth(1)?.split_whitespace().next()?.parse().ok())
+        .find_map(|l| {
+            l.split("Built ")
+                .nth(1)?
+                .split_whitespace()
+                .next()?
+                .parse()
+                .ok()
+        })
         .unwrap_or_else(|| panic!("no summary line:\n{stdout}"));
     (wall, peak, built)
 }
@@ -150,19 +175,32 @@ fn large_app_build_time_and_memory_per_10k_modules() {
         "large app: {} routes, {modules} modules in {} ms, peak {mb:.0} MB ({mb_per_10k:.0} MB per 10k modules){}",
         routes(),
         wall.as_millis(),
-        if full() { "" } else { " — smoke run, no thresholds" }
+        if full() {
+            ""
+        } else {
+            " — smoke run, no thresholds"
+        }
     );
     if full() {
         let max_ms = env_or("PLEDGE_BENCH_MAX_BUILD_MS", 60_000);
         let max_mb = env_or("PLEDGE_BENCH_MAX_MB_PER_10K", 3_072);
-        assert!(wall.as_millis() < max_ms as u128, "large-app build took {} ms (limit {max_ms} ms)", wall.as_millis());
-        assert!(mb_per_10k < max_mb as f64, "peak memory {mb_per_10k:.0} MB per 10k modules (limit {max_mb} MB)");
+        assert!(
+            wall.as_millis() < max_ms as u128,
+            "large-app build took {} ms (limit {max_ms} ms)",
+            wall.as_millis()
+        );
+        assert!(
+            mb_per_10k < max_mb as f64,
+            "peak memory {mb_per_10k:.0} MB per 10k modules (limit {max_mb} MB)"
+        );
     }
 }
 
 #[test]
 fn graph_build_scales_with_cores() {
-    let cores = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1);
+    let cores = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(1);
     let mut rows = Vec::new();
     let mut base = None;
     for threads in [1usize, 2, 4, 8] {
@@ -172,7 +210,10 @@ fn graph_build_scales_with_cores() {
         assert_eq!(built, modules);
         let base_ms = *base.get_or_insert(wall.as_secs_f64());
         let speedup = base_ms / wall.as_secs_f64();
-        eprintln!("parallel={threads}: {} ms (×{speedup:.2})", wall.as_millis());
+        eprintln!(
+            "parallel={threads}: {} ms (×{speedup:.2})",
+            wall.as_millis()
+        );
         rows.push((threads, wall.as_millis(), speedup));
     }
     if full() {

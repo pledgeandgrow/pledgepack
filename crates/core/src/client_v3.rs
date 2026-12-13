@@ -450,7 +450,11 @@ pub struct EntryChain {
 }
 
 /// Explain why `target` is in its chunk, or `None` when no chunk holds it.
-pub fn explain(input: &PlanInput<'_>, plan: &ChunkPlan, target: ModuleId) -> Option<ModuleExplanation> {
+pub fn explain(
+    input: &PlanInput<'_>,
+    plan: &ChunkPlan,
+    target: ModuleId,
+) -> Option<ModuleExplanation> {
     let (chunk, stubbed) = plan.chunks.iter().find_map(|c| {
         if c.modules.contains(&target) {
             Some((c, false))

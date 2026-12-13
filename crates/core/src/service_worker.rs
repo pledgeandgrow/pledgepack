@@ -230,11 +230,9 @@ pub fn safe_pattern_source(pattern: &str) -> Result<String, String> {
                 let is_quantifier = c != b'?' || i == 0 || !matches!(bytes[i - 1], b'(');
                 if is_quantifier {
                     if after_group {
-                        return Err(
-                            "a quantified group may not contain a quantifier or `|` \
+                        return Err("a quantified group may not contain a quantifier or `|` \
                              (nested quantifiers backtrack exponentially)"
-                                .into(),
-                        );
+                            .into());
                     }
                     if let Some(top) = stack.last_mut() {
                         *top = true;
@@ -497,7 +495,11 @@ mod tests {
             "(abc)+",
             "a{2,5}b",
         ] {
-            assert!(safe_pattern_source(ok).is_ok(), "{ok}: {:?}", safe_pattern_source(ok));
+            assert!(
+                safe_pattern_source(ok).is_ok(),
+                "{ok}: {:?}",
+                safe_pattern_source(ok)
+            );
         }
         for bad in [
             "(a+)+$",

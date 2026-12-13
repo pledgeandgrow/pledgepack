@@ -85,7 +85,10 @@ fn release_build_time_job_tracks_a_15_minute_limit() {
     let ci = read(".github/workflows/ci.yml");
     let block = job(&ci, "release-build-time");
     assert_blocking(&block, "release-build-time");
-    assert!(block.contains("bash scripts/timed.sh --max-seconds 900"), "{block}");
+    assert!(
+        block.contains("bash scripts/timed.sh --max-seconds 900"),
+        "{block}"
+    );
     assert!(
         block.contains("cargo build --release --locked -p pledgepack-cli"),
         "{block}"
@@ -94,7 +97,16 @@ fn release_build_time_job_tracks_a_15_minute_limit() {
     assert!(!block.contains("rust-cache"), "{block}");
     // The script itself: over the limit is a failure (exit 3), under is not.
     if let Some(o) = bash(
-        &["scripts/timed.sh", "--max-seconds", "0", "--label", "t", "--", "sleep", "2"],
+        &[
+            "scripts/timed.sh",
+            "--max-seconds",
+            "0",
+            "--label",
+            "t",
+            "--",
+            "sleep",
+            "2",
+        ],
         "timed.sh",
     ) {
         assert_eq!(o.status.code(), Some(3), "{o:?}");
@@ -124,7 +136,10 @@ fn cross_os_output_job_compares_three_oses() {
     let cmp = job(&ci, "cross-os-output-compare");
     assert_blocking(&cmp, "cross-os-output-compare");
     assert!(cmp.contains("needs: cross-os-output"), "{cmp}");
-    assert!(cmp.contains("for os in macos-latest windows-latest"), "{cmp}");
+    assert!(
+        cmp.contains("for os in macos-latest windows-latest"),
+        "{cmp}"
+    );
     assert!(cmp.contains("diff -u") && cmp.contains("status=1"), "{cmp}");
 }
 
@@ -135,17 +150,33 @@ fn reproducible_jobs_build_twice_on_two_oses() {
     let ci = read(".github/workflows/ci.yml");
     let build = job(&ci, "reproducible");
     assert_blocking(&build, "reproducible");
-    assert!(build.contains("os: [ubuntu-latest, windows-latest]"), "{build}");
-    assert!(build.contains("repro/run1") && build.contains("repro/run2"), "{build}");
-    assert!(build.contains("verify-dist repro/run1 --against repro/run2"), "{build}");
+    assert!(
+        build.contains("os: [ubuntu-latest, windows-latest]"),
+        "{build}"
+    );
+    assert!(
+        build.contains("repro/run1") && build.contains("repro/run2"),
+        "{build}"
+    );
+    assert!(
+        build.contains("verify-dist repro/run1 --against repro/run2"),
+        "{build}"
+    );
     // The fixture builds with its policy; `.pledge/` is ignored elsewhere,
     // so the file must stay tracked (it was missing before 2026-12-13).
     let tracked = Command::new("git")
         .current_dir(repo_root())
-        .args(["ls-files", "--error-unmatch", "tests/fixtures/repro/.pledge/build-policy.json"])
+        .args([
+            "ls-files",
+            "--error-unmatch",
+            "tests/fixtures/repro/.pledge/build-policy.json",
+        ])
         .output();
     if let Ok(o) = tracked {
-        assert!(o.status.success(), "tests/fixtures/repro/.pledge/build-policy.json is not tracked");
+        assert!(
+            o.status.success(),
+            "tests/fixtures/repro/.pledge/build-policy.json is not tracked"
+        );
     }
     let cmp = job(&ci, "reproducible-compare");
     assert_blocking(&cmp, "reproducible-compare");
@@ -213,7 +244,10 @@ fn verify_default_template_job_runs_on_every_pull_request() {
     let block = job(&ci, "verify-default-template");
     assert_blocking(&block, "verify-default-template");
     assert!(block.contains("repository: ${{ github.repository_owner }}/pledgejs"));
-    assert!(block.contains("node scripts/verify-default-template.mjs"), "{block}");
+    assert!(
+        block.contains("node scripts/verify-default-template.mjs"),
+        "{block}"
+    );
     let script = read("scripts/verify-default-template.mjs");
     for needle in [
         "template: 'default'",
@@ -222,7 +256,10 @@ fn verify_default_template_job_runs_on_every_pull_request() {
         "warm: caches kept",
         "tampered.code === 1",
     ] {
-        assert!(script.contains(needle), "verify-default-template.mjs lacks {needle}");
+        assert!(
+            script.contains(needle),
+            "verify-default-template.mjs lacks {needle}"
+        );
     }
 }
 
@@ -310,11 +347,9 @@ fn vet_problems(lock: &str, config: &str, audits: &str) -> Vec<String> {
                         .insert(v.to_string());
                 }
                 (None, Some(d)) => match d.split_once("->") {
-                    Some((from, to)) => deltas.push((
-                        name.clone(),
-                        from.trim().to_string(),
-                        to.trim().to_string(),
-                    )),
+                    Some((from, to)) => {
+                        deltas.push((name.clone(), from.trim().to_string(), to.trim().to_string()))
+                    }
                     None => problems.push(format!("audit of {name}: bad delta {d:?}")),
                 },
                 _ => problems.push(format!(
@@ -411,11 +446,16 @@ notes = "Read the diff: one bounds check added."
     // Without the audit, the bumped crate is unreviewed.
     let p = vet_problems(lock, config, "[audits]\n");
     assert!(
-        p.iter().any(|m| m.starts_with("a@1.0.1 is in Cargo.lock but neither")),
+        p.iter()
+            .any(|m| m.starts_with("a@1.0.1 is in Cargo.lock but neither")),
         "{p:?}"
     );
     // An audit without notes does not count.
-    let p = vet_problems(lock, config, &delta.replace("notes = \"Read the diff: one bounds check added.\"", ""));
+    let p = vet_problems(
+        lock,
+        config,
+        &delta.replace("notes = \"Read the diff: one bounds check added.\"", ""),
+    );
     assert!(p.iter().any(|m| m.contains("needs `who`")), "{p:?}");
     // A path (workspace) package needs nothing.
     assert!(!p.iter().any(|m| m.contains("local")), "{p:?}");
@@ -454,8 +494,14 @@ fn vet_job_runs_the_supply_chain_gate() {
     let ci = read(".github/workflows/ci.yml");
     let block = job(&ci, "vet");
     assert_blocking(&block, "vet");
-    assert!(block.contains("--test repo_gates -- supply_chain every_locked_crate"), "{block}");
-    assert!(block.contains("check advisories bans licenses sources"), "{block}");
+    assert!(
+        block.contains("--test repo_gates -- supply_chain every_locked_crate"),
+        "{block}"
+    );
+    assert!(
+        block.contains("check advisories bans licenses sources"),
+        "{block}"
+    );
 }
 
 // ── ROADMAP-2 goal 196: Contract v3 golden files, byte for byte ──────────
@@ -471,12 +517,22 @@ fn contract_v3_golden_files_match_their_pins() {
     for line in sums.lines().filter(|l| !l.trim().is_empty()) {
         let (want, name) = line.split_once("  ").expect("`<sha256>  <file>`");
         let bytes = std::fs::read(dir.join(name)).unwrap();
-        assert!(!bytes.contains(&b'\r'), "{name} has CR bytes in this checkout");
+        assert!(
+            !bytes.contains(&b'\r'),
+            "{name} has CR bytes in this checkout"
+        );
         assert_eq!(format!("{:x}", Sha256::digest(&bytes)), want, "{name}");
         names.push(name.to_string());
     }
-    for golden in ["build-policy-v2.json", "diagnostics-v2.json", "manifest-v3.json"] {
-        assert!(names.iter().any(|n| n == golden), "SHA256SUMS does not pin {golden}");
+    for golden in [
+        "build-policy-v2.json",
+        "diagnostics-v2.json",
+        "manifest-v3.json",
+    ] {
+        assert!(
+            names.iter().any(|n| n == golden),
+            "SHA256SUMS does not pin {golden}"
+        );
     }
     // pledgejs's copies, when a checkout is next to this one.
     let pledgejs = std::env::var_os("PLEDGEJS_DIR")
@@ -492,12 +548,18 @@ fn contract_v3_golden_files_match_their_pins() {
             );
         }
     } else {
-        eprintln!("no pledgejs checkout at {}; compared the pins only", pledgejs.display());
+        eprintln!(
+            "no pledgejs checkout at {}; compared the pins only",
+            pledgejs.display()
+        );
     }
     let ci = read(".github/workflows/ci.yml");
     let block = job(&ci, "contract-v3-golden");
     assert_blocking(&block, "contract-v3-golden");
-    assert!(block.contains("bash scripts/check-contract-golden.sh pledgejs"), "{block}");
+    assert!(
+        block.contains("bash scripts/check-contract-golden.sh pledgejs"),
+        "{block}"
+    );
 }
 
 // ── ROADMAP-2 goal 199: single-command contributor setup ─────────────────
@@ -537,12 +599,18 @@ fn setup_job_runs_in_a_clean_container() {
 #[test]
 fn weekly_differential_and_bench_jobs_exist() {
     let wf = read(".github/workflows/weekly.yml");
-    assert!(wf.contains("schedule:") && wf.contains("cron:"), "not scheduled");
+    assert!(
+        wf.contains("schedule:") && wf.contains("cron:"),
+        "not scheduled"
+    );
     let diff = job(&wf, "differential");
     assert_blocking(&diff, "differential");
     assert!(diff.contains("node bench/differential/run.mjs"), "{diff}");
     assert!(diff.contains("--gate"), "{diff}");
-    assert!(diff.contains("--ignore-scripts"), "installs must not run scripts");
+    assert!(
+        diff.contains("--ignore-scripts"),
+        "installs must not run scripts"
+    );
     let bench = job(&wf, "bench");
     assert!(bench.contains("node run.mjs"), "{bench}");
     // The triage file parses and every entry carries a decision and a note.

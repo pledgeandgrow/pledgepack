@@ -30,7 +30,11 @@ pub struct MigrationResult {
 /// `pledge migrate`; [`retire_keys`] removes them.
 pub const RETIRED_KEYS: &[(&str, &str, &str)] = &[
     ("federation", "0.6.0", "module federation"),
-    ("graphql", "0.6.0", "GraphQL type generation (`build --codegen`)"),
+    (
+        "graphql",
+        "0.6.0",
+        "GraphQL type generation (`build --codegen`)",
+    ),
 ];
 
 /// Remove [`RETIRED_KEYS`] from the project's JSON config file
@@ -72,7 +76,9 @@ pub fn retire_keys(root: &Path, dry_run: bool) -> Result<Vec<String>> {
     let mut removed = Vec::new();
     for (key, version, what) in RETIRED_KEYS {
         if obj.remove(*key).is_some() {
-            removed.push(format!("removed `{key}` from {name} ({what}, removed in {version})"));
+            removed.push(format!(
+                "removed `{key}` from {name} ({what}, removed in {version})"
+            ));
         }
     }
     if !removed.is_empty() && !dry_run {
@@ -88,12 +94,8 @@ pub fn retire_keys(root: &Path, dry_run: bool) -> Result<Vec<String>> {
 /// `(command, flag, version, what)`. Passing one is an error naming
 /// `pledge migrate` ([`retired_flag_error`]); `migrate` removes it from
 /// `package.json` scripts ([`retire_flags`]).
-pub const RETIRED_FLAGS: &[(&str, &str, &str, &str)] = &[(
-    "build",
-    "--codegen",
-    "0.6.0",
-    "GraphQL type generation",
-)];
+pub const RETIRED_FLAGS: &[(&str, &str, &str, &str)] =
+    &[("build", "--codegen", "0.6.0", "GraphQL type generation")];
 
 /// The error for a command line that passes a [`RETIRED_FLAGS`] flag to its
 /// command, or `None`. `args` excludes the program name.
@@ -139,12 +141,16 @@ fn strip_retired_flags(script: &str) -> Option<String> {
                 let before_ok = *i > 0 && out[..*i].ends_with(char::is_whitespace);
                 let rest = &out[i + flag.len()..];
                 before_ok
-                    && (rest.is_empty() || rest.starts_with(char::is_whitespace) || rest.starts_with('='))
+                    && (rest.is_empty()
+                        || rest.starts_with(char::is_whitespace)
+                        || rest.starts_with('='))
             });
             let Some((i, _)) = found else { break };
             let mut end = i + flag.len();
             if out[end..].starts_with('=') {
-                end += out[end..].find(char::is_whitespace).unwrap_or(out.len() - end);
+                end += out[end..]
+                    .find(char::is_whitespace)
+                    .unwrap_or(out.len() - end);
             }
             let start = out[..i].trim_end_matches(char::is_whitespace).len();
             out.replace_range(start..end, "");
@@ -206,7 +212,9 @@ pub fn rename_legacy_config(root: &Path, dry_run: bool) -> Result<Vec<String>> {
             continue;
         }
         if to.exists() {
-            lines.push(format!("kept {old}: {new} already exists — merge them by hand"));
+            lines.push(format!(
+                "kept {old}: {new} already exists — merge them by hand"
+            ));
             continue;
         }
         if !dry_run {
@@ -1253,7 +1261,9 @@ module.exports = {
                 "pledge.json",
                 &format!(r#"{{ "entry": ["src/main.ts"], "{key}": {{ "x": 1 }} }}"#),
             )]);
-            let err = crate::config::PledgeConfig::load(dir.path()).unwrap_err().to_string();
+            let err = crate::config::PledgeConfig::load(dir.path())
+                .unwrap_err()
+                .to_string();
             assert!(err.contains(key) && err.contains("pledge migrate"), "{err}");
             assert!(err.contains(version), "{err}");
             // Dry run reports and writes nothing.
@@ -1267,7 +1277,10 @@ module.exports = {
             assert!(dir.path().join("pledge.json.bak").exists());
         }
         // A TS config is not rewritten; the user is told to edit it.
-        let dir = project(&[("pledge.config.ts", "export default { graphql: { schema: 'x' } }")]);
+        let dir = project(&[(
+            "pledge.config.ts",
+            "export default { graphql: { schema: 'x' } }",
+        )]);
         let err = retire_keys(dir.path(), false).unwrap_err().to_string();
         assert!(err.contains("graphql") && err.contains("by hand"), "{err}");
     }

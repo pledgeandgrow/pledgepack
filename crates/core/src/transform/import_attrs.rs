@@ -19,17 +19,26 @@ use std::path::Path;
 
 /// Check every static import/export attribute in `program`. Returns the
 /// rewritten source when a `type: 'css'` import was replaced.
-pub(super) fn apply(program: &Program, source: &str, file_path: &str, root: &Path) -> Result<Option<String>> {
+pub(super) fn apply(
+    program: &Program,
+    source: &str,
+    file_path: &str,
+    root: &Path,
+) -> Result<Option<String>> {
     let display = crate::diagnostics::display_file(file_path, root);
     let mut edits: Vec<(u32, u32, String)> = Vec::new();
     for stmt in &program.body {
         let (with, spec, span) = match stmt {
-            Statement::ImportDeclaration(d) => (d.with_clause.as_deref(), d.source.value.as_str(), d.span),
+            Statement::ImportDeclaration(d) => {
+                (d.with_clause.as_deref(), d.source.value.as_str(), d.span)
+            }
             Statement::ExportNamedDeclaration(d) => match &d.source {
                 Some(s) => (d.with_clause.as_deref(), s.value.as_str(), d.span),
                 None => continue,
             },
-            Statement::ExportAllDeclaration(d) => (d.with_clause.as_deref(), d.source.value.as_str(), d.span),
+            Statement::ExportAllDeclaration(d) => {
+                (d.with_clause.as_deref(), d.source.value.as_str(), d.span)
+            }
             _ => continue,
         };
         let Some(kind) = attribute_type(with, spec, &display)? else {
@@ -51,7 +60,9 @@ pub(super) fn apply(program: &Program, source: &str, file_path: &str, root: &Pat
                     );
                 };
                 let local = match d.specifiers.as_ref().map(|v| v.as_slice()) {
-                    Some([ImportDeclarationSpecifier::ImportDefaultSpecifier(s)]) => s.local.name.as_str(),
+                    Some([ImportDeclarationSpecifier::ImportDefaultSpecifier(s)]) => {
+                        s.local.name.as_str()
+                    }
                     _ => anyhow::bail!(
                         "{display}: `{spec}` with {{ type: 'css' }} must be imported as \
                          `import sheet from '{spec}' with {{ type: 'css' }}` (a CSS module script \
@@ -111,10 +122,7 @@ fn read_css(spec: &str, importer: &str, root: &Path, display: &str) -> Result<St
     let base = if let Some(rest) = path_part.strip_prefix('/') {
         root.join(rest)
     } else if path_part.starts_with("./") || path_part.starts_with("../") {
-        Path::new(importer)
-            .parent()
-            .unwrap_or(root)
-            .join(path_part)
+        Path::new(importer).parent().unwrap_or(root).join(path_part)
     } else {
         anyhow::bail!(
             "{display}: `{spec}` with {{ type: 'css' }} must be a relative or root-relative path"
@@ -158,7 +166,10 @@ mod tests {
         std::fs::write(root.join("src/a.css"), ".x{color:red}").unwrap();
 
         // JSON: allowed on .json, refused elsewhere.
-        assert_eq!(run("import d from './d.json' with { type: 'json' };", root).unwrap(), None);
+        assert_eq!(
+            run("import d from './d.json' with { type: 'json' };", root).unwrap(),
+            None
+        );
         let e = run("import d from './d.ts' with { type: 'json' };", root).unwrap_err();
         assert!(e.to_string().contains("not a .json module"), "{e}");
 
@@ -174,21 +185,48 @@ mod tests {
         assert!(!out.contains("import "), "{out}");
         assert_eq!(out.lines().count(), 2);
         for (src, why) in [
-            ("import { x } from './a.css' with { type: 'css' };", "default export"),
-            ("import s from 'pkg/a.css' with { type: 'css' };", "relative"),
-            ("import s from '../../etc/a.css' with { type: 'css' };", "cannot read"),
-            ("export { default } from './a.css' with { type: 'css' };", "re-exporting"),
+            (
+                "import { x } from './a.css' with { type: 'css' };",
+                "default export",
+            ),
+            (
+                "import s from 'pkg/a.css' with { type: 'css' };",
+                "relative",
+            ),
+            (
+                "import s from '../../etc/a.css' with { type: 'css' };",
+                "cannot read",
+            ),
+            (
+                "export { default } from './a.css' with { type: 'css' };",
+                "re-exporting",
+            ),
         ] {
             let e = run(src, root).unwrap_err().to_string();
             assert!(e.contains(why), "{src}: {e}");
         }
 
         // Unknown types and keys are refused.
-        let e = run("import w from './a.wasm' with { type: 'webassembly' };", root).unwrap_err();
-        assert!(e.to_string().contains("unsupported import attribute type 'webassembly'"), "{e}");
-        let e = run("export * from './d.json' with { type: 'json', integrity: 'x' };", root)
-            .unwrap_err();
-        assert!(e.to_string().contains("unsupported import attribute `integrity`"), "{e}");
+        let e = run(
+            "import w from './a.wasm' with { type: 'webassembly' };",
+            root,
+        )
+        .unwrap_err();
+        assert!(
+            e.to_string()
+                .contains("unsupported import attribute type 'webassembly'"),
+            "{e}"
+        );
+        let e = run(
+            "export * from './d.json' with { type: 'json', integrity: 'x' };",
+            root,
+        )
+        .unwrap_err();
+        assert!(
+            e.to_string()
+                .contains("unsupported import attribute `integrity`"),
+            "{e}"
+        );
         assert_eq!(run("import d from './d.json';", root).unwrap(), None);
     }
 }

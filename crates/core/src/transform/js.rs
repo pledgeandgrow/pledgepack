@@ -91,7 +91,11 @@ fn targets_browser(target: &TargetConfig) -> bool {
 /// 161), as importer-relative specifiers, for dependency discovery. Empty
 /// when there are none or the template is refused (the transform reports
 /// that error).
-pub fn template_import_specifiers(source: &str, file_path: &str, config: &PledgeConfig) -> Vec<String> {
+pub fn template_import_specifiers(
+    source: &str,
+    file_path: &str,
+    config: &PledgeConfig,
+) -> Vec<String> {
     if !source.contains("import(`") && !source.contains("import (`") {
         return Vec::new();
     }
@@ -332,7 +336,11 @@ pub(super) fn transform_js(
     // `optimize.minify: false` keeps production output readable (and is how
     // the mangling suite builds its unmangled reference, goal 131).
     let minify = is_production
-        && config.optimize.as_ref().and_then(|o| o.minify).unwrap_or(true);
+        && config
+            .optimize
+            .as_ref()
+            .and_then(|o| o.minify)
+            .unwrap_or(true);
     if minify {
         // Every bundled module is wrapped in a `__pp.def(key, function(module,
         // exports, require){…})` factory, so its top-level bindings are

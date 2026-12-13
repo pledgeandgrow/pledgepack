@@ -227,9 +227,13 @@ impl<'a> HookRunner<'a> {
     /// `transform`: chained in plugin order. Returns `None` when no plugin
     /// changed the code.
     pub fn transform(&self, code: &str, id: &str) -> Result<Option<CodeResult>> {
-        self.chain_where(BuildHook::Transform, code, id, |i| !self.hooks.is_post(i), |i, current| {
-            self.hooks.transform(i, current, id)
-        })
+        self.chain_where(
+            BuildHook::Transform,
+            code,
+            id,
+            |i| !self.hooks.is_post(i),
+            |i, current| self.hooks.transform(i, current, id),
+        )
     }
 
     /// Whether any plugin has an `enforce: 'post'` `transform`.
@@ -241,9 +245,13 @@ impl<'a> HookRunner<'a> {
     /// `transform` of the `enforce: 'post'` plugins (ROADMAP goal 68), chained
     /// in plugin order over the compiled JavaScript.
     pub fn transform_post(&self, code: &str, id: &str) -> Result<Option<CodeResult>> {
-        self.chain_where(BuildHook::Transform, code, id, |i| self.hooks.is_post(i), |i, current| {
-            self.hooks.transform(i, current, id)
-        })
+        self.chain_where(
+            BuildHook::Transform,
+            code,
+            id,
+            |i| self.hooks.is_post(i),
+            |i, current| self.hooks.transform(i, current, id),
+        )
     }
 
     /// `renderChunk`: chained in plugin order. Returns `None` when no plugin

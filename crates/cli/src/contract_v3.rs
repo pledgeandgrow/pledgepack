@@ -182,7 +182,10 @@ pub fn explain(
     let (entries, deps, keys, vendor) = plan_parts(&e, policy).map_err(|d| {
         anyhow::anyhow!(
             "{}",
-            d.iter().map(|d| d.message.clone()).collect::<Vec<_>>().join("\n")
+            d.iter()
+                .map(|d| d.message.clone())
+                .collect::<Vec<_>>()
+                .join("\n")
         )
     })?;
     let stubbed: HashSet<ModuleId> = optimizer.stubbed_modules().iter().copied().collect();
@@ -211,7 +214,10 @@ pub fn explain(
             )
         })?;
     client_v3::explain(&input, &plan, id).ok_or_else(|| {
-        anyhow::anyhow!("{} is in the graph but in no client chunk", module.display())
+        anyhow::anyhow!(
+            "{} is in the graph but in no client chunk",
+            module.display()
+        )
     })
 }
 
@@ -227,7 +233,11 @@ pub fn render_explanation(x: &client_v3::ModuleExplanation) -> String {
     out.push_str("\n  loaded by:\n");
     for r in &x.reached_by {
         let lazy = if r.lazy { " (lazy)" } else { "" };
-        out.push_str(&format!("    {}{lazy}: {}\n", r.entry, r.chain.join(" -> ")));
+        out.push_str(&format!(
+            "    {}{lazy}: {}\n",
+            r.entry,
+            r.chain.join(" -> ")
+        ));
     }
     out
 }
@@ -434,7 +444,9 @@ pub fn build(b: V3Build<'_>) -> Result<V3Summary> {
         let mut rank: HashMap<ModuleId, usize> = HashMap::new();
         let mut visited: HashSet<ModuleId> = HashSet::new();
         for id in ids {
-            let Some(&m) = entry_mods.get(id) else { continue };
+            let Some(&m) = entry_mods.get(id) else {
+                continue;
+            };
             // Iterative post-order DFS over static imports in source order.
             let mut stack: Vec<(ModuleId, usize)> = Vec::new();
             if visited.insert(m) {

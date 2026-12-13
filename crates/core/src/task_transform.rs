@@ -1382,7 +1382,11 @@ pub(crate) fn scan_worker_specifiers(source: &str) -> Vec<String> {
 /// The source a transform task is keyed by: the module source plus the
 /// inputs its transform reads from other files (CSS-type imports, the
 /// files a template `import()` expands to; goals 160/161).
-fn keyed_source<'a>(source: &'a str, file_path: &str, config: &PledgeConfig) -> std::borrow::Cow<'a, str> {
+fn keyed_source<'a>(
+    source: &'a str,
+    file_path: &str,
+    config: &PledgeConfig,
+) -> std::borrow::Cow<'a, str> {
     let extra = crate::transform::derived_inputs(source, file_path, config);
     if extra.is_empty() {
         std::borrow::Cow::Borrowed(source)

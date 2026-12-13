@@ -34,9 +34,14 @@ fn fixture(n: usize) -> (Graph, HashMap<ModuleId, ResolvedModule>, ModuleId) {
     for i in 0..n {
         let mut src = String::new();
         if i > 0 {
-            src.push_str(&format!("import {{ used{p} }} from './leaf{p}';\n", p = i / 2));
+            src.push_str(&format!(
+                "import {{ used{p} }} from './leaf{p}';\n",
+                p = i / 2
+            ));
         }
-        src.push_str(&format!("export const used{i} = {i};\nexport const dead{i} = 'dead';\n"));
+        src.push_str(&format!(
+            "export const used{i} = {i};\nexport const dead{i} = 'dead';\n"
+        ));
         if i > 0 {
             src.push_str(&format!("console.log(used{});\n", i / 2));
         }
@@ -49,7 +54,9 @@ fn fixture(n: usize) -> (Graph, HashMap<ModuleId, ResolvedModule>, ModuleId) {
     for b in 0..n.div_ceil(10) {
         let mut src = String::new();
         for i in b * 10..((b + 1) * 10).min(n) {
-            src.push_str(&format!("export {{ used{i}, dead{i} }} from './leaf{i}';\n"));
+            src.push_str(&format!(
+                "export {{ used{i}, dead{i} }} from './leaf{i}';\n"
+            ));
         }
         let id = add(format!("/p/src/barrel{b}.js"), src);
         for leaf in &leaves[b * 10..((b + 1) * 10).min(n)] {
@@ -59,7 +66,10 @@ fn fixture(n: usize) -> (Graph, HashMap<ModuleId, ResolvedModule>, ModuleId) {
     }
     let mut entry_src = String::new();
     for (b, _) in barrels.iter().enumerate() {
-        entry_src.push_str(&format!("import {{ used{i} }} from './barrel{b}';\nconsole.log(used{i});\n", i = b * 10));
+        entry_src.push_str(&format!(
+            "import {{ used{i} }} from './barrel{b}';\nconsole.log(used{i});\n",
+            i = b * 10
+        ));
     }
     let entry = add("/p/src/entry.js".to_string(), entry_src);
     for b in &barrels {
@@ -89,5 +99,8 @@ fn export_demand_grows_linearly() {
     let large = demand_time(5000);
     let ratio = large.as_secs_f64() / small.as_secs_f64().max(1e-6);
     eprintln!("export demand: {small:?} → {large:?} for 10× the modules (×{ratio:.1}, limit ×25)");
-    assert!(ratio < 25.0, "export-demand analysis grew ×{ratio:.1} for 10× the modules: quadratic?");
+    assert!(
+        ratio < 25.0,
+        "export-demand analysis grew ×{ratio:.1} for 10× the modules: quadratic?"
+    );
 }

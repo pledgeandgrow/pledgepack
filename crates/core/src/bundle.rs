@@ -219,7 +219,12 @@ pub fn runtime_prelude_v3(server: bool, lazy: bool) -> String {
 /// [`runtime_prelude_v3`], also dropping `P.reqa` when no module is
 /// asynchronous (goal 157) and `P.dn`/`P.ns` when no module imports a
 /// namespace or a Node-interop default (goal 156).
-pub fn runtime_prelude_v3_with(server: bool, lazy: bool, asynchronous: bool, interop: bool) -> String {
+pub fn runtime_prelude_v3_with(
+    server: bool,
+    lazy: bool,
+    asynchronous: bool,
+    interop: bool,
+) -> String {
     let mut s = RUNTIME_PRELUDE_V3.to_string();
     let cut = |s: &mut String, from: &str, to_incl: &str| {
         if let Some(a) = s.find(from)
@@ -535,7 +540,10 @@ impl<'a> Positions<'a> {
 
     fn to_byte(&self, line: usize, col16: usize) -> Option<usize> {
         let start = *self.line_starts.get(line)?;
-        let end = self.line_starts.get(line + 1).map_or(self.text.len(), |e| e - 1);
+        let end = self
+            .line_starts
+            .get(line + 1)
+            .map_or(self.text.len(), |e| e - 1);
         let mut units = 0;
         for (i, c) in self.text[start..end].char_indices() {
             if units >= col16 {
@@ -605,7 +613,9 @@ pub fn remap_source_map(map: &str, before: &str, lowered: &Lowered) -> Option<St
     }
     let mut moved: Vec<(usize, usize, Vec<i64>)> = Vec::with_capacity(segs.len());
     for (line, col, rest) in segs {
-        let Some(b) = src.to_byte(line, col) else { continue };
+        let Some(b) = src.to_byte(line, col) else {
+            continue;
+        };
         let Some(nb) = translate(b) else { continue };
         let (nl, nc) = dst.to_line_col(nb);
         moved.push((nl, nc, rest));
@@ -798,7 +808,13 @@ where
     R: FnMut(&str) -> SpecResolution,
     S: FnMut(&str, &SpecResolution) -> bool,
 {
-    lower_module_with(code, resolve, is_same_chunk, keep_exports, &LowerOptions::default())
+    lower_module_with(
+        code,
+        resolve,
+        is_same_chunk,
+        keep_exports,
+        &LowerOptions::default(),
+    )
 }
 
 /// Per-module lowering options (ROADMAP-2 goals 156, 157).
@@ -901,7 +917,9 @@ where
         let mut ref_edits: Vec<Edit> = Vec::new();
         let mut n = 0usize;
         for stmt in &program.body {
-            let Statement::ImportDeclaration(d) = stmt else { continue };
+            let Statement::ImportDeclaration(d) = stmt else {
+                continue;
+            };
             if d.import_kind == ImportOrExportKind::Type {
                 continue;
             }
@@ -974,7 +992,9 @@ where
                     }
                 };
                 import_access.insert(local.name.to_string(), access.clone());
-                let Some(symbol) = local.symbol_id.get() else { continue };
+                let Some(symbol) = local.symbol_id.get() else {
+                    continue;
+                };
                 for &rid in scoping.get_resolved_reference_ids(symbol) {
                     let node_id = scoping.get_reference(rid).node_id();
                     let oxc::ast::AstKind::IdentifierReference(ident) = nodes.kind(node_id) else {
@@ -990,7 +1010,9 @@ where
                         oxc::ast::AstKind::CallExpression(c) if c.callee.span() == span => {
                             format!("(0,{access})")
                         }
-                        oxc::ast::AstKind::TaggedTemplateExpression(tt) if tt.tag.span() == span => {
+                        oxc::ast::AstKind::TaggedTemplateExpression(tt)
+                            if tt.tag.span() == span =>
+                        {
                             format!("(0,{access})")
                         }
                         _ => access.clone(),
@@ -1060,10 +1082,7 @@ where
                     };
                     match &d.exported {
                         None => format!("__pp.star(exports,{req});"),
-                        Some(name) => format!(
-                            "exports[{}]={req};",
-                            js_str(&export_key(name))
-                        ),
+                        Some(name) => format!("exports[{}]={req};", js_str(&export_key(name))),
                     }
                 };
                 stmt_edits.push(Edit {
@@ -1159,7 +1178,11 @@ where
                             }
                         }
                     }
-                    let out = if droppable { Out::Drop } else { Out::wrap("", "") };
+                    let out = if droppable {
+                        Out::Drop
+                    } else {
+                        Out::wrap("", "")
+                    };
                     out.push(&mut stmt_edits, d.span, decl.span());
                 } else {
                     // export { a, b as c } — no source, no declaration.
@@ -1268,7 +1291,6 @@ where
                     ),
                 };
                 out.push(&mut stmt_edits, span, inner_span);
-
             }
 
             _ => {}
@@ -1302,13 +1324,18 @@ where
     if is_esm {
         // `module.esm` tells interop helpers this is real ESM, not CommonJS
         // that sets `__esModule` (goal 156).
-        prologue.push_str("Object.defineProperty(exports,\"__esModule\",{value:!0});module.esm=!0;\n");
+        prologue
+            .push_str("Object.defineProperty(exports,\"__esModule\",{value:!0});module.esm=!0;\n");
     }
     if let Some(live) = &live_block {
         prologue.push_str(live);
         prologue.push('\n');
     }
-    for imp in import_starts.iter().chain(&import_awaits).chain(&import_binds) {
+    for imp in import_starts
+        .iter()
+        .chain(&import_awaits)
+        .chain(&import_binds)
+    {
         prologue.push_str(imp);
         prologue.push('\n');
     }
@@ -1337,7 +1364,12 @@ pub fn needs_interop_helpers(code: &str, node_interop: bool) -> bool {
     while let Some(i) = code[from..].find("import") {
         let at = from + i;
         from = at + 6;
-        if at > 0 && (b[at - 1].is_ascii_alphanumeric() || b[at - 1] == b'_' || b[at - 1] == b'$' || b[at - 1] == b'.') {
+        if at > 0
+            && (b[at - 1].is_ascii_alphanumeric()
+                || b[at - 1] == b'_'
+                || b[at - 1] == b'$'
+                || b[at - 1] == b'.')
+        {
             continue;
         }
         let rest = code[at + 6..].trim_start();
@@ -1345,7 +1377,10 @@ pub fn needs_interop_helpers(code: &str, node_interop: bool) -> bool {
             Some(b'*') => return true,
             Some(c) if node_interop && (c.is_ascii_alphabetic() || *c == b'_' || *c == b'$') => {
                 // `import x from` / `import x, {…} from` (not `import type`)
-                let word: String = rest.chars().take_while(|c| c.is_alphanumeric() || *c == '_' || *c == '$').collect();
+                let word: String = rest
+                    .chars()
+                    .take_while(|c| c.is_alphanumeric() || *c == '_' || *c == '$')
+                    .collect();
                 if word != "type" && word != "from" {
                     return true;
                 }
@@ -1363,8 +1398,9 @@ pub fn needs_interop_helpers(code: &str, node_interop: bool) -> bool {
 /// parse.
 pub fn async_scan(code: &str) -> (bool, Vec<String>) {
     let allocator = Allocator::default();
-    let ParserReturn { program, panicked, .. } =
-        Parser::new(&allocator, code, SourceType::mjs()).parse();
+    let ParserReturn {
+        program, panicked, ..
+    } = Parser::new(&allocator, code, SourceType::mjs()).parse();
     if panicked {
         return (false, Vec::new());
     }
@@ -1647,11 +1683,20 @@ mod tests {
         .len();
         assert!(min < 512, "{min} bytes brotli");
         let small = runtime_prelude_v3_with(false, false, false, false);
-        assert!(!small.contains("P.reqa") && !small.contains("P.ns=") && !small.contains("P.dn="), "{small}");
-        assert!(oxc::parser::Parser::new(&oxc::allocator::Allocator::default(), &small, oxc::span::SourceType::mjs())
+        assert!(
+            !small.contains("P.reqa") && !small.contains("P.ns=") && !small.contains("P.dn="),
+            "{small}"
+        );
+        assert!(
+            oxc::parser::Parser::new(
+                &oxc::allocator::Allocator::default(),
+                &small,
+                oxc::span::SourceType::mjs()
+            )
             .parse()
             .diagnostics
-            .is_empty());
+            .is_empty()
+        );
     }
 
     #[test]
@@ -1662,9 +1707,21 @@ mod tests {
         let out = apply_edits(
             code,
             vec![
-                Edit { start: a, end: a + 1, text: "(0,__pp_i0.a)".into() },
-                Edit { start, end: code.len() as u32, text: String::new() },
-                Edit { start: code.len() as u32, end: code.len() as u32, text: ";x".into() },
+                Edit {
+                    start: a,
+                    end: a + 1,
+                    text: "(0,__pp_i0.a)".into(),
+                },
+                Edit {
+                    start,
+                    end: code.len() as u32,
+                    text: String::new(),
+                },
+                Edit {
+                    start: code.len() as u32,
+                    end: code.len() as u32,
+                    text: ";x".into(),
+                },
             ],
         );
         assert_eq!(out, "function b(){return 1};x");

@@ -84,7 +84,10 @@ await new Promise(r => setTimeout(r, 300));
 
 /// The program's output when Node runs the sources directly.
 fn node_reference(dir: &Path, entry: &str) -> String {
-    let o = run(Command::new("node").arg(entry).current_dir(dir), "node (reference)");
+    let o = run(
+        Command::new("node").arg(entry).current_dir(dir),
+        "node (reference)",
+    );
     assert!(o.status.success(), "reference run failed:\n{}", text(&o));
     String::from_utf8_lossy(&o.stdout).replace("\r\n", "\n")
 }
@@ -116,10 +119,17 @@ fn built_output(dir: &Path, mode: &str) -> String {
     assert!(b.status.success(), "build ({mode}) failed:\n{}", text(&b));
     std::fs::write(out.join("_run.mjs"), HARNESS).unwrap();
     let o = run(
-        Command::new("node").arg(out.join("_run.mjs")).arg(&out).current_dir(&out),
+        Command::new("node")
+            .arg(out.join("_run.mjs"))
+            .arg(&out)
+            .current_dir(&out),
         "node (built)",
     );
-    assert!(o.status.success(), "built ({mode}) program failed:\n{}", text(&o));
+    assert!(
+        o.status.success(),
+        "built ({mode}) program failed:\n{}",
+        text(&o)
+    );
     String::from_utf8_lossy(&o.stdout).replace("\r\n", "\n")
 }
 
@@ -127,7 +137,11 @@ fn built_output(dir: &Path, mode: &str) -> String {
 fn case(files: &[(&str, &str)]) -> tempfile::TempDir {
     let t = tempfile::tempdir().unwrap();
     let r = t.path();
-    write(r, "package.json", r#"{"name":"case","private":true,"type":"module"}"#);
+    write(
+        r,
+        "package.json",
+        r#"{"name":"case","private":true,"type":"module"}"#,
+    );
     write(
         r,
         "index.html",
@@ -149,7 +163,10 @@ fn assert_conforms(name: &str, files: &[(&str, &str)]) {
 fn assert_conforms_in(name: &str, files: &[(&str, &str)], modes: &[&str]) {
     let t = case(files);
     let want = node_reference(t.path(), "src/main.js");
-    assert!(!want.trim().is_empty(), "{name}: the reference printed nothing");
+    assert!(
+        !want.trim().is_empty(),
+        "{name}: the reference printed nothing"
+    );
     for &mode in modes {
         let got = built_output(t.path(), mode);
         assert_eq!(got, want, "{name}: {mode} build differs from Node");
@@ -169,9 +186,18 @@ fn esm_cycles_and_top_level_await_match_node_order() {
     assert_conforms(
         "cycle",
         &[
-            ("src/main.js", "import { a, readB } from './a.js';\nconsole.log('main', a, readB());\n"),
-            ("src/a.js", "import { b, readA } from './b.js';\nconsole.log('a eval', b);\nexport const a = 'A';\nexport const readB = () => b + readA();\n"),
-            ("src/b.js", "import { a } from './a.js';\nconsole.log('b eval');\nexport const b = 'B';\nexport function readA() { return a; }\n"),
+            (
+                "src/main.js",
+                "import { a, readB } from './a.js';\nconsole.log('main', a, readB());\n",
+            ),
+            (
+                "src/a.js",
+                "import { b, readA } from './b.js';\nconsole.log('a eval', b);\nexport const a = 'A';\nexport const readB = () => b + readA();\n",
+            ),
+            (
+                "src/b.js",
+                "import { a } from './a.js';\nconsole.log('b eval');\nexport const b = 'B';\nexport function readA() { return a; }\n",
+            ),
         ],
     );
     // Hoisted function declarations are callable across the cycle before
@@ -180,8 +206,14 @@ fn esm_cycles_and_top_level_await_match_node_order() {
         "cycle-hoisting",
         &[
             ("src/main.js", "import './x.js';\nconsole.log('main');\n"),
-            ("src/x.js", "import { y } from './y.js';\nexport function x() { return 'x()'; }\nconsole.log('x eval', y());\n"),
-            ("src/y.js", "import { x } from './x.js';\nexport function y() { return 'y()'; }\nconsole.log('y eval', x());\n"),
+            (
+                "src/x.js",
+                "import { y } from './y.js';\nexport function x() { return 'x()'; }\nconsole.log('x eval', y());\n",
+            ),
+            (
+                "src/y.js",
+                "import { x } from './x.js';\nexport function y() { return 'y()'; }\nconsole.log('y eval', x());\n",
+            ),
         ],
     );
     // Top-level await: a sibling that does not depend on the awaiting
@@ -189,8 +221,14 @@ fn esm_cycles_and_top_level_await_match_node_order() {
     assert_conforms(
         "tla-siblings",
         &[
-            ("src/main.js", "import { v } from './slow.js';\nimport './fast.js';\nconsole.log('main', v);\n"),
-            ("src/slow.js", "console.log('slow start');\nawait Promise.resolve();\nconsole.log('slow end');\nexport const v = 42;\n"),
+            (
+                "src/main.js",
+                "import { v } from './slow.js';\nimport './fast.js';\nconsole.log('main', v);\n",
+            ),
+            (
+                "src/slow.js",
+                "console.log('slow start');\nawait Promise.resolve();\nconsole.log('slow end');\nexport const v = 42;\n",
+            ),
             ("src/fast.js", "console.log('fast');\n"),
         ],
     );
@@ -199,9 +237,18 @@ fn esm_cycles_and_top_level_await_match_node_order() {
     assert_conforms(
         "tla-chain",
         &[
-            ("src/main.js", "import { total } from './sum.js';\nconsole.log('main', total);\n"),
-            ("src/sum.js", "import { base } from './base.js';\nconst more = await new Promise((r) => setTimeout(() => r(2), 5));\nexport const total = base + more;\nconsole.log('sum', total);\n"),
-            ("src/base.js", "console.log('base');\nexport const base = 40;\n"),
+            (
+                "src/main.js",
+                "import { total } from './sum.js';\nconsole.log('main', total);\n",
+            ),
+            (
+                "src/sum.js",
+                "import { base } from './base.js';\nconst more = await new Promise((r) => setTimeout(() => r(2), 5));\nexport const total = base + more;\nconsole.log('sum', total);\n",
+            ),
+            (
+                "src/base.js",
+                "console.log('base');\nexport const base = 40;\n",
+            ),
         ],
     );
 }
@@ -230,7 +277,10 @@ console.log('__esModule default', typeof esm, esm.default, esm.x, esmNs.x);
 console.log('reassigned', again.kind, again.n);
 "#,
             ),
-            ("src/fn.cjs", "module.exports = function () { return 'called'; };\n"),
+            (
+                "src/fn.cjs",
+                "module.exports = function () { return 'called'; };\n",
+            ),
             ("src/named.cjs", "exports.a = 1;\nexports.b = 'two';\n"),
             (
                 "src/esmodule.cjs",
@@ -348,7 +398,9 @@ fn req_stmt(kind: &Req, target: usize) -> String {
             "exports.t{target} = process.env.NODE_ENV === 'production' ? require({spec}).id : 'dev';\n"
         ),
         Req::RuntimeFlag => format!("if (globalThis.__flag) {{ require({spec}); }}\n"),
-        Req::TryCatch => format!("try {{ require({spec}); }} catch (e) {{ console.log('missing', {spec}); }}\n"),
+        Req::TryCatch => {
+            format!("try {{ require({spec}); }} catch (e) {{ console.log('missing', {spec}); }}\n")
+        }
         Req::Lazy => format!("exports.lazy{target} = () => require({spec}).id;\n"),
         Req::MentionOnly => format!("exports.name{target} = {spec};\n"),
     }
@@ -380,7 +432,10 @@ fn require_pruning_never_drops_a_live_dependency() {
     // print exactly what Node prints for the sources with
     // NODE_ENV=production — a pruned live require shows up as
     // "cannot find module" or a missing line.
-    let cases = std::env::var("PLEDGE_PROPTEST_CASES").ok().and_then(|v| v.parse().ok()).unwrap_or(16);
+    let cases = std::env::var("PLEDGE_PROPTEST_CASES")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(16);
     let mut runner = proptest::test_runner::TestRunner::new(ProptestConfig {
         cases,
         failure_persistence: None,
