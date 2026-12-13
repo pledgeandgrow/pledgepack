@@ -856,6 +856,16 @@ async fn run() -> Result<()> {
         .with_writer(redact::RedactingMakeWriter)
         .init();
 
+    // ROADMAP-2 goal 197: a flag removed since 0.5.0 is refused with a
+    // pointer to `pledge migrate` instead of clap's generic error.
+    let raw_args: Vec<String> = std::env::args_os()
+        .skip(1)
+        .map(|a| a.to_string_lossy().into_owned())
+        .collect();
+    if let Some(msg) = pledgepack_core::migrate::retired_flag_error(&raw_args) {
+        eprintln!("error: {msg}");
+        std::process::exit(2);
+    }
     let cli = Cli::parse();
     // Goal 147: `build --profile=<file>` records the build phases; the
     // trace is written when the command ends, also when it fails.
@@ -890,6 +900,10 @@ async fn run() -> Result<()> {
             retired_keys += 1;
         }
         for line in pledgepack_core::migrate::retire_keys(&root_path, *dry_run)? {
+            println!("  \x1b[32m✓\x1b[0m {line}");
+            retired_keys += 1;
+        }
+        for line in pledgepack_core::migrate::retire_flags(&root_path, *dry_run)? {
             println!("  \x1b[32m✓\x1b[0m {line}");
             retired_keys += 1;
         }

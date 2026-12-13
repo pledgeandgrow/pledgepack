@@ -427,9 +427,22 @@ fn removed_config_keys_fail_until_migrate_removes_them() {
     assert!(out.contains("removed `federation`"), "{out}");
     let o = pledge(r, &["build"]);
     assert!(o.status.success(), "{}", text(&o));
-    // `--codegen` is gone with GraphQL type generation.
+    // `--codegen` is gone with GraphQL type generation: refused with a
+    // pointer to `migrate`, which removes it from package.json scripts
+    // (ROADMAP-2 goal 197).
     let o = pledge(r, &["build", "--codegen"]);
     assert_eq!(o.status.code(), Some(2), "{}", text(&o));
+    assert!(text(&o).contains("pledge migrate"), "{}", text(&o));
+    write(
+        r,
+        "package.json",
+        "{\"name\":\"a\",\"scripts\":{\"build\":\"pledge build --codegen\"}}\n",
+    );
+    let o = pledge(r, &["migrate"]);
+    assert!(o.status.success(), "{}", text(&o));
+    assert!(text(&o).contains("`pledge build --codegen` → `pledge build`"), "{}", text(&o));
+    let pkg = std::fs::read_to_string(r.join("package.json")).unwrap();
+    assert_eq!(pkg, "{\"name\":\"a\",\"scripts\":{\"build\":\"pledge build\"}}\n");
 }
 
 /// ROADMAP-2 goal 195: a forced panic writes a crash report with no
