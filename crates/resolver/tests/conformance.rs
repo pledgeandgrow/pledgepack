@@ -575,3 +575,258 @@ fn browser_field_string_replaces_entry_only_in_browser() {
         "node.js"
     ));
 }
+
+// ── browser field: esbuild compatibility (ROADMAP-2 goal 155) ───────
+
+fn browser_resolver(root: &Path) -> Resolver {
+    resolver_with_context(
+        root,
+        ResolveContext {
+            runtime: ResolveRuntime::Browser,
+            module_type: ResolveModuleType::Esm,
+        },
+    )
+}
+
+fn node_resolver(root: &Path) -> Resolver {
+    resolver_with_context(
+        root,
+        ResolveContext {
+            runtime: ResolveRuntime::Node,
+            module_type: ResolveModuleType::Cjs,
+        },
+    )
+}
+
+#[test]
+fn browser_map_false_turns_bare_and_file_imports_into_the_empty_module() {
+    // postcss 8: `"browser": {"path": false, "source-map-js": false,
+    // "./lib/terminal-highlight": false}`.
+    let (_d, root) = setup();
+    let pkg = root.join("node_modules/pc");
+    w(
+        &pkg.join("package.json"),
+        r#"{"main":"./lib/pc.js","browser":{"./lib/terminal-highlight":false,"source-map-js":false,"path":false}}"#,
+    );
+    w(&pkg.join("lib/pc.js"), "");
+    w(&pkg.join("lib/terminal-highlight.js"), "");
+    w(&root.join("node_modules/source-map-js/index.js"), "");
+    let importer = pkg.join("lib/pc.js");
+
+    let b = browser_resolver(&root);
+    for spec in [
+        "source-map-js",
+        "./terminal-highlight",
+        "./terminal-highlight.js",
+    ] {
+        let r = b.resolve(spec, &importer).unwrap();
+        assert!(
+            pledgepack_resolver::is_browser_disabled_module(&r),
+            "{spec} → {}",
+            r.display()
+        );
+    }
+    // A builtin name listed as false is the empty module, not external.
+    let path = b
+        .resolve_browser_builtin("path", &importer)
+        .unwrap()
+        .unwrap();
+    assert!(pledgepack_resolver::is_browser_disabled_module(&path));
+
+    // Server (Node) builds ignore the map.
+    let n = node_resolver(&root);
+    assert!(ends_with(
+        &n.resolve("source-map-js", &importer).unwrap(),
+        "source-map-js/index.js"
+    ));
+    assert!(ends_with(
+        &n.resolve("./terminal-highlight", &importer).unwrap(),
+        "lib/terminal-highlight.js"
+    ));
+    assert!(
+        n.resolve_browser_builtin("path", &importer)
+            .unwrap()
+            .is_none()
+    );
+}
+
+#[test]
+fn browser_map_file_keys_replace_relative_imports_with_and_without_extension() {
+    // css-tree 3: `"./lib/version.js": "./dist/version.js"`, imported as
+    // `./version.js` from lib/index.js (the entry comes from `exports`).
+    let (_d, root) = setup();
+    let pkg = root.join("node_modules/ct");
+    w(
+        &pkg.join("package.json"),
+        r#"{"type":"module","exports":{".":"./lib/index.js"},"browser":{"./lib/version.js":"./dist/version.js","./lib/data":"./dist/data.js"}}"#,
+    );
+    w(&pkg.join("lib/index.js"), "");
+    w(&pkg.join("lib/version.js"), "");
+    w(&pkg.join("lib/data.js"), "");
+    w(&pkg.join("dist/version.js"), "");
+    w(&pkg.join("dist/data.js"), "");
+    let importer = pkg.join("lib/index.js");
+
+    let b = browser_resolver(&root);
+    assert!(ends_with(
+        &b.resolve("ct", &root.join("src/m.js")).unwrap(),
+        "lib/index.js"
+    ));
+    assert!(ends_with(
+        &b.resolve("./version.js", &importer).unwrap(),
+        "dist/version.js"
+    ));
+    assert!(ends_with(
+        &b.resolve("./version", &importer).unwrap(),
+        "dist/version.js"
+    ));
+    // Key without extension matches the file with one.
+    assert!(ends_with(
+        &b.resolve("./data.js", &importer).unwrap(),
+        "dist/data.js"
+    ));
+
+    let n = node_resolver(&root);
+    assert!(ends_with(
+        &n.resolve("./version.js", &importer).unwrap(),
+        "lib/version.js"
+    ));
+}
+
+#[test]
+fn browser_map_bare_key_can_point_at_a_file_or_another_package() {
+    let (_d, root) = setup();
+    let pkg = root.join("node_modules/app-lib");
+    w(
+        &pkg.join("package.json"),
+        r#"{"main":"index.js","browser":{"fs":"./fs-shim.js","node-fetch":"cross-fetch"}}"#,
+    );
+    w(&pkg.join("index.js"), "");
+    w(&pkg.join("fs-shim.js"), "");
+    w(&root.join("node_modules/node-fetch/index.js"), "");
+    w(&root.join("node_modules/cross-fetch/index.js"), "");
+    let importer = pkg.join("index.js");
+
+    let b = browser_resolver(&root);
+    assert!(ends_with(
+        &b.resolve_browser_builtin("fs", &importer).unwrap().unwrap(),
+        "app-lib/fs-shim.js"
+    ));
+    assert!(ends_with(
+        &b.resolve("node-fetch", &importer).unwrap(),
+        "cross-fetch/index.js"
+    ));
+    // The map belongs to app-lib: other packages are unaffected.
+    assert!(ends_with(
+        &b.resolve("node-fetch", &root.join("src/m.js")).unwrap(),
+        "node-fetch/index.js"
+    ));
+}
+
+#[test]
+fn package_main_naming_a_directory_resolves_its_index() {
+    // chalk 4: `"main": "source"` with source/index.js.
+    let (_d, root) = setup();
+    let pkg = root.join("node_modules/ch");
+    w(&pkg.join("package.json"), r#"{"main":"source"}"#);
+    w(&pkg.join("source/index.js"), "");
+    w(
+        &root.join("node_modules/noext/package.json"),
+        r#"{"main":"lib/main"}"#,
+    );
+    w(&root.join("node_modules/noext/lib/main.js"), "");
+    let importer = root.join("src/m.js");
+    for r in [browser_resolver(&root), node_resolver(&root)] {
+        assert!(ends_with(
+            &r.resolve("ch", &importer).unwrap(),
+            "ch/source/index.js"
+        ));
+        assert!(ends_with(
+            &r.resolve("noext", &importer).unwrap(),
+            "noext/lib/main.js"
+        ));
+    }
+}
+
+#[test]
+fn installed_package_named_like_a_builtin_resolves_in_browser_builds_only() {
+    // events 3: the npm package, not the Node builtin, in a browser build.
+    let (_d, root) = setup();
+    w(
+        &root.join("node_modules/events/package.json"),
+        r#"{"name":"events","main":"./events.js"}"#,
+    );
+    w(&root.join("node_modules/events/events.js"), "");
+    let importer = root.join("src/m.js");
+
+    let b = browser_resolver(&root);
+    assert!(ends_with(
+        &b.resolve_browser_builtin("events", &importer)
+            .unwrap()
+            .unwrap(),
+        "events/events.js"
+    ));
+    // Not installed → stays a builtin (external).
+    assert!(
+        b.resolve_browser_builtin("crypto", &importer)
+            .unwrap()
+            .is_none()
+    );
+    // `node:` always means the builtin.
+    assert!(
+        b.resolve_browser_builtin("node:events", &importer)
+            .unwrap()
+            .is_none()
+    );
+    // Server builds keep the builtin.
+    assert!(
+        node_resolver(&root)
+            .resolve_browser_builtin("events", &importer)
+            .unwrap()
+            .is_none()
+    );
+}
+
+#[test]
+fn builtin_lookup_does_not_pick_a_package_from_the_pnpm_store_scan() {
+    // Only packages Node would find count: a `path` package sitting in the
+    // pnpm store without being a dependency must not shadow the builtin.
+    let (_d, root) = setup();
+    w(
+        &root.join("node_modules/.pnpm/path@0.12.7/node_modules/path/package.json"),
+        r#"{"name":"path","main":"path.js"}"#,
+    );
+    w(
+        &root.join("node_modules/.pnpm/path@0.12.7/node_modules/path/path.js"),
+        "",
+    );
+    let b = browser_resolver(&root);
+    assert!(
+        b.resolve_browser_builtin("path", &root.join("src/m.js"))
+            .unwrap()
+            .is_none()
+    );
+}
+
+#[test]
+fn trailing_slash_specifier_names_the_package_directory() {
+    // tr46: `require("punycode/")` is the userland package.
+    let (_d, root) = setup();
+    let pkg = root.join("node_modules/punycode");
+    w(
+        &pkg.join("package.json"),
+        r#"{"main":"punycode.js","module":"punycode.es6.js"}"#,
+    );
+    w(&pkg.join("punycode.js"), "");
+    w(&pkg.join("punycode.es6.js"), "");
+    let importer = root.join("src/m.js");
+    let n = node_resolver(&root);
+    let a = n.resolve("punycode/", &importer).unwrap();
+    let b = n.resolve("punycode", &importer).unwrap();
+    assert_eq!(a, b);
+    assert!(
+        browser_resolver(&root)
+            .resolve("punycode/", &importer)
+            .is_ok()
+    );
+}

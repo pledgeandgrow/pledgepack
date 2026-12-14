@@ -100,6 +100,9 @@ fn has_top_level_await(program: &Program) -> bool {
 /// - `chunks` — module key → async chunk URL, filled by `__pp_manifest.js`.
 /// - `req` — synchronous require with circular-safe caching.
 /// - `d` — default-import interop (`__esModule` aware).
+/// - `ns` — namespace object of a CommonJS module: its *own* enumerable
+///   keys only, like esbuild and Node (chalk 4's inherited `level` is not
+///   an export).
 /// - `live` — live-binding export getters.
 /// - `star` — `export *` re-export copy.
 /// - `dyn` — dynamic import: load chunk if needed, then require.
@@ -121,9 +124,9 @@ pub const RUNTIME_PRELUDE: &str = concat!(
     "};\n",
     "P.reqa=function(i){var e=P.req(i),c=P.c[i];return c&&c.p?c.p.then(function(){return e}):e};\n",
     "P.dn=function(i){var e=P.req(i);return(P.c[i]||{}).esm?e.default:e};\n",
-    "P.ns=function(i,n){var e=P.req(i),c=P.c[i]||{},k=n?\"N\":\"B\",o;\n",
+    "P.ns=function(i,n){var e=P.req(i),c=P.c[i]||{},k=n?\"N\":\"B\",o,H=Object.prototype.hasOwnProperty;\n",
     "  if(c.esm||!n&&e&&e.__esModule)return e;if(c[k])return c[k];o=c[k]={};\n",
-    "  for(var p in Object(e))p!==\"default\"&&function(p){P.live(o,p,function(){return e[p]})}(p);\n",
+    "  for(var p in Object(e))p!==\"default\"&&H.call(e,p)&&function(p){P.live(o,p,function(){return e[p]})}(p);\n",
     "  o.default=e;return o};\n",
     "P.d=function(m){return m&&m.__esModule?m.default:m};\n",
     "P.live=function(e){var A=arguments;\n",
@@ -176,9 +179,9 @@ pub const RUNTIME_PRELUDE_V3: &str = concat!(
     "};\n",
     "P.reqa=function(i){var e=P.req(i),c=P.c[i];return c&&c.p?c.p.then(function(){return e}):e};\n",
     "P.dn=function(i){var e=P.req(i);return(P.c[i]||{}).esm?e.default:e};\n",
-    "P.ns=function(i,n){var e=P.req(i),c=P.c[i]||{},k=n?\"N\":\"B\",o;\n",
+    "P.ns=function(i,n){var e=P.req(i),c=P.c[i]||{},k=n?\"N\":\"B\",o,H=Object.prototype.hasOwnProperty;\n",
     "  if(c.esm||!n&&e&&e.__esModule)return e;if(c[k])return c[k];o=c[k]={};\n",
-    "  for(var p in Object(e))p!==\"default\"&&function(p){P.live(o,p,function(){return e[p]})}(p);\n",
+    "  for(var p in Object(e))p!==\"default\"&&H.call(e,p)&&function(p){P.live(o,p,function(){return e[p]})}(p);\n",
     "  o.default=e;return o};\n",
     "P.d=function(m){return m&&m.__esModule?m.default:m};\n",
     "P.live=function(e){var A=arguments;\n",
@@ -373,6 +376,18 @@ impl<'a, R: FnMut(&str) -> SpecResolution> Visit<'a> for ExprScanner<'a, R> {
             && let SpecResolution::Module(key) = self.resolve_key(&spec)
             && let Some(span) = arg_span(arg)
         {
+            if key.ends_with(".json") && it.arguments.len() == 1 {
+                // A JSON module is lowered as ESM (named exports + default);
+                // CommonJS `require("./x.json")` means the JSON value itself,
+                // as in Node and esbuild (tr46 iterates its required
+                // mappingTable.json array).
+                self.edits.push(Edit {
+                    start: it.span.start,
+                    end: it.span.end,
+                    text: format!("require({}).default", js_str(&key)),
+                });
+                return;
+            }
             self.edits.push(Edit {
                 start: span.start,
                 end: span.end,

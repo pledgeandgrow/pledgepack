@@ -62,7 +62,10 @@ fn remove_entry_script_tags(html: &str, entries: &[String]) -> String {
 /// 6: `with { type: 'css' }` imports become constructed stylesheets.
 /// 7: server builds lower syntax to `engines.node` (ROADMAP-2 goal 120);
 ///    the syntax target is part of the transform cache key.
-pub(crate) const TRANSFORM_REVISION: u32 = 7;
+/// 8: JSON/TOML modules export no reserved word (`default`) as a named
+///    `const`; browser builds apply package.json `browser` maps (ROADMAP-2
+///    goal 155), which changes cached module graphs.
+pub(crate) const TRANSFORM_REVISION: u32 = 8;
 
 const MAX_MODULES: usize = 50_000;
 
@@ -1712,7 +1715,20 @@ document.addEventListener("click", function(e) {
         // Node builtins (`node:path`, `fs`, …) can't be bundled — keep the
         // specifier external so server-side output (SSR/API routes) keeps
         // the `import "node:…"` statement instead of failing resolution.
+        // In a browser build (esbuild semantics) a builtin name is first
+        // looked up in the importer's package.json `browser` map (`"path":
+        // false` → empty module) and as an installed npm package of that
+        // name (`events`, `util/`); only when neither applies is it external.
         if crate::polyfills::is_node_builtin(specifier) {
+            let importer_path = importer
+                .map(|p| p.as_path())
+                .unwrap_or(self.config.root.as_path());
+            if let Some(p) = self
+                .resolver
+                .resolve_browser_builtin(specifier, importer_path)?
+            {
+                return Ok(Resolution::File(self.dedupe_package_file(p)));
+            }
             return Ok(Resolution::External);
         }
         if let Some(spec) = &self.externals
@@ -1793,6 +1809,11 @@ document.addEventListener("click", function(e) {
     /// file". A path that is not a file and that no plugin loads is an error
     /// with a clear message rather than a bare "No such file".
     fn plugin_load(&self, path: &Path, hooks: Option<&HookRunner<'_>>) -> Result<Option<Vec<u8>>> {
+        // A package.json `browser` map entry set to `false` resolves to this
+        // virtual empty module (esbuild semantics); it is never on disk.
+        if pledgepack_resolver::is_browser_disabled_module(path) {
+            return Ok(Some(Vec::new()));
+        }
         let Some(h) = hooks else {
             return Ok(None);
         };
@@ -5615,8 +5636,12 @@ fn extract_module_specifier(source: &str, offset: usize) -> Option<String> {
         }
         i += 1;
 
-        // Don't scan too far — just look for the first string
-        if i > 200 {
+        // Don't scan too far — just look for the first string. A clause
+        // form already proved above that the next quote follows `from`, so
+        // it scans to that quote however long the clause is (vue's and
+        // svelte's `import {…}`/`export {…}` lists run past 200 chars, and
+        // their dependency was silently left out of the graph).
+        if i > 200 && (dynamic || first == '"' || first == '\'') {
             break;
         }
     }
@@ -5643,6 +5668,32 @@ mod tests {
             extract_module_specifier("import('./lazy')", 0),
             Some("./lazy".to_string())
         );
+    }
+
+    #[test]
+    fn extract_module_specifier_reads_clauses_longer_than_200_chars() {
+        // ROADMAP-2 goal 155: vue's runtime-core imports ~30 names from
+        // `@vue/reactivity` on one line, svelte re-exports a multi-line
+        // list from `./dom/elements/attributes.js`; both were dropped from
+        // the graph ("cannot find module" at runtime).
+        let names: Vec<String> = (0..40).map(|i| format!("name{i} as alias{i}")).collect();
+        let one_line = format!("import {{ {} }} from '@vue/reactivity';", names.join(", "));
+        assert!(one_line.len() > 400);
+        assert_eq!(
+            extract_module_specifier(&one_line, 0),
+            Some("@vue/reactivity".to_string())
+        );
+        let multi = format!(
+            "export {{\n\t{}\n}} from './dom/elements/attributes.js';",
+            names.join(",\n\t")
+        );
+        assert_eq!(
+            extract_module_specifier(&multi, 0),
+            Some("./dom/elements/attributes.js".to_string())
+        );
+        // A declaration still names no dependency, however long.
+        let decl = format!("export const x = {{ {} }}; 'a';", "k: 1, ".repeat(60));
+        assert_eq!(extract_module_specifier(&decl, 0), None);
     }
 
     #[test]
