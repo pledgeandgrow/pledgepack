@@ -103,6 +103,9 @@ pub(super) fn transform_toml(source: &str, file_path: &str) -> Result<TransformO
                 .chars()
                 .all(|c| c.is_alphanumeric() || c == '_' || c == '$')
                 && !key.chars().next().map(|c| c.is_numeric()).unwrap_or(true)
+                // `export const default = …` is a syntax error (ajv's
+                // json-schema-draft-07.json has a `"default"` key).
+                && !crate::is_reserved_js_word(key)
             {
                 let val_str = serde_json::to_string(val).unwrap_or_else(|_| "null".to_string());
                 code.push_str(&format!("export const {} = {};\n", key, val_str));

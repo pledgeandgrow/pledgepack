@@ -1040,3 +1040,343 @@ fn browser_field_and_side_effects_hold_on_real_packages() {
         );
     }
 }
+
+// ── ROADMAP-2 goal 155: packages esbuild bundles and pledgepack did not ──
+
+/// Write a `node_modules/<name>` package: `package.json` plus files.
+fn npm_pkg(root: &Path, name: &str, package_json: &str, files: &[(&str, &str)]) {
+    write(
+        root,
+        &format!("node_modules/{name}/package.json"),
+        package_json,
+    );
+    for (rel, body) in files {
+        write(root, &format!("node_modules/{name}/{rel}"), body);
+    }
+}
+
+#[test]
+fn browser_map_false_entries_bundle_as_empty_modules() {
+    // postcss 8: `"browser": {"path": false, "source-map-js": false,
+    // "./lib/terminal-highlight": false}` — esbuild bundles empty modules;
+    // pledgepack kept `path` external and failed at runtime.
+    if !node_available() {
+        eprintln!("node not on PATH — skipping");
+        return;
+    }
+    let t = tempfile::tempdir().unwrap();
+    let r = t.path();
+    scaffold(r);
+    npm_pkg(
+        r,
+        "pc",
+        r#"{"name":"pc","version":"1.0.0","main":"./lib/pc.js","browser":{"./lib/terminal-highlight":false,"source-map-js":false,"path":false,"fs":false}}"#,
+        &[
+            (
+                "lib/pc.js",
+                "let { join } = require('path');\nlet fs = require('fs');\nlet smj = require('source-map-js');\nlet hl = require('./terminal-highlight');\nmodule.exports = function () { return [typeof join, typeof fs, typeof smj, typeof hl, Object.keys(hl).length].join(','); };\n",
+            ),
+            (
+                "lib/terminal-highlight.js",
+                "module.exports = require('fs').readFileSync;\n",
+            ),
+        ],
+    );
+    npm_pkg(
+        r,
+        "source-map-js",
+        r#"{"name":"source-map-js","version":"1.0.0","main":"index.js"}"#,
+        &[(
+            "index.js",
+            "throw new Error('source-map-js must not be bundled for browsers');\n",
+        )],
+    );
+    write(
+        r,
+        "src/index.ts",
+        "import pc from 'pc';\nconsole.log('OUT', pc());\n",
+    );
+    let run = build_and_run(r, "entry");
+    assert!(
+        run.contains("OUT undefined,object,object,object,0"),
+        "{run}"
+    );
+}
+
+#[test]
+fn browser_map_file_replacement_applies_to_relative_imports() {
+    // css-tree 3: `"./lib/version.js": "./dist/version.js"`; lib/version.js
+    // imports the Node-only `module` builtin and must not be bundled.
+    if !node_available() {
+        eprintln!("node not on PATH — skipping");
+        return;
+    }
+    let t = tempfile::tempdir().unwrap();
+    let r = t.path();
+    scaffold(r);
+    npm_pkg(
+        r,
+        "ct",
+        r#"{"name":"ct","version":"1.0.0","type":"module","exports":{".":"./lib/index.js"},"browser":{"./lib/version.js":"./dist/version.js","./lib/data":"./dist/data.js"}}"#,
+        &[
+            (
+                "lib/index.js",
+                "export { version } from './version.js';\nexport { data } from './data.js';\n",
+            ),
+            (
+                "lib/version.js",
+                "import { createRequire } from 'module';\nexport const { version } = createRequire(import.meta.url)('../package.json');\n",
+            ),
+            ("lib/data.js", "export const data = 'node';\n"),
+            ("dist/version.js", "export const version = 'v-browser';\n"),
+            ("dist/data.js", "export const data = 'd-browser';\n"),
+        ],
+    );
+    write(
+        r,
+        "src/index.ts",
+        "import { version, data } from 'ct';\nconsole.log('OUT', version, data);\n",
+    );
+    let run = build_and_run(r, "entry");
+    assert!(run.contains("OUT v-browser d-browser"), "{run}");
+}
+
+#[test]
+fn package_main_naming_a_directory_is_bundled() {
+    // chalk 4: `"main": "source"` (a directory with index.js).
+    if !node_available() {
+        eprintln!("node not on PATH — skipping");
+        return;
+    }
+    let t = tempfile::tempdir().unwrap();
+    let r = t.path();
+    scaffold(r);
+    npm_pkg(
+        r,
+        "ch",
+        r#"{"name":"ch","version":"4.1.2","main":"source"}"#,
+        &[
+            (
+                "source/index.js",
+                "const u = require('./util');\nmodule.exports = { red: (s) => u.wrap(s) };\n",
+            ),
+            ("source/util.js", "exports.wrap = (s) => '<' + s + '>';\n"),
+        ],
+    );
+    write(
+        r,
+        "src/index.ts",
+        "import ch from 'ch';\nconsole.log('OUT', ch.red('x'));\n",
+    );
+    let run = build_and_run(r, "entry");
+    assert!(run.contains("OUT <x>"), "{run}");
+}
+
+#[test]
+fn npm_package_named_like_a_builtin_is_bundled_in_a_browser_build() {
+    // events 3: the dependency is bundled; `node:events` would stay the
+    // builtin.
+    if !node_available() {
+        eprintln!("node not on PATH — skipping");
+        return;
+    }
+    let t = tempfile::tempdir().unwrap();
+    let r = t.path();
+    scaffold(r);
+    npm_pkg(
+        r,
+        "events",
+        r#"{"name":"events","version":"3.3.0","main":"./events.js"}"#,
+        &[(
+            "events.js",
+            "function EventEmitter() {}\nEventEmitter.prototype.userland = true;\nmodule.exports = EventEmitter;\nmodule.exports.once = function () {};\n",
+        )],
+    );
+    write(
+        r,
+        "src/index.ts",
+        "import EventEmitter from 'events';\nconsole.log('OUT', new (EventEmitter as any)().userland, typeof (EventEmitter as any).once);\n",
+    );
+    let run = build_and_run(r, "entry");
+    assert!(run.contains("OUT true function"), "{run}");
+}
+
+#[test]
+fn trailing_slash_specifier_resolves_the_userland_package() {
+    // tr46: `require("punycode/")`.
+    if !node_available() {
+        eprintln!("node not on PATH — skipping");
+        return;
+    }
+    let t = tempfile::tempdir().unwrap();
+    let r = t.path();
+    scaffold(r);
+    npm_pkg(
+        r,
+        "punycode",
+        r#"{"name":"punycode","version":"2.3.1","main":"punycode.js"}"#,
+        &[("punycode.js", "module.exports = { userland: 'yes' };\n")],
+    );
+    npm_pkg(
+        r,
+        "tr",
+        r#"{"name":"tr","version":"6.0.0","main":"index.js"}"#,
+        &[(
+            "index.js",
+            "const punycode = require('punycode/');\nexports.p = punycode.userland;\n",
+        )],
+    );
+    write(
+        r,
+        "src/index.ts",
+        "import { p } from 'tr';\nconsole.log('OUT', p);\n",
+    );
+    let run = build_and_run(r, "entry");
+    assert!(run.contains("OUT yes"), "{run}");
+}
+
+#[test]
+fn long_import_and_export_clauses_keep_their_dependency_in_the_graph() {
+    // vue 3 (runtime-core imports ~30 names from `@vue/reactivity` on one
+    // line, a pnpm-store sibling) and svelte 5 (a multi-line `export {…}
+    // from './dom/elements/attributes.js'`): clauses longer than 200 chars
+    // lost their specifier and the module was missing at runtime.
+    if !node_available() {
+        eprintln!("node not on PATH — skipping");
+        return;
+    }
+    let t = tempfile::tempdir().unwrap();
+    let r = t.path();
+    scaffold(r);
+    let names: Vec<String> = (0..30).map(|i| format!("fn{i}")).collect();
+    let defs: String = names
+        .iter()
+        .map(|n| format!("export function {n}() {{ return '{n}'; }}\n"))
+        .collect();
+    let store = "node_modules/.pnpm";
+    write(
+        r,
+        &format!("{store}/reactivity@3.0.0/node_modules/reactivity/package.json"),
+        r#"{"name":"reactivity","version":"3.0.0","module":"index.js","sideEffects":false}"#,
+    );
+    write(
+        r,
+        &format!("{store}/reactivity@3.0.0/node_modules/reactivity/index.js"),
+        &defs,
+    );
+    let core = format!("{store}/core@3.0.0/node_modules/core");
+    write(
+        r,
+        &format!("{core}/package.json"),
+        r#"{"name":"core","version":"3.0.0","module":"index.js","sideEffects":false}"#,
+    );
+    write(
+        r,
+        &format!("{core}/index.js"),
+        &format!(
+            "import {{ {} }} from 'reactivity';\nexport {{\n\t{}\n}} from './elements/attributes.js';\nexport const both = () => fn29() + ':' + attr29();\n",
+            names
+                .iter()
+                .map(|n| format!("{n} as {n}Alias, {n}"))
+                .collect::<Vec<_>>()
+                .join(", "),
+            names
+                .iter()
+                .map(|n| format!("{n} as attr{}", &n[2..]))
+                .collect::<Vec<_>>()
+                .join(",\n\t"),
+        ),
+    );
+    write(
+        r,
+        &format!("{core}/elements/attributes.js"),
+        &names
+            .iter()
+            .map(|n| format!("export function {n}() {{ return 'attr-{n}'; }}\n"))
+            .collect::<String>(),
+    );
+    link_dir(
+        &r.join(format!("{store}/reactivity@3.0.0/node_modules/reactivity")),
+        &r.join(format!("{store}/core@3.0.0/node_modules/reactivity")),
+    );
+    link_dir(&r.join(&core), &r.join("node_modules/core"));
+    write(
+        r,
+        "src/index.ts",
+        "import { both } from 'core';\nconsole.log('OUT', both());\n",
+    );
+    let run = build_and_run(r, "entry");
+    assert!(run.contains("OUT fn29:attr-fn29"), "{run}");
+}
+
+#[test]
+fn json_with_a_reserved_word_key_is_bundled_as_a_module() {
+    // ajv 8 requires json-schema-draft-07.json, which has a `"default"` key.
+    if !node_available() {
+        eprintln!("node not on PATH — skipping");
+        return;
+    }
+    let t = tempfile::tempdir().unwrap();
+    let r = t.path();
+    scaffold(r);
+    npm_pkg(
+        r,
+        "av",
+        r#"{"name":"av","version":"8.0.0","main":"dist/av.js"}"#,
+        &[
+            (
+                "dist/av.js",
+                "const draft7 = require('./refs/draft-07.json');\nexports.meta = draft7.$id + ' ' + draft7.default + ' ' + typeof draft7.if + ' ' + draft7.title;\n",
+            ),
+            (
+                "dist/refs/draft-07.json",
+                r##"{"$id":"http://json-schema.org/draft-07/schema#","default":true,"title":"Core","if":{"$ref":"#"}}"##,
+            ),
+        ],
+    );
+    write(
+        r,
+        "src/index.ts",
+        "import { meta } from 'av';\nconsole.log('OUT', meta);\n",
+    );
+    let run = build_and_run(r, "entry");
+    assert!(
+        run.contains("OUT http://json-schema.org/draft-07/schema# true object Core"),
+        "{run}"
+    );
+}
+
+#[test]
+fn commonjs_require_of_json_returns_the_json_value() {
+    // tr46 6 (whatwg-url): `const mappingTable = require("./lib/mappingTable.json")`
+    // is an array it iterates; `require` returned the ES namespace object.
+    // ESM imports of the same file keep named exports.
+    if !node_available() {
+        eprintln!("node not on PATH — skipping");
+        return;
+    }
+    let t = tempfile::tempdir().unwrap();
+    let r = t.path();
+    scaffold(r);
+    npm_pkg(
+        r,
+        "trx",
+        r#"{"name":"trx","version":"6.0.0","main":"index.js"}"#,
+        &[
+            (
+                "index.js",
+                "const table = require('./lib/table.json');\nconst meta = require('./lib/meta.json');\nlet n = 0;\nfor (const [a, b] of table) n += a + b;\nexports.sum = n + ':' + Array.isArray(table) + ':' + meta.name + ':' + Object.keys(meta).join('+');\n",
+            ),
+            ("lib/table.json", "[[1,2],[3,4]]"),
+            ("lib/meta.json", r#"{"name":"m","v":1}"#),
+        ],
+    );
+    write(r, "src/data.json", r#"{"hello":"hi","unused":"x"}"#);
+    write(
+        r,
+        "src/index.ts",
+        "import { sum } from 'trx';\nimport { hello } from './data.json';\nimport data from './data.json';\nconsole.log('OUT', sum, hello, data.unused);\n",
+    );
+    let run = build_and_run(r, "entry");
+    assert!(run.contains("OUT 10:true:m:name+v hi x"), "{run}");
+}

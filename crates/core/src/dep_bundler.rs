@@ -359,7 +359,7 @@ impl DepBundler {
         seen.insert(entry_key.clone());
         while let Some(file) = queue.pop() {
             let key = key_of(&file);
-            let source = std::fs::read_to_string(&file)?;
+            let source = read_dep_source(&file)?;
             let lex = cjs_lex(&source);
             let specs: Vec<String> = lex.requires.clone();
             let has_dev = specs.iter().any(|s| s.contains(".development."));
@@ -417,7 +417,7 @@ impl DepBundler {
             order.len()
         );
         for (key, file) in &order {
-            let source = std::fs::read_to_string(file)?;
+            let source = read_dep_source(file)?;
             let map: Vec<String> = maps[key]
                 .iter()
                 .map(|(s, k)| {
@@ -503,6 +503,16 @@ const DEP_RUNTIME: &str = concat!(
     "    return R.req(t)},R.process,globalThis);\n",
     "  return m.exports};\n",
 );
+
+/// Source of a file of a pre-bundled dependency. A package.json `browser`
+/// map entry set to `false` resolves to a virtual empty module that is not
+/// on disk (ROADMAP-2 goal 155).
+fn read_dep_source(file: &Path) -> Result<String> {
+    if pledgepack_resolver::is_browser_disabled_module(file) {
+        return Ok(String::new());
+    }
+    Ok(std::fs::read_to_string(file)?)
+}
 
 /// A Node builtin (`fs`, `node:path`): never bundled for the browser.
 fn is_node_builtin(spec: &str) -> bool {
