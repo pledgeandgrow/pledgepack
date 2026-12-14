@@ -1,45 +1,4 @@
 {
   "about": "ROADMAP-2 goal 155: decisions on differences and pledgepack-only failures found by bench/differential/run.mjs. Each entry: decision (pledgepack-bug, expected-difference, esbuild-difference, harness-limit), note, date. --gate fails on any difference or pledgepack-only failure without an entry here. Remove an entry when the run shows `same` again.",
-  "packages": {
-    "vue": {
-      "decision": "pledgepack-bug",
-      "note": "Runtime: `[pledgepack] cannot find module: @vue/reactivity` \u2014 a bare import of a dependency that resolves through the pnpm store is registered under a different id than it is required by. esbuild's bundle runs.",
-      "date": "2026-12-13"
-    },
-    "svelte": {
-      "decision": "pledgepack-bug",
-      "note": "Runtime: `cannot find module: ./dom/elements/attributes.js` \u2014 a relative import inside the package is not in the registry at the time it is required. esbuild's bundle runs.",
-      "date": "2026-12-13"
-    },
-    "events": {
-      "decision": "pledgepack-bug",
-      "note": "Runtime: `cannot find module: events` \u2014 the npm package named like the Node builtin is treated as the builtin and left unbundled in a browser build; esbuild bundles the package.",
-      "date": "2026-12-13"
-    },
-    "postcss": {
-      "decision": "pledgepack-bug",
-      "note": "Runtime: `cannot find module: path` \u2014 the package.json `browser` field maps `path`/`fs`/`url` to false for browsers; pledgepack does not apply module-level `browser` mappings, esbuild does.",
-      "date": "2026-12-13"
-    },
-    "css-tree": {
-      "decision": "pledgepack-bug",
-      "note": "Build: `Cannot resolve 'module'` from lib/version.js \u2014 the `browser` field replaces that file with dist/version.js for browsers; pledgepack ignores file-level `browser` mappings.",
-      "date": "2026-12-13"
-    },
-    "whatwg-url": {
-      "decision": "pledgepack-bug",
-      "note": "Build: `Cannot resolve 'punycode/'` from tr46 \u2014 a trailing-slash specifier (the userland package, not the builtin) is not resolved.",
-      "date": "2026-12-13"
-    },
-    "chalk": {
-      "decision": "pledgepack-bug",
-      "note": "Build: `Cannot resolve 'chalk'` for chalk 4.1.2, whose `main` is a directory (`source`) and which has a `browser` entry; esbuild resolves it.",
-      "date": "2026-12-13"
-    },
-    "ajv": {
-      "decision": "pledgepack-bug",
-      "note": "Runtime: `SyntaxError: Unexpected token 'export'` \u2014 the emitted bundle contains an `export` statement where the runtime loads it as a non-module; esbuild's bundle runs.",
-      "date": "2026-12-13"
-    }
-  }
+  "packages": {}
 }
