@@ -1,0 +1,186 @@
+#!/usr/bin/env bash
+# ROADMAP-2 goal 199: one command to get a contributor from a fresh clone to
+# a working `cargo test`.
+#
+#   scripts/setup            install what is missing, then check versions
+#   scripts/setup --check    only check; exit 1 if anything is missing or old
+#   scripts/setup --tools    also install the audit tools CI uses
+#                            (cargo-deny, cargo-audit)
+#
+# What it checks (and installs when missing, unless --check):
+#   Rust   rustup + the toolchain from rust-toolchain.toml, at least the
+#          workspace MSRV (`rust-version` in Cargo.toml), with clippy,
+#          rustfmt and the wasm32-wasip2 target the plugin tests use
+#   Zig    exactly the version pinned in toolchain/zig.sha256, installed by
+#          scripts/install-zig.sh (sha256-verified)
+#   Node   >= the `engines.node` floor in package.json and >= 20.19 (the
+#          test suite runs emitted ES modules with no "type": "module"
+#          package.json around them, which needs module syntax detection,
+#          on by default from Node 20.19; also used by the browser,
+#          contract and bench scripts; never installed by setup)
+#   C toolchain, git, bash: reported, never installed
+# On Windows it also warns about the two local build failures documented in
+# CONTRIBUTING.md: Git's link.exe shadowing MSVC's, and a commit limit too
+# small for parallel rustc (ROADMAP-2 goal 150).
+#
+# Exit status: 0 when every required check passes, 1 otherwise. CI's
+# `setup-clean-container` job runs this in a bare Ubuntu container and then
+# the test suite.
+set -uo pipefail
+
+ROOT=$(cd "$(dirname "$0")/.." && pwd)
+CHECK_ONLY=0
+TOOLS=0
+for a in "$@"; do
+  case "$a" in
+    --check) CHECK_ONLY=1 ;;
+    --tools) TOOLS=1 ;;
+    -h|--help) sed -n '2,25p' "$0"; exit 0 ;;
+    *) echo "setup: unknown option $a" >&2; exit 2 ;;
+  esac
+done
+
+failures=0
+ok() { printf '  ok    %-10s %s\n' "$1" "$2"; }
+bad() { printf '  FAIL  %-10s %s\n' "$1" "$2"; failures=$((failures + 1)); }
+warn() { printf '  warn  %-10s %s\n' "$1" "$2"; }
+# ver_ge A B: A >= B for dotted versions.
+ver_ge() { [ "$(printf '%s\n%s\n' "$2" "$1" | sort -V | head -1)" = "$2" ]; }
+
+case "$(uname -s)" in
+  MINGW*|MSYS*|CYGWIN*|Windows_NT) WINDOWS=1 ;;
+  *) WINDOWS=0 ;;
+esac
+
+MSRV=$(sed -n 's/^rust-version = "\([0-9.]*\)"$/\1/p' "$ROOT/Cargo.toml" | head -1)
+ZIG_WANT=$(sed -n 's/^ZIG_VERSION \([0-9.]*\).*/\1/p' "$ROOT/toolchain/zig.sha256" | head -1)
+NODE_MIN=$(sed -n 's/.*"node": ">=\([0-9.]*\)".*/\1/p' "$ROOT/package.json" | head -1)
+# The tests' own floor (see the header); the higher of the two applies.
+NODE_TESTS_MIN=20.19
+if [ -n "$NODE_MIN" ] && ver_ge "$NODE_TESTS_MIN" "$NODE_MIN"; then NODE_MIN=$NODE_TESTS_MIN; fi
+
+if [ -z "$MSRV" ] || [ -z "$ZIG_WANT" ] || [ -z "$NODE_MIN" ]; then
+  echo "setup: cannot read the pinned versions under $ROOT (run scripts/setup from a checkout)" >&2
+  exit 1
+fi
+
+echo "pledgepack setup ($( [ $CHECK_ONLY = 1 ] && echo check || echo install ))"
+echo "  wants: rust >= $MSRV, zig $ZIG_WANT, node >= $NODE_MIN"
+
+# ── Rust ────────────────────────────────────────────────────────────────
+if ! command -v rustup >/dev/null 2>&1 && [ -x "$HOME/.cargo/bin/rustup" ]; then
+  export PATH="$HOME/.cargo/bin:$PATH"
+fi
+if ! command -v rustup >/dev/null 2>&1; then
+  if [ $CHECK_ONLY = 1 ] || [ $WINDOWS = 1 ]; then
+    bad rustup "not installed (https://rustup.rs)"
+  else
+    echo "setup: installing rustup (https://sh.rustup.rs)"
+    curl --proto '=https' --tlsv1.2 -fsSL https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain none
+    export PATH="$HOME/.cargo/bin:$PATH"
+    # Later CI steps see it too.
+    if [ -n "${GITHUB_PATH:-}" ]; then echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"; fi
+  fi
+fi
+if command -v rustup >/dev/null 2>&1; then
+  if [ $CHECK_ONLY = 0 ]; then
+    # rust-toolchain.toml names the channel and components; this installs them.
+    (cd "$ROOT" && rustup show active-toolchain >/dev/null 2>&1 || rustup toolchain install)
+    (cd "$ROOT" && rustup component add clippy rustfmt >/dev/null && rustup target add wasm32-wasip2 >/dev/null)
+  fi
+  RUSTC=$(cd "$ROOT" && rustc --version 2>/dev/null | cut -d' ' -f2)
+  if [ -z "$RUSTC" ]; then
+    bad rustc "not installed for this checkout (rust-toolchain.toml)"
+  elif ver_ge "${RUSTC%%-*}" "$MSRV"; then
+    ok rustc "$RUSTC"
+  else
+    bad rustc "$RUSTC is older than the MSRV $MSRV"
+  fi
+  for comp in clippy rustfmt; do
+    if (cd "$ROOT" && rustup component list --installed 2>/dev/null | grep -q "^$comp"); then
+      ok "$comp" "installed"
+    else
+      bad "$comp" "missing (rustup component add $comp)"
+    fi
+  done
+  if (cd "$ROOT" && rustup target list --installed 2>/dev/null | grep -qx wasm32-wasip2); then
+    ok wasip2 "target installed"
+  else
+    warn wasip2 "target missing (rustup target add wasm32-wasip2); WASM plugin tests that build guests skip"
+  fi
+fi
+
+# ── Zig ─────────────────────────────────────────────────────────────────
+ZIG_HAVE=$(zig version 2>/dev/null || true)
+if [ "$ZIG_HAVE" != "$ZIG_WANT" ] && [ $CHECK_ONLY = 0 ]; then
+  dest="${PLEDGE_ZIG_DIR:-$HOME/.local/share/pledgepack/zig}"
+  echo "setup: installing zig $ZIG_WANT into $dest (sha256-verified)"
+  if bash "$ROOT/scripts/install-zig.sh" "$dest"; then
+    zdir=$(find "$dest" -maxdepth 1 -type d -name "zig-*$ZIG_WANT*" | head -1)
+    export PATH="$zdir:$PATH"
+    echo "setup: add $zdir to your PATH"
+    ZIG_HAVE=$(zig version 2>/dev/null || true)
+  fi
+fi
+if [ -n "$ZIG_HAVE" ] && [ "$ZIG_HAVE" = "$ZIG_WANT" ]; then
+  ok zig "$ZIG_HAVE"
+elif [ -z "$ZIG_HAVE" ]; then
+  bad zig "not installed (scripts/install-zig.sh)"
+else
+  bad zig "$ZIG_HAVE, build.zig.zon needs $ZIG_WANT (scripts/install-zig.sh)"
+fi
+
+# ── Node ────────────────────────────────────────────────────────────────
+NODE_HAVE=$(node --version 2>/dev/null | sed 's/^v//')
+if [ -z "$NODE_HAVE" ]; then
+  bad node "not installed (>= $NODE_MIN; browser, contract and bench scripts)"
+elif ver_ge "$NODE_HAVE" "$NODE_MIN"; then
+  ok node "$NODE_HAVE"
+else
+  bad node "$NODE_HAVE is older than $NODE_MIN"
+fi
+
+# ── Other tools ─────────────────────────────────────────────────────────
+for t in git bash; do
+  if command -v "$t" >/dev/null 2>&1; then ok "$t" "$(command -v "$t")"; else bad "$t" "not installed"; fi
+done
+if [ $WINDOWS = 0 ]; then
+  if command -v cc >/dev/null 2>&1; then ok cc "$(command -v cc)"; else bad cc "no C compiler/linker (build-essential, Xcode CLT)"; fi
+else
+  # CONTRIBUTING.md: Git's coreutils link.exe shadows MSVC's in Git Bash.
+  if command -v link >/dev/null 2>&1 && link --version 2>/dev/null | grep -qi coreutils; then
+    warn link "$(command -v link) is GNU coreutils; run cargo from PowerShell/cmd or put MSVC first in PATH"
+  fi
+  # ROADMAP-2 goal 150: rustc aborts (STATUS_STACK_BUFFER_OVERRUN) and
+  # leaves truncated .rmeta files ("invalid metadata") when the Windows
+  # commit limit runs out. Warn when it is small for parallel builds.
+  if command -v powershell.exe >/dev/null 2>&1; then
+    commit_mb=$(powershell.exe -NoProfile -Command "[int]((Get-CimInstance Win32_OperatingSystem).TotalVirtualMemorySize/1024)" 2>/dev/null | tr -d '\r')
+    if [[ "$commit_mb" =~ ^[0-9]+$ ]]; then
+      if [ "$commit_mb" -lt 32768 ]; then
+        warn commit "limit ${commit_mb} MB; build with -j 2 or enlarge the page file (CONTRIBUTING.md, goal 150)"
+      else
+        ok commit "limit ${commit_mb} MB"
+      fi
+    fi
+  fi
+fi
+
+if [ $TOOLS = 1 ]; then
+  for t in cargo-deny cargo-audit; do
+    if command -v "$t" >/dev/null 2>&1; then
+      ok "$t" "$("$t" --version 2>/dev/null | head -1)"
+    elif [ $CHECK_ONLY = 1 ]; then
+      bad "$t" "not installed (scripts/setup --tools)"
+    else
+      echo "setup: cargo install --locked $t"
+      if cargo install --locked "$t"; then ok "$t" "installed"; else bad "$t" "install failed"; fi
+    fi
+  done
+fi
+
+if [ "$failures" -ne 0 ]; then
+  echo "setup: $failures check(s) failed"
+  exit 1
+fi
+echo "setup: ready. Next: zig build -Doptimize=ReleaseFast && cargo test --workspace"

@@ -34,7 +34,11 @@ fn resident_bytes() -> u64 {
             .args(["-o", "rss=", "-p", &std::process::id().to_string()])
             .output()
             .expect("ps");
-        String::from_utf8_lossy(&out.stdout).trim().parse::<u64>().expect("rss") * 1024
+        String::from_utf8_lossy(&out.stdout)
+            .trim()
+            .parse::<u64>()
+            .expect("rss")
+            * 1024
     }
 }
 
@@ -61,7 +65,11 @@ async fn dev_memory_stays_flat_over_1000_edits() {
     std::fs::write(src.join("index.ts"), &index).unwrap();
     let edited = src.join("m1.ts");
 
-    let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+    let port = std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
     let cfg = PledgeConfig {
         root: tmp.path().to_path_buf(),
         framework: Framework::Pledge,
@@ -72,7 +80,10 @@ async fn dev_memory_stays_flat_over_1000_edits() {
             hmr: true,
             ..Default::default()
         },
-        cache: pledgepack_core::config::CacheConfig { enabled: false, ..Default::default() },
+        cache: pledgepack_core::config::CacheConfig {
+            enabled: false,
+            ..Default::default()
+        },
         ..Default::default()
     };
     let engine = BuildEngine::new(Arc::new(cfg.clone()));
@@ -82,18 +93,28 @@ async fn dev_memory_stays_flat_over_1000_edits() {
     let client = reqwest::Client::new();
     let base = format!("http://127.0.0.1:{port}");
     let deadline = Instant::now() + Duration::from_secs(30);
-    while client.get(format!("{base}/src/index.ts")).send().await.is_err() {
+    while client
+        .get(format!("{base}/src/index.ts"))
+        .send()
+        .await
+        .is_err()
+    {
         assert!(Instant::now() < deadline, "dev server never answered");
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
     // Load the whole graph once, as the page would.
     for i in 1..MODULES {
-        let r = client.get(format!("{base}/src/m{i}.ts")).send().await.unwrap();
+        let r = client
+            .get(format!("{base}/src/m{i}.ts"))
+            .send()
+            .await
+            .unwrap();
         assert!(r.status().is_success());
     }
-    let (mut ws, _) = tokio_tungstenite::connect_async(format!("ws://127.0.0.1:{port}/__pledge_hmr"))
-        .await
-        .expect("ws connect");
+    let (mut ws, _) =
+        tokio_tungstenite::connect_async(format!("ws://127.0.0.1:{port}/__pledge_hmr"))
+            .await
+            .expect("ws connect");
     tokio::time::sleep(Duration::from_millis(500)).await; // let the watcher arm
 
     let mut warm = 0;
@@ -140,7 +161,10 @@ async fn dev_memory_stays_flat_over_1000_edits() {
 }
 
 async fn wait_for_update(
-    ws: &mut (impl futures_util::Stream<Item = Result<Message, tokio_tungstenite::tungstenite::Error>> + Unpin),
+    ws: &mut (
+             impl futures_util::Stream<Item = Result<Message, tokio_tungstenite::tungstenite::Error>>
+             + Unpin
+         ),
     marker: &str,
     within: Duration,
 ) -> bool {

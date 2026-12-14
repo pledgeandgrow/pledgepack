@@ -36,8 +36,6 @@ pub mod budgets;
 pub mod bundle;
 /// Bundle analyzer from manifest v3 (ROADMAP-2 goal 192).
 pub mod bundle_report;
-/// Transparency-log inclusion checks for releases (ROADMAP-2 goal 175).
-pub mod transparency;
 pub mod client_v3;
 pub mod compression;
 pub mod config;
@@ -80,6 +78,8 @@ pub mod module;
 pub mod module_graph;
 pub mod output_distribution;
 pub mod refresh;
+/// Transparency-log inclusion checks for releases (ROADMAP-2 goal 175).
+pub mod transparency;
 // `package_map` lives in `pledgepack-resolver` (the single resolution
 // implementation); re-exported so `pledgepack_core::package_map` keeps working.
 pub use pledgepack_resolver::package_map;
@@ -254,6 +254,63 @@ pub fn is_valid_js_ident(s: &str) -> bool {
     let mut chars = s.chars();
     matches!(chars.next(), Some(c) if c.is_ascii_alphabetic() || c == '_' || c == '$')
         && chars.all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '$')
+}
+
+/// Whether `s` is a JavaScript reserved word (or `arguments`/`eval`/
+/// `await`), which cannot name a `const` binding in a module:
+/// `export const default = …` is a syntax error.
+pub fn is_reserved_js_word(s: &str) -> bool {
+    matches!(
+        s,
+        "await"
+            | "break"
+            | "case"
+            | "catch"
+            | "class"
+            | "const"
+            | "continue"
+            | "debugger"
+            | "default"
+            | "delete"
+            | "do"
+            | "else"
+            | "enum"
+            | "export"
+            | "extends"
+            | "false"
+            | "finally"
+            | "for"
+            | "function"
+            | "if"
+            | "import"
+            | "in"
+            | "instanceof"
+            | "new"
+            | "null"
+            | "return"
+            | "super"
+            | "switch"
+            | "this"
+            | "throw"
+            | "true"
+            | "try"
+            | "typeof"
+            | "var"
+            | "void"
+            | "while"
+            | "with"
+            | "yield"
+            | "let"
+            | "static"
+            | "implements"
+            | "interface"
+            | "package"
+            | "private"
+            | "protected"
+            | "public"
+            | "arguments"
+            | "eval"
+    )
 }
 
 /// Escape a string for safe interpolation into an HTML attribute value or

@@ -536,7 +536,10 @@ pub fn strict_dynamic_bootstrap(html: &str) -> String {
         let Some(src) = tag_attr(tag, "src") else {
             continue;
         };
-        let close = lower[e..].find("</script>").map(|i| e + i + "</script>".len()).unwrap_or(e);
+        let close = lower[e..]
+            .find("</script>")
+            .map(|i| e + i + "</script>".len())
+            .unwrap_or(e);
         cuts.push((s, close));
         first_script.get_or_insert(s);
         scripts.push(serde_json::json!([
@@ -2024,7 +2027,10 @@ pub fn verify_dist_manifest(dir: &Path) -> anyhow::Result<DistVerifyReport> {
 }
 
 /// [`verify_dist_manifest`] with explicit trust inputs (no env reads).
-pub fn verify_dist_manifest_with(dir: &Path, trust: &DistTrust) -> anyhow::Result<DistVerifyReport> {
+pub fn verify_dist_manifest_with(
+    dir: &Path,
+    trust: &DistTrust,
+) -> anyhow::Result<DistVerifyReport> {
     let mut report = DistVerifyReport {
         missing_manifest: false,
         unsigned: false,
@@ -2324,7 +2330,11 @@ mod tests {
             };
             let r = verify_dist_manifest_with(old_dir.path(), &trust).unwrap();
             assert_eq!(r.signature_valid, Some(false));
-            assert!(r.errors.iter().any(|e| e.contains("revoked")), "{:?}", r.errors);
+            assert!(
+                r.errors.iter().any(|e| e.contains("revoked")),
+                "{:?}",
+                r.errors
+            );
             let r = verify_dist_manifest_with(new_dir.path(), &trust).unwrap();
             assert_eq!(r.signature_valid, Some(true), "{:?}", r.errors);
         }
@@ -2700,14 +2710,20 @@ mod osv_cache_tests {
 
         let forged = serde_json::json!({ "fetched_at": u64::MAX / 2, "results": {} });
         std::fs::write(osv_cache_path(&root), forged.to_string()).unwrap();
-        assert!(read_osv_cache(&root).is_none(), "unsigned JSON is not trusted");
+        assert!(
+            read_osv_cache(&root).is_none(),
+            "unsigned JSON is not trusted"
+        );
 
         write_osv_cache(&root, &results);
         let mut raw = std::fs::read(osv_cache_path(&root)).unwrap();
         let last = raw.len() - 2;
         raw[last] ^= 1;
         std::fs::write(osv_cache_path(&root), raw).unwrap();
-        assert!(read_osv_cache(&root).is_none(), "tampered cache is not trusted");
+        assert!(
+            read_osv_cache(&root).is_none(),
+            "tampered cache is not trusted"
+        );
         let _ = std::fs::remove_dir_all(&root);
     }
 }

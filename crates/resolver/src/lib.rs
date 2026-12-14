@@ -52,6 +52,43 @@ pub struct Resolver {
     module_type: ResolveModuleType,
     /// Cache: specifier → resolved path (per-directory context)
     cache: Arc<DashMap<(PathBuf, String), Option<PathBuf>>>,
+    /// Cache: directory → its enclosing package (directory and `browser`
+    /// object map, if any). See [`Resolver::enclosing_browser_map`].
+    browser_scopes: Arc<DashMap<PathBuf, Option<BrowserScope>>>,
+}
+
+/// The package a file belongs to and that package's `browser` object map.
+type BrowserScope = (PathBuf, Arc<serde_json::Map<String, serde_json::Value>>);
+
+/// File name of the empty module a `browser` map entry set to `false`
+/// resolves to (esbuild semantics: the import becomes an empty module).
+/// It never exists on disk: [`Resolver::resolve`] returns
+/// `<package dir>/__pledge_browser_false__.js` and the bundler loads it as
+/// empty source (see [`is_browser_disabled_module`]).
+pub const BROWSER_DISABLED_FILE: &str = "__pledge_browser_false__.js";
+
+/// Whether `path` is the empty module a `browser` map `false` entry resolved
+/// to (see [`BROWSER_DISABLED_FILE`]). Its source is the empty string.
+pub fn is_browser_disabled_module(path: &Path) -> bool {
+    path.file_name()
+        .is_some_and(|n| n == std::ffi::OsStr::new(BROWSER_DISABLED_FILE))
+        && !path.is_file()
+}
+
+/// What a `browser` map entry says about a module.
+enum BrowserHit {
+    /// `false`: replace the module with an empty one.
+    Disabled,
+    /// A replacement: a package-relative path (`./x.js`) or a bare specifier.
+    Target(String),
+}
+
+fn browser_hit(value: &serde_json::Value) -> Option<BrowserHit> {
+    match value {
+        serde_json::Value::Bool(false) => Some(BrowserHit::Disabled),
+        serde_json::Value::String(s) => Some(BrowserHit::Target(s.clone())),
+        _ => None,
+    }
 }
 
 /// A path alias mapping (e.g. `@/` → `src/`), typically derived from
@@ -246,22 +283,14 @@ fn canonicalize_or_warn(path: PathBuf) -> PathBuf {
     }
 }
 
-/// One lookup in a `browser` object map: string values are package-relative
-/// replacement file paths; `false`/`null` means "stub this module out",
-/// which a file-path resolver cannot represent — it is skipped so resolution
-/// falls through to the ordinary file (no worse than having no map at all).
-fn browser_map_lookup(
-    browser_obj: &serde_json::Map<String, serde_json::Value>,
-    key: &str,
-    module_path: &Path,
-) -> Result<Option<PathBuf>> {
-    match browser_obj.get(key).and_then(|v| v.as_str()) {
-        Some(target) => {
-            let p = module_path.join(target.trim_start_matches("./"));
-            Ok(p.is_file().then(|| canonicalize_or_warn(p)))
-        }
-        None => Ok(None),
-    }
+/// A bare package specifier (`react`, `@scope/pkg/sub`, `punycode/`): not
+/// relative, absolute, or a `#` package import.
+fn is_bare_specifier(specifier: &str) -> bool {
+    !(specifier.is_empty()
+        || specifier.starts_with('.')
+        || specifier.starts_with('/')
+        || specifier.starts_with('#')
+        || Path::new(specifier).is_absolute())
 }
 
 /// Warn when `requested`'s filename differs only in case from `canonical`'s
@@ -309,6 +338,7 @@ impl Resolver {
             runtime: ResolveRuntime::default(),
             module_type: ResolveModuleType::default(),
             cache: Arc::new(DashMap::new()),
+            browser_scopes: Arc::new(DashMap::new()),
         }
     }
 
@@ -328,6 +358,7 @@ impl Resolver {
             runtime: ResolveRuntime::default(),
             module_type: ResolveModuleType::default(),
             cache: Arc::new(DashMap::new()),
+            browser_scopes: Arc::new(DashMap::new()),
         }
     }
 
@@ -350,6 +381,7 @@ impl Resolver {
             runtime: ResolveRuntime::default(),
             module_type: ResolveModuleType::default(),
             cache: Arc::new(DashMap::new()),
+            browser_scopes: Arc::new(DashMap::new()),
         }
     }
 
@@ -371,6 +403,7 @@ impl Resolver {
             runtime: context.runtime,
             module_type: context.module_type,
             cache: Arc::new(DashMap::new()),
+            browser_scopes: Arc::new(DashMap::new()),
         }
     }
 
@@ -504,6 +537,7 @@ impl Resolver {
         }
 
         let resolved = self.resolve_uncached(specifier, importer)?;
+        let resolved = self.remap_browser_file(resolved)?;
 
         self.cache.insert(cache_key, Some(resolved.clone()));
         Ok(resolved)
@@ -553,6 +587,14 @@ impl Resolver {
         // 2. Internal package imports (package.json "imports" field, #subpaths)
         if specifier.starts_with('#')
             && let Some(resolved) = self.resolve_imports(specifier, importer)?
+        {
+            return Ok(resolved);
+        }
+
+        // 2b. Bare specifier listed in the importing package's `browser`
+        //     map (`"path": false`, `"fs": "./shim.js"`) — browser only.
+        if is_bare_specifier(specifier)
+            && let Some(resolved) = self.browser_bare_override(specifier, importer)?
         {
             return Ok(resolved);
         }
@@ -643,6 +685,18 @@ impl Resolver {
     }
 
     fn resolve_node_module(&self, specifier: &str, importer: &Path) -> Result<Option<PathBuf>> {
+        self.resolve_node_module_with(specifier, importer, true)
+    }
+
+    /// [`resolve_node_module`](Self::resolve_node_module); `store_fallback`
+    /// enables the pnpm lookups Node itself would not do (the virtual-store
+    /// scan and the hoisted `.pnpm/node_modules` seen from outside the store).
+    fn resolve_node_module_with(
+        &self,
+        specifier: &str,
+        importer: &Path,
+        store_fallback: bool,
+    ) -> Result<Option<PathBuf>> {
         // Split package name and subpath (e.g., "react/jsx-runtime" → "react" + "/jsx-runtime")
         let (pkg_name, subpath) = if let Some(rest) = specifier.strip_prefix('@') {
             // Scoped package: @scope/name/subpath
@@ -667,6 +721,10 @@ impl Resolver {
         } else {
             (specifier, None)
         };
+        // `pkg/` (trailing slash) names the package itself, resolved as a
+        // directory: `require("punycode/")` is the userland package, not the
+        // builtin (Node and esbuild semantics).
+        let subpath = subpath.filter(|s| *s != "/");
 
         // A bare specifier must not climb out of its package directory
         // (`pkg/../../secret.js`), nor name `.`/`..`/backslash paths.
@@ -699,8 +757,13 @@ impl Resolver {
                     .is_some_and(|n| n.eq_ignore_ascii_case("node_modules"));
                 if !is_nm_dir
                     && visited.insert(current.clone())
-                    && let Some(resolved) =
-                        self.resolve_in_node_modules(&current, pkg_name, subpath, specifier)?
+                    && let Some(resolved) = self.resolve_in_node_modules(
+                        &current,
+                        pkg_name,
+                        subpath,
+                        specifier,
+                        store_fallback,
+                    )?
                 {
                     return Ok(Some(resolved));
                 }
@@ -722,6 +785,7 @@ impl Resolver {
         pkg_name: &str,
         subpath: Option<&str>,
         specifier: &str,
+        store_fallback: bool,
     ) -> Result<Option<PathBuf>> {
         let node_modules = dir.join("node_modules");
         if !node_modules.is_dir() {
@@ -746,7 +810,7 @@ impl Resolver {
         // under node_modules/.pnpm/{pkg}@version/node_modules/{pkg}, or in
         // pnpm's hoisted dir node_modules/.pnpm/node_modules/{pkg}.
         let pnpm_dir = node_modules.join(".pnpm");
-        if pnpm_dir.is_dir() {
+        if store_fallback && pnpm_dir.is_dir() {
             let hoisted = pnpm_dir.join("node_modules").join(pkg_name);
             if hoisted.exists()
                 && let Some(resolved) =
@@ -842,7 +906,8 @@ impl Resolver {
                         format!("./{sub}.js"),
                         format!("./{sub}/index.js"),
                     ] {
-                        if let Some(resolved) = browser_map_lookup(browser_obj, &key, module_path)?
+                        if let Some(resolved) =
+                            self.browser_map_lookup(browser_obj, &key, module_path)?
                         {
                             return Ok(Some(resolved));
                         }
@@ -861,19 +926,19 @@ impl Resolver {
 
         // 3. Try "module" field (ESM preference)
         if subpath.is_none() {
-            if let Some(module) = pkg.get("module").and_then(|v| v.as_str()) {
-                let entry_path = module_path.join(module);
-                if entry_path.is_file() {
-                    return Ok(Some(canonicalize_or_warn(entry_path)));
-                }
+            if let Some(module) = pkg.get("module").and_then(|v| v.as_str())
+                && let Some(resolved) = self.try_resolve_path(&module_path.join(module))?
+            {
+                return Ok(Some(resolved));
             }
 
-            // 4. Try "main" field
-            if let Some(main) = pkg.get("main").and_then(|v| v.as_str()) {
-                let entry_path = module_path.join(main);
-                if entry_path.is_file() {
-                    return Ok(Some(canonicalize_or_warn(entry_path)));
-                }
+            // 4. Try "main" field. Like Node, `main` may omit the extension
+            // or name a directory (chalk 4: `"main": "source"` →
+            // `source/index.js`).
+            if let Some(main) = pkg.get("main").and_then(|v| v.as_str())
+                && let Some(resolved) = self.try_resolve_path(&module_path.join(main))?
+            {
+                return Ok(Some(resolved));
             }
         }
 
@@ -897,11 +962,169 @@ impl Resolver {
             .unwrap_or("index.js")
             .trim_start_matches("./");
         for key in [format!("./{entry}"), entry.to_string()] {
-            if let Some(resolved) = browser_map_lookup(browser_obj, &key, module_path)? {
+            if let Some(resolved) = self.browser_map_lookup(browser_obj, &key, module_path)? {
                 return Ok(Some(resolved));
             }
         }
         Ok(None)
+    }
+
+    /// One lookup in a `browser` object map of the package at `pkg_dir`:
+    /// `false` resolves to the empty module, a string to its replacement.
+    fn browser_map_lookup(
+        &self,
+        browser_obj: &serde_json::Map<String, serde_json::Value>,
+        key: &str,
+        pkg_dir: &Path,
+    ) -> Result<Option<PathBuf>> {
+        match browser_obj.get(key).and_then(browser_hit) {
+            Some(hit) => self.browser_hit_path(hit, pkg_dir),
+            None => Ok(None),
+        }
+    }
+
+    /// The module a `browser` map entry of the package at `pkg_dir` points
+    /// to. `false` is the package's empty module ([`BROWSER_DISABLED_FILE`]);
+    /// a path (`./shim.js`, or `shim.js` when that file exists) is resolved
+    /// inside the package with extension/index probing; anything else is a
+    /// bare specifier resolved from the package (not remapped again).
+    fn browser_hit_path(&self, hit: BrowserHit, pkg_dir: &Path) -> Result<Option<PathBuf>> {
+        let target = match hit {
+            BrowserHit::Disabled => return Ok(Some(pkg_dir.join(BROWSER_DISABLED_FILE))),
+            BrowserHit::Target(t) => t,
+        };
+        let relative = target.starts_with("./") || target.starts_with("../");
+        if relative || !is_bare_specifier(&target) || pkg_dir.join(&target).is_file() {
+            return self.try_resolve_path(&pkg_dir.join(target.trim_start_matches("./")));
+        }
+        self.resolve_node_module(&target, &pkg_dir.join("package.json"))
+    }
+
+    /// The package enclosing `dir` (the nearest directory at or above it
+    /// with a `package.json`) and its `browser` object map, if it has one.
+    /// Memoised per directory.
+    fn enclosing_browser_map(&self, dir: &Path) -> Option<BrowserScope> {
+        if let Some(hit) = self.browser_scopes.get(dir) {
+            return hit.clone();
+        }
+        let mut found = None;
+        let mut current = Some(dir);
+        while let Some(d) = current {
+            let pkg_json = d.join("package.json");
+            if pkg_json.is_file() {
+                found = std::fs::read_to_string(&pkg_json)
+                    .ok()
+                    .and_then(|c| parse_package_json(&c).ok())
+                    .and_then(|pkg| match pkg.get("browser") {
+                        Some(serde_json::Value::Object(map)) => {
+                            Some((d.to_path_buf(), Arc::new(map.clone())))
+                        }
+                        _ => None,
+                    });
+                break;
+            }
+            current = d.parent();
+        }
+        self.browser_scopes.insert(dir.to_path_buf(), found.clone());
+        found
+    }
+
+    /// File extensions with their leading dot.
+    fn dotted_extensions(&self) -> impl Iterator<Item = String> + '_ {
+        self.extensions.iter().map(|e| {
+            if e.starts_with('.') {
+                e.clone()
+            } else {
+                format!(".{e}")
+            }
+        })
+    }
+
+    /// esbuild semantics for a *bare* specifier in a browser build: the
+    /// `browser` map of the importer's package may replace it (`"path":
+    /// false`, `"fs": "./fs-shim.js"`, `"a": "b"`). Keys match exactly or
+    /// with one of the resolver's extensions appended.
+    fn browser_bare_override(&self, specifier: &str, importer: &Path) -> Result<Option<PathBuf>> {
+        if self.runtime != ResolveRuntime::Browser || !importer.is_absolute() {
+            return Ok(None);
+        }
+        let start = if importer.is_dir() {
+            Some(importer)
+        } else {
+            importer.parent()
+        };
+        let Some((pkg_dir, map)) = start.and_then(|d| self.enclosing_browser_map(d)) else {
+            return Ok(None);
+        };
+        let value = map.get(specifier).or_else(|| {
+            self.dotted_extensions()
+                .find_map(|ext| map.get(&format!("{specifier}{ext}")))
+        });
+        match value.and_then(browser_hit) {
+            Some(BrowserHit::Target(t)) if t == specifier => Ok(None),
+            Some(hit) => self.browser_hit_path(hit, &pkg_dir),
+            None => Ok(None),
+        }
+    }
+
+    /// esbuild semantics for a *file* in a browser build: when the
+    /// `browser` map of the package containing `path` lists it — as
+    /// `./lib/x.js`, or without the extension (`./lib/x`), or as its
+    /// directory (`./lib` for `lib/index.js`) — the import resolves to the
+    /// mapped file, or to the empty module for `false`. Other runtimes and
+    /// unlisted files are returned unchanged.
+    fn remap_browser_file(&self, path: PathBuf) -> Result<PathBuf> {
+        if self.runtime != ResolveRuntime::Browser || is_browser_disabled_module(&path) {
+            return Ok(path);
+        }
+        let Some((pkg_dir, map)) = path.parent().and_then(|d| self.enclosing_browser_map(d)) else {
+            return Ok(path);
+        };
+        let Ok(rel) = path.strip_prefix(&pkg_dir) else {
+            return Ok(path);
+        };
+        let rel = rel.to_string_lossy().replace('\\', "/");
+        let file_keys = || {
+            map.iter()
+                .filter_map(|(k, v)| Some((k.strip_prefix("./")?, v)))
+        };
+        let value = file_keys().find(|(k, _)| *k == rel).or_else(|| {
+            file_keys().find(|(k, _)| {
+                self.dotted_extensions().any(|ext| {
+                    rel.strip_suffix(ext.as_str())
+                        .is_some_and(|stem| stem == *k || stem.strip_suffix("/index") == Some(*k))
+                })
+            })
+        });
+        match value.and_then(|(_, v)| browser_hit(v)) {
+            Some(hit) => Ok(self.browser_hit_path(hit, &pkg_dir)?.unwrap_or(path)),
+            None => Ok(path),
+        }
+    }
+
+    /// A Node builtin name (`events`, `path`, `util/`) in a browser build:
+    /// the importing package's `browser` map entry for it (`"path": false`
+    /// → empty module), else an installed npm package of that name found the
+    /// way Node finds dependencies (walking up `node_modules` from the
+    /// importer; no pnpm virtual-store scan), with that package's own
+    /// `browser` map applied. `Ok(None)` — the caller keeps the builtin
+    /// external — for other runtimes, for `node:` specifiers, and when no
+    /// package is installed.
+    pub fn resolve_browser_builtin(
+        &self,
+        specifier: &str,
+        importer: &Path,
+    ) -> Result<Option<PathBuf>> {
+        if self.runtime != ResolveRuntime::Browser || specifier.starts_with("node:") {
+            return Ok(None);
+        }
+        if let Some(p) = self.browser_bare_override(specifier, importer)? {
+            return Ok(Some(p));
+        }
+        match self.resolve_node_module_with(specifier, importer, false)? {
+            Some(p) => Ok(Some(self.remap_browser_file(p)?)),
+            None => Ok(None),
+        }
     }
 
     /// Resolve a package from pnpm's virtual store (.pnpm).
@@ -1080,7 +1303,10 @@ impl Resolver {
                 // `null` target there excludes the subpath (no fallthrough
                 // to later conditions), anything unresolved falls through.
                 let active = self.condition_list();
-                let pairs = obj[ORDERED_CONDITIONS].as_array().map(Vec::as_slice).unwrap_or(&[]);
+                let pairs = obj[ORDERED_CONDITIONS]
+                    .as_array()
+                    .map(Vec::as_slice)
+                    .unwrap_or(&[]);
                 for pair in pairs {
                     let (Some(key), Some(value)) =
                         (pair.get(0).and_then(|k| k.as_str()), pair.get(1))
@@ -1275,7 +1501,9 @@ impl Ordered {
             Ordered::Array(items) => items.into_iter().map(|i| i.into_value(in_map)).collect(),
             Ordered::Object(pairs) => {
                 let conditions = in_map
-                    && !pairs.iter().any(|(k, _)| k.starts_with('.') || k.starts_with('#'));
+                    && !pairs
+                        .iter()
+                        .any(|(k, _)| k.starts_with('.') || k.starts_with('#'));
                 if conditions {
                     let list = pairs
                         .into_iter()

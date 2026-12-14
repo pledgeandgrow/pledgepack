@@ -21,6 +21,7 @@ tokio = { workspace = true }
 tracing = { workspace = true }
 tracing-subscriber = { workspace = true }
 anyhow = { workspace = true }
+serde = { workspace = true }
 serde_json = { workspace = true }
 pledgepack-core = { workspace = true }
 pledgepack-dev-server = { workspace = true }
@@ -64,6 +65,13 @@ jemalloc = ["dep:tikv-jemallocator"]
 windows-sys = { workspace = true, features = ["Win32_System_ProcessStatus"] }
 
 [target.'cfg(unix)'.dev-dependencies]
+libc = { workspace = true }
+
+# ROADMAP-2 goal 193: `--json` points stdout at stderr while a command runs.
+[target.'cfg(windows)'.dependencies]
+windows-sys = { workspace = true, features = ["Win32_System_Console"] }
+
+[target.'cfg(unix)'.dependencies]
 libc = { workspace = true }
 
 [target.'cfg(not(target_os = "windows"))'.dependencies]

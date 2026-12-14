@@ -25,6 +25,9 @@ pub(super) fn transform_json(source: &str) -> Result<TransformOutput> {
                 .chars()
                 .all(|c| c.is_alphanumeric() || c == '_' || c == '$')
                 && !key.chars().next().map(|c| c.is_numeric()).unwrap_or(true)
+                // `export const default = …` is a syntax error (ajv's
+                // json-schema-draft-07.json has a `"default"` key).
+                && !crate::is_reserved_js_word(key)
             {
                 let val_str = serde_json::to_string(val).unwrap_or_else(|_| "null".to_string());
                 code.push_str(&format!("export const {} = {};\n", key, val_str));
@@ -380,4 +383,25 @@ export default shader;"#,
         dynamic_imports: Vec::new(),
         content_hash: None,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn json_keys_that_are_reserved_words_are_not_named_exports() {
+        // ROADMAP-2 goal 155: ajv's json-schema-draft-07.json has a
+        // `"default"` key; `export const default = true;` is a syntax error
+        // and left the module unlowered (`Unexpected token 'export'`).
+        let out = super::transform_json(r#"{"$id":"x","default":true,"if":1,"title":"t"}"#)
+            .unwrap()
+            .code;
+        assert!(out.contains("export const $id = \"x\";"), "{out}");
+        assert!(out.contains("export const title = \"t\";"), "{out}");
+        assert!(!out.contains("export const default"), "{out}");
+        assert!(!out.contains("export const if"), "{out}");
+        assert!(
+            out.contains(r#"export default {"$id":"x","default":true,"if":1,"title":"t"};"#),
+            "{out}"
+        );
+    }
 }

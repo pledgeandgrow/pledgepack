@@ -49,6 +49,85 @@ pub struct V3Summary {
     pub modules: usize,
     pub chunks: usize,
     pub warnings: Vec<Diagnostic>,
+    /// Size and module count of each server entry (goal 122), when the
+    /// policy has `server.entries`.
+    pub server_report: Option<ServerReport>,
+}
+
+/// Server bundle size per entry (ROADMAP-2 goal 122). Also written to
+/// `<out>/server/report.json` (private, like the server maps).
+#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
+pub struct ServerReport {
+    pub schema_version: u32,
+    /// Transform target of the server build (`node18`): `build.target`,
+    /// else the lowest `engines.node` bound (goal 120); `null` for none.
+    pub node_target: Option<String>,
+
+    /// Server entry id → what loading it reads.
+    pub entries: BTreeMap<String, ServerEntryReport>,
+}
+
+/// What importing one server entry loads: its own file plus every server
+/// chunk it imports statically (lazy chunks are not counted).
+#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
+pub struct ServerEntryReport {
+    /// The entry's own file (`server/route-orders.js`).
+    pub file: String,
+    /// Files loaded at import, the entry's own file last.
+    pub files: Vec<String>,
+    /// Sum of their sizes in bytes.
+    pub bytes: u64,
+    /// Modules registered in them (tree-shaken stubs excluded).
+    pub modules: usize,
+}
+
+/// Server report for `plan`/`emit` (goal 122): per entry, the static chunk
+/// closure of its own chunk, measured on disk.
+fn server_report(
+    out_dir: &Path,
+    plan: &ChunkPlan,
+    emit: &ClientEmit,
+    entries: &[(String, String)],
+) -> Result<ServerReport> {
+    let mut report = ServerReport {
+        schema_version: 1,
+        node_target: None,
+        entries: BTreeMap::new(),
+    };
+    for (id, pid) in entries {
+        let Some(ep) = plan
+            .entry_points
+            .iter()
+            .position(|x| !x.lazy && &x.id == pid)
+        else {
+            continue;
+        };
+        // Post-order over static chunk imports: dependencies first.
+        let mut order = Vec::new();
+        let mut seen = HashSet::new();
+        fn visit(c: usize, plan: &ChunkPlan, seen: &mut HashSet<usize>, order: &mut Vec<usize>) {
+            if !seen.insert(c) {
+                return;
+            }
+            for &i in &plan.chunks[c].imports {
+                visit(i, plan, seen, order);
+            }
+            order.push(c);
+        }
+        visit(plan.own_chunk[ep], plan, &mut seen, &mut order);
+        let mut e = ServerEntryReport {
+            file: emit.chunks[plan.own_chunk[ep]].file.clone(),
+            ..Default::default()
+        };
+        for c in order {
+            let file = &emit.chunks[c].file;
+            e.bytes += std::fs::metadata(out_dir.join(file))?.len();
+            e.modules += plan.chunks[c].modules.len();
+            e.files.push(file.clone());
+        }
+        report.entries.insert(id.clone(), e);
+    }
+    Ok(report)
 }
 
 /// Size facts of one emitted file.
@@ -182,7 +261,10 @@ pub fn explain(
     let (entries, deps, keys, vendor) = plan_parts(&e, policy).map_err(|d| {
         anyhow::anyhow!(
             "{}",
-            d.iter().map(|d| d.message.clone()).collect::<Vec<_>>().join("\n")
+            d.iter()
+                .map(|d| d.message.clone())
+                .collect::<Vec<_>>()
+                .join("\n")
         )
     })?;
     let stubbed: HashSet<ModuleId> = optimizer.stubbed_modules().iter().copied().collect();
@@ -211,7 +293,10 @@ pub fn explain(
             )
         })?;
     client_v3::explain(&input, &plan, id).ok_or_else(|| {
-        anyhow::anyhow!("{} is in the graph but in no client chunk", module.display())
+        anyhow::anyhow!(
+            "{} is in the graph but in no client chunk",
+            module.display()
+        )
     })
 }
 
@@ -227,7 +312,11 @@ pub fn render_explanation(x: &client_v3::ModuleExplanation) -> String {
     out.push_str("\n  loaded by:\n");
     for r in &x.reached_by {
         let lazy = if r.lazy { " (lazy)" } else { "" };
-        out.push_str(&format!("    {}{lazy}: {}\n", r.entry, r.chain.join(" -> ")));
+        out.push_str(&format!(
+            "    {}{lazy}: {}\n",
+            r.entry,
+            r.chain.join(" -> ")
+        ));
     }
     out
 }
@@ -434,7 +523,9 @@ pub fn build(b: V3Build<'_>) -> Result<V3Summary> {
         let mut rank: HashMap<ModuleId, usize> = HashMap::new();
         let mut visited: HashSet<ModuleId> = HashSet::new();
         for id in ids {
-            let Some(&m) = entry_mods.get(id) else { continue };
+            let Some(&m) = entry_mods.get(id) else {
+                continue;
+            };
             // Iterative post-order DFS over static imports in source order.
             let mut stack: Vec<(ModuleId, usize)> = Vec::new();
             if visited.insert(m) {
@@ -661,6 +752,7 @@ pub fn build(b: V3Build<'_>) -> Result<V3Summary> {
         },
         capabilities_report: graph.capabilities_report.clone(),
     };
+    let server_report = server.as_ref().map(|s| s.report.clone());
     let v3 = ManifestV3Extras {
         entries: entries_v3,
         server: server.map(|s| ServerV3 {
@@ -695,6 +787,7 @@ pub fn build(b: V3Build<'_>) -> Result<V3Summary> {
         modules: module_paths.len(),
         chunks: emit.chunks.len(),
         warnings: file.diagnostics,
+        server_report,
     })
 }
 
@@ -765,6 +858,7 @@ struct ServerBuild {
     /// Module keys of the server build that are server-only by policy
     /// (`server_only.patterns`, non-route server entries).
     server_only_keys: Vec<String>,
+    report: ServerReport,
 }
 
 /// Build `server.entries` for Node into `<out>/server/` (goal 113).
@@ -787,6 +881,11 @@ fn build_server(
     sc.entry = files;
     sc.target =
         pledgepack_core::config::TargetConfig::Single(pledgepack_core::config::Target::Node);
+    // Goal 120: syntax is lowered to the oldest Node `engines.node` allows,
+    // unless `build.target` names a target.
+    if sc.build.target.is_none() {
+        sc.build.target = client_v3::node_target_from_engines(root);
+    }
     // Server maps are always written (for error reporting) — under
     // `server/`, which pledgejs never serves (goal 117).
     sc.source_maps = true;
@@ -864,6 +963,19 @@ fn build_server(
         vendor: &vendor,
     });
     let emit = e.emit_server_v3(&plan, Some(demand), hooks)?;
+    // Goal 122: size and module count per server entry.
+    let out_dir = canon(&root.join(&config.out_dir));
+    let report_entries: Vec<(String, String)> = sp
+        .entries
+        .iter()
+        .map(|se| (se.id.clone(), plan_id(&se.id)))
+        .collect();
+    let mut report = server_report(&out_dir, &plan, &emit, &report_entries)?;
+    report.node_target = sc.build.target.clone();
+    std::fs::write(
+        out_dir.join("server").join("report.json"),
+        format!("{}\n", serde_json::to_string_pretty(&report)?),
+    )?;
     let mut out = BTreeMap::new();
     for se in &sp.entries {
         let pid = plan_id(&se.id);
@@ -907,6 +1019,7 @@ fn build_server(
         externals: e.externals_used(),
         module_paths: e.modules().values().map(|m| m.path.clone()).collect(),
         server_only_keys,
+        report,
     })
 }
 

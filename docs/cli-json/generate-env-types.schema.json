@@ -1,0 +1,16 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "pledgepack-cli/generate-env-types.schema.json",
+  "title": "pledgepack generate-env-types --json: data",
+  "description": "The `data` of a successful `pledgepack generate-env-types --json` (envelope: envelope.schema.json).",
+  "type": "object",
+  "properties": {
+    "file": {
+      "type": "string"
+    }
+  },
+  "required": [
+    "file"
+  ],
+  "additionalProperties": false
+}

@@ -1,0 +1,109 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "pledgepack-cli/analyze.schema.json",
+  "title": "pledgepack analyze --json: data",
+  "description": "The `data` of a successful `pledgepack analyze --json` (envelope: envelope.schema.json). With --manifest: the bundle report (ROADMAP-2 goal 192). Without it the command serves a page until stopped; its envelope has an empty `data`.",
+  "oneOf": [
+    {
+      "type": "object",
+      "properties": {
+        "schema_version": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "manifest_version": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "totals": {
+          "type": "object",
+          "properties": {
+            "raw": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "brotli": {
+              "type": "integer",
+              "minimum": 0
+            }
+          },
+          "required": [
+            "raw",
+            "brotli"
+          ]
+        },
+        "files": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "file": {
+                "type": "string"
+              },
+              "kind": {
+                "type": "string"
+              },
+              "raw": {
+                "type": "integer",
+                "minimum": 0
+              },
+              "brotli": {
+                "type": "integer",
+                "minimum": 0
+              }
+            },
+            "required": [
+              "file",
+              "kind",
+              "raw",
+              "brotli"
+            ]
+          }
+        },
+        "routes": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "path": {
+                "type": "string"
+              },
+              "files": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                }
+              },
+              "raw": {
+                "type": "integer",
+                "minimum": 0
+              },
+              "brotli": {
+                "type": "integer",
+                "minimum": 0
+              }
+            },
+            "required": [
+              "path",
+              "files",
+              "raw",
+              "brotli"
+            ]
+          }
+        }
+      },
+      "required": [
+        "schema_version",
+        "manifest_version",
+        "totals",
+        "files",
+        "routes"
+      ]
+    },
+    {
+      "type": "object",
+      "properties": {},
+      "additionalProperties": false
+    }
+  ]
+}

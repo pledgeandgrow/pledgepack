@@ -1,0 +1,25 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "pledgepack-cli/cache-stats.schema.json",
+  "title": "pledgepack cache stats --json: data",
+  "description": "The `data` of a successful `pledgepack cache stats --json` (envelope: envelope.schema.json).",
+  "type": "object",
+  "properties": {
+    "cache_dir": {
+      "type": "string"
+    },
+    "exists": {
+      "type": "boolean"
+    },
+    "entries": {
+      "type": "integer",
+      "minimum": 0
+    }
+  },
+  "required": [
+    "cache_dir",
+    "exists",
+    "entries"
+  ],
+  "additionalProperties": false
+}

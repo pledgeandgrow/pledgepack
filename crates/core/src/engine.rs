@@ -60,7 +60,12 @@ fn remove_entry_script_tags(html: &str, entries: &[String]) -> String {
 /// 5: client builds replace private `process.env.X` / `import.meta.env.X`
 ///    reads with `undefined` (SECURITY-100 #70).
 /// 6: `with { type: 'css' }` imports become constructed stylesheets.
-pub(crate) const TRANSFORM_REVISION: u32 = 6;
+/// 7: server builds lower syntax to `engines.node` (ROADMAP-2 goal 120);
+///    the syntax target is part of the transform cache key.
+/// 8: JSON/TOML modules export no reserved word (`default`) as a named
+///    `const`; browser builds apply package.json `browser` maps (ROADMAP-2
+///    goal 155), which changes cached module graphs.
+pub(crate) const TRANSFORM_REVISION: u32 = 8;
 
 const MAX_MODULES: usize = 50_000;
 
@@ -560,59 +565,57 @@ impl BuildEngine {
 
         // Initialize remote cache if configured
         // ROADMAP goal 40: an offline build never contacts the remote cache.
-        let remote_cache = if config.cache.enabled
-            && config.cache.remote.enabled
-            && !config.build.offline
-        {
-            let remote_config = pledgepack_cache::remote::RemoteCacheConfig {
-                backend: config.cache.remote.backend.clone(),
-                endpoint: config.cache.remote.endpoint.clone(),
-                bucket: config.cache.remote.bucket.clone(),
-                region: config.cache.remote.region.clone(),
-                access_key: None,
-                secret_key: None,
-                namespace: config.cache.remote.namespace.clone(),
-                timeout_secs: 30,
-                enabled: true,
-                // Secrets come from the environment (PLEDGE_CACHE_AUTH_TOKEN /
-                // PLEDGE_CACHE_SIGN_KEY) inside RemoteCache::new — keeping them
-                // out of the committed config file.
-                auth_token: None,
-                signing_seed: None,
-                trusted_keys: config.cache.remote.trusted_keys.clone(),
-                allow_insecure_http: config.cache.remote.allow_insecure_http,
-                allow_unsigned: config.cache.remote.allow_unsigned,
-                trusted_certs: config
-                    .cache
-                    .remote
-                    .trusted_certs
-                    .iter()
-                    .map(|p| {
-                        let p = std::path::Path::new(p);
-                        if p.is_absolute() {
-                            p.to_string_lossy().into_owned()
-                        } else {
-                            config.root.join(p).to_string_lossy().into_owned()
-                        }
-                    })
-                    .collect(),
-                spki_pins: config.cache.remote.spki_pins.clone(),
-                max_entry_bytes: config
-                    .cache
-                    .remote
-                    .max_entry_bytes
-                    .unwrap_or(pledgepack_cache::remote::DEFAULT_MAX_ENTRY_BYTES),
-                entry_ttl_secs: config
-                    .cache
-                    .remote
-                    .entry_ttl_secs
-                    .unwrap_or(pledgepack_cache::remote::DEFAULT_ENTRY_TTL_SECS),
+        let remote_cache =
+            if config.cache.enabled && config.cache.remote.enabled && !config.build.offline {
+                let remote_config = pledgepack_cache::remote::RemoteCacheConfig {
+                    backend: config.cache.remote.backend.clone(),
+                    endpoint: config.cache.remote.endpoint.clone(),
+                    bucket: config.cache.remote.bucket.clone(),
+                    region: config.cache.remote.region.clone(),
+                    access_key: None,
+                    secret_key: None,
+                    namespace: config.cache.remote.namespace.clone(),
+                    timeout_secs: 30,
+                    enabled: true,
+                    // Secrets come from the environment (PLEDGE_CACHE_AUTH_TOKEN /
+                    // PLEDGE_CACHE_SIGN_KEY) inside RemoteCache::new — keeping them
+                    // out of the committed config file.
+                    auth_token: None,
+                    signing_seed: None,
+                    trusted_keys: config.cache.remote.trusted_keys.clone(),
+                    allow_insecure_http: config.cache.remote.allow_insecure_http,
+                    allow_unsigned: config.cache.remote.allow_unsigned,
+                    trusted_certs: config
+                        .cache
+                        .remote
+                        .trusted_certs
+                        .iter()
+                        .map(|p| {
+                            let p = std::path::Path::new(p);
+                            if p.is_absolute() {
+                                p.to_string_lossy().into_owned()
+                            } else {
+                                config.root.join(p).to_string_lossy().into_owned()
+                            }
+                        })
+                        .collect(),
+                    spki_pins: config.cache.remote.spki_pins.clone(),
+                    max_entry_bytes: config
+                        .cache
+                        .remote
+                        .max_entry_bytes
+                        .unwrap_or(pledgepack_cache::remote::DEFAULT_MAX_ENTRY_BYTES),
+                    entry_ttl_secs: config
+                        .cache
+                        .remote
+                        .entry_ttl_secs
+                        .unwrap_or(pledgepack_cache::remote::DEFAULT_ENTRY_TTL_SECS),
+                };
+                let rc = pledgepack_cache::remote::RemoteCache::new(remote_config);
+                if rc.is_enabled() { Some(rc) } else { None }
+            } else {
+                None
             };
-            let rc = pledgepack_cache::remote::RemoteCache::new(remote_config);
-            if rc.is_enabled() { Some(rc) } else { None }
-        } else {
-            None
-        };
 
         // Initialize git-based invalidator
         let git_invalidator = pledgepack_cache::git_cache::GitCacheInvalidator::new(&config.root);
@@ -738,7 +741,10 @@ impl BuildEngine {
     /// is `async` is API compatibility; nothing in the pipeline awaits.
     pub fn build_with_hooks(&mut self, hooks: Option<&dyn PluginHooks>) -> Result<BuildResult> {
         *self.async_keys.lock().unwrap_or_else(|e| e.into_inner()) = None;
-        self.esm_dirs.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        self.esm_dirs
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
         *self.pkg_dedupe.lock().unwrap_or_else(|e| e.into_inner()) = PackageDedupe::default();
         let runner = hooks.map(HookRunner::new);
         let runner = runner.as_ref();
@@ -1108,9 +1114,11 @@ document.addEventListener("click", function(e) {
                 }
                 // Goal 161: files a template `import()` expands to.
                 let file_path = module.path.to_string_lossy();
-                for dep in
-                    crate::transform::template_import_specifiers(&source_str, &file_path, &self.config)
-                {
+                for dep in crate::transform::template_import_specifiers(
+                    &source_str,
+                    &file_path,
+                    &self.config,
+                ) {
                     dep_specs.push((dep, module.path.clone()));
                 }
                 // CJS `require("x")` calls inside deps (e.g. node_modules
@@ -1707,7 +1715,20 @@ document.addEventListener("click", function(e) {
         // Node builtins (`node:path`, `fs`, …) can't be bundled — keep the
         // specifier external so server-side output (SSR/API routes) keeps
         // the `import "node:…"` statement instead of failing resolution.
+        // In a browser build (esbuild semantics) a builtin name is first
+        // looked up in the importer's package.json `browser` map (`"path":
+        // false` → empty module) and as an installed npm package of that
+        // name (`events`, `util/`); only when neither applies is it external.
         if crate::polyfills::is_node_builtin(specifier) {
+            let importer_path = importer
+                .map(|p| p.as_path())
+                .unwrap_or(self.config.root.as_path());
+            if let Some(p) = self
+                .resolver
+                .resolve_browser_builtin(specifier, importer_path)?
+            {
+                return Ok(Resolution::File(self.dedupe_package_file(p)));
+            }
             return Ok(Resolution::External);
         }
         if let Some(spec) = &self.externals
@@ -1788,6 +1809,11 @@ document.addEventListener("click", function(e) {
     /// file". A path that is not a file and that no plugin loads is an error
     /// with a clear message rather than a bare "No such file".
     fn plugin_load(&self, path: &Path, hooks: Option<&HookRunner<'_>>) -> Result<Option<Vec<u8>>> {
+        // A package.json `browser` map entry set to `false` resolves to this
+        // virtual empty module (esbuild semantics); it is never on disk.
+        if pledgepack_resolver::is_browser_disabled_module(path) {
+            return Ok(Some(Vec::new()));
+        }
         let Some(h) = hooks else {
             return Ok(None);
         };
@@ -1858,11 +1884,8 @@ document.addEventListener("click", function(e) {
             // Goals 160/161: CSS-type imports and template `import()` read
             // other files; their content must reach the cache key.
             if let Ok(text) = std::str::from_utf8(&source) {
-                let extra = crate::transform::derived_inputs(
-                    text,
-                    &path.to_string_lossy(),
-                    &self.config,
-                );
+                let extra =
+                    crate::transform::derived_inputs(text, &path.to_string_lossy(), &self.config);
                 if !extra.is_empty() {
                     h.update(&[0]);
                     h.update(&extra);
@@ -2027,7 +2050,12 @@ document.addEventListener("click", function(e) {
         d.versions
             .iter()
             .filter(|(_, v)| v.len() > 1)
-            .map(|(n, v)| (n.clone(), v.iter().map(|(a, b)| (a.clone(), b.clone())).collect()))
+            .map(|(n, v)| {
+                (
+                    n.clone(),
+                    v.iter().map(|(a, b)| (a.clone(), b.clone())).collect(),
+                )
+            })
             .collect()
     }
 
@@ -2692,22 +2720,32 @@ document.addEventListener("click", function(e) {
         res_memo: &mut HashMap<(String, PathBuf), Resolution>,
         runner: Option<&HookRunner<'_>>,
     ) -> Arc<HashSet<String>> {
-        if let Some(k) = self.async_keys.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
+        if let Some(k) = self
+            .async_keys
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+        {
             return k.clone();
         }
         let mut asynchronous: HashSet<String> = HashSet::new();
         let mut imports: Vec<(String, Vec<String>)> = Vec::new();
         let any_await = self.modules.values().any(|m| {
-            self.cached_for(m).is_some_and(|c| !c.is_css && c.code.contains("await"))
+            self.cached_for(m)
+                .is_some_and(|c| !c.is_css && c.code.contains("await"))
         });
         if any_await {
             for (id, m) in &self.modules {
-                let Some(c) = self.cached_for(m) else { continue };
+                let Some(c) = self.cached_for(m) else {
+                    continue;
+                };
                 if c.is_css {
                     continue;
                 }
                 let (tla, specs) = crate::bundle::async_scan(&c.code);
-                let Some(key) = module_keys.get(id) else { continue };
+                let Some(key) = module_keys.get(id) else {
+                    continue;
+                };
                 if tla {
                     asynchronous.insert(key.clone());
                 }
@@ -2749,7 +2787,9 @@ document.addEventListener("click", function(e) {
             Some("cjs" | "cts") => return false,
             _ => {}
         }
-        let Some(dir) = path.parent() else { return false };
+        let Some(dir) = path.parent() else {
+            return false;
+        };
         let mut cache = self.esm_dirs.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(v) = cache.get(dir) {
             return *v;
@@ -2760,7 +2800,11 @@ document.addEventListener("click", function(e) {
             if let Ok(text) = std::fs::read_to_string(cur.join("package.json")) {
                 found = serde_json::from_str::<serde_json::Value>(&text)
                     .ok()
-                    .and_then(|v| v.get("type").and_then(|t| t.as_str()).map(|t| t == "module"))
+                    .and_then(|v| {
+                        v.get("type")
+                            .and_then(|t| t.as_str())
+                            .map(|t| t == "module")
+                    })
                     .unwrap_or(false);
                 break;
             }
@@ -3066,7 +3110,11 @@ document.addEventListener("click", function(e) {
                         crate::css_advanced::class_tokens(&c.code, &mut used);
                     }
                 }
-                for e in std::fs::read_dir(&self.config.root).into_iter().flatten().flatten() {
+                for e in std::fs::read_dir(&self.config.root)
+                    .into_iter()
+                    .flatten()
+                    .flatten()
+                {
                     if e.path().extension().is_some_and(|x| x == "html")
                         && let Ok(h) = std::fs::read_to_string(e.path())
                     {
@@ -4594,16 +4642,22 @@ document.addEventListener("click", function(e) {
                 .strip_prefix(out_dir)
                 .map(crate::normalize_path)
                 .unwrap_or_else(|_| f.to_string_lossy().to_string());
-            crate::security::scan_code_for_secrets_full(&content, &name, &leaked_env, &extra_patterns)
+            crate::security::scan_code_for_secrets_full(
+                &content,
+                &name,
+                &leaked_env,
+                &extra_patterns,
+            )
         };
         let parallelism = crate::advanced::determine_parallelism(self.config.build.parallel);
-        let per_file: Vec<Vec<crate::security::SecretFinding>> = match build_transform_pool(parallelism) {
-            Ok(pool) if files.len() > 1 => pool.install(|| {
-                use rayon::prelude::*;
-                files.par_iter().map(scan).collect()
-            }),
-            _ => files.iter().map(scan).collect(),
-        };
+        let per_file: Vec<Vec<crate::security::SecretFinding>> =
+            match build_transform_pool(parallelism) {
+                Ok(pool) if files.len() > 1 => pool.install(|| {
+                    use rayon::prelude::*;
+                    files.par_iter().map(scan).collect()
+                }),
+                _ => files.iter().map(scan).collect(),
+            };
         per_file.into_iter().flatten().collect()
     }
 
@@ -5069,6 +5123,12 @@ pub fn transform_env_fingerprint(config: &PledgeConfig) -> u64 {
     // A server (Node) build and a client build of the same file, or
     // builds with and without source maps, must not share entries.
     h.update(format!("{:?}|{}", config.target, config.source_maps).as_bytes());
+    // Goals 120/128: the syntax target (`build.target`, `engines.node`
+    // for server builds, browserslist) decides what is lowered.
+    if let Some(t) = crate::transform::effective_js_target(config) {
+        h.update(b"|target:");
+        h.update(t.as_bytes());
+    }
     if config.build.strip_legal_comments {
         h.update(b"|legal:none");
     }
@@ -5442,10 +5502,18 @@ fn join_module_errors(mut errors: Vec<anyhow::Error>) -> Option<anyhow::Error> {
             rendered.dedup();
             let body = rendered
                 .iter()
-                .map(|m| if m.starts_with("error:") { m.clone() } else { format!("error: {m}") })
+                .map(|m| {
+                    if m.starts_with("error:") {
+                        m.clone()
+                    } else {
+                        format!("error: {m}")
+                    }
+                })
                 .collect::<Vec<_>>()
                 .join("\n\n");
-            Some(anyhow::anyhow!("{body}\n\nerror: {n} modules failed to build"))
+            Some(anyhow::anyhow!(
+                "{body}\n\nerror: {n} modules failed to build"
+            ))
         }
     }
 }
@@ -5568,8 +5636,12 @@ fn extract_module_specifier(source: &str, offset: usize) -> Option<String> {
         }
         i += 1;
 
-        // Don't scan too far — just look for the first string
-        if i > 200 {
+        // Don't scan too far — just look for the first string. A clause
+        // form already proved above that the next quote follows `from`, so
+        // it scans to that quote however long the clause is (vue's and
+        // svelte's `import {…}`/`export {…}` lists run past 200 chars, and
+        // their dependency was silently left out of the graph).
+        if i > 200 && (dynamic || first == '"' || first == '\'') {
             break;
         }
     }
@@ -5596,6 +5668,32 @@ mod tests {
             extract_module_specifier("import('./lazy')", 0),
             Some("./lazy".to_string())
         );
+    }
+
+    #[test]
+    fn extract_module_specifier_reads_clauses_longer_than_200_chars() {
+        // ROADMAP-2 goal 155: vue's runtime-core imports ~30 names from
+        // `@vue/reactivity` on one line, svelte re-exports a multi-line
+        // list from `./dom/elements/attributes.js`; both were dropped from
+        // the graph ("cannot find module" at runtime).
+        let names: Vec<String> = (0..40).map(|i| format!("name{i} as alias{i}")).collect();
+        let one_line = format!("import {{ {} }} from '@vue/reactivity';", names.join(", "));
+        assert!(one_line.len() > 400);
+        assert_eq!(
+            extract_module_specifier(&one_line, 0),
+            Some("@vue/reactivity".to_string())
+        );
+        let multi = format!(
+            "export {{\n\t{}\n}} from './dom/elements/attributes.js';",
+            names.join(",\n\t")
+        );
+        assert_eq!(
+            extract_module_specifier(&multi, 0),
+            Some("./dom/elements/attributes.js".to_string())
+        );
+        // A declaration still names no dependency, however long.
+        let decl = format!("export const x = {{ {} }}; 'a';", "k: 1, ".repeat(60));
+        assert_eq!(extract_module_specifier(&decl, 0), None);
     }
 
     #[test]
@@ -5637,11 +5735,17 @@ mod tests {
         // Dynamic import of a template or an expression names no
         // dependency — not the next string literal in the file.
         let tpl = "const m = import(`./l/${lang}.json`); load(\"fr\");";
-        assert_eq!(extract_module_specifier(tpl, tpl.find("import").unwrap()), None);
+        assert_eq!(
+            extract_module_specifier(tpl, tpl.find("import").unwrap()),
+            None
+        );
         let expr = "import(name); f('x');";
         assert_eq!(extract_module_specifier(expr, 0), None);
         let plain_tpl = "import(`./x`);";
-        assert_eq!(extract_module_specifier(plain_tpl, 0).as_deref(), Some("./x"));
+        assert_eq!(
+            extract_module_specifier(plain_tpl, 0).as_deref(),
+            Some("./x")
+        );
 
         // Multi-line clause import.
         let multi = "import {\n  a,\n  b,\n} from 'pkg';";

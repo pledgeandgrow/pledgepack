@@ -164,9 +164,14 @@ pub fn generate_dashboard_html(history: &BuildHistory) -> String {
         .map(|r| {
             let status = if r.success { "✓" } else { "✗" };
             let status_color = if r.success { "#22c55e" } else { "#ef4444" };
-            let date = chrono::DateTime::from_timestamp(r.timestamp as i64, 0)
-                .map(|d| d.format("%H:%M:%S").to_string())
-                .unwrap_or_else(|| "-".to_string());
+            // UTC time of day; std arithmetic, no date crate needed.
+            let day_secs = r.timestamp % 86_400;
+            let date = format!(
+                "{:02}:{:02}:{:02}",
+                day_secs / 3600,
+                day_secs / 60 % 60,
+                day_secs % 60
+            );
             format!(
                 r#"<tr><td style="color:{};">{}</td><td>{}</td><td>{}ms</td><td>{}</td><td>{}</td><td>{:.0}%</td><td>{:.1}KB</td><td>{}</td></tr>"#,
                 status_color, status, date, r.duration_ms, r.modules_built, r.modules_cached,

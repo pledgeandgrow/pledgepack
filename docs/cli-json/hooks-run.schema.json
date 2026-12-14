@@ -1,0 +1,7 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "pledgepack-cli/hooks-run.schema.json",
+  "title": "pledgepack hooks run --json: data",
+  "description": "The `data` of a successful `pledgepack hooks run --json` (envelope: envelope.schema.json). No command-specific fields yet: an object, empty today. Fields added later are additive.",
+  "type": "object"
+}

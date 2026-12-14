@@ -100,6 +100,9 @@ fn has_top_level_await(program: &Program) -> bool {
 /// - `chunks` — module key → async chunk URL, filled by `__pp_manifest.js`.
 /// - `req` — synchronous require with circular-safe caching.
 /// - `d` — default-import interop (`__esModule` aware).
+/// - `ns` — namespace object of a CommonJS module: its *own* enumerable
+///   keys only, like esbuild and Node (chalk 4's inherited `level` is not
+///   an export).
 /// - `live` — live-binding export getters.
 /// - `star` — `export *` re-export copy.
 /// - `dyn` — dynamic import: load chunk if needed, then require.
@@ -121,9 +124,9 @@ pub const RUNTIME_PRELUDE: &str = concat!(
     "};\n",
     "P.reqa=function(i){var e=P.req(i),c=P.c[i];return c&&c.p?c.p.then(function(){return e}):e};\n",
     "P.dn=function(i){var e=P.req(i);return(P.c[i]||{}).esm?e.default:e};\n",
-    "P.ns=function(i,n){var e=P.req(i),c=P.c[i]||{},k=n?\"N\":\"B\",o;\n",
+    "P.ns=function(i,n){var e=P.req(i),c=P.c[i]||{},k=n?\"N\":\"B\",o,H=Object.prototype.hasOwnProperty;\n",
     "  if(c.esm||!n&&e&&e.__esModule)return e;if(c[k])return c[k];o=c[k]={};\n",
-    "  for(var p in Object(e))p!==\"default\"&&function(p){P.live(o,p,function(){return e[p]})}(p);\n",
+    "  for(var p in Object(e))p!==\"default\"&&H.call(e,p)&&function(p){P.live(o,p,function(){return e[p]})}(p);\n",
     "  o.default=e;return o};\n",
     "P.d=function(m){return m&&m.__esModule?m.default:m};\n",
     "P.live=function(e){var A=arguments;\n",
@@ -176,9 +179,9 @@ pub const RUNTIME_PRELUDE_V3: &str = concat!(
     "};\n",
     "P.reqa=function(i){var e=P.req(i),c=P.c[i];return c&&c.p?c.p.then(function(){return e}):e};\n",
     "P.dn=function(i){var e=P.req(i);return(P.c[i]||{}).esm?e.default:e};\n",
-    "P.ns=function(i,n){var e=P.req(i),c=P.c[i]||{},k=n?\"N\":\"B\",o;\n",
+    "P.ns=function(i,n){var e=P.req(i),c=P.c[i]||{},k=n?\"N\":\"B\",o,H=Object.prototype.hasOwnProperty;\n",
     "  if(c.esm||!n&&e&&e.__esModule)return e;if(c[k])return c[k];o=c[k]={};\n",
-    "  for(var p in Object(e))p!==\"default\"&&function(p){P.live(o,p,function(){return e[p]})}(p);\n",
+    "  for(var p in Object(e))p!==\"default\"&&H.call(e,p)&&function(p){P.live(o,p,function(){return e[p]})}(p);\n",
     "  o.default=e;return o};\n",
     "P.d=function(m){return m&&m.__esModule?m.default:m};\n",
     "P.live=function(e){var A=arguments;\n",
@@ -219,7 +222,12 @@ pub fn runtime_prelude_v3(server: bool, lazy: bool) -> String {
 /// [`runtime_prelude_v3`], also dropping `P.reqa` when no module is
 /// asynchronous (goal 157) and `P.dn`/`P.ns` when no module imports a
 /// namespace or a Node-interop default (goal 156).
-pub fn runtime_prelude_v3_with(server: bool, lazy: bool, asynchronous: bool, interop: bool) -> String {
+pub fn runtime_prelude_v3_with(
+    server: bool,
+    lazy: bool,
+    asynchronous: bool,
+    interop: bool,
+) -> String {
     let mut s = RUNTIME_PRELUDE_V3.to_string();
     let cut = |s: &mut String, from: &str, to_incl: &str| {
         if let Some(a) = s.find(from)
@@ -368,6 +376,18 @@ impl<'a, R: FnMut(&str) -> SpecResolution> Visit<'a> for ExprScanner<'a, R> {
             && let SpecResolution::Module(key) = self.resolve_key(&spec)
             && let Some(span) = arg_span(arg)
         {
+            if key.ends_with(".json") && it.arguments.len() == 1 {
+                // A JSON module is lowered as ESM (named exports + default);
+                // CommonJS `require("./x.json")` means the JSON value itself,
+                // as in Node and esbuild (tr46 iterates its required
+                // mappingTable.json array).
+                self.edits.push(Edit {
+                    start: it.span.start,
+                    end: it.span.end,
+                    text: format!("require({}).default", js_str(&key)),
+                });
+                return;
+            }
             self.edits.push(Edit {
                 start: span.start,
                 end: span.end,
@@ -535,7 +555,10 @@ impl<'a> Positions<'a> {
 
     fn to_byte(&self, line: usize, col16: usize) -> Option<usize> {
         let start = *self.line_starts.get(line)?;
-        let end = self.line_starts.get(line + 1).map_or(self.text.len(), |e| e - 1);
+        let end = self
+            .line_starts
+            .get(line + 1)
+            .map_or(self.text.len(), |e| e - 1);
         let mut units = 0;
         for (i, c) in self.text[start..end].char_indices() {
             if units >= col16 {
@@ -605,7 +628,9 @@ pub fn remap_source_map(map: &str, before: &str, lowered: &Lowered) -> Option<St
     }
     let mut moved: Vec<(usize, usize, Vec<i64>)> = Vec::with_capacity(segs.len());
     for (line, col, rest) in segs {
-        let Some(b) = src.to_byte(line, col) else { continue };
+        let Some(b) = src.to_byte(line, col) else {
+            continue;
+        };
         let Some(nb) = translate(b) else { continue };
         let (nl, nc) = dst.to_line_col(nb);
         moved.push((nl, nc, rest));
@@ -798,7 +823,13 @@ where
     R: FnMut(&str) -> SpecResolution,
     S: FnMut(&str, &SpecResolution) -> bool,
 {
-    lower_module_with(code, resolve, is_same_chunk, keep_exports, &LowerOptions::default())
+    lower_module_with(
+        code,
+        resolve,
+        is_same_chunk,
+        keep_exports,
+        &LowerOptions::default(),
+    )
 }
 
 /// Per-module lowering options (ROADMAP-2 goals 156, 157).
@@ -901,7 +932,9 @@ where
         let mut ref_edits: Vec<Edit> = Vec::new();
         let mut n = 0usize;
         for stmt in &program.body {
-            let Statement::ImportDeclaration(d) = stmt else { continue };
+            let Statement::ImportDeclaration(d) = stmt else {
+                continue;
+            };
             if d.import_kind == ImportOrExportKind::Type {
                 continue;
             }
@@ -974,7 +1007,9 @@ where
                     }
                 };
                 import_access.insert(local.name.to_string(), access.clone());
-                let Some(symbol) = local.symbol_id.get() else { continue };
+                let Some(symbol) = local.symbol_id.get() else {
+                    continue;
+                };
                 for &rid in scoping.get_resolved_reference_ids(symbol) {
                     let node_id = scoping.get_reference(rid).node_id();
                     let oxc::ast::AstKind::IdentifierReference(ident) = nodes.kind(node_id) else {
@@ -990,7 +1025,9 @@ where
                         oxc::ast::AstKind::CallExpression(c) if c.callee.span() == span => {
                             format!("(0,{access})")
                         }
-                        oxc::ast::AstKind::TaggedTemplateExpression(tt) if tt.tag.span() == span => {
+                        oxc::ast::AstKind::TaggedTemplateExpression(tt)
+                            if tt.tag.span() == span =>
+                        {
                             format!("(0,{access})")
                         }
                         _ => access.clone(),
@@ -1011,6 +1048,30 @@ where
                 .any(|e| r.start < e.end && e.start < r.end)
         });
         expr_edits.extend(ref_edits);
+    }
+
+    // Pass 1c — CommonJS export pruning (ROADMAP-2 goal 124).
+    let has_module_syntax = program.body.iter().any(|s| {
+        matches!(
+            s,
+            Statement::ImportDeclaration(_)
+                | Statement::ExportAllDeclaration(_)
+                | Statement::ExportNamedDeclaration(_)
+                | Statement::ExportDefaultDeclaration(_)
+        )
+    });
+    if !has_module_syntax
+        && let Some(keep) = keep_exports
+        && let Some(spans) = cjs_dead_export_statements(&program, &semantic, keep)
+    {
+        for span in spans {
+            expr_edits.retain(|e| !(span.start <= e.start && e.end <= span.end));
+            expr_edits.push(Edit {
+                start: span.start,
+                end: span.end,
+                text: String::new(),
+            });
+        }
     }
 
     // Pass 2 — top-level module declarations.
@@ -1060,10 +1121,7 @@ where
                     };
                     match &d.exported {
                         None => format!("__pp.star(exports,{req});"),
-                        Some(name) => format!(
-                            "exports[{}]={req};",
-                            js_str(&export_key(name))
-                        ),
+                        Some(name) => format!("exports[{}]={req};", js_str(&export_key(name))),
                     }
                 };
                 stmt_edits.push(Edit {
@@ -1159,7 +1217,11 @@ where
                             }
                         }
                     }
-                    let out = if droppable { Out::Drop } else { Out::wrap("", "") };
+                    let out = if droppable {
+                        Out::Drop
+                    } else {
+                        Out::wrap("", "")
+                    };
                     out.push(&mut stmt_edits, d.span, decl.span());
                 } else {
                     // export { a, b as c } — no source, no declaration.
@@ -1268,7 +1330,6 @@ where
                     ),
                 };
                 out.push(&mut stmt_edits, span, inner_span);
-
             }
 
             _ => {}
@@ -1302,13 +1363,18 @@ where
     if is_esm {
         // `module.esm` tells interop helpers this is real ESM, not CommonJS
         // that sets `__esModule` (goal 156).
-        prologue.push_str("Object.defineProperty(exports,\"__esModule\",{value:!0});module.esm=!0;\n");
+        prologue
+            .push_str("Object.defineProperty(exports,\"__esModule\",{value:!0});module.esm=!0;\n");
     }
     if let Some(live) = &live_block {
         prologue.push_str(live);
         prologue.push('\n');
     }
-    for imp in import_starts.iter().chain(&import_awaits).chain(&import_binds) {
+    for imp in import_starts
+        .iter()
+        .chain(&import_awaits)
+        .chain(&import_binds)
+    {
         prologue.push_str(imp);
         prologue.push('\n');
     }
@@ -1329,6 +1395,211 @@ where
     }
 }
 
+/// One element of a top-level statement (goal 124): its span, and
+/// `Some((NAME, rhs is pure))` when it is an `exports.NAME = …` assignment.
+type CjsElement = (Span, Option<(String, bool)>);
+
+/// ROADMAP-2 goal 124: top-level `exports.NAME = <pure>;` statements of a
+/// CommonJS module whose `NAME` no importer reads, when it is safe to drop
+/// them: the module touches `exports` / `module.exports` only as
+/// `exports.NAME` reads and writes and `Object.defineProperty(exports,
+/// "__esModule", …)`, never as a whole object, has no top-level `this`
+/// and no `eval`, and no importer takes the default (the whole
+/// `module.exports`). `None` when nothing may be dropped.
+fn cjs_dead_export_statements(
+    program: &Program,
+    semantic: &oxc::semantic::Semantic,
+    keep: &std::collections::HashSet<String>,
+) -> Option<Vec<Span>> {
+    if keep.contains("default") {
+        return None;
+    }
+    // `exports.NAME` or `module.exports.NAME` as a static member target:
+    // (span of the `exports`/`module` identifier, NAME).
+    fn export_member(m: &StaticMemberExpression) -> Option<(Span, String)> {
+        match &m.object {
+            Expression::Identifier(id) if id.name == "exports" => {
+                Some((id.span, m.property.name.to_string()))
+            }
+            Expression::StaticMemberExpression(inner) if inner.property.name == "exports" => {
+                match &inner.object {
+                    Expression::Identifier(id) if id.name == "module" => {
+                        Some((id.span, m.property.name.to_string()))
+                    }
+                    _ => None,
+                }
+            }
+            _ => None,
+        }
+    }
+    struct ThisOrEval {
+        depth: usize,
+        found: bool,
+    }
+    impl<'a> Visit<'a> for ThisOrEval {
+        fn visit_this_expression(&mut self, _: &ThisExpression) {
+            if self.depth == 0 {
+                self.found = true;
+            }
+        }
+        fn visit_identifier_reference(&mut self, it: &IdentifierReference<'a>) {
+            if it.name == "eval" || (it.name == "arguments" && self.depth == 0) {
+                self.found = true;
+            }
+        }
+        fn visit_function(&mut self, f: &Function<'a>, flags: oxc::syntax::scope::ScopeFlags) {
+            self.depth += 1;
+            oxc::ast_visit::walk::walk_function(self, f, flags);
+            self.depth -= 1;
+        }
+        fn visit_class(&mut self, c: &Class<'a>) {
+            self.depth += 1;
+            oxc::ast_visit::walk::walk_class(self, c);
+            self.depth -= 1;
+        }
+    }
+    let mut v = ThisOrEval {
+        depth: 0,
+        found: false,
+    };
+    v.visit_program(program);
+    if v.found {
+        return None;
+    }
+
+    // Candidates and the `exports` identifiers they own. The minifier
+    // joins consecutive statements into one sequence (`exports.a=…,
+    // exports.b=…;`), so each top-level statement is a list of elements:
+    // (element span, Some((NAME, pure rhs)) for an `exports.NAME = …`).
+    let mut allowed: std::collections::HashSet<u32> = std::collections::HashSet::new();
+    let mut statements: Vec<(Span, Vec<CjsElement>)> = Vec::new();
+    let classify = |expr: &Expression, allowed: &mut std::collections::HashSet<u32>| {
+        match expr {
+            Expression::AssignmentExpression(a) if a.operator == AssignmentOperator::Assign => {
+                if let AssignmentTarget::StaticMemberExpression(m) = &a.left
+                    && let Some((ident, name)) = export_member(m)
+                {
+                    allowed.insert(ident.start);
+                    return Some((name, pure_expr(&a.right)));
+                }
+            }
+            // Object.defineProperty(exports, "__esModule", { value: true })
+            Expression::CallExpression(c) => {
+                let is_define = matches!(&c.callee, Expression::StaticMemberExpression(m)
+                    if m.property.name == "defineProperty"
+                        && matches!(&m.object, Expression::Identifier(o) if o.name == "Object"));
+                if is_define
+                    && let (Some(Argument::Identifier(t)), Some(Argument::StringLiteral(k))) =
+                        (c.arguments.first(), c.arguments.get(1))
+                    && t.name == "exports"
+                    && k.value == "__esModule"
+                {
+                    allowed.insert(t.span.start);
+                }
+            }
+            _ => {}
+        }
+        None
+    };
+    for stmt in &program.body {
+        let Statement::ExpressionStatement(e) = stmt else {
+            continue;
+        };
+        let elements: Vec<CjsElement> = match &e.expression {
+            Expression::SequenceExpression(seq) => seq
+                .expressions
+                .iter()
+                .map(|x| (x.span(), classify(x, &mut allowed)))
+                .collect(),
+            x => vec![(x.span(), classify(x, &mut allowed))],
+        };
+        if elements.iter().any(|(_, c)| c.is_some()) {
+            statements.push((e.span, elements));
+        }
+    }
+    let candidates = statements.len();
+    if candidates == 0 {
+        return None;
+    }
+
+    // Every other use of `exports` / `module` must be an `exports.NAME`
+    // read (that NAME stays) — anything else keeps the whole module.
+    let scoping = semantic.scoping();
+    let nodes = semantic.nodes();
+    let mut read: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut global_starts: std::collections::HashSet<u32> = std::collections::HashSet::new();
+    let unresolved = scoping.root_unresolved_references();
+    for global in ["exports", "module"] {
+        let Some(refs) = unresolved.get(global) else {
+            continue;
+        };
+        for &rid in refs.iter() {
+            let node_id = scoping.get_reference(rid).node_id();
+            let oxc::ast::AstKind::IdentifierReference(ident) = nodes.kind(node_id) else {
+                return None;
+            };
+            global_starts.insert(ident.span.start);
+            if allowed.contains(&ident.span.start) {
+                continue;
+            }
+            let parent = nodes.parent_id(node_id);
+            let oxc::ast::AstKind::StaticMemberExpression(m) = nodes.kind(parent) else {
+                return None;
+            };
+            if m.object.span() != ident.span {
+                return None;
+            }
+            let member = if global == "module" {
+                if m.property.name != "exports" {
+                    return None;
+                }
+                let gp = nodes.parent_id(parent);
+                match nodes.kind(gp) {
+                    oxc::ast::AstKind::StaticMemberExpression(outer)
+                        if outer.object.span() == m.span =>
+                    {
+                        outer
+                    }
+                    _ => return None,
+                }
+            } else {
+                m
+            };
+            read.insert(member.property.name.to_string());
+        }
+    }
+    // A candidate whose `exports`/`module` is a local binding is not the
+    // CommonJS object: keep everything.
+    if !allowed.is_subset(&global_starts) {
+        return None;
+    }
+    let dead = |c: &Option<(String, bool)>| {
+        c.as_ref()
+            .is_some_and(|(name, pure)| *pure && !keep.contains(name) && !read.contains(name))
+    };
+    let mut drop: Vec<Span> = Vec::new();
+    for (stmt_span, elements) in &statements {
+        let Some(last_kept) = elements.iter().rposition(|(_, c)| !dead(c)) else {
+            drop.push(*stmt_span);
+            continue;
+        };
+        for (i, (span, c)) in elements.iter().enumerate() {
+            if i < last_kept && dead(c) {
+                // `a=…,` up to the next element.
+                drop.push(Span::new(span.start, elements[i + 1].0.start));
+            }
+        }
+        if last_kept + 1 < elements.len() {
+            // `,b=…,c=…` after the last element that stays.
+            drop.push(Span::new(
+                elements[last_kept].0.end,
+                elements[elements.len() - 1].0.end,
+            ));
+        }
+    }
+    (!drop.is_empty()).then_some(drop)
+}
+
 /// Goal 156: does lowering `code` need the interop helpers — a namespace
 /// import, or (in Node-interop mode) a default import?
 pub fn needs_interop_helpers(code: &str, node_interop: bool) -> bool {
@@ -1337,7 +1608,12 @@ pub fn needs_interop_helpers(code: &str, node_interop: bool) -> bool {
     while let Some(i) = code[from..].find("import") {
         let at = from + i;
         from = at + 6;
-        if at > 0 && (b[at - 1].is_ascii_alphanumeric() || b[at - 1] == b'_' || b[at - 1] == b'$' || b[at - 1] == b'.') {
+        if at > 0
+            && (b[at - 1].is_ascii_alphanumeric()
+                || b[at - 1] == b'_'
+                || b[at - 1] == b'$'
+                || b[at - 1] == b'.')
+        {
             continue;
         }
         let rest = code[at + 6..].trim_start();
@@ -1345,7 +1621,10 @@ pub fn needs_interop_helpers(code: &str, node_interop: bool) -> bool {
             Some(b'*') => return true,
             Some(c) if node_interop && (c.is_ascii_alphabetic() || *c == b'_' || *c == b'$') => {
                 // `import x from` / `import x, {…} from` (not `import type`)
-                let word: String = rest.chars().take_while(|c| c.is_alphanumeric() || *c == '_' || *c == '$').collect();
+                let word: String = rest
+                    .chars()
+                    .take_while(|c| c.is_alphanumeric() || *c == '_' || *c == '$')
+                    .collect();
                 if word != "type" && word != "from" {
                     return true;
                 }
@@ -1363,8 +1642,9 @@ pub fn needs_interop_helpers(code: &str, node_interop: bool) -> bool {
 /// parse.
 pub fn async_scan(code: &str) -> (bool, Vec<String>) {
     let allocator = Allocator::default();
-    let ParserReturn { program, panicked, .. } =
-        Parser::new(&allocator, code, SourceType::mjs()).parse();
+    let ParserReturn {
+        program, panicked, ..
+    } = Parser::new(&allocator, code, SourceType::mjs()).parse();
     if panicked {
         return (false, Vec::new());
     }
@@ -1647,11 +1927,20 @@ mod tests {
         .len();
         assert!(min < 512, "{min} bytes brotli");
         let small = runtime_prelude_v3_with(false, false, false, false);
-        assert!(!small.contains("P.reqa") && !small.contains("P.ns=") && !small.contains("P.dn="), "{small}");
-        assert!(oxc::parser::Parser::new(&oxc::allocator::Allocator::default(), &small, oxc::span::SourceType::mjs())
+        assert!(
+            !small.contains("P.reqa") && !small.contains("P.ns=") && !small.contains("P.dn="),
+            "{small}"
+        );
+        assert!(
+            oxc::parser::Parser::new(
+                &oxc::allocator::Allocator::default(),
+                &small,
+                oxc::span::SourceType::mjs()
+            )
             .parse()
             .diagnostics
-            .is_empty());
+            .is_empty()
+        );
     }
 
     #[test]
@@ -1662,9 +1951,21 @@ mod tests {
         let out = apply_edits(
             code,
             vec![
-                Edit { start: a, end: a + 1, text: "(0,__pp_i0.a)".into() },
-                Edit { start, end: code.len() as u32, text: String::new() },
-                Edit { start: code.len() as u32, end: code.len() as u32, text: ";x".into() },
+                Edit {
+                    start: a,
+                    end: a + 1,
+                    text: "(0,__pp_i0.a)".into(),
+                },
+                Edit {
+                    start,
+                    end: code.len() as u32,
+                    text: String::new(),
+                },
+                Edit {
+                    start: code.len() as u32,
+                    end: code.len() as u32,
+                    text: ";x".into(),
+                },
             ],
         );
         assert_eq!(out, "function b(){return 1};x");

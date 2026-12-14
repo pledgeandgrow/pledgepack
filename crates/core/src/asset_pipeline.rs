@@ -401,11 +401,7 @@ fn is_at_definition_boundary(source: &str, keyword: &str, pos: usize) -> bool {
 
     // Reject matches inside a `#` line comment (a `#` earlier on the same line)
     let line_start = source[..pos].rfind('\n').map(|i| i + 1).unwrap_or(0);
-    if source[line_start..pos].contains('#') {
-        return false;
-    }
-
-    true
+    !source[line_start..pos].contains('#')
 }
 
 /// Parse a GraphQL document and extract operations

@@ -13,3 +13,10 @@ pledgepack's own tests parse each file with the production types:
   (cli), which checks a real build writes every key the golden file has.
 
 Do not edit these files without a matching CONTRACT-V3.md change.
+
+Byte for byte (ROADMAP-2 goal 196): `.gitattributes` turns off end-of-line
+conversion for the JSON files, `SHA256SUMS` pins their bytes, and
+`scripts/check-contract-golden.sh [PLEDGEJS_DIR]` checks the pins and, given
+a pledgejs checkout, that pledgejs's copies are identical (CI job
+`contract-v3-golden`; test `contract_v3_golden_files_match_their_pins`).
+A contract change updates the JSON, `SHA256SUMS` and pledgejs's copy together.

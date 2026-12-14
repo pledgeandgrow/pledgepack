@@ -1,0 +1,98 @@
+# Weekly comparisons against other bundlers. They install third-party
+# packages from npm, so they run on a schedule (and by hand), not on every
+# pull request.
+#
+#   differential — ROADMAP-2 goal 155: the corpus in
+#     bench/differential/corpus.json bundled by pledgepack and by esbuild,
+#     run in Node, results compared. --gate fails on any difference or
+#     pledgepack-only failure without a decision in
+#     bench/differential/triage.json.
+#   bench — ROADMAP goal 66: bench/run.mjs against esbuild, rolldown,
+#     rspack and Vite with machine details; results uploaded (commit them
+#     under bench/results/ when they change).
+name: Weekly comparisons
+
+on:
+  schedule:
+    - cron: "41 3 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  differential:
+    name: Differential test vs esbuild
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+      - run: rustup override unset || true
+      - name: Install Zig (pinned, sha256-verified; goal 178)
+        shell: bash
+        run: scripts/install-zig.sh
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+      - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5
+        with:
+          node-version: "22"
+      - name: Build pledge
+        run: cargo build --release --locked -p pledgepack-cli
+      - name: Install the corpus (no install scripts)
+        run: |
+          mkdir -p "$RUNNER_TEMP/corpus"
+          cd "$RUNNER_TEMP/corpus"
+          npm init -y >/dev/null
+          npm install --no-audit --no-fund --ignore-scripts esbuild@0.28.1
+          node -e "for (const p of require('$GITHUB_WORKSPACE/bench/differential/corpus.json').packages) console.log(typeof p === 'string' ? p : p.name)" > names.txt
+          # One at a time: a package that fails to install is reported as
+          # missing instead of stopping the run.
+          while read -r p; do
+            npm install --no-audit --no-fund --ignore-scripts "$p" >/dev/null 2>&1 || echo "::warning::could not install $p"
+          done < names.txt
+      - name: Run the corpus through both bundlers
+        run: >-
+          node bench/differential/run.mjs
+          --pledge-bin target/release/pledge
+          --node-modules "$RUNNER_TEMP/corpus/node_modules"
+          --esbuild "$RUNNER_TEMP/corpus/node_modules/esbuild"
+          --out differential-results --gate
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        if: always()
+        with:
+          name: differential-results
+          path: differential-results/
+          retention-days: 90
+
+  bench:
+    name: Benchmark vs esbuild, rolldown, rspack, Vite
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+      - run: rustup override unset || true
+      - name: Install Zig (pinned, sha256-verified; goal 178)
+        shell: bash
+        run: scripts/install-zig.sh
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+      - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5
+        with:
+          node-version: "22"
+      - name: Build pledge
+        run: cargo build --release --locked -p pledgepack-cli
+      - name: Install the competitors (no install scripts)
+        working-directory: bench
+        run: npm install --no-audit --no-fund --ignore-scripts
+      - name: Run
+        working-directory: bench
+        run: node run.mjs --modules 300,2000 --runs 5 --pledge-bin ../target/release/pledge
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        if: always()
+        with:
+          name: bench-results
+          path: bench/results/
+          retention-days: 90

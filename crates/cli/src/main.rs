@@ -45,6 +45,7 @@ mod contract;
 mod contract_v3;
 mod crash;
 mod env_cmds;
+mod json_out;
 mod redact;
 
 mod template_versions {
@@ -257,6 +258,11 @@ struct Cli {
     #[arg(long, global = true)]
     policy: Option<PathBuf>,
 
+    /// Print one JSON document on stdout (schemas in docs/cli-json/);
+    /// everything printed for people goes to stderr instead
+    #[arg(long, global = true)]
+    json: bool,
+
     #[command(subcommand)]
     command: Commands,
 }
@@ -422,10 +428,6 @@ enum Commands {
         /// With --manifest: write the treemap HTML here instead of serving it
         #[arg(long)]
         out: Option<PathBuf>,
-
-        /// With --manifest: print the report data as JSON
-        #[arg(long)]
-        json: bool,
     },
 
     /// Run tests (Vitest-compatible API)
@@ -543,10 +545,6 @@ enum Commands {
     Explain {
         /// Module path, relative to the project root
         module: PathBuf,
-
-        /// Print the explanation as JSON
-        #[arg(long)]
-        json: bool,
     },
 
     /// Verify a build output directory against its signed .pledge-manifest.json
@@ -804,14 +802,52 @@ fn verify_installed_release(dir: &std::path::Path) -> Result<usize> {
 /// `--profile` output path (goal 147).
 static PROFILE_OUT: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
 
-#[tokio::main]
-async fn main() {
+/// Stack of the thread the CLI runs on. Windows gives the main thread
+/// 1 MiB; debug builds of the command dispatcher (one large `match`) plus
+/// deep recursion such as man-page rendering overflowed it now and then.
+const MAIN_STACK_BYTES: usize = 16 * 1024 * 1024;
+
+fn main() {
+    let worker = std::thread::Builder::new()
+        .name("pledgepack".into())
+        .stack_size(MAIN_STACK_BYTES)
+        .spawn(|| {
+            tokio::runtime::Builder::new_multi_thread()
+                .enable_all()
+                .build()
+                .expect("tokio runtime")
+                .block_on(async_main())
+        })
+        .expect("spawn the CLI thread");
+    if worker.join().is_err() {
+        // The panic hook already reported it; same code as a main-thread panic.
+        std::process::exit(101);
+    }
+}
+
+async fn async_main() {
     // ROADMAP-2 goal 195: a panic writes a redacted local crash report.
     crash::install();
     crash::maybe_force_panic();
+    // ROADMAP-2 goal 197: a flag removed since 0.5.0 is refused with a
+    // pointer to `pledge migrate` instead of clap's generic error.
+    let raw_args: Vec<String> = std::env::args_os()
+        .skip(1)
+        .map(|a| a.to_string_lossy().into_owned())
+        .collect();
+    if let Some(msg) = pledgepack_core::migrate::retired_flag_error(&raw_args) {
+        eprintln!("error: {msg}");
+        std::process::exit(2);
+    }
+    let cli = Cli::parse();
+    // ROADMAP-2 goal 193: `--json` puts one envelope on stdout.
+    let command = command_name(&cli.command);
+    if cli.json {
+        json_out::enable();
+    }
     // `run()`'s future is large (every subcommand's locals); keep it on the
     // heap so debug builds don't overflow Windows' 1 MiB main-thread stack.
-    let result = Box::pin(run()).await;
+    let result = Box::pin(run(cli)).await;
     if let Some(p) = PROFILE_OUT.get()
         && let Err(e) = pledgepack_core::profile::write(p)
     {
@@ -823,6 +859,16 @@ async fn main() {
         if let Some(v) = e.downcast_ref::<pledgepack_core::policy::PolicyViolation>() {
             eprint!("{}", v.diagnostics.render());
             eprintln!("error: {v}");
+            json_out::finish(
+                command,
+                pledgepack_core::policy::DIAGNOSTICS_EXIT_CODE,
+                Some(serde_json::json!({
+                    "kind": "policy",
+                    "message": v.to_string(),
+                    "diagnostics": serde_json::to_value(&v.diagnostics.diagnostics)
+                        .unwrap_or_default(),
+                })),
+            );
             std::process::exit(pledgepack_core::policy::DIAGNOSTICS_EXIT_CODE);
         }
         // SECURITY-100 goal 15: error chains can embed env values (e.g. a
@@ -835,11 +881,118 @@ async fn main() {
         } else {
             eprintln!("error: {}", msg);
         }
+        json_out::finish(
+            command,
+            1,
+            Some(serde_json::json!({
+                "kind": "error",
+                "message": msg.strip_prefix("error: ").unwrap_or(&msg),
+            })),
+        );
         std::process::exit(1);
+    }
+    json_out::finish(command, 0, None);
+}
+
+/// The command path the `--json` envelope names (`cache stats`, `build`).
+fn command_name(c: &Commands) -> &'static str {
+    match c {
+        Commands::Dev { .. } => "dev",
+        Commands::Build { .. } => "build",
+        Commands::Preview { .. } => "preview",
+        Commands::Serve { .. } => "serve",
+        Commands::Create { .. } => "create",
+        Commands::Init { .. } => "init",
+        Commands::Doctor => "doctor",
+        Commands::Migrate { .. } => "migrate",
+        Commands::Config => "config",
+        Commands::Analyze { .. } => "analyze",
+        Commands::Test { .. } => "test",
+        Commands::Cache { action } => match action {
+            CacheAction::Clear => "cache clear",
+            CacheAction::Stats => "cache stats",
+            CacheAction::RotateKey => "cache rotate-key",
+        },
+        Commands::Bench { .. } => "bench",
+        Commands::Dashboard { .. } => "dashboard",
+        Commands::GenerateEnvTypes => "generate-env-types",
+        Commands::Completions { .. } => "completions",
+        Commands::Manpages { .. } => "manpages",
+        Commands::Schema { .. } => "schema",
+        Commands::Playground { .. } => "playground",
+        Commands::Plugin { action } => match action {
+            PluginAction::Search { .. } => "plugin search",
+            PluginAction::Install { .. } => "plugin install",
+            PluginAction::List => "plugin list",
+            PluginAction::Lock => "plugin lock",
+            PluginAction::Create { .. } => "plugin create",
+            PluginAction::Docs { .. } => "plugin docs",
+            PluginAction::Sign { .. } => "plugin sign",
+            PluginAction::Keygen { .. } => "plugin keygen",
+            PluginAction::Revoke { .. } => "plugin revoke",
+        },
+        Commands::Why { .. } => "why",
+        Commands::Clean { .. } => "clean",
+        Commands::Update { .. } => "update",
+        Commands::Explain { .. } => "explain",
+        Commands::VerifyDist { .. } => "verify-dist",
+        Commands::Env { action } => match action {
+            EnvAction::Audit => "env audit",
+            EnvAction::Example => "env example",
+        },
+        Commands::Hooks { action } => match action {
+            HooksAction::Install => "hooks install",
+            HooksAction::Run => "hooks run",
+        },
     }
 }
 
-async fn run() -> Result<()> {
+/// Every command path [`command_name`] can return; the schema test checks
+/// each has a documented schema.
+#[cfg(test)]
+const ALL_COMMANDS: &[&str] = &[
+    "dev",
+    "build",
+    "preview",
+    "serve",
+    "create",
+    "init",
+    "doctor",
+    "migrate",
+    "config",
+    "analyze",
+    "test",
+    "cache clear",
+    "cache stats",
+    "cache rotate-key",
+    "bench",
+    "dashboard",
+    "generate-env-types",
+    "completions",
+    "manpages",
+    "schema",
+    "playground",
+    "plugin search",
+    "plugin install",
+    "plugin list",
+    "plugin lock",
+    "plugin create",
+    "plugin docs",
+    "plugin sign",
+    "plugin keygen",
+    "plugin revoke",
+    "why",
+    "clean",
+    "update",
+    "explain",
+    "verify-dist",
+    "env audit",
+    "env example",
+    "hooks install",
+    "hooks run",
+];
+
+async fn run(cli: Cli) -> Result<()> {
     // Install miette's graphical error handler for rich diagnostics
     miette::set_hook(Box::new(|_| {
         Box::new(miette::MietteHandlerOpts::new().build())
@@ -856,7 +1009,6 @@ async fn run() -> Result<()> {
         .with_writer(redact::RedactingMakeWriter)
         .init();
 
-    let cli = Cli::parse();
     // Goal 147: `build --profile=<file>` records the build phases; the
     // trace is written when the command ends, also when it fails.
     if let Commands::Build {
@@ -890,6 +1042,10 @@ async fn run() -> Result<()> {
             retired_keys += 1;
         }
         for line in pledgepack_core::migrate::retire_keys(&root_path, *dry_run)? {
+            println!("  \x1b[32m✓\x1b[0m {line}");
+            retired_keys += 1;
+        }
+        for line in pledgepack_core::migrate::retire_flags(&root_path, *dry_run)? {
             println!("  \x1b[32m✓\x1b[0m {line}");
             retired_keys += 1;
         }
@@ -1138,7 +1294,9 @@ async fn run() -> Result<()> {
             // input the config declares.
             if offline || std::env::var("PLEDGE_OFFLINE").is_ok_and(|v| v == "1" || v == "true") {
                 config.build.offline = true;
-                println!("  \x1b[90moffline: no network requests (remote cache and webhooks off)\x1b[0m");
+                println!(
+                    "  \x1b[90moffline: no network requests (remote cache and webhooks off)\x1b[0m"
+                );
             } else {
                 for input in config.network_inputs() {
                     println!("  \x1b[90mnetwork input: {input}\x1b[0m");
@@ -1294,11 +1452,29 @@ async fn run() -> Result<()> {
                     "  \x1b[32m✓ pledgestack\x1b[0m __pledge_ps_manifest.json (schema v3) written: {} client chunk(s)",
                     summary.chunks
                 );
+                // ROADMAP-2 goal 122: server bundle size per entry.
+                for (id, e) in summary.server_report.iter().flat_map(|r| &r.entries) {
+                    println!(
+                        "  \x1b[90mserver\x1b[0m {id}: {} bytes in {} file(s), {} module(s)",
+                        e.bytes,
+                        e.files.len(),
+                        e.modules
+                    );
+                }
                 println!(
                     "  \x1b[32m✓\x1b[0m Built {} modules in {}ms",
                     summary.modules,
                     start.elapsed().as_millis()
                 );
+                json_out::set_data(serde_json::json!({
+                    "out_dir": pledgepack_core::display_path(&out_dir_full),
+                    "manifest_schema_version": 3,
+                    "modules": summary.modules,
+                    "chunks": summary.chunks,
+                    "duration_ms": start.elapsed().as_millis() as u64,
+                    "warnings": serde_json::to_value(&summary.warnings)?,
+                    "server": summary.server_report.as_ref().map(serde_json::to_value).transpose()?,
+                }));
                 return Ok(());
             }
 
@@ -1829,7 +2005,8 @@ async fn run() -> Result<()> {
                     println!("  \x1b[32m✓ SRI\x1b[0m integrity hashes injected into HTML");
                 }
 
-                if (sec_cfg.csp == "auto" || sec_cfg.csp == "strict-dynamic") && html_path.exists() {
+                if (sec_cfg.csp == "auto" || sec_cfg.csp == "strict-dynamic") && html_path.exists()
+                {
                     let mut html = std::fs::read_to_string(&html_path)?;
                     // Goal 177: one hashed bootstrap loads the scripts.
                     if sec_cfg.csp == "strict-dynamic" {
@@ -1979,6 +2156,13 @@ async fn run() -> Result<()> {
                     result.modules_built, result.modules_cached, total_ms
                 );
             }
+            json_out::set_data(serde_json::json!({
+                "out_dir": pledgepack_core::display_path(&config.root.join(&config.out_dir)),
+                "manifest_schema_version": if pledgestack_mode { serde_json::json!(2) } else { serde_json::Value::Null },
+                "modules": result.modules_built,
+                "modules_cached": result.modules_cached,
+                "duration_ms": total_ms as u64,
+            }));
             // ROADMAP-2 goal 127: identical copies are bundled once; a
             // package bundled in several versions is reported.
             for (name, versions) in engine.duplicate_package_versions() {
@@ -1990,7 +2174,10 @@ async fn run() -> Result<()> {
                     })
                     .collect::<Vec<_>>()
                     .join(", ");
-                eprintln!("  \x1b[33m⚠\x1b[0m Package {name} is bundled in {} versions: {list}", versions.len());
+                eprintln!(
+                    "  \x1b[33m⚠\x1b[0m Package {name} is bundled in {} versions: {list}",
+                    versions.len()
+                );
             }
 
             // Watch mode: monitor files and rebuild on change with debounce
@@ -3170,6 +3357,21 @@ export default defineConfig({
 
             let root = std::path::Path::new(".");
             let report = doctor::run_diagnostics(root, &config);
+            json_out::set_data(serde_json::json!({
+                "checks": report.checks.iter().map(|c| serde_json::json!({
+                    "category": c.category.label().to_lowercase(),
+                    "status": format!("{:?}", c.status).to_lowercase(),
+                    "name": c.name,
+                    "message": c.message,
+                    "suggestion": c.suggestion,
+                })).collect::<Vec<_>>(),
+                "summary": {
+                    "passed": report.summary.passed,
+                    "warnings": report.summary.warnings,
+                    "failed": report.summary.failed,
+                    "info": report.summary.info,
+                },
+            }));
 
             // Group by category
             let categories = [
@@ -3301,7 +3503,9 @@ export default defineConfig({
                     }
                 }
                 Err(_) if retired_keys > 0 => {
-                    println!("\n  \x1b[32m✓\x1b[0m Config updated; no other bundler config to migrate\n");
+                    println!(
+                        "\n  \x1b[32m✓\x1b[0m Config updated; no other bundler config to migrate\n"
+                    );
                 }
                 Err(e) => {
                     eprintln!("\n  \x1b[31m✗\x1b[0m {}\n", e);
@@ -3317,6 +3521,8 @@ export default defineConfig({
             println!("\n  \x1b[36mpledge config\x1b[0m — validating configuration\n");
 
             let mut problems = 0usize;
+            let mut json_issues: Vec<serde_json::Value> = Vec::new();
+            let mut json_file: Option<String> = None;
 
             // Validate the config file's *raw* object (not the deserialized
             // struct, which has already dropped any key it did not recognise).
@@ -3327,6 +3533,7 @@ export default defineConfig({
             match config_file {
                 Some(config_path) => {
                     let content = std::fs::read_to_string(&config_path)?;
+                    json_file = Some(pledgepack_core::display_path(&config_path));
                     match PledgeConfig::raw_config_value(&content, &config_path) {
                         Some(json) => {
                             // Unknown keys come from the JSON schema via
@@ -3336,6 +3543,16 @@ export default defineConfig({
                             // of truth for which fields exist.
                             let mut errors = config_issues.clone();
                             errors.extend(config_validate::validate_config_values(&json));
+                            json_issues = errors
+                                .iter()
+                                .map(|e| {
+                                    serde_json::json!({
+                                        "field": e.field,
+                                        "message": e.message,
+                                        "suggestion": e.suggestion,
+                                    })
+                                })
+                                .collect();
                             if errors.is_empty() {
                                 println!("  \x1b[32m✓\x1b[0m Config is valid — no issues found\n");
                             } else {
@@ -3365,6 +3582,21 @@ export default defineConfig({
             }
 
             let entry_guidance = config_validate::missing_entry_guidance(&config);
+            json_out::set_data(serde_json::json!({
+                "config_file": json_file,
+                "issues": json_issues,
+                "entry_missing": entry_guidance.is_some(),
+                "effective": {
+                    "entry": &config.entry,
+                    "framework": serde_json::to_value(config.framework)?,
+                    "out_dir": pledgepack_core::display_path(&config.out_dir),
+                    "dev_server": { "host": &config.dev_server.host, "port": config.dev_server.port },
+                    "hmr": config.dev_server.hmr,
+                    "source_maps": config.source_maps,
+                    "cache": { "enabled": config.cache.enabled, "dir": pledgepack_core::display_path(&config.cache.dir) },
+                    "plugins": config.plugins.len(),
+                },
+            }));
             if let Some(g) = &entry_guidance {
                 eprintln!("  \x1b[31m✗\x1b[0m {}\n", g);
             }
@@ -3473,6 +3705,10 @@ export default defineConfig({
         Commands::Cache { action } => match action {
             CacheAction::Clear => {
                 let cache_dir = config.cache.dir.clone();
+                json_out::set_data(serde_json::json!({
+                    "cache_dir": pledgepack_core::display_path(&cache_dir),
+                    "cleared": cache_dir.exists(),
+                }));
                 if cache_dir.exists() {
                     std::fs::remove_dir_all(&cache_dir)?;
                     println!(
@@ -3489,18 +3725,32 @@ export default defineConfig({
                     let entries = std::fs::read_dir(&cache_dir)?
                         .filter_map(|e| e.ok())
                         .count();
+                    json_out::set_data(serde_json::json!({
+                        "cache_dir": pledgepack_core::display_path(&cache_dir),
+                        "exists": true,
+                        "entries": entries,
+                    }));
                     println!(
                         "\n  Cache: {}\n  Entries: {}\n",
                         pledgepack_core::display_path(&cache_dir),
                         entries
                     );
                 } else {
+                    json_out::set_data(serde_json::json!({
+                        "cache_dir": pledgepack_core::display_path(&cache_dir),
+                        "exists": false,
+                        "entries": 0,
+                    }));
                     println!("\n  \x1b[90mNo cache directory\x1b[0m\n");
                 }
             }
             CacheAction::RotateKey => {
                 let cache_dir = config.root.join(&config.cache.dir);
                 let report = pledgepack_cache::rotate_local_integrity_key(&cache_dir)?;
+                json_out::set_data(serde_json::json!({
+                    "cache_dir": pledgepack_core::display_path(&cache_dir),
+                    "invalidated": report.invalidated.len(),
+                }));
                 println!(
                     "\n  \x1b[32m✓\x1b[0m New cache key for {}\n  Invalidated {} file(s) signed with the old key\n",
                     pledgepack_core::display_path(&cache_dir),
@@ -3605,14 +3855,14 @@ export default defineConfig({
             graph,
             manifest,
             out,
-            json,
         } => {
+            let json = cli.json;
             // ROADMAP-2 goal 192: the report of a CONTRACT-V3 build, from
             // its manifest v3, raw and brotli.
             if let Some(manifest) = manifest {
                 let report = pledgepack_core::bundle_report::report_from_manifest(&manifest)?;
                 if json {
-                    println!("{}", serde_json::to_string_pretty(&report)?);
+                    json_out::set_data(serde_json::to_value(&report)?);
                     return Ok(());
                 }
                 let out = out.unwrap_or_else(|| {
@@ -3632,8 +3882,8 @@ export default defineConfig({
                 );
                 return Ok(());
             }
-            if out.is_some() || json {
-                anyhow::bail!("--out and --json need --manifest <path to manifest v3>");
+            if out.is_some() {
+                anyhow::bail!("--out needs --manifest <path to manifest v3>");
             }
             println!("\n  \x1b[36mpledgepack analyze\x1b[0m — analyzing bundle...\n");
 
@@ -3689,260 +3939,268 @@ export default defineConfig({
         } => {
             #[cfg(feature = "extras")]
             {
-            println!("\n  \x1b[36mpledgepack test\x1b[0m — running tests...\n");
+                println!("\n  \x1b[36mpledgepack test\x1b[0m — running tests...\n");
 
-            // `-p` overrides the configured `test.include` patterns.
-            let include: Vec<String> = match &pattern {
-                Some(p) => vec![p.clone()],
-                None if config.test.include.is_empty() => {
-                    vec!["**/*.{test,spec}.{js,ts,jsx,tsx}".to_string()]
-                }
-                None => config.test.include.clone(),
-            };
-            let pattern = include.join(", ");
+                // `-p` overrides the configured `test.include` patterns.
+                let include: Vec<String> = match &pattern {
+                    Some(p) => vec![p.clone()],
+                    None if config.test.include.is_empty() => {
+                        vec!["**/*.{test,spec}.{js,ts,jsx,tsx}".to_string()]
+                    }
+                    None => config.test.include.clone(),
+                };
+                let pattern = include.join(", ");
 
-            // Search the whole project (tests/, __tests__/, src/, ...), not
-            // just src/; the build output directory is never entered.
-            let test_files = pledgepack_core::config::discover_test_files(
-                &config.root,
-                &include,
-                &config.test.exclude,
-                &[config.out_dir.clone()],
-            );
-
-            if test_files.is_empty() {
-                println!(
-                    "  \x1b[33mNo test files found matching: {}\x1b[0m\n",
-                    pattern
-                );
-                return Ok(());
-            }
-
-            println!("  Found {} test file(s)\n", test_files.len());
-
-            let mut all_summaries: Vec<(
-                String,
-                pledgepack_js_plugin_host::test_runner::TestSummary,
-            )> = Vec::new();
-            let mut total_passed = 0;
-            let mut total_failed = 0;
-            let mut total_skipped = 0;
-
-            for test_file in &test_files {
-                let rel = pledgepack_core::normalize_path(
-                    test_file.strip_prefix(&config.root).unwrap_or(test_file),
+                // Search the whole project (tests/, __tests__/, src/, ...), not
+                // just src/; the build output directory is never entered.
+                let test_files = pledgepack_core::config::discover_test_files(
+                    &config.root,
+                    &include,
+                    &config.test.exclude,
+                    &[config.out_dir.clone()],
                 );
 
-                let summary =
-                    match pledgepack_js_plugin_host::test_runner::run_test_file_with_config(
-                        test_file,
-                        &config.test,
-                        &config.root,
-                        &config,
-                    ) {
-                        Ok(s) => s,
-                        Err(e) => {
-                            eprintln!("  \x1b[31m✗\x1b[0m {} — error: {}", rel, e);
-                            total_failed += 1;
-                            continue;
-                        }
-                    };
-
-                if summary.results.is_empty() {
-                    println!("  \x1b[90m○ {} (no tests)\x1b[0m", rel);
-                    total_skipped += 1;
-                    continue;
+                if test_files.is_empty() {
+                    println!(
+                        "  \x1b[33mNo test files found matching: {}\x1b[0m\n",
+                        pattern
+                    );
+                    return Ok(());
                 }
 
-                // Print suite header
-                if !summary.results.is_empty() {
-                    println!("\n  \x1b[90m{}\x1b[0m", rel);
-                }
+                println!("  Found {} test file(s)\n", test_files.len());
 
-                for result in &summary.results {
-                    let suite_label = if result.suite.is_empty() {
-                        String::new()
-                    } else {
-                        format!(" \x1b[90m{}\x1b[0m ›", result.suite)
-                    };
+                let mut all_summaries: Vec<(
+                    String,
+                    pledgepack_js_plugin_host::test_runner::TestSummary,
+                )> = Vec::new();
+                let mut total_passed = 0;
+                let mut total_failed = 0;
+                let mut total_skipped = 0;
 
-                    match result.status {
-                        pledgepack_js_plugin_host::test_runner::TestStatus::Passed => {
-                            println!(
-                                "    \x1b[32m✓\x1b[0m{} {} \x1b[90m({}ms)\x1b[0m",
-                                suite_label, result.name, result.duration_ms
-                            );
-                        }
-                        pledgepack_js_plugin_host::test_runner::TestStatus::Failed => {
-                            println!("    \x1b[31m✗\x1b[0m{} {}", suite_label, result.name);
-                            if let Some(err) = &result.error {
-                                println!("      \x1b[31m  {}\x1b[0m", err);
+                for test_file in &test_files {
+                    let rel = pledgepack_core::normalize_path(
+                        test_file.strip_prefix(&config.root).unwrap_or(test_file),
+                    );
+
+                    let summary =
+                        match pledgepack_js_plugin_host::test_runner::run_test_file_with_config(
+                            test_file,
+                            &config.test,
+                            &config.root,
+                            &config,
+                        ) {
+                            Ok(s) => s,
+                            Err(e) => {
+                                eprintln!("  \x1b[31m✗\x1b[0m {} — error: {}", rel, e);
+                                total_failed += 1;
+                                continue;
+                            }
+                        };
+
+                    if summary.results.is_empty() {
+                        println!("  \x1b[90m○ {} (no tests)\x1b[0m", rel);
+                        total_skipped += 1;
+                        continue;
+                    }
+
+                    // Print suite header
+                    if !summary.results.is_empty() {
+                        println!("\n  \x1b[90m{}\x1b[0m", rel);
+                    }
+
+                    for result in &summary.results {
+                        let suite_label = if result.suite.is_empty() {
+                            String::new()
+                        } else {
+                            format!(" \x1b[90m{}\x1b[0m ›", result.suite)
+                        };
+
+                        match result.status {
+                            pledgepack_js_plugin_host::test_runner::TestStatus::Passed => {
+                                println!(
+                                    "    \x1b[32m✓\x1b[0m{} {} \x1b[90m({}ms)\x1b[0m",
+                                    suite_label, result.name, result.duration_ms
+                                );
+                            }
+                            pledgepack_js_plugin_host::test_runner::TestStatus::Failed => {
+                                println!("    \x1b[31m✗\x1b[0m{} {}", suite_label, result.name);
+                                if let Some(err) = &result.error {
+                                    println!("      \x1b[31m  {}\x1b[0m", err);
+                                }
+                            }
+                            pledgepack_js_plugin_host::test_runner::TestStatus::Skipped => {
+                                println!(
+                                    "    \x1b[90m○\x1b[0m{} {} \x1b[90m(skipped)\x1b[0m",
+                                    suite_label, result.name
+                                );
                             }
                         }
-                        pledgepack_js_plugin_host::test_runner::TestStatus::Skipped => {
-                            println!(
-                                "    \x1b[90m○\x1b[0m{} {} \x1b[90m(skipped)\x1b[0m",
-                                suite_label, result.name
-                            );
-                        }
                     }
+
+                    total_passed += summary.passed;
+                    total_failed += summary.failed;
+                    total_skipped += summary.skipped;
+                    all_summaries.push((rel, summary));
                 }
 
-                total_passed += summary.passed;
-                total_failed += summary.failed;
-                total_skipped += summary.skipped;
-                all_summaries.push((rel, summary));
-            }
-
-            println!(
-                "\n  \x1b[32mTests:\x1b[0m  {} passed, {} skipped, {} failed\n",
-                total_passed, total_skipped, total_failed
-            );
-
-            // Coverage report
-            if config.test.coverage {
                 println!(
-                    "  \x1b[90mCoverage report ({}):\x1b[0m",
-                    config.test.coverage_reporter
+                    "\n  \x1b[32mTests:\x1b[0m  {} passed, {} skipped, {} failed\n",
+                    total_passed, total_skipped, total_failed
                 );
-                println!(
-                    "  \x1b[90m  Coverage data collected from {} file(s)\x1b[0m\n",
-                    all_summaries.len()
-                );
-            }
 
-            // #75: Visual regression testing
-            if visual {
-                println!("  \x1b[36mVisual regression testing\x1b[0m — screenshot comparison\n");
+                // Coverage report
+                if config.test.coverage {
+                    println!(
+                        "  \x1b[90mCoverage report ({}):\x1b[0m",
+                        config.test.coverage_reporter
+                    );
+                    println!(
+                        "  \x1b[90m  Coverage data collected from {} file(s)\x1b[0m\n",
+                        all_summaries.len()
+                    );
+                }
 
-                let vr_config = pledgepack_extras::visual_regression::VisualRegressionConfig {
-                    enabled: true,
-                    update_baselines,
-                    ..Default::default()
-                };
+                // #75: Visual regression testing
+                if visual {
+                    println!(
+                        "  \x1b[36mVisual regression testing\x1b[0m — screenshot comparison\n"
+                    );
 
-                // Use dev server port for capturing screenshots
-                let port = config.dev_server.port;
+                    let vr_config = pledgepack_extras::visual_regression::VisualRegressionConfig {
+                        enabled: true,
+                        update_baselines,
+                        ..Default::default()
+                    };
 
-                match pledgepack_extras::visual_regression::run_visual_tests(&vr_config, port) {
-                    Ok(report) => {
-                        print!(
-                            "\n{}",
-                            pledgepack_extras::visual_regression::format_visual_report(&report)
-                        );
+                    // Use dev server port for capturing screenshots
+                    let port = config.dev_server.port;
 
-                        if report.failed > 0 {
-                            // Generate HTML report
-                            let html =
+                    match pledgepack_extras::visual_regression::run_visual_tests(&vr_config, port) {
+                        Ok(report) => {
+                            print!(
+                                "\n{}",
+                                pledgepack_extras::visual_regression::format_visual_report(&report)
+                            );
+
+                            if report.failed > 0 {
+                                // Generate HTML report
+                                let html =
                                 pledgepack_extras::visual_regression::generate_visual_html_report(
                                     &report,
                                 );
-                            let report_path =
-                                config.root.join(".pledge").join("visual-report.html");
-                            std::fs::create_dir_all(report_path.parent().unwrap_or(&config.root))?;
-                            std::fs::write(&report_path, &html)?;
-                            println!(
-                                "  \x1b[90mVisual report: {}\x1b[0m\n",
-                                pledgepack_core::display_path(&report_path)
-                            );
-
-                            if !update_baselines {
-                                anyhow::bail!(
-                                    "Visual regression: {} page(s) failed",
-                                    report.failed
-                                );
-                            }
-                        }
-                    }
-                    Err(e) => {
-                        eprintln!("  \x1b[31m✗ Visual regression failed: {}\x1b[0m\n", e);
-                    }
-                }
-            }
-
-            // Exit non-zero when tests fail so CI can detect failures.
-            // Watch and UI modes keep running instead of exiting.
-            if total_failed > 0 && !watch && !ui {
-                anyhow::bail!("{} test(s) failed", total_failed);
-            }
-
-            if watch {
-                println!("  \x1b[90mWatch mode — press Ctrl+C to exit\x1b[0m\n");
-                use notify::{EventKind, RecursiveMode, Watcher, recommended_watcher};
-                use std::sync::mpsc::channel;
-                use std::time::{Duration, Instant};
-
-                let (tx, rx) = channel::<notify::Result<notify::Event>>();
-                let mut watcher =
-                    recommended_watcher(move |res: notify::Result<notify::Event>| {
-                        let _ = tx.send(res);
-                    })?;
-                // Watch each top-level directory that holds a test file (a
-                // recursive watch of the project root would include
-                // node_modules).
-                let mut watch_roots: Vec<PathBuf> = Vec::new();
-                for f in &test_files {
-                    let rel = f.strip_prefix(&config.root).unwrap_or(f);
-                    let mut comps = rel.components();
-                    let first = comps.next();
-                    let target = match (first, comps.next()) {
-                        (Some(c), Some(_)) => config.root.join(c.as_os_str()),
-                        _ => config.root.clone(),
-                    };
-                    if !watch_roots.contains(&target) {
-                        watch_roots.push(target);
-                    }
-                }
-                for w in &watch_roots {
-                    let mode = if *w == config.root {
-                        RecursiveMode::NonRecursive
-                    } else {
-                        RecursiveMode::Recursive
-                    };
-                    watcher.watch(w, mode)?;
-                }
-
-                let debounce_ms = Duration::from_millis(300);
-                let mut last_change: Option<Instant> = None;
-
-                loop {
-                    match rx.recv_timeout(Duration::from_millis(100)) {
-                        Ok(Ok(event)) => {
-                            let is_relevant = matches!(
-                                event.kind,
-                                EventKind::Modify(_) | EventKind::Create(_) | EventKind::Remove(_)
-                            );
-                            if !is_relevant {
-                                continue;
-                            }
-                            let has_src = event.paths.iter().any(|p| {
-                                let s = p.to_string_lossy();
-                                !s.contains("node_modules")
-                                    && !s.contains(".pledge")
-                                    && !s.contains("target")
-                            });
-                            if has_src {
-                                last_change = Some(Instant::now());
-                            }
-                        }
-                        Ok(Err(e)) => {
-                            tracing::warn!("Watch error: {}", e);
-                        }
-                        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
-                            if let Some(last) = last_change
-                                && last.elapsed() >= debounce_ms
-                            {
+                                let report_path =
+                                    config.root.join(".pledge").join("visual-report.html");
+                                std::fs::create_dir_all(
+                                    report_path.parent().unwrap_or(&config.root),
+                                )?;
+                                std::fs::write(&report_path, &html)?;
                                 println!(
-                                    "\n  \x1b[36mpledgepack test\x1b[0m — re-running tests...\n"
+                                    "  \x1b[90mVisual report: {}\x1b[0m\n",
+                                    pledgepack_core::display_path(&report_path)
                                 );
-                                total_passed = 0;
-                                total_failed = 0;
-                                total_skipped = 0;
-                                for test_file in &test_files {
-                                    let rel = pledgepack_core::normalize_path(
-                                        test_file.strip_prefix(&config.root).unwrap_or(test_file),
+
+                                if !update_baselines {
+                                    anyhow::bail!(
+                                        "Visual regression: {} page(s) failed",
+                                        report.failed
                                     );
-                                    let summary = match pledgepack_js_plugin_host::test_runner::run_test_file_with_config(
+                                }
+                            }
+                        }
+                        Err(e) => {
+                            eprintln!("  \x1b[31m✗ Visual regression failed: {}\x1b[0m\n", e);
+                        }
+                    }
+                }
+
+                // Exit non-zero when tests fail so CI can detect failures.
+                // Watch and UI modes keep running instead of exiting.
+                if total_failed > 0 && !watch && !ui {
+                    anyhow::bail!("{} test(s) failed", total_failed);
+                }
+
+                if watch {
+                    println!("  \x1b[90mWatch mode — press Ctrl+C to exit\x1b[0m\n");
+                    use notify::{EventKind, RecursiveMode, Watcher, recommended_watcher};
+                    use std::sync::mpsc::channel;
+                    use std::time::{Duration, Instant};
+
+                    let (tx, rx) = channel::<notify::Result<notify::Event>>();
+                    let mut watcher =
+                        recommended_watcher(move |res: notify::Result<notify::Event>| {
+                            let _ = tx.send(res);
+                        })?;
+                    // Watch each top-level directory that holds a test file (a
+                    // recursive watch of the project root would include
+                    // node_modules).
+                    let mut watch_roots: Vec<PathBuf> = Vec::new();
+                    for f in &test_files {
+                        let rel = f.strip_prefix(&config.root).unwrap_or(f);
+                        let mut comps = rel.components();
+                        let first = comps.next();
+                        let target = match (first, comps.next()) {
+                            (Some(c), Some(_)) => config.root.join(c.as_os_str()),
+                            _ => config.root.clone(),
+                        };
+                        if !watch_roots.contains(&target) {
+                            watch_roots.push(target);
+                        }
+                    }
+                    for w in &watch_roots {
+                        let mode = if *w == config.root {
+                            RecursiveMode::NonRecursive
+                        } else {
+                            RecursiveMode::Recursive
+                        };
+                        watcher.watch(w, mode)?;
+                    }
+
+                    let debounce_ms = Duration::from_millis(300);
+                    let mut last_change: Option<Instant> = None;
+
+                    loop {
+                        match rx.recv_timeout(Duration::from_millis(100)) {
+                            Ok(Ok(event)) => {
+                                let is_relevant = matches!(
+                                    event.kind,
+                                    EventKind::Modify(_)
+                                        | EventKind::Create(_)
+                                        | EventKind::Remove(_)
+                                );
+                                if !is_relevant {
+                                    continue;
+                                }
+                                let has_src = event.paths.iter().any(|p| {
+                                    let s = p.to_string_lossy();
+                                    !s.contains("node_modules")
+                                        && !s.contains(".pledge")
+                                        && !s.contains("target")
+                                });
+                                if has_src {
+                                    last_change = Some(Instant::now());
+                                }
+                            }
+                            Ok(Err(e)) => {
+                                tracing::warn!("Watch error: {}", e);
+                            }
+                            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                                if let Some(last) = last_change
+                                    && last.elapsed() >= debounce_ms
+                                {
+                                    println!(
+                                        "\n  \x1b[36mpledgepack test\x1b[0m — re-running tests...\n"
+                                    );
+                                    total_passed = 0;
+                                    total_failed = 0;
+                                    total_skipped = 0;
+                                    for test_file in &test_files {
+                                        let rel = pledgepack_core::normalize_path(
+                                            test_file
+                                                .strip_prefix(&config.root)
+                                                .unwrap_or(test_file),
+                                        );
+                                        let summary = match pledgepack_js_plugin_host::test_runner::run_test_file_with_config(
                                             test_file,
                                             &config.test,
                                             &config.root,
@@ -3955,8 +4213,8 @@ export default defineConfig({
                                                 continue;
                                             }
                                         };
-                                    for result in &summary.results {
-                                        match result.status {
+                                        for result in &summary.results {
+                                            match result.status {
                                                 pledgepack_js_plugin_host::test_runner::TestStatus::Passed => {
                                                     println!("  \x1b[32m✓\x1b[0m {} › {}", result.suite, result.name);
                                                 }
@@ -3970,63 +4228,64 @@ export default defineConfig({
                                                     println!("  \x1b[90m○\x1b[0m {} › {} (skipped)", result.suite, result.name);
                                                 }
                                             }
+                                        }
+                                        total_passed += summary.passed;
+                                        total_failed += summary.failed;
+                                        total_skipped += summary.skipped;
                                     }
-                                    total_passed += summary.passed;
-                                    total_failed += summary.failed;
-                                    total_skipped += summary.skipped;
+                                    println!(
+                                        "\n  \x1b[32mTests:\x1b[0m  {} passed, {} skipped, {} failed\n",
+                                        total_passed, total_skipped, total_failed
+                                    );
+                                    last_change = None;
                                 }
-                                println!(
-                                    "\n  \x1b[32mTests:\x1b[0m  {} passed, {} skipped, {} failed\n",
-                                    total_passed, total_skipped, total_failed
-                                );
-                                last_change = None;
                             }
-                        }
-                        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
-                            break;
+                            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                                break;
+                            }
                         }
                     }
                 }
+
+                if ui {
+                    println!("  \x1b[36mUI mode\x1b[0m — generating test report...\n");
+
+                    let html = pledgepack_js_plugin_host::test_runner::generate_html_report(
+                        &all_summaries,
+                    );
+                    let report_path = config.root.join(".pledge").join("test-report.html");
+                    std::fs::create_dir_all(report_path.parent().unwrap_or(&config.root))?;
+                    std::fs::write(&report_path, &html)?;
+
+                    println!(
+                        "  \x1b[32m✓\x1b[0m Test report written to {}\n",
+                        pledgepack_core::display_path(&report_path)
+                    );
+
+                    // Serve the report on a local server
+                    let ui_port = 5174;
+                    let html_output = html.clone();
+                    let app = axum::Router::new().route(
+                        "/",
+                        axum::routing::get(move || async move {
+                            axum::response::Html(html_output.clone())
+                        }),
+                    );
+
+                    let addr = format!("127.0.0.1:{}", ui_port);
+                    println!("  \x1b[90mTest UI running at http://{}\x1b[0m\n", addr);
+
+                    // Auto-open browser
+                    #[cfg(target_os = "windows")]
+                    std::process::Command::new("cmd")
+                        .args(["/C", "start", "", &format!("http://{}", addr)])
+                        .spawn()
+                        .ok();
+
+                    let listener = tokio::net::TcpListener::bind(&addr).await?;
+                    axum::serve(listener, app).await?;
+                }
             }
-
-            if ui {
-                println!("  \x1b[36mUI mode\x1b[0m — generating test report...\n");
-
-                let html =
-                    pledgepack_js_plugin_host::test_runner::generate_html_report(&all_summaries);
-                let report_path = config.root.join(".pledge").join("test-report.html");
-                std::fs::create_dir_all(report_path.parent().unwrap_or(&config.root))?;
-                std::fs::write(&report_path, &html)?;
-
-                println!(
-                    "  \x1b[32m✓\x1b[0m Test report written to {}\n",
-                    pledgepack_core::display_path(&report_path)
-                );
-
-                // Serve the report on a local server
-                let ui_port = 5174;
-                let html_output = html.clone();
-                let app = axum::Router::new().route(
-                    "/",
-                    axum::routing::get(
-                        move || async move { axum::response::Html(html_output.clone()) },
-                    ),
-                );
-
-                let addr = format!("127.0.0.1:{}", ui_port);
-                println!("  \x1b[90mTest UI running at http://{}\x1b[0m\n", addr);
-
-                // Auto-open browser
-                #[cfg(target_os = "windows")]
-                std::process::Command::new("cmd")
-                    .args(["/C", "start", "", &format!("http://{}", addr)])
-                    .spawn()
-                    .ok();
-
-                let listener = tokio::net::TcpListener::bind(&addr).await?;
-                axum::serve(listener, app).await?;
-            }
-        }
             #[cfg(not(feature = "extras"))]
             {
                 let _ = (&config, pattern, watch, ui, visual, update_baselines);
@@ -4037,59 +4296,60 @@ export default defineConfig({
         Commands::Dashboard { port } => {
             #[cfg(feature = "extras")]
             {
-            let port = port.unwrap_or(4300);
-            println!("\n  \x1b[36mpledge dashboard\x1b[0m — build telemetry\n");
+                let port = port.unwrap_or(4300);
+                println!("\n  \x1b[36mpledge dashboard\x1b[0m — build telemetry\n");
 
-            let mut history = pledgepack_extras::telemetry::BuildHistory::load(
-                &config.root.join(&config.cache.dir),
-            )?;
-            if history.builds.is_empty() {
-                // Pre-0.5.1 builds wrote history to `.pledge/history.json`.
-                history =
-                    pledgepack_extras::telemetry::BuildHistory::load(&config.root.join(".pledge"))?;
-            }
+                let mut history = pledgepack_extras::telemetry::BuildHistory::load(
+                    &config.root.join(&config.cache.dir),
+                )?;
+                if history.builds.is_empty() {
+                    // Pre-0.5.1 builds wrote history to `.pledge/history.json`.
+                    history = pledgepack_extras::telemetry::BuildHistory::load(
+                        &config.root.join(".pledge"),
+                    )?;
+                }
 
-            if history.builds.is_empty() {
+                if history.builds.is_empty() {
+                    println!(
+                        "  \x1b[33mNo build history found\x1b[0m — run `pledgepack build` first\n"
+                    );
+                    return Ok(());
+                }
+
+                let recent = history.recent(10);
                 println!(
-                    "  \x1b[33mNo build history found\x1b[0m — run `pledgepack build` first\n"
+                    "  \x1b[90m{} build(s) recorded\x1b[0m\n",
+                    history.builds.len()
                 );
-                return Ok(());
-            }
+                for r in recent.iter().rev() {
+                    let status = if r.success {
+                        "\x1b[32m✓\x1b[0m"
+                    } else {
+                        "\x1b[31m✗\x1b[0m"
+                    };
+                    println!(
+                        "    {} {}ms — {} modules, {:.0}% cache hit",
+                        status,
+                        r.duration_ms,
+                        r.modules_built + r.modules_cached,
+                        r.cache_hit_rate * 100.0,
+                    );
+                }
 
-            let recent = history.recent(10);
-            println!(
-                "  \x1b[90m{} build(s) recorded\x1b[0m\n",
-                history.builds.len()
-            );
-            for r in recent.iter().rev() {
-                let status = if r.success {
-                    "\x1b[32m✓\x1b[0m"
-                } else {
-                    "\x1b[31m✗\x1b[0m"
-                };
-                println!(
-                    "    {} {}ms — {} modules, {:.0}% cache hit",
-                    status,
-                    r.duration_ms,
-                    r.modules_built + r.modules_cached,
-                    r.cache_hit_rate * 100.0,
+                let html_output = pledgepack_extras::telemetry::generate_dashboard_html(&history);
+                println!("\n  \x1b[90mDashboard: http://localhost:{}\x1b[0m\n", port);
+
+                let app = axum::Router::new().route(
+                    "/",
+                    axum::routing::get(
+                        move || async move { axum::response::Html(html_output.clone()) },
+                    ),
                 );
+
+                let addr = format!("127.0.0.1:{}", port);
+                let listener = tokio::net::TcpListener::bind(&addr).await?;
+                axum::serve(listener, app).await?;
             }
-
-            let html_output = pledgepack_extras::telemetry::generate_dashboard_html(&history);
-            println!("\n  \x1b[90mDashboard: http://localhost:{}\x1b[0m\n", port);
-
-            let app = axum::Router::new().route(
-                "/",
-                axum::routing::get(
-                    move || async move { axum::response::Html(html_output.clone()) },
-                ),
-            );
-
-            let addr = format!("127.0.0.1:{}", port);
-            let listener = tokio::net::TcpListener::bind(&addr).await?;
-            axum::serve(listener, app).await?;
-        }
             #[cfg(not(feature = "extras"))]
             {
                 let _ = (&config, port);
@@ -4107,6 +4367,9 @@ export default defineConfig({
 
             let dts_path = config.root.join("pledge-env.d.ts");
             std::fs::write(&dts_path, &dts)?;
+            json_out::set_data(serde_json::json!({
+                "file": pledgepack_core::normalize_path(&dts_path),
+            }));
 
             println!(
                 "  \x1b[32m✓\x1b[0m Generated {}\n",
@@ -4161,7 +4424,16 @@ export default defineConfig({
                 "\n  \x1b[36mpledgepack completions\x1b[0m — generating {} completions\n",
                 shell_name
             );
-            clap_complete::generate(shell_enum, &mut cmd, bin_name, &mut std::io::stdout());
+            if json_out::active() {
+                let mut script: Vec<u8> = Vec::new();
+                clap_complete::generate(shell_enum, &mut cmd, bin_name, &mut script);
+                json_out::set_data(serde_json::json!({
+                    "shell": shell_name,
+                    "script": String::from_utf8_lossy(&script),
+                }));
+            } else {
+                clap_complete::generate(shell_enum, &mut cmd, bin_name, &mut std::io::stdout());
+            }
             eprintln!(
                 "\n  \x1b[32m✓\x1b[0m Add the output to your shell's completion directory or source it in your rc file.\n"
             );
@@ -4188,6 +4460,7 @@ export default defineConfig({
             man.render(&mut buffer)?;
             let man_path = out_dir.join(format!("{}.1", bin_name));
             std::fs::write(&man_path, &buffer)?;
+            let mut written = vec![pledgepack_core::display_path(&man_path)];
             println!(
                 "  \x1b[32m✓\x1b[0m {}",
                 pledgepack_core::display_path(&man_path)
@@ -4201,6 +4474,7 @@ export default defineConfig({
                 if sub_man.render(&mut sub_buffer).is_ok() {
                     let sub_path = out_dir.join(format!("{}-{}.1", bin_name, name));
                     if std::fs::write(&sub_path, &sub_buffer).is_ok() {
+                        written.push(pledgepack_core::display_path(&sub_path));
                         println!(
                             "  \x1b[32m✓\x1b[0m {}",
                             pledgepack_core::display_path(&sub_path)
@@ -4212,6 +4486,7 @@ export default defineConfig({
             println!(
                 "\n  \x1b[32m✓\x1b[0m Man pages generated. Install to /usr/local/share/man/man1/\n"
             );
+            json_out::set_data(serde_json::json!({ "files": written }));
         }
 
         Commands::Schema { output } => {
@@ -4220,10 +4495,15 @@ export default defineConfig({
 
             if let Some(path) = output {
                 std::fs::write(&path, &pretty)?;
+                json_out::set_data(serde_json::json!({
+                    "output": pledgepack_core::display_path(&path),
+                }));
                 println!(
                     "  \x1b[32m✓\x1b[0m JSON Schema written to {}",
                     pledgepack_core::display_path(&path)
                 );
+            } else if json_out::active() {
+                json_out::set_data(serde_json::json!({ "schema": schema }));
             } else {
                 println!("{}", pretty);
             }
@@ -4232,10 +4512,10 @@ export default defineConfig({
         Commands::Playground { port } => {
             #[cfg(feature = "extras")]
             {
-            let port = port.unwrap_or(8080);
-            println!("\n  \x1b[36mpledge playground\x1b[0m — interactive transform REPL\n");
-            pledgepack_extras::playground::serve_playground(port)?;
-        }
+                let port = port.unwrap_or(8080);
+                println!("\n  \x1b[36mpledge playground\x1b[0m — interactive transform REPL\n");
+                pledgepack_extras::playground::serve_playground(port)?;
+            }
             #[cfg(not(feature = "extras"))]
             {
                 let _ = (&config, port);
@@ -4274,8 +4554,10 @@ export default defineConfig({
                 if config.plugins.is_empty() {
                     println!("No plugins configured; nothing to lock.");
                 } else {
-                    let path =
-                        pledgepack_core::plugin_lock::write_plugin_lock(&config.root, &config.plugins)?;
+                    let path = pledgepack_core::plugin_lock::write_plugin_lock(
+                        &config.root,
+                        &config.plugins,
+                    )?;
                     println!(
                         "  \x1b[32m✓\x1b[0m pinned {} plugin(s) in {}",
                         config.plugins.len(),
@@ -4639,7 +4921,7 @@ export default defineConfig({
             println!("    cargo:  cargo install pledgepack\n");
         }
 
-        Commands::Explain { module, json } => {
+        Commands::Explain { module } => {
             let pol = policy.as_ref().filter(|p| p.is_v2()).ok_or_else(|| {
                 anyhow::anyhow!(
                     "`pledge explain` needs a schema_version 2 build policy: \
@@ -4647,8 +4929,8 @@ export default defineConfig({
                 )
             })?;
             let x = contract_v3::explain(&config, pol, &module)?;
-            if json {
-                println!("{}", serde_json::to_string_pretty(&x)?);
+            if cli.json {
+                json_out::set_data(serde_json::to_value(&x)?);
             } else {
                 print!("{}", contract_v3::render_explanation(&x));
             }
@@ -4658,6 +4940,10 @@ export default defineConfig({
             against: Some(other),
         } => {
             let diff = contract::compare_trees(&dir, &other)?;
+            json_out::set_data(serde_json::json!({
+                "identical": diff.is_empty(),
+                "differing_files": &diff,
+            }));
             if diff.is_empty() {
                 println!(
                     "  \x1b[32m✓\x1b[0m {} and {} are byte-identical",
@@ -4669,12 +4955,29 @@ export default defineConfig({
                     eprintln!("  \x1b[31m✗ differs:\x1b[0m {f}");
                 }
                 eprintln!("{} file(s) differ", diff.len());
+                json_out::finish(
+                    "verify-dist",
+                    1,
+                    Some(serde_json::json!({
+                        "kind": "error",
+                        "message": format!("{} file(s) differ", diff.len()),
+                    })),
+                );
                 std::process::exit(1);
             }
         }
 
         Commands::VerifyDist { dir, against: None } => {
             let report = pledgepack_core::security::verify_dist_manifest(&dir)?;
+            json_out::set_data(serde_json::json!({
+                "manifest_found": !report.missing_manifest,
+                "changed_files": &report.changed_files,
+                "missing_files": &report.missing_files,
+                "extra_files": &report.extra_files,
+                "signature_valid": report.signature_valid,
+                "signer_key_id": &report.signer_key_id,
+                "errors": &report.errors,
+            }));
             let mut failed = false;
             if report.missing_manifest {
                 eprintln!(
@@ -5136,18 +5439,74 @@ mod tests {
         Cli::command().debug_assert();
     }
 
+    /// ROADMAP-2 goal 193: every leaf command has a name for the `--json`
+    /// envelope and a documented `data` schema in `docs/cli-json/`.
+    #[test]
+    fn every_command_has_a_documented_json_schema() {
+        use clap::CommandFactory;
+        let mut leaves = Vec::new();
+        for sub in Cli::command().get_subcommands() {
+            if sub.has_subcommands() {
+                for s in sub.get_subcommands() {
+                    leaves.push(format!("{} {}", sub.get_name(), s.get_name()));
+                }
+            } else {
+                leaves.push(sub.get_name().to_string());
+            }
+        }
+        leaves.retain(|l| l != "help" && !l.ends_with(" help"));
+        let mut all: Vec<String> = ALL_COMMANDS.iter().map(|s| s.to_string()).collect();
+        leaves.sort();
+        all.sort();
+        assert_eq!(leaves, all);
+        let docs = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/cli-json");
+        let envelope: serde_json::Value = serde_json::from_str(
+            &std::fs::read_to_string(docs.join("envelope.schema.json")).unwrap(),
+        )
+        .unwrap();
+        let mut named: Vec<String> = envelope["properties"]["command"]["enum"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_str().unwrap().to_string())
+            .collect();
+        named.sort();
+        assert_eq!(named, all, "envelope.schema.json command enum");
+        for c in ALL_COMMANDS {
+            let f = docs.join(format!("{}.schema.json", c.replace(' ', "-")));
+            let v: serde_json::Value = serde_json::from_str(
+                &std::fs::read_to_string(&f).unwrap_or_else(|e| panic!("{}: {e}", f.display())),
+            )
+            .unwrap();
+            assert!(v["title"].as_str().unwrap().contains(c), "{c}");
+        }
+        // Each parsed command maps to its own name.
+        let cli = Cli::try_parse_from(["pledge", "cache", "rotate-key"]).unwrap();
+        assert_eq!(command_name(&cli.command), "cache rotate-key");
+        let cli = Cli::try_parse_from(["pledge", "explain", "--json", "x.ts"]).unwrap();
+        assert!(cli.json);
+        assert_eq!(command_name(&cli.command), "explain");
+    }
+
     #[test]
     fn init_takes_a_framework_override_without_shadowing_the_global_flag() {
-        let cli = Cli::try_parse_from(["pledge", "init", "--force", "--use-framework", "react"]).unwrap();
+        let cli =
+            Cli::try_parse_from(["pledge", "init", "--force", "--use-framework", "react"]).unwrap();
         match cli.command {
-            Commands::Init { force, use_framework } => {
+            Commands::Init {
+                force,
+                use_framework,
+            } => {
                 assert!(force);
                 assert_eq!(use_framework.as_deref(), Some("react"));
             }
             _ => panic!("not init"),
         }
         let cli = Cli::try_parse_from(["pledge", "init", "--framework", "pledgestack"]).unwrap();
-        assert!(matches!(cli.framework, Some(contract::FrameworkFlag::Pledgestack)));
+        assert!(matches!(
+            cli.framework,
+            Some(contract::FrameworkFlag::Pledgestack)
+        ));
     }
 
     /// Parse `pledge <args...>` the same way `main()` does (argv[0] is the
@@ -5399,7 +5758,11 @@ mod tests {
             "log.test/v1",
             &key,
         );
-        std::fs::write(bin.join("pledge-x86_64-pc-windows-msvc.zip.sigstore.json"), &bundle).unwrap();
+        std::fs::write(
+            bin.join("pledge-x86_64-pc-windows-msvc.zip.sigstore.json"),
+            &bundle,
+        )
+        .unwrap();
         use base64::Engine;
         let trusted = format!(
             "log.test/v1={}",
@@ -5413,7 +5776,10 @@ mod tests {
         assert!(verify_installed_release(tmp.path()).is_err());
         unsafe { std::env::remove_var(pledgepack_core::transparency::TRUSTED_KEYS_ENV) };
         std::fs::write(&archive, b"release archive").unwrap();
-        assert!(verify_installed_release(tmp.path()).is_err(), "no trusted log must fail closed");
+        assert!(
+            verify_installed_release(tmp.path()).is_err(),
+            "no trusted log must fail closed"
+        );
         let empty = tempfile::tempdir().unwrap();
         assert!(verify_installed_release(empty.path()).is_err());
     }

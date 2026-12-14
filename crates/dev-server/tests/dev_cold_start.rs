@@ -97,7 +97,11 @@ async fn dev_cold_start_for_1000_modules_is_under_the_threshold() {
     // 500 ms later, which would be counted as server time.
     let deadline = Instant::now() + Duration::from_secs(30);
     while !matches!(
-        tokio::time::timeout(Duration::from_millis(20), tokio::net::TcpStream::connect(("127.0.0.1", port))).await,
+        tokio::time::timeout(
+            Duration::from_millis(20),
+            tokio::net::TcpStream::connect(("127.0.0.1", port))
+        )
+        .await,
         Ok(Ok(_))
     ) {
         assert!(Instant::now() < deadline, "dev server never listened");
@@ -112,7 +116,10 @@ async fn dev_cold_start_for_1000_modules_is_under_the_threshold() {
     };
     assert!(page.status().is_success(), "page: {}", page.status());
     let html = page.text().await.unwrap();
-    assert!(html.contains("/src/m0.ts"), "page does not load the entry: {html}");
+    assert!(
+        html.contains("/src/m0.ts"),
+        "page does not load the entry: {html}"
+    );
     let ready = started.elapsed();
 
     // Then the module graph, one wave of the tree at a time.
@@ -158,7 +165,11 @@ async fn dev_cold_start_for_1000_modules_is_under_the_threshold() {
         "dev cold start: server answered in {} ms, {MODULES} modules served in {} ms (limit {limit_ms} ms, {} build)",
         ready.as_millis(),
         total.as_millis(),
-        if cfg!(debug_assertions) { "debug" } else { "release" }
+        if cfg!(debug_assertions) {
+            "debug"
+        } else {
+            "release"
+        }
     );
     assert!(
         total.as_millis() < limit_ms,

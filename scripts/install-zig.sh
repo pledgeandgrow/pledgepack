@@ -11,7 +11,9 @@ here="$(cd "$(dirname "$0")/.." && pwd)"
 pins="$here/toolchain/zig.sha256"
 
 sha256() {
-  if command -v sha256sum >/dev/null 2>&1; then sha256sum "$1" | cut -d' ' -f1
+  # Git Bash's sha256sum prefixes the hash with `\` when the path holds a
+  # backslash (Windows temp dirs); strip it so the pin comparison works.
+  if command -v sha256sum >/dev/null 2>&1; then sha256sum "$1" | cut -d' ' -f1 | tr -d '\\'
   else shasum -a 256 "$1" | cut -d' ' -f1; fi
 }
 
@@ -57,7 +59,12 @@ mkdir -p "$dest"
 curl --proto '=https' --tlsv1.2 -fsSL -o "$dest/$file" "https://ziglang.org/download/$version/$file"
 verify "$dest/$file" "$key"
 case "$file" in
-  *.zip) unzip -q -o "$dest/$file" -d "$dest" ;;
+  *.zip)
+    # Windows runners' Git Bash ships no unzip; 7-Zip is preinstalled there.
+    if command -v unzip >/dev/null 2>&1; then unzip -q -o "$dest/$file" -d "$dest"
+    elif command -v 7z >/dev/null 2>&1; then 7z x -y -bd -o"$dest" "$dest/$file" >/dev/null
+    else powershell.exe -NoProfile -Command "Expand-Archive -Force -LiteralPath '$dest/$file' -DestinationPath '$dest'"
+    fi ;;
   *) tar -xJf "$dest/$file" -C "$dest" ;;
 esac
 bin="$dest/${file%.tar.xz}"

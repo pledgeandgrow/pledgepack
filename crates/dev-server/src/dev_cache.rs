@@ -111,7 +111,9 @@ impl DevCache {
             dynamic_imports: out.dynamic_imports.clone(),
             content_hash: out.content_hash.clone(),
         };
-        let Ok(entry) = serde_json::to_string(&entry) else { return };
+        let Ok(entry) = serde_json::to_string(&entry) else {
+            return;
+        };
         if entry.len() > MAX_ENTRY_BYTES {
             return;
         }
@@ -119,7 +121,9 @@ impl DevCache {
             checksum: blake3::hash(entry.as_bytes()).to_hex().to_string(),
             entry,
         };
-        let Ok(bytes) = serde_json::to_vec(&stored) else { return };
+        let Ok(bytes) = serde_json::to_vec(&stored) else {
+            return;
+        };
         if std::fs::create_dir_all(dir).is_err() {
             return;
         }

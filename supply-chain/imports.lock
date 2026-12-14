@@ -1,0 +1,5 @@
+
+# cargo-vet imports lock
+#
+# No audits are imported from other organisations: the gate runs offline
+# against this repository's own store only.
