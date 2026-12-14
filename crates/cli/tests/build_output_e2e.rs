@@ -9,6 +9,10 @@
 //!
 //! Tests skip (pass) when `node` is not on PATH.
 
+#[macro_use]
+#[path = "support/skip.rs"]
+mod skip;
+
 use std::path::Path;
 use std::process::{Command, Output, Stdio};
 use std::time::{Duration, Instant};
@@ -146,7 +150,7 @@ fn scaffold(dir: &Path) {
 #[test]
 fn emitted_bundle_executes_vanilla_multimodule() {
     if !node_available() {
-        eprintln!("node not on PATH — skipping");
+        skip_e2e!("node not on PATH — skipping");
         return;
     }
     let t = tempfile::tempdir().unwrap();
@@ -201,7 +205,7 @@ import("./lazy").then((m) => m.lazyHello());
 #[test]
 fn emitted_bundle_executes_cjs_dependency_chain() {
     if !node_available() {
-        eprintln!("node not on PATH — skipping");
+        skip_e2e!("node not on PATH — skipping");
         return;
     }
     let t = tempfile::tempdir().unwrap();
@@ -247,7 +251,7 @@ if (process.env.NODE_ENV === "production") {
 #[test]
 fn emitted_bundle_executes_esm_dependency() {
     if !node_available() {
-        eprintln!("node not on PATH — skipping");
+        skip_e2e!("node not on PATH — skipping");
         return;
     }
     let t = tempfile::tempdir().unwrap();
@@ -278,7 +282,7 @@ if (app) app.textContent = `sum=${add(2, 3)}`;
 #[test]
 fn emitted_bundle_executes_circular_dependencies() {
     if !node_available() {
-        eprintln!("node not on PATH — skipping");
+        skip_e2e!("node not on PATH — skipping");
         return;
     }
     let t = tempfile::tempdir().unwrap();
@@ -482,7 +486,7 @@ fn emitted_bundle_drops_an_unused_named_export_from_a_kept_module() {
     // imported and run), so this exercises statement-level pruning inside a
     // surviving module, not whole-module stubbing.
     if !node_available() {
-        eprintln!("node not on PATH — skipping");
+        skip_e2e!("node not on PATH — skipping");
         return;
     }
     let t = tempfile::tempdir().unwrap();
@@ -566,7 +570,7 @@ fn env_prefix_wildcard_is_rejected_at_build_time() {
 #[test]
 fn template_dynamic_import_loads_declared_glob_only() {
     if !node_available() {
-        eprintln!("node not on PATH — skipping");
+        skip_e2e!("node not on PATH — skipping");
         return;
     }
     let t = tempfile::tempdir().unwrap();
@@ -646,7 +650,7 @@ fn tree_shaking_fixture_output_size_matches_the_live_code_only_build() {
     // kept module and a dead `if (false)` branch — must emit about the same
     // bytes as the same app with the dead code deleted by hand.
     if !node_available() {
-        eprintln!("node not on PATH — skipping");
+        skip_e2e!("node not on PATH — skipping");
         return;
     }
     const PAYLOAD: &str = "\"DEAD_PAYLOAD_0123456789abcdefghijklmnopqrstuvwxyz\"";
@@ -864,7 +868,7 @@ fn pnpm_duplicate_package_copies_are_bundled_once_and_versions_reported() {
     // variant, so `c@1.0.0` exists twice with identical files; `d` is a
     // genuine version split (1.0.0 under `a`, 2.0.0 under `b`).
     if !node_available() {
-        eprintln!("node not on PATH — skipping");
+        skip_e2e!("node not on PATH — skipping");
         return;
     }
     let t = tempfile::tempdir().unwrap();
@@ -984,7 +988,7 @@ fn browser_field_and_side_effects_hold_on_real_packages() {
     // object map, sideEffects: false), picocolors 1 (CommonJS, browser
     // object map, sideEffects: false) and debug 4 (browser string field).
     if !node_available() {
-        eprintln!("node not on PATH — skipping");
+        skip_e2e!("node not on PATH — skipping");
         return;
     }
     let t = tempfile::tempdir().unwrap();
@@ -1064,7 +1068,7 @@ fn browser_map_false_entries_bundle_as_empty_modules() {
     // "./lib/terminal-highlight": false}` — esbuild bundles empty modules;
     // pledgepack kept `path` external and failed at runtime.
     if !node_available() {
-        eprintln!("node not on PATH — skipping");
+        skip_e2e!("node not on PATH — skipping");
         return;
     }
     let t = tempfile::tempdir().unwrap();
@@ -1111,7 +1115,7 @@ fn browser_map_file_replacement_applies_to_relative_imports() {
     // css-tree 3: `"./lib/version.js": "./dist/version.js"`; lib/version.js
     // imports the Node-only `module` builtin and must not be bundled.
     if !node_available() {
-        eprintln!("node not on PATH — skipping");
+        skip_e2e!("node not on PATH — skipping");
         return;
     }
     let t = tempfile::tempdir().unwrap();
@@ -1148,7 +1152,7 @@ fn browser_map_file_replacement_applies_to_relative_imports() {
 fn package_main_naming_a_directory_is_bundled() {
     // chalk 4: `"main": "source"` (a directory with index.js).
     if !node_available() {
-        eprintln!("node not on PATH — skipping");
+        skip_e2e!("node not on PATH — skipping");
         return;
     }
     let t = tempfile::tempdir().unwrap();
@@ -1180,7 +1184,7 @@ fn npm_package_named_like_a_builtin_is_bundled_in_a_browser_build() {
     // events 3: the dependency is bundled; `node:events` would stay the
     // builtin.
     if !node_available() {
-        eprintln!("node not on PATH — skipping");
+        skip_e2e!("node not on PATH — skipping");
         return;
     }
     let t = tempfile::tempdir().unwrap();
@@ -1208,7 +1212,7 @@ fn npm_package_named_like_a_builtin_is_bundled_in_a_browser_build() {
 fn trailing_slash_specifier_resolves_the_userland_package() {
     // tr46: `require("punycode/")`.
     if !node_available() {
-        eprintln!("node not on PATH — skipping");
+        skip_e2e!("node not on PATH — skipping");
         return;
     }
     let t = tempfile::tempdir().unwrap();
@@ -1245,7 +1249,7 @@ fn long_import_and_export_clauses_keep_their_dependency_in_the_graph() {
     // from './dom/elements/attributes.js'`): clauses longer than 200 chars
     // lost their specifier and the module was missing at runtime.
     if !node_available() {
-        eprintln!("node not on PATH — skipping");
+        skip_e2e!("node not on PATH — skipping");
         return;
     }
     let t = tempfile::tempdir().unwrap();
@@ -1316,7 +1320,7 @@ fn long_import_and_export_clauses_keep_their_dependency_in_the_graph() {
 fn json_with_a_reserved_word_key_is_bundled_as_a_module() {
     // ajv 8 requires json-schema-draft-07.json, which has a `"default"` key.
     if !node_available() {
-        eprintln!("node not on PATH — skipping");
+        skip_e2e!("node not on PATH — skipping");
         return;
     }
     let t = tempfile::tempdir().unwrap();
@@ -1355,7 +1359,7 @@ fn commonjs_require_of_json_returns_the_json_value() {
     // is an array it iterates; `require` returned the ES namespace object.
     // ESM imports of the same file keep named exports.
     if !node_available() {
-        eprintln!("node not on PATH — skipping");
+        skip_e2e!("node not on PATH — skipping");
         return;
     }
     let t = tempfile::tempdir().unwrap();

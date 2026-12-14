@@ -3,6 +3,10 @@
 //!
 //! Each test names the ROADMAP-2 goal / CONTRACT-V3 section it proves.
 
+#[macro_use]
+#[path = "support/skip.rs"]
+mod skip;
+
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
@@ -348,7 +352,7 @@ fn v3_build_writes_manifest_v3_with_entries_preload_and_sizes() {
 #[test]
 fn v3_chunks_execute_in_node() {
     if Command::new("node").arg("--version").output().is_err() {
-        eprintln!("node not installed; skipping");
+        skip_e2e!("node not installed; skipping");
         return;
     }
     let t = tempfile::tempdir().unwrap();
@@ -396,7 +400,7 @@ fn v3_chunks_execute_in_node() {
 #[test]
 fn v3_jsx_pages_bundle_the_jsx_runtime_and_run_without_process() {
     if Command::new("node").arg("--version").output().is_err() {
-        eprintln!("node not installed; skipping");
+        skip_e2e!("node not installed; skipping");
         return;
     }
     let t = tempfile::tempdir().unwrap();
@@ -961,7 +965,7 @@ fn v3_server_bundles_run_in_node_with_externals_and_private_maps() {
     );
     assert!(server_code.contains("cjs-only") && server_code.contains("esm-only"));
     if Command::new("node").arg("--version").output().is_err() {
-        eprintln!("node not installed; skipping the run");
+        skip_e2e!("node not installed; skipping the run");
         return;
     }
     write(
@@ -1162,14 +1166,14 @@ fn browser(args: &[&str]) -> Option<Value> {
     let o = match Command::new("node").arg(&harness).args(args).output() {
         Ok(o) => o,
         Err(_) => {
-            eprintln!("node not installed; skipping the browser check");
+            skip_e2e!("node not installed; skipping the browser check");
             return None;
         }
     };
     let stdout = String::from_utf8_lossy(&o.stdout);
     let line = stdout.lines().last().unwrap_or_default();
     if o.status.code() == Some(2) {
-        eprintln!("skipping the browser check: {line}");
+        skip_e2e!("skipping the browser check: {line}");
         return None;
     }
     assert!(o.status.success(), "harness failed: {}", text(&o));
@@ -2172,7 +2176,7 @@ fn server_bundle_report_and_cold_start_are_under_thresholds() {
 
     for (id, e) in entries {
         let Some(ms) = node_cold_start_ms(dir, e["file"].as_str().unwrap()) else {
-            eprintln!("node not installed; skipping the cold-start measurement");
+            skip_e2e!("node not installed; skipping the cold-start measurement");
             return;
         };
         println!("METRIC server_cold_start_ms{{entry=\"{id}\"}} {ms:.1}");
@@ -2227,7 +2231,7 @@ fn v3_server_bundles_lower_syntax_to_engines_node_and_run() {
             assert!(!newer.is_empty(), "{range}: everything was lowered\n{file}");
         }
         if Command::new("node").arg("--version").output().is_err() {
-            eprintln!("node not installed; skipping the run");
+            skip_e2e!("node not installed; skipping the run");
             return;
         }
         write(
@@ -2359,7 +2363,7 @@ fn cjs_exports_no_importer_reads_are_dropped_with_behaviour_unchanged() {
     println!("METRIC cjs_tree_shaking_bytes{{build=\"named\"}} {named_bytes}");
     println!("METRIC cjs_tree_shaking_bytes{{build=\"namespace\"}} {whole_bytes}");
     let (Some(a), Some(b)) = (run_orders_route(&named), run_orders_route(&whole)) else {
-        eprintln!("node not installed; skipping the run");
+        skip_e2e!("node not installed; skipping the run");
         return;
     };
     assert_eq!(a, b);
@@ -2398,7 +2402,7 @@ fn v3_client_output_is_lowered_to_the_browserslist() {
         .collect();
     assert!(newer.is_empty(), "{newer:?} survived for chrome 60");
     let Some(log) = run_orders_route(dir) else {
-        eprintln!("node not installed; skipping the run");
+        skip_e2e!("node not installed; skipping the run");
         return;
     };
     assert!(log.contains(&"orders-page:n=1:1505".to_string()), "{log:?}");

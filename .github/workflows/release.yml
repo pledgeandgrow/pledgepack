@@ -127,6 +127,8 @@ jobs:
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          toolchain: "1.100.1"  # rust-toolchain.toml
 
       - name: Work around stale rustup directory override
         # See the identical step in ci.yml's `test` job for why this exists.
@@ -155,6 +157,7 @@ jobs:
         uses: EmbarkStudios/cargo-deny-action@70f81531115945ba6eb6b941ec9d39d063438eb9 # v2
         with:
           command: check advisories licenses bans sources
+          rust-version: "1.100.1"  # rust-toolchain.toml; the action runs in its own container
 
   # ── Build native binaries for all platforms ───────────────────────────
   # The literal `target:` values below are checked against platforms.json by
@@ -204,6 +207,7 @@ jobs:
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
         with:
+          toolchain: "1.100.1"  # rust-toolchain.toml
           targets: ${{ matrix.target }}
 
       - name: Work around stale rustup directory override

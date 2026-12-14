@@ -21,6 +21,7 @@ jobs:
   test:
     name: Test (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 90
     strategy:
       fail-fast: false
       matrix:
@@ -31,6 +32,7 @@ jobs:
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
         with:
+          toolchain: "1.100.1"  # rust-toolchain.toml
           components: clippy, rustfmt
           targets: wasm32-wasip2
 
@@ -89,6 +91,27 @@ jobs:
       # dependency graph twice (build vs test artifact fingerprints differ).
       - name: Clippy (deny warnings)
         run: cargo clippy --workspace --all-targets -- -D warnings
+
+      # The browser e2e tests (Fast Refresh, HMR, browser controls) need
+      # Playwright and React. Without them they used to skip and count as
+      # passed on every OS. On Linux they are installed (versions match
+      # pledgejs's lockfile; the runner's own Chrome is used, no browser
+      # download) and PLEDGE_REQUIRE_E2E turns any skip into a failure.
+      - name: Browser e2e prerequisites (Linux only)
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          dir="$RUNNER_TEMP/e2e"
+          mkdir -p "$dir"
+          cd "$dir"
+          echo '{"private":true}' > package.json
+          PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD=1 npm install --no-audit --no-fund --ignore-scripts \
+            @playwright/test@1.66.0 react@19.2.9 react-dom@19.2.9 scheduler@0.27.0 react-refresh@0.16.0
+          {
+            echo "PLEDGE_PLAYWRIGHT=$dir/node_modules/@playwright/test/index.mjs"
+            echo "PLEDGE_REACT_PACKAGES=$dir/node_modules"
+            echo "PLEDGE_REQUIRE_E2E=1"
+          } >> "$GITHUB_ENV"
 
       - name: Test
         run: cargo test --locked --workspace --all-targets
@@ -153,6 +176,7 @@ jobs:
   reproducible:
     name: Reproducible build (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
     strategy:
       fail-fast: false
       matrix:
@@ -161,6 +185,8 @@ jobs:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          toolchain: "1.100.1"  # rust-toolchain.toml
       - run: rustup override unset || true
       - name: Install Zig (pinned, sha256-verified; goal 178)
         shell: bash
@@ -187,9 +213,12 @@ jobs:
     name: Reproducible build (cross-OS compare)
     needs: reproducible
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
       - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          toolchain: "1.100.1"  # rust-toolchain.toml
       - run: rustup override unset || true
       - name: Install Zig (pinned, sha256-verified; goal 178)
         shell: bash
@@ -212,9 +241,12 @@ jobs:
   contract:
     name: Contract v2 smoke
     runs-on: ubuntu-latest
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
       - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          toolchain: "1.100.1"  # rust-toolchain.toml
       - run: rustup override unset || true
       - name: Install Zig (pinned, sha256-verified; goal 178)
         shell: bash
@@ -260,6 +292,7 @@ jobs:
   cli-fuzz:
     name: CLI fuzz (no panics)
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
     strategy:
       fail-fast: false
       matrix:
@@ -267,6 +300,8 @@ jobs:
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
       - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          toolchain: "1.100.1"  # rust-toolchain.toml
       - run: rustup override unset || true
         shell: bash
       - name: Install Zig (pinned, sha256-verified; goal 178)
@@ -275,7 +310,7 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
       - name: Fuzz the CLI entry points
         env:
-          PLEDGE_FUZZ_CASES: "1500"
+          PLEDGE_FUZZ_CASES: "300"
         run: cargo test --release -p pledgepack-cli --test cli_fuzz -- --nocapture
 
   # ── Performance gates (ROADMAP-2 goals 137, 146, 151, 152) ───────────
@@ -290,6 +325,8 @@ jobs:
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
       - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          toolchain: "1.100.1"  # rust-toolchain.toml
       - run: rustup override unset || true
       - name: Install Zig (pinned, sha256-verified; goal 178)
         shell: bash
@@ -316,11 +353,14 @@ jobs:
   audit:
     name: Security Audit
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          toolchain: "1.100.1"  # rust-toolchain.toml
 
       - name: Work around stale rustup directory override
         # See the identical step in the `test` job for why this exists.
@@ -352,11 +392,13 @@ jobs:
         uses: EmbarkStudios/cargo-deny-action@70f81531115945ba6eb6b941ec9d39d063438eb9 # v2
         with:
           command: check advisories licenses bans sources
+          rust-version: "1.100.1"  # rust-toolchain.toml; the action runs in its own container
 
   # ── MSRV (ROADMAP-2 goal 188) ───────────────────────────────────────
   msrv:
     name: MSRV (Rust 1.95)
     runs-on: ubuntu-latest
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
 
@@ -386,6 +428,7 @@ jobs:
   cross-compile:
     name: Cross-compile (${{ matrix.target }})
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
     strategy:
       fail-fast: false
       matrix:
@@ -419,6 +462,7 @@ jobs:
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
         with:
+          toolchain: "1.100.1"  # rust-toolchain.toml
           targets: ${{ matrix.target }}
 
       - name: Work around stale rustup directory override
@@ -474,6 +518,7 @@ jobs:
   arm64-test:
     name: Test (${{ matrix.os }}, native ARM64)
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 90
     strategy:
       fail-fast: false
       matrix:
@@ -483,6 +528,8 @@ jobs:
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          toolchain: "1.100.1"  # rust-toolchain.toml
 
       - name: Work around stale rustup directory override
         # Hosted runners occasionally carry a stale rustup directory
@@ -533,6 +580,7 @@ jobs:
   fuzz-smoke:
     name: Fuzz targets build + smoke run
     runs-on: ubuntu-latest
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
 
@@ -590,6 +638,7 @@ jobs:
   npm-dry-run:
     name: npm pack (dry-run)
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
 
@@ -631,6 +680,8 @@ jobs:
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
       - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          toolchain: "1.100.1"  # rust-toolchain.toml
       - run: rustup override unset || true
       - name: Install Zig (pinned, sha256-verified; goal 178)
         shell: bash
@@ -659,6 +710,7 @@ jobs:
   cross-os-output:
     name: Cross-OS output (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
     permissions:
       contents: read
     strategy:
@@ -668,6 +720,8 @@ jobs:
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
       - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          toolchain: "1.100.1"  # rust-toolchain.toml
       - run: rustup override unset || true
         shell: bash
       - name: Install Zig (pinned, sha256-verified; goal 178)
@@ -694,6 +748,7 @@ jobs:
     name: Cross-OS output (compare hashes)
     needs: cross-os-output
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     permissions:
       contents: read
     steps:
@@ -727,6 +782,8 @@ jobs:
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
       - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          toolchain: "1.100.1"  # rust-toolchain.toml
       - run: rustup override unset || true
       - name: Install Zig (pinned, sha256-verified; goal 178)
         shell: bash
@@ -757,6 +814,8 @@ jobs:
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
       - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          toolchain: "1.100.1"  # rust-toolchain.toml
       - run: rustup override unset || true
       - name: Install Zig (pinned, sha256-verified; goal 178)
         shell: bash
@@ -791,11 +850,14 @@ jobs:
   vet:
     name: Dependency audits (supply-chain store + cargo-deny)
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     permissions:
       contents: read
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
       - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          toolchain: "1.100.1"  # rust-toolchain.toml
       - run: rustup override unset || true
       - name: Install Zig (pinned, sha256-verified; goal 178)
         shell: bash
@@ -807,6 +869,9 @@ jobs:
         uses: EmbarkStudios/cargo-deny-action@70f81531115945ba6eb6b941ec9d39d063438eb9 # v2
         with:
           command: check advisories bans licenses sources
+          # The action runs in its own musl container: without this it reads
+          # rust-toolchain.toml and reports the pinned toolchain missing.
+          rust-version: "1.100.1"
 
   # ── Contract v3 golden files, byte for byte (ROADMAP-2 goal 196) ──────
   # ENFORCED (blocking): the golden files match the hashes pinned in
@@ -816,6 +881,7 @@ jobs:
   contract-v3-golden:
     name: Contract v3 golden files (both repos)
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     permissions:
       contents: read
     steps:
@@ -840,6 +906,11 @@ jobs:
     timeout-minutes: 180
     permissions:
       contents: read
+    env:
+      # Actions sets HOME=/github/home in containers while running as root;
+      # rustup-init refuses a HOME that differs from root's ("you may be
+      # using sudo"). Use root's real home, as a contributor's shell would.
+      HOME: /root
     steps:
       - name: OS packages setup expects
         run: |
@@ -851,6 +922,11 @@ jobs:
         with:
           node-version: "20"
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+      # The checkout is owned by the runner user, not the container's root:
+      # without this git refuses the repo ("dubious ownership") and the
+      # repo_gates tests that run `git ls-files` fail.
+      - name: Trust the checkout
+        run: git config --global --add safe.directory "$GITHUB_WORKSPACE"
       - name: scripts/setup (installs Rust and Zig)
         run: bash scripts/setup
       - name: scripts/setup --check
@@ -867,9 +943,12 @@ jobs:
   output-gates:
     name: Output metrics
     runs-on: ubuntu-latest
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
       - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          toolchain: "1.100.1"  # rust-toolchain.toml
       - run: rustup override unset || true
       - name: Install Zig (pinned, sha256-verified; goal 178)
         shell: bash

@@ -4,6 +4,10 @@
 //! Playwright, `tests/browser/harness.mjs`). Skips with a message when
 //! node, Playwright or a browser is missing.
 
+#[macro_use]
+#[path = "support/skip.rs"]
+mod skip;
+
 use serde_json::Value;
 use std::path::Path;
 use std::process::{Command, Output, Stdio};
@@ -52,14 +56,14 @@ fn browser(args: &[&str]) -> Option<Value> {
     let o = match Command::new("node").arg(&harness).args(args).output() {
         Ok(o) => o,
         Err(_) => {
-            eprintln!("node not installed; skipping the browser check");
+            skip_e2e!("node not installed; skipping the browser check");
             return None;
         }
     };
     let stdout = String::from_utf8_lossy(&o.stdout);
     let line = stdout.lines().last().unwrap_or_default();
     if o.status.code() == Some(2) {
-        eprintln!("skipping the browser check: {line}");
+        skip_e2e!("skipping the browser check: {line}");
         return None;
     }
     assert!(o.status.success(), "harness failed: {}", text(&o));
@@ -463,14 +467,14 @@ fn dev_token_gate_denies_the_browser_without_the_token() {
     {
         Ok(o) => o,
         Err(_) => {
-            eprintln!("node not installed; skipping the browser check");
+            skip_e2e!("node not installed; skipping the browser check");
             return;
         }
     };
     let stdout = String::from_utf8_lossy(&o.stdout);
     let line = stdout.lines().last().unwrap_or_default();
     if o.status.code() == Some(2) {
-        eprintln!("skipping the browser check: {line}");
+        skip_e2e!("skipping the browser check: {line}");
         return;
     }
     assert!(o.status.success(), "harness failed: {}", text(&o));

@@ -463,7 +463,7 @@ impl BuildPolicy {
             .chain(self.server_only.patterns.iter())
             .chain(self.capabilities.modules.keys());
         for g in globs {
-            if g.contains('\\') || Path::new(g).is_absolute() || g.split('/').any(|s| s == "..") {
+            if g.contains('\\') || is_absolute_on_any_os(g) || g.split('/').any(|s| s == "..") {
                 return Err(format!(
                     "build policy glob {g:?} must be project-relative with POSIX separators"
                 ));
@@ -516,8 +516,7 @@ impl BuildPolicy {
             }
             if file.is_empty()
                 || file.contains('\\')
-                || Path::new(file).is_absolute()
-                || file.starts_with('/')
+                || is_absolute_on_any_os(file)
                 || file.split('/').any(|s| s == "..")
             {
                 return Err(format!(
@@ -890,6 +889,16 @@ impl std::fmt::Display for PolicyViolation {
 
 impl std::error::Error for PolicyViolation {}
 
+/// True when `p` is absolute on Unix *or* Windows. `Path::is_absolute` only
+/// knows the host OS, so a policy written on Windows (`C:/x.ts`, `//server/x`)
+/// would pass on Linux and macOS and the build would differ per OS.
+fn is_absolute_on_any_os(p: &str) -> bool {
+    let b = p.as_bytes();
+    p.starts_with('/')
+        || p.starts_with('\\')
+        || (b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b':')
+        || Path::new(p).is_absolute()
+}
 #[cfg(test)]
 mod tests {
     use super::*;

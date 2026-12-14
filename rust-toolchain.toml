@@ -1,3 +1,6 @@
 [toolchain]
-channel = "stable"
+# Pinned: a floating `stable` let each new release's clippy lints break
+# main and made the same commit build differently a month later. Bump
+# it on purpose (and the `toolchain:` lines in .github/workflows).
+channel = "1.100.1"
 components = ["clippy", "rustfmt"]

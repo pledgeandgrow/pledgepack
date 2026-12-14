@@ -6734,14 +6734,19 @@ mod tests {
         }])
         .unwrap();
         let entries: Vec<_> = std::fs::read_dir(&out).unwrap().flatten().collect();
-        let js = entries
-            .iter()
-            .find(|e| e.file_name().to_string_lossy().ends_with(".js"))
-            .unwrap();
         let map_file = entries
             .iter()
             .find(|e| e.file_name().to_string_lossy().ends_with(".js.map"))
             .expect("chunk map missing");
+        // The chunk is the .js next to the map. `read_dir` order is not
+        // sorted on Linux/macOS, and the output also holds the async-chunk
+        // manifest, so "the first .js" is not necessarily the chunk.
+        let map_name = map_file.file_name().to_string_lossy().into_owned();
+        let js_name = map_name.trim_end_matches(".map");
+        let js = entries
+            .iter()
+            .find(|e| e.file_name().to_string_lossy() == js_name)
+            .expect("chunk next to its map");
         let code = std::fs::read_to_string(js.path()).unwrap();
         // Exactly one sourceMappingURL: the chunk's own, not the modules'.
         assert_eq!(code.matches("sourceMappingURL").count(), 1, "{code}");

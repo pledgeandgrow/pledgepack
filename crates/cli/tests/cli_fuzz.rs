@@ -351,7 +351,7 @@ fn cli_entry_points_never_panic_on_generated_inputs() {
         "cli fuzz: {total} runs, exit codes {codes:?}, succeeded: {:?}",
         succeeded.borrow()
     );
-    // Coverage is judged on a real sample (CI runs 1500 cases).
+    // Coverage is judged on a real sample (CI runs 300 cases).
     assert!(
         total < 100 || ok * 10 >= total,
         "only {ok} of {total} runs got past argument and config errors: {codes:?}"

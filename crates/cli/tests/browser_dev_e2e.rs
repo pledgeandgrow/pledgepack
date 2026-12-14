@@ -7,6 +7,10 @@
 //! checkout's pnpm store. When any piece is missing the test prints why and
 //! passes without checking (CI without a browser).
 
+#[macro_use]
+#[path = "support/skip.rs"]
+mod skip;
+
 use serde_json::Value;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -73,7 +77,7 @@ fn find_package(name: &str) -> Option<PathBuf> {
 fn react_app(dir: &Path, extra_head: &str) -> Option<()> {
     for name in ["react", "react-dom", "scheduler", "react-refresh"] {
         let Some(src) = find_package(name) else {
-            eprintln!("{name} not found; skipping the browser check");
+            skip_e2e!("{name} not found; skipping the browser check");
             return None;
         };
         copy_dir(&src, &dir.join("node_modules").join(name));
@@ -161,14 +165,14 @@ fn browser(args: &[&str], env: &[(&str, &Path)]) -> Option<Value> {
     let o = match c.output() {
         Ok(o) => o,
         Err(_) => {
-            eprintln!("node not installed; skipping the browser check");
+            skip_e2e!("node not installed; skipping the browser check");
             return None;
         }
     };
     let stdout = String::from_utf8_lossy(&o.stdout);
     let line = stdout.lines().last().unwrap_or_default();
     if o.status.code() == Some(2) {
-        eprintln!("skipping the browser check: {line}");
+        skip_e2e!("skipping the browser check: {line}");
         return None;
     }
     assert!(

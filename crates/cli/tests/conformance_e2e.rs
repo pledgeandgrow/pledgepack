@@ -7,6 +7,10 @@
 //! chunk harness.
 //! All three outputs must match.
 
+#[macro_use]
+#[path = "support/skip.rs"]
+mod skip;
+
 use std::path::Path;
 use std::process::{Command, Output, Stdio};
 use std::time::{Duration, Instant};
@@ -178,7 +182,7 @@ fn assert_conforms_in(name: &str, files: &[(&str, &str)], modes: &[&str]) {
 #[test]
 fn esm_cycles_and_top_level_await_match_node_order() {
     if !node_available() {
-        eprintln!("node not on PATH — skipping");
+        skip_e2e!("node not on PATH — skipping");
         return;
     }
     // Cycle: evaluation is post-order from the entry; b sees a's binding
@@ -258,7 +262,7 @@ fn esm_cycles_and_top_level_await_match_node_order() {
 #[test]
 fn commonjs_interop_matches_node() {
     if !node_available() {
-        eprintln!("node not on PATH — skipping");
+        skip_e2e!("node not on PATH — skipping");
         return;
     }
     assert_conforms(
@@ -348,7 +352,7 @@ const NAME_CORPUS: &[(&str, &str)] = &[
 #[test]
 fn mangled_output_behaves_like_unmangled_on_the_corpus() {
     if !node_available() {
-        eprintln!("node not on PATH — skipping");
+        skip_e2e!("node not on PATH — skipping");
         return;
     }
     for (name, main) in MANGLE_CORPUS {
@@ -424,7 +428,7 @@ fn arb_req() -> impl proptest::strategy::Strategy<Value = Req> {
 fn require_pruning_never_drops_a_live_dependency() {
     use proptest::prelude::*;
     if !node_available() {
-        eprintln!("node not on PATH — skipping");
+        skip_e2e!("node not on PATH — skipping");
         return;
     }
     // Modules form a DAG (m_i only requires m_j with j > i). Each logs when

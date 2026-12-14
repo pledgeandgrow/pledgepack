@@ -456,7 +456,12 @@ impl PledgeStackAdapter {
         let entries = std::fs::read_dir(dir)
             .with_context(|| format!("Failed to read app directory: {}", dir.display()))?;
 
-        for entry in entries.flatten() {
+        // `read_dir` order is filesystem-dependent (sorted on NTFS and APFS,
+        // hash order on ext4), so routes, and the manifest, must be sorted to
+        // build identically on every OS.
+        let mut entries: Vec<_> = entries.flatten().collect();
+        entries.sort_by_key(|e| e.file_name());
+        for entry in entries {
             let path = entry.path();
             let name = entry.file_name().to_string_lossy().to_string();
 
@@ -613,7 +618,12 @@ impl PledgeStackAdapter {
             )
         })?;
 
-        for entry in entries.flatten() {
+        // `read_dir` order is filesystem-dependent (sorted on NTFS and APFS,
+        // hash order on ext4), so routes, and the manifest, must be sorted to
+        // build identically on every OS.
+        let mut entries: Vec<_> = entries.flatten().collect();
+        entries.sort_by_key(|e| e.file_name());
+        for entry in entries {
             let path = entry.path();
             let name = entry.file_name().to_string_lossy().to_string();
 
@@ -993,6 +1003,28 @@ fn detect_render_mode(path: &Path) -> (bool, bool) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Routes come out in name order whatever order the filesystem lists
+    /// them in, so the manifest is byte-identical on Linux, macOS and Windows
+    /// (cross-os-output compared Linux's hash order with NTFS/APFS order).
+    #[test]
+    fn discovered_routes_are_in_name_order() {
+        let root = tempfile::tempdir().unwrap();
+        let app = root.path().join("app");
+        for dir in ["zeta", "orders", "alpha", "middle"] {
+            std::fs::create_dir_all(app.join(dir)).unwrap();
+            std::fs::write(app.join(dir).join("page.tsx"), "export default () => null;").unwrap();
+        }
+        std::fs::write(app.join("page.tsx"), "export default () => null;").unwrap();
+        let mut adapter = PledgeStackAdapter::new(root.path());
+        adapter.discover().unwrap();
+        let paths: Vec<&str> = adapter
+            .frontend_routes
+            .iter()
+            .map(|r| r.path.as_str())
+            .collect();
+        assert_eq!(paths, ["/alpha", "/middle", "/orders", "/", "/zeta"]);
+    }
 
     #[test]
     fn test_extract_params() {
