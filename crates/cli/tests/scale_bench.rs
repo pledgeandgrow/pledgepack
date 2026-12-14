@@ -240,3 +240,81 @@ fn graph_build_scales_with_cores() {
         }
     }
 }
+
+/// Every output file under `dir`, by path relative to it.
+fn output_files(dir: &Path) -> std::collections::BTreeMap<String, Vec<u8>> {
+    fn walk(base: &Path, dir: &Path, out: &mut std::collections::BTreeMap<String, Vec<u8>>) {
+        for e in std::fs::read_dir(dir).unwrap().flatten() {
+            let p = e.path();
+            if p.is_dir() {
+                walk(base, &p, out);
+            } else {
+                let rel = p.strip_prefix(base).unwrap().to_string_lossy().replace('\\', "/");
+                out.insert(rel, std::fs::read(&p).unwrap());
+            }
+        }
+    }
+    let mut out = std::collections::BTreeMap::new();
+    walk(dir, dir, &mut out);
+    out
+}
+
+#[test]
+fn graph_walk_output_is_identical_across_thread_counts() {
+    // ROADMAP-2 goal 152: the walk scans, resolves and hashes in parallel,
+    // but merges in the serial order, so the output does not depend on the
+    // thread count. Two identical copies of one package (a nested npm copy)
+    // exercise the order-sensitive first-copy-wins de-duplication.
+    let routes = routes().min(100);
+    let mut outputs = Vec::new();
+    for threads in [1usize, 8] {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        write_app(root, routes, Some(threads));
+        for dir in ["node_modules/dup", "node_modules/wrap/node_modules/dup"] {
+            std::fs::create_dir_all(root.join(dir)).unwrap();
+            std::fs::write(
+                root.join(dir).join("package.json"),
+                r#"{"name":"dup","version":"1.0.0","type":"module","main":"index.js"}"#,
+            )
+            .unwrap();
+            std::fs::write(root.join(dir).join("index.js"), "export default 'dup';\n").unwrap();
+        }
+        std::fs::write(
+            root.join("node_modules/wrap/package.json"),
+            r#"{"name":"wrap","version":"1.0.0","type":"module","main":"index.js"}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("node_modules/wrap/index.js"),
+            "import d from 'dup';\nexport default 'wrap:' + d;\n",
+        )
+        .unwrap();
+        for i in 0..routes {
+            let route = root.join(format!("src/routes/r{i}.ts"));
+            let body = std::fs::read_to_string(&route).unwrap();
+            std::fs::write(
+                &route,
+                format!("import dup from 'dup';\nimport wrap from 'wrap';\nconsole.log(dup, wrap);\n{body}"),
+            )
+            .unwrap();
+        }
+        build(root);
+        // pledge.json differs (`build.parallel`), so the signed manifest's
+        // config hash does too; every emitted file is compared.
+        let mut files = output_files(&root.join("dist"));
+        files.remove(".pledge-manifest.json");
+        outputs.push(files);
+    }
+    let (one, eight) = (&outputs[0], &outputs[1]);
+    assert!(one.len() > routes, "{} output files", one.len());
+    assert_eq!(
+        one.keys().collect::<Vec<_>>(),
+        eight.keys().collect::<Vec<_>>(),
+        "same output files"
+    );
+    for (name, bytes) in one {
+        assert!(eight[name] == *bytes, "{name} differs between 1 and 8 threads");
+    }
+}
+

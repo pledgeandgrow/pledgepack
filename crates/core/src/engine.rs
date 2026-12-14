@@ -436,6 +436,73 @@ pub struct BuildResult {
 /// fewer threads if the requested size can't be created (e.g. under thread
 /// limits) and returning an error — rather than panicking — if even a
 /// single-threaded pool cannot be built.
+/// What the graph walk's scans found in one module (ROADMAP-2 goal 152).
+struct ScannedDeps {
+    /// Import, template `import()`, `require` and `?worker` specifiers, in
+    /// the order the serial walk pushed them.
+    specifiers: Vec<String>,
+    /// The JSX runtime import the transform will add, which is not in the
+    /// source (a failed resolution of it is skipped, not an error).
+    jsx_runtime: Option<String>,
+}
+
+/// The dependency specifiers of a module no cache knows. Reads only the
+/// module and the config, so the graph walk runs it in parallel.
+fn scan_module_deps(
+    module: &ResolvedModule,
+    config: &PledgeConfig,
+    is_production: bool,
+) -> ScannedDeps {
+    let mut specifiers = Vec::new();
+    let source_str = String::from_utf8_lossy(&module.source).to_string();
+    let (_, import_offsets) = pledgepack_native_sys::summarize_module(&module.source);
+    for offset in import_offsets {
+        if let Some(dep) = extract_module_specifier(&source_str, offset) {
+            specifiers.push(dep);
+        }
+    }
+    // Goal 161: files a template `import()` expands to.
+    let file_path = module.path.to_string_lossy();
+    specifiers.extend(crate::transform::template_import_specifiers(
+        &source_str,
+        &file_path,
+        config,
+    ));
+    // CJS `require("x")` calls inside deps (e.g. node_modules index files)
+    // are dependencies the SIMD scan can't see.
+    specifiers.extend(crate::task_transform::scan_require_specifiers(&source_str));
+    // `new Worker(new URL("./x"))` is a dependency the specifier scans can't
+    // see either (it's a constructor call, not an import). The `?worker`
+    // marker survives resolution (the resolver strips it) and identifies the
+    // edge downstream.
+    specifiers.extend(
+        crate::task_transform::scan_worker_specifiers(&source_str)
+            .into_iter()
+            .map(|dep| format!("{dep}?worker")),
+    );
+    // The JSX transform will add a runtime import (`react/jsx-runtime`)
+    // that is not in the source.
+    let jsx_runtime =
+        crate::transform::jsx_runtime_import(module.kind, &source_str, None, config, is_production);
+    ScannedDeps { specifiers, jsx_runtime }
+}
+
+/// A module's content hash: its bytes plus, for goals 160/161, the content
+/// of files that CSS-type imports and template `import()` read, which must
+/// reach the cache key.
+fn module_content_hash(source: &[u8], path: &Path, config: &PledgeConfig) -> u64 {
+    let mut h = blake3::Hasher::new();
+    h.update(source);
+    if let Ok(text) = std::str::from_utf8(source) {
+        let extra = crate::transform::derived_inputs(text, &path.to_string_lossy(), config);
+        if !extra.is_empty() {
+            h.update(&[0]);
+            h.update(&extra);
+        }
+    }
+    u64::from_be_bytes(h.finalize().as_bytes()[0..8].try_into().unwrap())
+}
+
 fn build_transform_pool(parallelism: usize) -> Result<rayon::ThreadPool> {
     for threads in [parallelism, 4, 1] {
         if let Ok(pool) = rayon::ThreadPoolBuilder::new().num_threads(threads).build() {
@@ -987,6 +1054,13 @@ document.addEventListener("click", function(e) {
         // Resolved file paths referenced by `new Worker(new URL(...))` —
         // tracked separately so emit can give them standalone bundles.
         let mut worker_paths: HashSet<PathBuf> = HashSet::new();
+        // ROADMAP-2 goal 152: the per-module dependency scans, the resolver's
+        // filesystem probing and the content hashing of each level run on
+        // the `build.parallel` pool. Their results are merged back in the
+        // order the serial walk used, so the output is byte-identical.
+        let walk_pool = build_transform_pool(crate::advanced::determine_parallelism(
+            self.config.build.parallel,
+        ))?;
 
         while !frontier.is_empty() {
             // Phase A: process this level's modules (sources already in
@@ -996,6 +1070,11 @@ document.addEventListener("click", function(e) {
             // the source: one that doesn't resolve is skipped, not an error.
             let mut implicit_specs: HashSet<(String, PathBuf)> = HashSet::new();
             let is_production = self.config.mode == crate::config::BuildMode::Production;
+            // Modules of this level that no cache knows, scanned in parallel
+            // after the loop; `scan_at[i]` is where module i's specifiers go
+            // in `dep_specs`, so the merged order is the serial one.
+            let mut to_scan: Vec<(ModuleId, ResolvedModule)> = Vec::new();
+            let mut scan_at: Vec<usize> = Vec::new();
             for module_id in frontier.drain(..) {
                 if !processed.insert(module_id) {
                     continue;
@@ -1104,48 +1183,35 @@ document.addEventListener("click", function(e) {
                     }
                 }
 
-                // Not in any cache — discover deps via SIMD scanning for BFS, defer transform
-                let source_str = String::from_utf8_lossy(&module.source).to_string();
-                let (_, import_offsets) = pledgepack_native_sys::summarize_module(&module.source);
-                for offset in import_offsets {
-                    if let Some(dep) = extract_module_specifier(&source_str, offset) {
+                // Not in any cache: its deps come from the scans below
+                // (run in parallel after this loop), its transform is deferred.
+                scan_at.push(dep_specs.len());
+                to_scan.push((module_id, module));
+            }
+            let scanned: Vec<ScannedDeps> = walk_pool.install(|| {
+                to_scan
+                    .par_iter()
+                    .map(|(_, m)| scan_module_deps(m, &self.config, is_production))
+                    .collect()
+            });
+            if !to_scan.is_empty() {
+                let mut cached_specs = std::mem::take(&mut dep_specs).into_iter();
+                let mut taken = 0usize;
+                for (((module_id, module), deps), at) in
+                    to_scan.into_iter().zip(scanned).zip(scan_at)
+                {
+                    dep_specs.extend(cached_specs.by_ref().take(at - taken));
+                    taken = at;
+                    for dep in deps.specifiers {
                         dep_specs.push((dep, module.path.clone()));
                     }
+                    if let Some(dep) = deps.jsx_runtime {
+                        implicit_specs.insert((dep.clone(), module.path.clone()));
+                        dep_specs.push((dep, module.path.clone()));
+                    }
+                    pending_transforms.push((module_id, module));
                 }
-                // Goal 161: files a template `import()` expands to.
-                let file_path = module.path.to_string_lossy();
-                for dep in crate::transform::template_import_specifiers(
-                    &source_str,
-                    &file_path,
-                    &self.config,
-                ) {
-                    dep_specs.push((dep, module.path.clone()));
-                }
-                // CJS `require("x")` calls inside deps (e.g. node_modules
-                // index files) are dependencies the SIMD scan can't see.
-                for dep in crate::task_transform::scan_require_specifiers(&source_str) {
-                    dep_specs.push((dep, module.path.clone()));
-                }
-                // `new Worker(new URL("./x"))` is a dependency the specifier
-                // scans can't see either (it's a constructor call, not an
-                // import). The `?worker` marker survives resolution (the
-                // resolver strips it) and identifies the edge downstream.
-                for dep in crate::task_transform::scan_worker_specifiers(&source_str) {
-                    dep_specs.push((format!("{dep}?worker"), module.path.clone()));
-                }
-                // The JSX transform will add a runtime import
-                // (`react/jsx-runtime`) that is not in the source.
-                if let Some(dep) = crate::transform::jsx_runtime_import(
-                    module.kind,
-                    &source_str,
-                    None,
-                    &self.config,
-                    is_production,
-                ) {
-                    implicit_specs.insert((dep.clone(), module.path.clone()));
-                    dep_specs.push((dep, module.path.clone()));
-                }
-                pending_transforms.push((module_id, module));
+                dep_specs.extend(cached_specs);
             }
 
             // Phase B: resolve every collected specifier to a path, dedupe
@@ -1154,6 +1220,32 @@ document.addEventListener("click", function(e) {
             let mut new_paths: Vec<PathBuf> = Vec::new();
             let mut seen_this_level: HashSet<PathBuf> = HashSet::new();
             let mut next_ids: Vec<ModuleId> = Vec::new();
+            // The serial pass below runs plugin `resolveId` hooks and the
+            // first-copy-wins package de-duplication, which depend on order.
+            // The costly part, the resolver's filesystem probing, does not:
+            // its results are cached by (importer, specifier), so probe every
+            // distinct new pair in parallel first. Failures are not cached
+            // and are reported by the serial pass exactly as before.
+            {
+                let mut seen: HashSet<(&str, &Path)> = HashSet::new();
+                let to_warm: Vec<(&str, &Path)> = dep_specs
+                    .iter()
+                    .filter(|(spec, importer)| {
+                        !resolve_memo.contains_key(&(spec.clone(), importer.clone()))
+                            && !crate::polyfills::is_node_builtin(spec)
+                    })
+                    .map(|(spec, importer)| (spec.as_str(), importer.as_path()))
+                    .filter(|pair| seen.insert(*pair))
+                    .collect();
+                if to_warm.len() > 1 {
+                    let resolver = &self.resolver;
+                    walk_pool.install(|| {
+                        to_warm.par_iter().for_each(|(spec, importer)| {
+                            let _ = resolver.resolve(spec, importer);
+                        });
+                    });
+                }
+            }
             for (spec, importer) in dep_specs {
                 let is_worker_spec = spec.ends_with("?worker") || spec.ends_with("?sharedworker");
                 let path = match self.resolve_memo(&mut resolve_memo, &spec, &importer, runner) {
@@ -1226,9 +1318,28 @@ document.addEventListener("click", function(e) {
                         src.map_err(|e| anyhow::anyhow!("{}: {}", crate::display_path(path), e))?;
                     loaded.insert(path.clone(), source);
                 }
-                for path in new_paths {
-                    let source = loaded.remove(&path).unwrap_or_default();
-                    let id = self.add_module_with_source(path, source, runner)?;
+                let batch: Vec<(PathBuf, Vec<u8>)> = new_paths
+                    .into_iter()
+                    .map(|path| {
+                        let source = loaded.remove(&path).unwrap_or_default();
+                        (path, source)
+                    })
+                    .collect();
+                // With plugins loaded, `transform` hooks may rewrite the
+                // source before it is hashed, so the hash is taken there.
+                let hashes: Vec<Option<u64>> = if runner.is_none() {
+                    let config = &self.config;
+                    walk_pool.install(|| {
+                        batch
+                            .par_iter()
+                            .map(|(path, source)| Some(module_content_hash(source, path, config)))
+                            .collect()
+                    })
+                } else {
+                    vec![None; batch.len()]
+                };
+                for ((path, source), hash) in batch.into_iter().zip(hashes) {
+                    let id = self.add_module_hashed(path, source, runner, hash)?;
                     next_ids.push(id);
                 }
             }
@@ -1839,6 +1950,20 @@ document.addEventListener("click", function(e) {
         source: Vec<u8>,
         hooks: Option<&HookRunner<'_>>,
     ) -> Result<ModuleId> {
+        self.add_module_hashed(path, source, hooks, None)
+    }
+
+    /// [`add_module_with_source`](Self::add_module_with_source) with the
+    /// content hash already taken (goal 152: hashed in parallel by the graph
+    /// walk). `hash` must be [`module_content_hash`] of `source`, and is only
+    /// passed when no plugin `transform` hook can rewrite the source.
+    fn add_module_hashed(
+        &mut self,
+        path: PathBuf,
+        source: Vec<u8>,
+        hooks: Option<&HookRunner<'_>>,
+        hash: Option<u64>,
+    ) -> Result<ModuleId> {
         if let Some(&id) = self.path_to_id.get(&path) {
             return Ok(id);
         }
@@ -1878,20 +2003,9 @@ document.addEventListener("click", function(e) {
             }
         }
 
-        let content_hash = {
-            let mut h = blake3::Hasher::new();
-            h.update(&source);
-            // Goals 160/161: CSS-type imports and template `import()` read
-            // other files; their content must reach the cache key.
-            if let Ok(text) = std::str::from_utf8(&source) {
-                let extra =
-                    crate::transform::derived_inputs(text, &path.to_string_lossy(), &self.config);
-                if !extra.is_empty() {
-                    h.update(&[0]);
-                    h.update(&extra);
-                }
-            }
-            u64::from_be_bytes(h.finalize().as_bytes()[0..8].try_into().unwrap())
+        let content_hash = match hash {
+            Some(h) => h,
+            None => module_content_hash(&source, &path, &self.config),
         };
 
         let module = ResolvedModule {
