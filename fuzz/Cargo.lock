@@ -3515,7 +3515,7 @@ checksum = "f6b464fbc74e149a392436b17d523f769e057cb6877f6a5c4618bc6f11800548"
 
 [[package]]
 name = "pledgepack-cache"
-version = "0.6.0"
+version = "0.5.0"
 dependencies = [
  "anyhow",
  "base64 0.23.1",
@@ -3540,7 +3540,7 @@ dependencies = [
 
 [[package]]
 name = "pledgepack-core"
-version = "0.6.0"
+version = "0.5.0"
 dependencies = [
  "anyhow",
  "base64 0.23.1",
@@ -3590,7 +3590,7 @@ dependencies = [
 
 [[package]]
 name = "pledgepack-dev-server"
-version = "0.6.0"
+version = "0.5.0"
 dependencies = [
  "anyhow",
  "axum",
@@ -3639,7 +3639,7 @@ dependencies = [
 
 [[package]]
 name = "pledgepack-js-plugin-host"
-version = "0.6.0"
+version = "0.5.0"
 dependencies = [
  "anyhow",
  "blake3",
@@ -3653,14 +3653,14 @@ dependencies = [
 
 [[package]]
 name = "pledgepack-native-sys"
-version = "0.6.0"
+version = "0.5.0"
 dependencies = [
  "anyhow",
 ]
 
 [[package]]
 name = "pledgepack-resolver"
-version = "0.6.0"
+version = "0.5.0"
 dependencies = [
  "anyhow",
  "dashmap",
@@ -3671,7 +3671,7 @@ dependencies = [
 
 [[package]]
 name = "pledgepack-task-system"
-version = "0.6.0"
+version = "0.5.0"
 dependencies = [
  "anyhow",
  "bincode",
@@ -3693,7 +3693,7 @@ dependencies = [
 
 [[package]]
 name = "pledgepack-task-system-macros"
-version = "0.6.0"
+version = "0.5.0"
 dependencies = [
  "proc-macro2",
  "quote",

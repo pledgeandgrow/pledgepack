@@ -4,7 +4,7 @@
 // Supports Slack/Discord notification format.
 
 use crate::config::WebhookConfig;
-use hmac::Mac;
+use hmac::{KeyInit, Mac};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use tracing::info;

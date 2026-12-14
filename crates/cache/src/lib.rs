@@ -17,6 +17,7 @@ use std::sync::Arc;
 pub mod advanced;
 pub mod git_cache;
 pub mod remote;
+#[cfg(feature = "remote")]
 pub mod remote_tls;
 use tracing::debug;
 

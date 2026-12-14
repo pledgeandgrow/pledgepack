@@ -74,6 +74,23 @@ allow-wildcard-paths = true
 #
 # Root causes, grouped:
 #
+# (F) ed25519-dalek 3 (curve25519-dalek 5, the fix for RUSTSEC-2026-0620)
+#     is on RustCrypto's sha2 0.11 / digest 0.11 line, while the workspace's
+#     own hashing and wasmtime 48 are still on sha2 0.10. Drop these when
+#     the workspace and wasmtime move to sha2 0.11.
+[[bans.skip]]
+name = "sha2"
+version = "0.11.3"
+[[bans.skip]]
+name = "digest"
+version = "0.11.3"
+[[bans.skip]]
+name = "block-buffer"
+version = "0.12.2"
+[[bans.skip]]
+name = "crypto-common"
+version = "0.2.2"
+#
 # (A) wasmtime 48.0.11's own vendored toolchain (cranelift / wasm-tools)
 #     pins a newer sibling of a crate this workspace's other dependents
 #     (backtrace/miette, etc.) haven't caught up to yet. Re-check the exact
@@ -237,9 +254,6 @@ version = "0.6.1"
 # (D) Assorted single-hop transitive deps (CLI UX crates, compression) whose
 #     own maintainers haven't converged versions with their peers.
 [[bans.skip]]
-name = "console"
-version = "0.15.11"
-[[bans.skip]]
 name = "convert_case"
 version = "0.6.0"
 [[bans.skip]]
@@ -248,9 +262,6 @@ version = "0.2.17"
 [[bans.skip]]
 name = "derive_more"
 version = "0.99.20"
-[[bans.skip]]
-name = "brotli-decompressor"
-version = "4.0.3"
 # Target-conditional (UEFI/Redox) transitive deps of getrandom/dirs-family
 # crates — always present in Cargo.lock regardless of host platform, version
 # owned entirely upstream, not reachable via `cargo tree` on this host.
@@ -268,9 +279,6 @@ version = "0.4.6"
 #   - reqwest: crates/dev-server/Cargo.toml pins "0.13" directly (for the
 #     `rustls-no-provider` feature) instead of `{ workspace = true }`
 #     ("0.12", used by pledgepack-cache). Unify once verified buildable.
-[[bans.skip]]
-name = "reqwest"
-version = "0.13.4"
 #   - base64: pledgepack-core/pledgepack-dev-server pin the workspace's "0.23",
 #     but axum 0.8.9 / hyper-util / oxc_transformer each pin their own older
 #     base64 majors transitively — not directly fixable by us, but distinct
@@ -282,12 +290,6 @@ version = "0.22.1"
 #     0.29.x, independent of this workspace's direct "0.26" pin (used for the
 #     dev-server's own WebSocket HMR channel). Not directly fixable without
 #     an axum upgrade.
-[[bans.skip]]
-name = "tokio-tungstenite"
-version = "0.29.0"
-[[bans.skip]]
-name = "tungstenite"
-version = "0.29.0"
 #   - thiserror / thiserror-impl: several transitive deps (wasmtime family)
 #     have not migrated off thiserror 1.x yet; this workspace's own crates use
 #     the pinned "2".
@@ -301,9 +303,6 @@ version = "1.0.69"
 #     for its own compression path, while tower-http's async-compression
 #     feature (used by dev-server/cache) pulls brotli 8.x. Candidate for
 #     unifying to 8.x in the same follow-up PR as the reqwest split above.
-[[bans.skip]]
-name = "brotli"
-version = "7.0.0"
 
 [sources]
 # Only allow crates from crates.io

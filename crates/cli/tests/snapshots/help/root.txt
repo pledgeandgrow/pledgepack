@@ -16,7 +16,6 @@ Commands:
   test                Run tests (Vitest-compatible API)
   cache               Manage the cache
   bench               Run benchmarks
-  dashboard           Serve the build telemetry dashboard (#101)
   generate-env-types  Generate TypeScript declarations for env variables
   completions         Generate shell completion scripts (`pledgepack completions bash`)
   manpages            Generate man pages for package managers (Homebrew, Scoop, etc.)

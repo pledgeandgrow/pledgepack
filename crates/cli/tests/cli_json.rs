@@ -335,7 +335,6 @@ fn cli_json_output_validates_against_the_documented_schemas() {
         ("cache stats", &["cache", "stats"]),
         ("cache rotate-key", &["cache", "rotate-key"]),
         ("bench", &["bench"]),
-        ("dashboard", &["dashboard"]),
         ("generate-env-types", &["generate-env-types"]),
         ("completions", &["completions", "bash"]),
         ("manpages", &["manpages"]),

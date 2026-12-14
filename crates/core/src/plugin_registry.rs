@@ -811,8 +811,10 @@ pub fn sign_plugin(
 /// Generate a fresh Ed25519 signing keypair for plugin signing. Returns
 /// (secret_key_hex, public_key_hex).
 pub fn generate_signing_key() -> (String, String) {
-    let mut rng = rand::rngs::OsRng;
-    let signing_key = ed25519_dalek::SigningKey::generate(&mut rng);
+    // An Ed25519 secret key is 32 random bytes (what `generate` does).
+    let mut seed = zeroize::Zeroizing::new([0u8; 32]);
+    rand::RngCore::fill_bytes(&mut rand::rngs::OsRng, seed.as_mut());
+    let signing_key = ed25519_dalek::SigningKey::from_bytes(&seed);
     (
         hex::encode(signing_key.to_bytes()),
         hex::encode(signing_key.verifying_key().to_bytes()),

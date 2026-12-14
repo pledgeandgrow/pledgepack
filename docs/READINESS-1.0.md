@@ -36,7 +36,7 @@ Four kinds of work are left. None of them is a known defect in shipped
 behaviour; each needs something this repository cannot do on its own.
 
 1. **A release.** Provenance, SBOM, signatures, trusted publishing, channels
-   and the `pledge update` check can only be proven by publishing 0.6.0
+   and the `pledge update` check can only be proven by publishing 0.5.0
    (R2-189). Everything for it is in `release.yml`; it has never run for
    real.
 2. **A first CI run.** Nothing in this repository has run on GitHub
@@ -52,16 +52,16 @@ behaviour; each needs something this repository cannot do on its own.
 
 | ID | Goal | State | Waits for | Decision needed |
 |---|---|---|---|---|
-| R1-79 | SLSA provenance | [~] | a real release run | none: publish 0.6.0 |
-| R1-80 | npm `--provenance` | [~] | a real `npm publish` | none: publish 0.6.0 |
+| R1-79 | SLSA provenance | [~] | a real release run | none: publish 0.5.0 |
+| R1-80 | npm `--provenance` | [~] | a real `npm publish` | none: publish 0.5.0 |
 | R1-81 | crates.io trusted publishing | [~] | trusted publisher on crates.io | whether any crate is published at all (CONTRIBUTING says none are) |
 | R1-82 | Signed SBOM on releases | [~] | a real release run | none |
 | R1-87 | Binary hardening flags | [~] | the release workflow's hardening step on real artifacts | none |
 | R1-89 | Cosign signature required | [~] | published signatures | make `PLEDGE_REQUIRE_SIGNATURE=1` the default once a signed release exists |
 | R1-90 | Release channels | [~] | releases | channel policy (canary/stable/lts cadence) |
-| R2-189 | Publish 0.6.0 | [ ] | a maintainer with npm and GitHub release rights | go / no-go for 0.6.0 |
+| R2-189 | Publish 0.5.0 | [ ] | a maintainer with npm and GitHub release rights | go / no-go for 0.5.0 |
 | R2-190 | pledgejs on the published version | [ ] | R2-189 | none |
-| R2-197 | Deprecation process | [~] | a warning release before removals | accept that 0.6.0's removals (federation, graphql, `build --codegen`) ship without one; migrate rules exist for all three |
+| R2-197 | Deprecation process | [~] | a warning release before removals | accept that 0.5.0's removals (federation, graphql, `build --codegen`) ship without one; migrate rules exist for all three |
 | S-81 | SLSA provenance | [~] | same as R1-79 | |
 | S-82 | npm publish `--provenance` | [~] | same as R1-80 | |
 | S-83 | crates.io trusted publishing | [~] | same as R1-81 | |

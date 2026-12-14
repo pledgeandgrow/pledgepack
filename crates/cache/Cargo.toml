@@ -23,15 +23,21 @@ memmap2 = { workspace = true }
 zstd = { workspace = true }
 ed25519-dalek = { workspace = true }
 zeroize = { workspace = true }
-reqwest = { workspace = true }
+reqwest = { workspace = true, features = ["blocking"], optional = true }
 rand = "0.8"
 hex = { workspace = true }
 # Remote cache TLS pinning (SECURITY-100 #51): the same rustls (ring) that
-# reqwest's `rustls-tls` uses, so a preconfigured ClientConfig is accepted.
-rustls = { version = "0.23", default-features = false, features = ["ring", "logging", "std", "tls12"] }
-webpki-roots = "1"
+# reqwest uses, so a preconfigured ClientConfig is accepted.
+rustls = { version = "0.23", default-features = false, features = ["ring", "logging", "std", "tls12"], optional = true }
+webpki-roots = { version = "1", optional = true }
 sha2 = { workspace = true }
 base64 = { workspace = true }
+
+[features]
+default = []
+# ROADMAP-2 goal 148: the remote cache (HTTP client, TLS pinning) is
+# optional. Without it an enabled `cache.remote` is reported and skipped.
+remote = ["dep:reqwest", "dep:rustls", "dep:webpki-roots"]
 
 [dev-dependencies]
 rcgen = "0.14"

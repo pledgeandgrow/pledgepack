@@ -527,6 +527,25 @@ pub(super) fn transform_sass(
     is_production: bool,
     config: &PledgeConfig,
 ) -> Result<TransformOutput> {
+    #[cfg(not(feature = "sass"))]
+    {
+        let _ = (source, is_production, config);
+        anyhow::bail!(
+            "{file_path}: Sass is not built into this pledgepack binary (an optional feature \
+             since 0.5.0). Install a build with it: `cargo install pledgepack-cli --features sass`"
+        );
+    }
+    #[cfg(feature = "sass")]
+    transform_sass_with_grass(source, file_path, is_production, config)
+}
+
+#[cfg(feature = "sass")]
+fn transform_sass_with_grass(
+    source: &str,
+    file_path: &str,
+    is_production: bool,
+    config: &PledgeConfig,
+) -> Result<TransformOutput> {
     use grass::{Options, OutputStyle};
 
     let is_indented = file_path.ends_with(".sass");

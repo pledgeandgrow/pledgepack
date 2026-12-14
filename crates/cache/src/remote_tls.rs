@@ -208,6 +208,20 @@ pub fn pinned_client_config(
     Ok(Some(config))
 }
 
+/// The client config for a remote cache with no `trustedCerts` or
+/// `spkiPins`: the webpki roots with the ring provider. reqwest is built
+/// without a crypto provider of its own (goal 148), so every client gets
+/// an explicit config instead of relying on a process default.
+pub fn default_client_config() -> Result<rustls::ClientConfig> {
+    let mut roots = RootCertStore::empty();
+    roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+    Ok(rustls::ClientConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
+        .with_safe_default_protocol_versions()
+        .context("TLS protocol versions")?
+        .with_root_certificates(roots)
+        .with_no_client_auth())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

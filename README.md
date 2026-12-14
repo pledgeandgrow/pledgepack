@@ -42,6 +42,23 @@ npm install --save-dev pledgepack     # or: npm install -g pledgepack
 
 The npm package is a launcher. `postinstall` downloads the native binary for your platform and checks its SHA-256 checksum, failing closed on a mismatch. To build from source instead, see [Building from source](#building-from-source).
 
+### Optional features
+
+The default binary leaves out features most PledgeStack apps don't use. A project that needs one gets an error naming the feature. To get them, build from source:
+
+| Feature | Adds |
+|---|---|
+| `sass` | `.scss` / `.sass` files |
+| `images` | Image optimization (`image.enabled`: resizing, WebP, srcset) |
+| `js-plugins` | Vite-style JS plugins (`plugins`, the `plugins/` folder), run in QuickJS |
+| `remote-cache` | The shared HTTP build cache (`cache.remote`). Without it, a build warns and runs without the cache. |
+| `full` | All four |
+| `extras` | The playground, visual regression, i18n and `pledge test` |
+
+```bash
+cargo install pledgepack-cli --features full
+```
+
 ## Usage
 
 ```bash
@@ -65,7 +82,7 @@ pledgepack create my-app       # new project (templates: pledge, react, vanilla)
 | `pledgepack plugin` | Search, install, create, sign and document plugins |
 | `pledgepack test` | Run tests with a Vitest-compatible API |
 | `pledgepack cache` · `clean` · `update` | Cache stats and clearing, cleanup, self-update |
-| `pledgepack bench` · `dashboard` · `playground` | Benchmarks, build telemetry, a transform REPL |
+| `pledgepack bench` · `playground` | Benchmarks, a transform REPL |
 | `pledgepack generate-env-types` · `completions` · `manpages` | Typed env vars, shell completions, man pages |
 
 Add `--help` to any command to see its flags. The help text is snapshot-tested, and every command named in these docs is checked against the real CLI ([`cli_help_docs.rs`](crates/cli/tests/cli_help_docs.rs)).
@@ -172,7 +189,7 @@ The Rust crates aren't published to crates.io (`publish = false`). npm is the on
 
 ## Status
 
-**0.6.0** in this repo implements [contract v3](docs/CONTRACT.md) with PledgeStack, and isn't on npm yet; the latest npm release is 0.4.x. Contract v3 covers per-route and island entries, a manifest with sizes and preload order, server bundles, and the dev server with live diagnostics.
+**0.5.0** in this repo implements [contract v3](docs/CONTRACT.md) with PledgeStack, and isn't on npm yet; the latest npm release is 0.4.x. Contract v3 covers per-route and island entries, a manifest with sizes and preload order, server bundles, and the dev server with live diagnostics.
 
 - [ROADMAP.md](ROADMAP.md) and [ROADMAP-2.md](ROADMAP-2.md) list the goals. A goal is ticked only when a named test proves it.
 - [docs/STATUS.md](docs/STATUS.md) has generated counts and the known limitations, such as module-registry output instead of scope-hoisted ESM, and no published benchmarks yet.

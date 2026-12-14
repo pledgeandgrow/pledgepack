@@ -65,7 +65,7 @@ pledgepack-cli (binary `pledge`)
 │   └── pledgepack-core
 ├── pledgepack-js-plugin-host (QuickJS/rquickjs JS runtime, Vite-compatible plugin API; test runner behind the `test-runner` feature)
 ├── pledgepack-adapter-pledgestack (React frontend route discovery + manifest)
-├── pledgepack-extras (optional, CLI feature `extras`: playground, telemetry dashboard, visual regression)
+├── pledgepack-extras (optional, CLI feature `extras`: playground, visual regression)
 ├── axum + tower-http (serve/analyze commands)
 └── tokio (async runtime)
 
@@ -568,8 +568,6 @@ Built only with the `test-runner` feature (CLI feature `extras`).
 - **fs_guard / origin_guard**: dev-server file-serving security — deny-lists, symlink and 8.3-shortname tricks, and Origin header checks against DNS-rebinding
 
 ### Observability & Monitoring (#101–#105)
-- **Build telemetry dashboard** (`crates/extras/src/telemetry.rs`, CLI feature `extras`): `pledgepack dashboard` command serves a web UI at `localhost:4300` with build history chart, cache hit rate, module counts, and build durations. Build records are written to `<cache dir>/history.json` (default `node_modules/.pledge-cache/history.json`, max 100 entries), never to the out dir.
-- **OpenTelemetry/OTLP export** (G12.26, `crates/extras/src/telemetry.rs`): stub only. `OtlpExporter` collects `TaskSpan` records (deterministic FNV-1a span IDs), but `export()` only logs the span count; it sends nothing. `OtlpExportConfig` holds endpoint, protocol (gRPC/HTTP), headers and batch size. The CLI does not call it.
 - **Bundle size budget CI** (`crates/core/src/budgets.rs`): `pledgepack build --check-budgets` flag verifies total bundle size, per-chunk size, chunk count, and per-entry budgets. Exits non-zero on violations. Emits GitHub Actions `::error` annotations when `GITHUB_ACTIONS` env is set.
 - **Performance regression detection** (`crates/core/src/bench.rs`): `pledgepack bench --baseline <ref>` compares the median of 5 production builds against the stored result for `<ref>` and prints a regression report. `--threshold` sets the regression percentage (default 10%). Every run records its median in `.pledge/bench.json` under the current short git commit hash.
 - **Module dependency graph** (`crates/core/src/analyzer.rs`): `pledgepack analyze --graph` generates force-directed graph HTML drawn on a canvas. Circular dependencies detected via DFS and highlighted in red. Legend distinguishes entry, CSS, module, and circular nodes.
@@ -652,7 +650,6 @@ Built only with the `test-runner` feature (CLI feature `extras`).
    ├── Check performance budgets (if configured)
    ├── Generate bundle size diff (if previous snapshot exists)
    ├── Multi-format output (if library mode configured — ESM/CJS/IIFE/UMD)
-   ├── Record build telemetry (#101) — save to <cache dir>/history.json (CLI feature `extras`)
    ├── Check bundle size budgets (#102) — if --check-budgets flag or budgets.enabled
    ├── Lint HTML for accessibility (#108) — if a11y.enabled
    ├── Send build event webhooks (#105) — if webhooks.onBuild/onError configured
@@ -1014,7 +1011,7 @@ The HTML processor (`crates/core/src/html.rs`) parses `index.html` as an entry p
 - `.ts` → `.js`
 - `.jsx` → `.js`
 - `.js` → `.js` (passthrough after transform)
-- `.wc.tsx` / `.wc.jsx` → `.js` (plain TSX/JSX; web-component compilation was removed in 0.6.0)
+- `.wc.tsx` / `.wc.jsx` → `.js` (plain TSX/JSX; web-component compilation was removed in 0.5.0)
 - `.vue` / `.svelte` / `.astro` → rejected with an "unsupported" error (removed in 0.5.0)
 - `.css` → `.css` (Lightning CSS processed)
 - `.json` → `.js` (named + default exports)
@@ -1196,25 +1193,10 @@ but the runner does not read the setting.
 
 ## Observability & Monitoring (#101–#105)
 
-### Build Telemetry Dashboard (#101)
+### Build telemetry (#101): removed
 
-`pledgepack dashboard` (CLI feature `extras`) serves a web UI at `localhost:4300` showing build history:
-
-```
-<cache dir>/history.json — persistent build records (max 100 entries)
-```
-
-The default cache dir is `node_modules/.pledge-cache/`. History is never
-written to the out dir, because it holds wall-clock data. The dashboard falls
-back to a pre-0.5.1 `.pledge/history.json` when the cache dir has none.
-
-Each build record includes:
-- Timestamp (Unix seconds), duration (ms), success/failure status, mode
-- Modules built vs cached, cache hit rate, chunk count
-- Bundle size (bytes)
-- Error message (if failed)
-
-The dashboard renders an SVG chart with build duration trend, cache hit rate, and a summary table of recent builds.
+The `pledgepack dashboard` command and its build history
+(`history.json`) were removed in 0.5.0. PledgePack records no build history.
 
 ### Bundle Size Budget CI (#102)
 
@@ -1956,34 +1938,3 @@ The dev server displays the local network URL alongside localhost, so you can te
 - Uses `local-ip-address` crate to detect the machine's network IP
 - Shown for both HTTP and HTTPS dev servers
 - Useful for testing on mobile devices, other machines, or VMs on the same network
-
-## `pledgepack dashboard` — Build Telemetry (#101)
-
-The dashboard command (CLI feature `extras`) serves a web UI for build observability:
-
-```
-pledgepack dashboard [--port 4300]
-```
-
-- Serves at `localhost:4300` (configurable via `--port`)
-- Reads build history from `<cache dir>/history.json` (populated during `pledgepack build`; falls back to a pre-0.5.1 `.pledge/history.json`)
-- Displays SVG chart with build duration trends and cache hit rates
-- Shows recent build summary table with status, duration, module counts
-- With no recorded builds it prints "No build history found" and exits
-
-### Build History Records
-Each `pledgepack build` records telemetry data:
-```json
-{
-  "timestamp": 1705314600,
-  "duration_ms": 1234,
-  "modules_built": 42,
-  "modules_cached": 18,
-  "bundle_size": 245678,
-  "mode": "production",
-  "cache_hit_rate": 0.3,
-  "chunk_count": 4,
-  "success": true,
-  "error": null
-}
-```

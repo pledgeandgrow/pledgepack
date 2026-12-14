@@ -17,7 +17,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.6.0"
+version = "0.5.0"
 edition = "2024"
 # MSRV (ROADMAP-2 goal 188): the newest `rust-version` among the
 # dependencies (wasmtime 48 needs 1.95). CI job `msrv` checks the
@@ -51,7 +51,7 @@ axum = "0.8"
 tower-http = { version = "0.6", features = ["fs", "cors"] }
 
 # WebSocket for HMR
-tokio-tungstenite = "0.26"
+tokio-tungstenite = "0.29"
 
 # Oxc for JS/TS/JSX compilation
 oxc = { version = "0.141", features = ["transformer", "codegen", "minifier", "semantic", "ast_visit"] }
@@ -83,12 +83,12 @@ lightningcss = { version = "1.0.0-alpha.72", default-features = false }
 
 # Hashing (for cache keys and SRI)
 blake3 = "1"
-sha2 = "0.10"
-hmac = "0.12"
+sha2 = "0.11"
+hmac = "0.13"
 hex = "0.4"
 
 # Base64 encoding for inline assets
-base64 = "0.23"
+base64 = "0.22"
 
 # Image processing (decode, resize, encode WebP/JPEG/PNG)
 # ROADMAP goal 28: only the codecs the image pipeline and favicons use.
@@ -186,7 +186,10 @@ ureq = { version = "3", features = ["json"] }
 scraper = "0.22"
 
 # HTTP client for remote cache
-reqwest = { version = "0.12", default-features = false, features = ["blocking", "rustls-tls"] }
+# One reqwest for the whole workspace (goal 148). No bundled crypto
+# provider: every client is given a ring-based rustls config, the same
+# provider the dev server installs.
+reqwest = { version = "0.13", default-features = false, features = ["rustls-no-provider"] }
 
 # Temporary directories for tests
 tempfile = "3"
@@ -198,7 +201,9 @@ criterion = "0.5"
 zstd = "0.13"
 
 # Digital signatures for cache integrity
-ed25519-dalek = { version = "2", features = ["rand_core"] }
+# 3.x: curve25519-dalek 5.1+ (RUSTSEC-2026-0620). Keys are generated from
+# 32 OS-random bytes, so the `rand_core` integration is not needed.
+ed25519-dalek = "3"
 # Constant-time comparison of key/hash material (already in the lockfile as an
 # ed25519-dalek dependency).
 subtle = "2"

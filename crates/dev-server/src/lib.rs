@@ -19,7 +19,14 @@ use pledgepack_core::diagnostics as pledge_diagnostics;
 use pledgepack_core::module::ModuleKind;
 use pledgepack_core::transform as pledge_transform;
 use pledgepack_core::{BuildEngine, PledgeConfig, normalize_path, normalize_path_str};
+#[cfg(not(feature = "js-plugins"))]
+pub mod js_plugins_off;
+#[cfg(not(feature = "js-plugins"))]
+use js_plugins_off::JsPluginHost;
+#[cfg(feature = "js-plugins")]
 use pledgepack_js_plugin_host::JsPluginHost;
+#[cfg(not(feature = "js-plugins"))]
+use js_plugins_off as pledgepack_js_plugin_host;
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -3693,6 +3700,22 @@ fn load_dev_plugin_host_with(
     if !plugins_dir.is_dir() {
         return None;
     }
+    #[cfg(not(feature = "js-plugins"))]
+    {
+        let _ = run_configure_server;
+        warn!("Skipping the plugins/ directory: {}", js_plugins_off::not_built());
+        None
+    }
+    #[cfg(feature = "js-plugins")]
+    load_dev_plugins(config, &plugins_dir, run_configure_server)
+}
+
+#[cfg(feature = "js-plugins")]
+fn load_dev_plugins(
+    config: &PledgeConfig,
+    plugins_dir: &std::path::Path,
+    run_configure_server: bool,
+) -> Option<JsPluginHost> {
     let mut plugin_host = JsPluginHost::new();
     let (verifier, auditor) = config.plugin_security.policy();
     if let Some(v) = verifier {
@@ -3701,7 +3724,7 @@ fn load_dev_plugin_host_with(
     if let Some(a) = auditor {
         plugin_host = plugin_host.with_capability_auditor(a);
     }
-    match plugin_host.load_dir(&plugins_dir) {
+    match plugin_host.load_dir(plugins_dir) {
         Ok(()) => {
             let middlewares = if run_configure_server {
                 plugin_host.configure_server()

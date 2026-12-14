@@ -23,7 +23,7 @@ What you expected to happen.
 
 ## Environment
 
-- PledgePack version (`pledgepack --version`): [e.g., 0.6.0]
+- PledgePack version (`pledgepack --version`): [e.g., 0.5.0]
 - OS: [e.g., Windows 11, macOS 14, Ubuntu 22.04]
 - Rust version: [e.g., 1.95.0]
 - Zig version: [e.g., 0.16.0]

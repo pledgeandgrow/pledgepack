@@ -1895,6 +1895,15 @@ impl PledgeConfig {
         {
             crate::i18n::validate_i18n_config(&cfg).map_err(|e| anyhow::anyhow!("i18n: {e}"))?;
         }
+        // Goal 148: image optimization is an optional feature.
+        #[cfg(not(feature = "images"))]
+        if raw.get("image").and_then(|i| i.get("enabled")).and_then(|v| v.as_bool()) == Some(true) {
+            anyhow::bail!(
+                "image.enabled: image optimization is not built into this pledgepack binary \
+                 (an optional feature since 0.5.0). Install a build with it \
+                 (`cargo install pledgepack-cli --features images`), or remove `image.enabled`"
+            );
+        }
         // SECURITY-100 #69: `base` is interpolated into emitted HTML and URLs.
         if let Some(base) = raw.get("base").and_then(|b| b.as_str()) {
             validate_base(base)?;

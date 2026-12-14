@@ -89,8 +89,13 @@ jobs:
       # No standalone `cargo build` step: `cargo test --all-targets` compiles
       # every target it needs anyway — a separate build just compiles the
       # dependency graph twice (build vs test artifact fingerprints differ).
+      # ROADMAP-2 goal 148: images, Sass, JS plugins and the remote cache are
+      # optional features. Lint both builds; test with all of them on so the
+      # gated code stays covered.
       - name: Clippy (deny warnings)
-        run: cargo clippy --workspace --all-targets -- -D warnings
+        run: |
+          cargo clippy --workspace --all-targets -- -D warnings
+          cargo clippy --workspace --all-targets --features pledgepack-cli/full -- -D warnings
 
       # The browser e2e tests (Fast Refresh, HMR, browser controls) need
       # Playwright and React. Without them they used to skip and count as
@@ -114,13 +119,15 @@ jobs:
           } >> "$GITHUB_ENV"
 
       - name: Test
-        run: cargo test --locked --workspace --all-targets
+        run: cargo test --locked --workspace --all-targets --features pledgepack-cli/full
 
-      # ROADMAP goal 25: the side features (playground, dashboard, visual
-      # regression, i18n, test runner) are outside the default binary; test
-      # them with the `extras` feature on.
+      # ROADMAP goal 25: the side features (playground, visual regression,
+      # i18n, test runner) are outside the default binary; test them with
+      # the `extras` feature on. The default build's own messages for a
+      # missing feature are checked without any features.
       - name: Test optional side features
         run: |
+          cargo test --locked -p pledgepack-cli --test cli_fixes_e2e
           cargo clippy --locked -p pledgepack-cli -p pledgepack-core -p pledgepack-js-plugin-host --features pledgepack-cli/extras --all-targets -- -D warnings
           cargo test --locked -p pledgepack-extras
           cargo test --locked -p pledgepack-core --features i18n --lib
@@ -132,18 +139,16 @@ jobs:
         # this is that enforcement. One platform is enough to catch a
         # regression; per-platform size varies but a bloat regression
         # (a new heavy dependency, LTO silently disabled, etc.) shows up on
-        # any of them. 150MB is a generous sanity ceiling, not a tight
-        # budget — this bundles Oxc, Lightning CSS, QuickJS, wasmtime,
-        # tokio, and axum, so a tight budget would need real profiling to
-        # set correctly; this catches a catastrophic regression (a doubled
-        # binary, say) rather than gradual creep. Tighten once there's a
-        # tracked size history to calibrate against (see goal 98).
+        # any of them. ROADMAP-2 goal 148: the default binary (no optional
+        # features) must stay under the budget below. It measured 35.0 MB
+        # on Windows on 2026-12-14; the budget leaves room for platform
+        # differences, and comes down as goal 148 progresses (target 20 MB).
         if: matrix.os == 'ubuntu-latest'
         run: |
           cargo build --release -p pledgepack-cli
           SIZE_BYTES=$(stat -c%s target/release/pledge)
           SIZE_MB=$((SIZE_BYTES / 1024 / 1024))
-          BUDGET_MB=150
+          BUDGET_MB=38
           echo "pledge binary size: ${SIZE_MB}MB (budget: ${BUDGET_MB}MB)"
           if [ "$SIZE_MB" -gt "$BUDGET_MB" ]; then
             echo "ERROR: binary size ${SIZE_MB}MB exceeds the ${BUDGET_MB}MB budget"

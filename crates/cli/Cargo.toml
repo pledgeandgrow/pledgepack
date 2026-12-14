@@ -26,14 +26,12 @@ serde_json = { workspace = true }
 pledgepack-core = { workspace = true }
 pledgepack-dev-server = { workspace = true }
 pledgepack-cache = { workspace = true }
-pledgepack-js-plugin-host = { workspace = true }
+pledgepack-js-plugin-host = { workspace = true, optional = true }
 pledgepack-adapter-pledgestack = { workspace = true }
 pledgepack-optimizer = { workspace = true }
 axum = { workspace = true }
 tower-http = { workspace = true }
 notify = { workspace = true }
-dialoguer = "0.11"
-console = "0.15"
 mimalloc = { workspace = true }
 camino = { workspace = true }
 clap_complete = { workspace = true }
@@ -52,10 +50,18 @@ scraper = { workspace = true }
 [features]
 default = []
 # ROADMAP goal 25: side features live outside the default binary — the
-# playground, the build-telemetry dashboard, visual regression, i18n and the
+# playground, visual regression, i18n and the
 # built-in test runner. `cargo install pledgepack-cli --features extras`
 # builds them in.
-extras = ["dep:pledgepack-extras", "pledgepack-core/i18n", "pledgepack-js-plugin-host/test-runner"]
+extras = ["dep:pledgepack-extras", "pledgepack-core/i18n", "js-plugins", "pledgepack-js-plugin-host/test-runner"]
+# ROADMAP-2 goal 148: heavy features outside the default binary. A project
+# that needs one gets an error naming the feature to install.
+images = ["pledgepack-core/images"]
+sass = ["pledgepack-core/sass"]
+js-plugins = ["dep:pledgepack-js-plugin-host", "pledgepack-dev-server/js-plugins"]
+remote-cache = ["pledgepack-cache/remote"]
+# Everything above except `extras`.
+full = ["images", "sass", "js-plugins", "remote-cache"]
 # Enable jemalloc with heap profiling support instead of mimalloc
 # Note: jemalloc is not supported on Windows MSVC
 jemalloc = ["dep:tikv-jemallocator"]

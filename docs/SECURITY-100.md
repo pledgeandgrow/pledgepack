@@ -65,7 +65,7 @@ Legend: `[ ]` open · `[~]` partial · `[x]` done.
    HTML for `on*=` attributes; strict preset fails the build, other presets
    warn loudly (they require `'unsafe-inline'` and defeat the CSP story).
 9. [x] **Federation remote integrity.** Moot: module federation was removed
-   in 0.6.0 (ROADMAP goal 26), so there are no remote containers to load.
+   in 0.5.0 (ROADMAP goal 26), so there are no remote containers to load.
    A config that still sets `federation` fails to load until `pledge
    migrate` removes it (`removed_config_keys_fail_until_migrate_removes_them`).
 10. [x] **Signed output manifest.** Every build emits
@@ -102,8 +102,7 @@ Legend: `[ ]` open · `[~]` partial · `[x]` done.
     env vars whose *names* match SECRET/TOKEN/PASSWORD/API_KEY/etc. (≥8
     chars, name-matched not entropy-matched), buffered across `write()`
     calls so a secret split over writes is still caught; error chains go
-    through `redact_known_secrets`. Span attributes are scrubbed by goal
-    20's `scrub_telemetry_value`. Test: `redact_using_masks_all_secret_occurrences`.
+    through `redact_known_secrets`. Test: `redact_using_masks_all_secret_occurrences`.
 16. [x] **Key material zeroization.** `zeroize` dep added; remote-cache
     signing seed is scrubbed after keypair derivation (never retained in
     `RemoteCache`), `PLEDGE_LOCAL_CACHE_KEY` seed + on-disk key-file bytes
@@ -127,11 +126,10 @@ Legend: `[ ]` open · `[~]` partial · `[x]` done.
     new token and rewrites the token file (0600). Rotation invalidates a
     leaked credential with no restart.
     Test: `token_rotation_replaces_the_accepted_credential`.
-20. [x] **Telemetry path scrubbing.** `OtlpExporter::add_span` runs every
-    span name and attribute key/value through `scrub_telemetry_value`:
-    POSIX/Windows-drive/UNC/`~` absolute paths collapse to
-    `<path>/<basename>`, and all values truncate at 256 chars so file
-    contents can't ride out. Test: `otlp_spans_scrub_absolute_paths`.
+20. [x] **Telemetry path scrubbing.** Superseded in 0.5.0: the telemetry
+    dashboard and its span exporter were removed, so PledgePack records and
+    exports no build history or spans for paths to leak through.
+    Test: `removed_dashboard_command_says_so`.
 
 ## C. Dev server & preview hardening
 

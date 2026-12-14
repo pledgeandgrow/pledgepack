@@ -51,7 +51,7 @@ impl TranslationCatalog {
 pub fn validate_i18n_config(config: &I18nConfig) -> anyhow::Result<()> {
     if config.enabled {
         anyhow::bail!(
-            "i18n is not built into this pledgepack binary (it is an optional feature since 0.6.0); \
+            "i18n is not built into this pledgepack binary (it is an optional feature since 0.5.0); \
              install a build with `--features extras`, or remove `i18n.enabled`"
         );
     }

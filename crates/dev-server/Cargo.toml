@@ -26,9 +26,9 @@ pledgepack-core = { workspace = true }
 # Shared package.json `exports`/`imports` matching (`package_map`) used by the
 # import-map generator — the same matcher the module resolver uses.
 pledgepack-resolver = { workspace = true }
-pledgepack-js-plugin-host = { workspace = true }
+pledgepack-js-plugin-host = { workspace = true, optional = true }
 pledgepack-native-sys = { path = "../../native-sys" }
-reqwest = { version = "0.13", default-features = false, features = ["rustls-no-provider", "json", "stream"] }
+reqwest = { workspace = true, features = ["json", "stream"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "logging", "std", "tls12"] }
 rustls-pki-types = { version = "1", features = ["alloc"] }
 tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
@@ -49,10 +49,16 @@ rcgen = "0.14"
 # for `ServiceExt::oneshot` used by the e2e tests below.
 tower = { version = "0.5", features = ["limit", "buffer", "util"] }
 
+[features]
+default = []
+# ROADMAP-2 goal 148: the QuickJS plugin engine is optional; without it
+# the `plugins/` directory is skipped with a warning.
+js-plugins = ["dep:pledgepack-js-plugin-host"]
+
 [dev-dependencies]
 tempfile = { workspace = true }
 proptest = "1"
-reqwest = { version = "0.13", default-features = false, features = ["rustls-no-provider", "json"] }
+reqwest = { workspace = true, features = ["json"] }
 
 # ROADMAP-2 goal 144: the dev memory test reads the process working set.
 [target.'cfg(target_os = "windows")'.dev-dependencies]

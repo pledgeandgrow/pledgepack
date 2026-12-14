@@ -25,14 +25,14 @@ pub struct MigrationResult {
 }
 
 /// Detect and migrate config from existing build tools.
-/// Config keys removed since 0.5.0 (ROADMAP goal 197): `(key, version, what)`.
+/// Config keys removed since 0.4.2 (ROADMAP goal 197): `(key, version, what)`.
 /// A config that still sets one fails to load with an error naming
 /// `pledge migrate`; [`retire_keys`] removes them.
 pub const RETIRED_KEYS: &[(&str, &str, &str)] = &[
-    ("federation", "0.6.0", "module federation"),
+    ("federation", "0.5.0", "module federation"),
     (
         "graphql",
-        "0.6.0",
+        "0.5.0",
         "GraphQL type generation (`build --codegen`)",
     ),
 ];
@@ -61,7 +61,7 @@ pub fn retire_keys(root: &Path, dry_run: bool) -> Result<Vec<String>> {
                 .collect();
             if !found.is_empty() {
                 anyhow::bail!(
-                    "{name} sets {} — removed in 0.6.0; delete {} from the file by hand \
+                    "{name} sets {} — removed in 0.5.0; delete {} from the file by hand \
                      (JS/TS configs are not rewritten)",
                     found.join(", "),
                     if found.len() == 1 { "it" } else { "them" }
@@ -90,12 +90,12 @@ pub fn retire_keys(root: &Path, dry_run: bool) -> Result<Vec<String>> {
     Ok(removed)
 }
 
-/// CLI flags removed since 0.5.0 (ROADMAP-2 goal 197):
+/// CLI flags removed since 0.4.2 (ROADMAP-2 goal 197):
 /// `(command, flag, version, what)`. Passing one is an error naming
 /// `pledge migrate` ([`retired_flag_error`]); `migrate` removes it from
 /// `package.json` scripts ([`retire_flags`]).
 pub const RETIRED_FLAGS: &[(&str, &str, &str, &str)] =
-    &[("build", "--codegen", "0.6.0", "GraphQL type generation")];
+    &[("build", "--codegen", "0.5.0", "GraphQL type generation")];
 
 /// The error for a command line that passes a [`RETIRED_FLAGS`] flag to its
 /// command, or `None`. `args` excludes the program name.
@@ -1212,7 +1212,7 @@ module.exports = {
         assert!(migrate_config(dir.path()).is_err());
     }
 
-    /// ROADMAP-2 goal 197: every CLI flag removed since 0.5.0 is refused
+    /// ROADMAP-2 goal 197: every CLI flag removed since 0.4.2 is refused
     /// with a pointer to `migrate`, and `migrate` removes it from
     /// package.json scripts without touching anything else in the file.
     #[test]
@@ -1252,7 +1252,7 @@ module.exports = {
         }
     }
 
-    /// ROADMAP goals 26, 197: every key removed since 0.5.0 makes the config
+    /// ROADMAP goals 26, 197: every key removed since 0.4.2 makes the config
     /// fail to load with a pointer to `migrate`, and `migrate` removes it.
     #[test]
     fn migrate_removes_every_retired_config_key() {

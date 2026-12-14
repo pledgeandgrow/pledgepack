@@ -32,7 +32,10 @@ use pledgepack_core::env::EnvVars;
 use pledgepack_core::html;
 use pledgepack_core::migrate;
 use pledgepack_core::{BuildEngine, PledgeConfig};
+#[cfg(feature = "js-plugins")]
 use pledgepack_js_plugin_host::JsPluginHost;
+#[cfg(not(feature = "js-plugins"))]
+use pledgepack_dev_server::js_plugins_off::JsPluginHost;
 use std::path::PathBuf;
 use std::sync::Arc;
 use tracing_subscriber::EnvFilter;
@@ -470,13 +473,6 @@ enum Commands {
         threshold: Option<f64>,
     },
 
-    /// Serve the build telemetry dashboard (#101)
-    Dashboard {
-        /// Port to serve the dashboard on
-        #[arg(short, long)]
-        port: Option<u16>,
-    },
-
     /// Generate TypeScript declarations for env variables
     GenerateEnvTypes,
 
@@ -757,8 +753,8 @@ const SELF_UPDATE_ENV: &[(&str, &str)] = &[("PLEDGE_REQUIRE_SIGNATURE", "1")];
 #[cfg(not(feature = "extras"))]
 fn extras_not_built(command: &str) -> anyhow::Error {
     anyhow::anyhow!(
-        "`pledge {command}` is not built into this binary: the playground, dashboard, \
-         visual regression, i18n and the test runner are optional since 0.6.0. \
+        "`pledge {command}` is not built into this binary: the playground, \
+         visual regression, i18n and the test runner are optional since 0.5.0. \
          Install a build with them: `cargo install pledgepack-cli --features extras`"
     )
 }
@@ -829,7 +825,7 @@ async fn async_main() {
     // ROADMAP-2 goal 195: a panic writes a redacted local crash report.
     crash::install();
     crash::maybe_force_panic();
-    // ROADMAP-2 goal 197: a flag removed since 0.5.0 is refused with a
+    // ROADMAP-2 goal 197: a flag removed since 0.4.2 is refused with a
     // pointer to `pledge migrate` instead of clap's generic error.
     let raw_args: Vec<String> = std::env::args_os()
         .skip(1)
@@ -837,6 +833,14 @@ async fn async_main() {
         .collect();
     if let Some(msg) = pledgepack_core::migrate::retired_flag_error(&raw_args) {
         eprintln!("error: {msg}");
+        std::process::exit(2);
+    }
+    // Commands removed outright, with no replacement flag to migrate.
+    if raw_args.iter().find(|a| !a.starts_with('-')).map(String::as_str) == Some("dashboard") {
+        eprintln!(
+            "error: `pledge dashboard` (the build telemetry dashboard) was removed in 0.5.0. \
+             PledgePack no longer records build history."
+        );
         std::process::exit(2);
     }
     let cli = Cli::parse();
@@ -914,7 +918,6 @@ fn command_name(c: &Commands) -> &'static str {
             CacheAction::RotateKey => "cache rotate-key",
         },
         Commands::Bench { .. } => "bench",
-        Commands::Dashboard { .. } => "dashboard",
         Commands::GenerateEnvTypes => "generate-env-types",
         Commands::Completions { .. } => "completions",
         Commands::Manpages { .. } => "manpages",
@@ -966,7 +969,6 @@ const ALL_COMMANDS: &[&str] = &[
     "cache stats",
     "cache rotate-key",
     "bench",
-    "dashboard",
     "generate-env-types",
     "completions",
     "manpages",
@@ -1352,7 +1354,13 @@ async fn run(cli: Cli) -> Result<()> {
             // Load JS plugins (signature/capability policy enforced) and run
             // their `buildStart` hooks BEFORE the build so they can prepare
             // state the build depends on.
-            let plugin_host = if !config.plugins.is_empty() {
+            let plugin_host: Option<JsPluginHost> = if !config.plugins.is_empty() {
+                #[cfg(not(feature = "js-plugins"))]
+                {
+                    return Err(pledgepack_dev_server::js_plugins_off::not_built());
+                }
+                #[cfg(feature = "js-plugins")]
+                {
                 let mut host = JsPluginHost::new();
                 let (verifier, auditor) = config.plugin_security.policy();
                 if let Some(v) = verifier {
@@ -1406,6 +1414,7 @@ async fn run(cli: Cli) -> Result<()> {
                 tracing::info!("Loaded {} JS plugins", host.plugins().len());
                 host.build_start()?;
                 Some(host)
+                }
             } else {
                 None
             };
@@ -1794,7 +1803,7 @@ async fn run(cli: Cli) -> Result<()> {
 
             let total_ms = profile_start.elapsed().as_millis();
 
-            // Record build telemetry (#101)
+            // Output size, reported to the build webhook.
             let out_dir_full = config.root.join(&config.out_dir);
             let bundle_size: u64 = if out_dir_full.exists() {
                 std::fs::read_dir(&out_dir_full)
@@ -1810,21 +1819,6 @@ async fn run(cli: Cli) -> Result<()> {
             } else {
                 0
             };
-            // History lives in the cache dir, never under the out dir: it
-            // holds wall-clock data that would break reproducible builds.
-            #[cfg(feature = "extras")]
-            let _ = pledgepack_extras::telemetry::record_build(
-                &config.root.join(&config.cache.dir),
-                total_ms,
-                result.modules_built,
-                result.modules_cached,
-                bundle_size as usize,
-                "production",
-                chunks.len(),
-                true,
-                None,
-            );
-
             // Send build webhook (#105)
             if config.webhooks.enabled && !config.build.offline {
                 let event = pledgepack_core::webhooks::BuildEvent {
@@ -2338,8 +2332,6 @@ async fn run(cli: Cli) -> Result<()> {
             name,
             flash,
         } => {
-            use console::style;
-
             // CSS framework and package manager choices from wizard
             let mut css_choice: Option<String> = None;
             let mut pm_choice: Option<String> = None;
@@ -2357,31 +2349,27 @@ async fn run(cli: Cli) -> Result<()> {
                 let template = template.unwrap_or_else(|| "pledge".to_string());
                 (template, project_name)
             } else if template.is_none() && std::io::IsTerminal::is_terminal(&std::io::stdin()) {
-                use dialoguer::{Confirm, Input, Select};
+                use inquire::{Confirm, Select, Text};
 
                 println!(
                     "\n  {} Pledgepack Create Wizard\n",
-                    style("pledgepack create").cyan().bold()
+                    "\x1b[1;36mpledgepack create\x1b[0m"
                 );
 
                 // Project name
                 let default_name = name.clone().unwrap_or_else(|| "my-app".to_string());
-                let project_name: String = Input::new()
-                    .with_prompt("Project name")
-                    .default(default_name)
-                    .interact_text()?;
+                let project_name: String =
+                    Text::new("Project name").with_default(&default_name).prompt()?;
 
                 // Framework selection
                 let frameworks = [
-                    "PledgeStack (React + Rust full-stack)",
+                    "PledgeStack (secure React framework)",
                     "React",
                     "Vanilla (no framework)",
                 ];
-                let framework_idx = Select::new()
-                    .with_prompt("Select framework")
-                    .items(&frameworks)
-                    .default(0)
-                    .interact()?;
+                let framework_idx = Select::new("Select framework", frameworks.to_vec())
+                    .raw_prompt()?
+                    .index;
 
                 let template = match framework_idx {
                     0 => "pledge",
@@ -2391,10 +2379,7 @@ async fn run(cli: Cli) -> Result<()> {
                 .to_string();
 
                 // TypeScript toggle
-                let typescript = Confirm::new()
-                    .with_prompt("Use TypeScript?")
-                    .default(true)
-                    .interact()?;
+                let typescript = Confirm::new("Use TypeScript?").with_default(true).prompt()?;
 
                 // CSS framework
                 let css_frameworks = [
@@ -2404,11 +2389,9 @@ async fn run(cli: Cli) -> Result<()> {
                     "Panda CSS",
                     "Vanilla Extract",
                 ];
-                let css_idx = Select::new()
-                    .with_prompt("CSS framework")
-                    .items(&css_frameworks)
-                    .default(0)
-                    .interact()?;
+                let css_idx = Select::new("CSS framework", css_frameworks.to_vec())
+                    .raw_prompt()?
+                    .index;
 
                 let css = match css_idx {
                     1 => "tailwind",
@@ -2421,11 +2404,9 @@ async fn run(cli: Cli) -> Result<()> {
 
                 // Package manager
                 let pkg_managers = ["npm", "yarn", "pnpm", "bun"];
-                let pm_idx = Select::new()
-                    .with_prompt("Package manager")
-                    .items(&pkg_managers)
-                    .default(0)
-                    .interact()?;
+                let pm_idx = Select::new("Package manager", pkg_managers.to_vec())
+                    .raw_prompt()?
+                    .index;
 
                 let pm = pkg_managers[pm_idx];
                 pm_choice = Some(pm.to_string());
@@ -2433,20 +2414,17 @@ async fn run(cli: Cli) -> Result<()> {
                 // Summary
                 println!(
                     "\n  {} Project will be created with:",
-                    style("Summary").dim()
+                    "\x1b[2mSummary\x1b[0m"
                 );
                 println!("    Name:       {}", project_name);
                 println!("    Framework:  {}", template);
                 println!("    TypeScript: {}", if typescript { "yes" } else { "no" });
                 println!();
 
-                let proceed = Confirm::new()
-                    .with_prompt("Proceed?")
-                    .default(true)
-                    .interact()?;
+                let proceed = Confirm::new("Proceed?").with_default(true).prompt()?;
 
                 if !proceed {
-                    println!("\n  {}\n", style("Cancelled.").dim());
+                    println!("\n  {}\n", "\x1b[2mCancelled.\x1b[0m");
                     return Ok(());
                 }
 
@@ -4290,70 +4268,6 @@ export default defineConfig({
             {
                 let _ = (&config, pattern, watch, ui, visual, update_baselines);
                 return Err(extras_not_built("test"));
-            }
-        }
-
-        Commands::Dashboard { port } => {
-            #[cfg(feature = "extras")]
-            {
-                let port = port.unwrap_or(4300);
-                println!("\n  \x1b[36mpledge dashboard\x1b[0m — build telemetry\n");
-
-                let mut history = pledgepack_extras::telemetry::BuildHistory::load(
-                    &config.root.join(&config.cache.dir),
-                )?;
-                if history.builds.is_empty() {
-                    // Pre-0.5.1 builds wrote history to `.pledge/history.json`.
-                    history = pledgepack_extras::telemetry::BuildHistory::load(
-                        &config.root.join(".pledge"),
-                    )?;
-                }
-
-                if history.builds.is_empty() {
-                    println!(
-                        "  \x1b[33mNo build history found\x1b[0m — run `pledgepack build` first\n"
-                    );
-                    return Ok(());
-                }
-
-                let recent = history.recent(10);
-                println!(
-                    "  \x1b[90m{} build(s) recorded\x1b[0m\n",
-                    history.builds.len()
-                );
-                for r in recent.iter().rev() {
-                    let status = if r.success {
-                        "\x1b[32m✓\x1b[0m"
-                    } else {
-                        "\x1b[31m✗\x1b[0m"
-                    };
-                    println!(
-                        "    {} {}ms — {} modules, {:.0}% cache hit",
-                        status,
-                        r.duration_ms,
-                        r.modules_built + r.modules_cached,
-                        r.cache_hit_rate * 100.0,
-                    );
-                }
-
-                let html_output = pledgepack_extras::telemetry::generate_dashboard_html(&history);
-                println!("\n  \x1b[90mDashboard: http://localhost:{}\x1b[0m\n", port);
-
-                let app = axum::Router::new().route(
-                    "/",
-                    axum::routing::get(
-                        move || async move { axum::response::Html(html_output.clone()) },
-                    ),
-                );
-
-                let addr = format!("127.0.0.1:{}", port);
-                let listener = tokio::net::TcpListener::bind(&addr).await?;
-                axum::serve(listener, app).await?;
-            }
-            #[cfg(not(feature = "extras"))]
-            {
-                let _ = (&config, port);
-                return Err(extras_not_built("dashboard"));
             }
         }
 

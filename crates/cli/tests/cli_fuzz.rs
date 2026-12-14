@@ -10,7 +10,7 @@
 //! are fine — returning an error is the point.
 //!
 //! Commands that reach the network (`update`, `plugin`, `create`), serve
-//! (`dev`, `preview`, `serve`, `dashboard`, `playground`, `analyze`
+//! (`dev`, `preview`, `serve`, `playground`, `analyze`
 //! without `--json`, `--watch`), run other tools (`test`, `bench`) or
 //! change global state (`hooks`, `cache rotate-key`, `cache clear`) are not
 //! fuzzed. Generated values never contain path separators or `..`, every

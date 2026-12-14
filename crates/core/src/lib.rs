@@ -58,6 +58,7 @@ pub mod env;
 pub mod estree;
 pub mod examples_gallery;
 pub mod export_check;
+#[cfg(feature = "images")]
 pub mod favicons;
 pub mod fonts;
 pub mod html;
@@ -69,6 +70,7 @@ pub mod i18n;
 #[cfg(not(feature = "i18n"))]
 #[path = "i18n_off.rs"]
 pub mod i18n;
+#[cfg(feature = "images")]
 pub mod image_pipeline;
 pub mod integrity;
 pub mod js_config;

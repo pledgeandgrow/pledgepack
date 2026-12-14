@@ -29,6 +29,7 @@ pub const SIGN_KEY_ENV: &str = "PLEDGE_CACHE_SIGN_KEY";
 /// This guards against command injection when URLs are passed to subprocesses
 /// (e.g. `aws s3 cp` / `gsutil cp`) and ensures only http(s) schemes reach the
 /// HTTP client.
+#[cfg_attr(not(feature = "remote"), allow(dead_code))]
 fn validate_url(url: &str) -> Result<()> {
     // Reject shell metacharacters that could enable injection when the URL is
     // forwarded to a CLI subprocess (S3/GCS backends).
@@ -210,6 +211,13 @@ pub struct RemoteCacheEntry {
     pub created_at: u64,
 }
 
+#[cfg(feature = "remote")]
+type HttpClient = reqwest::blocking::Client;
+/// Without the `remote` feature there is no HTTP client (goal 148).
+#[cfg(not(feature = "remote"))]
+#[derive(Clone)]
+enum HttpClient {}
+
 /// Remote cache client — abstracts over HTTP/S3/GCS backends
 #[derive(Clone)]
 pub struct RemoteCache {
@@ -226,7 +234,8 @@ pub struct RemoteCache {
     /// Client` is `Clone` (cheap, `Arc`-backed) so this struct stays `Clone`.
     /// `None` when the client failed to build (e.g. TLS backend init
     /// failure) — every call then behaves as a miss/no-op, same as disabled.
-    client: Option<reqwest::blocking::Client>,
+#[cfg_attr(not(feature = "remote"), allow(dead_code))]
+    client: Option<HttpClient>,
     /// Signing key derived from `signing_seed`/`PLEDGE_CACHE_SIGN_KEY`.
     signing_key: Option<SigningKey>,
     /// Trusted verifying keys: the derived key's public half plus every
@@ -308,69 +317,87 @@ impl RemoteCache {
             info!("Remote cache: verify-only mode (no signing seed; `set` is skipped)");
         }
 
-        // TLS trust (SECURITY-100 #51). A configured but unusable trust
-        // setting disables the cache rather than falling back to the
-        // default roots.
-        let pinned_tls = if enabled && config.backend == "http" {
-            match crate::remote_tls::pinned_client_config(&config.trusted_certs, &config.spki_pins)
-            {
-                Ok(tls) => tls,
-                Err(e) => {
-                    tracing::error!("Remote cache: {e:#} — disabling the remote cache");
-                    enabled = false;
-                    None
-                }
+        #[cfg(not(feature = "remote"))]
+        let client: Option<HttpClient> = {
+            if enabled {
+                warn!(
+                    "Remote cache: not built into this pledgepack binary (an optional feature \
+                     since 0.5.0) — building without it. Install a build with it: \
+                     `cargo install pledgepack-cli --features remote-cache`"
+                );
             }
-        } else {
             None
         };
-        if enabled
-            && config.backend != "http"
-            && (!config.trusted_certs.is_empty() || !config.spki_pins.is_empty())
-        {
-            warn!(
-                "Remote cache: trustedCerts/spkiPins apply to the http backend only; \
-                 the {} backend uses its CLI's TLS settings",
-                config.backend
-            );
-        }
-
-        let client = if enabled {
-            let builder = reqwest::blocking::Client::builder();
-            let builder = match pinned_tls {
-                Some(tls) => builder.use_preconfigured_tls(tls),
-                None => builder,
-            };
-            let timeout_secs = config.timeout_secs;
-            match off_async(move || {
-                builder
-                    .timeout(std::time::Duration::from_secs(timeout_secs))
-                    .connect_timeout(std::time::Duration::from_secs(config.timeout_secs.min(10)))
-                    // A build cache endpoint is a project-configured, trusted
-                    // destination, not general web traffic — it should never be
-                    // routed through a corporate/system HTTP proxy. This also
-                    // sidesteps a well-known reqwest-on-Windows stall: without
-                    // `no_proxy()`, the client's first request (in some
-                    // environments, every request) can block for many seconds
-                    // to tens of seconds on a WinHTTP/WPAD proxy-autoconfig
-                    // lookup before it ever reaches the network — reproduced
-                    // against the real dev-server-adjacent build path even
-                    // though an isolated loopback test of this same code
-                    // completed in well under a second (see the tests below).
-                    .no_proxy()
-                    .build()
-            }) {
-                Ok(c) => Some(c),
-                Err(e) => {
-                    warn!(
-                        "Remote cache: failed to build HTTP client, disabling: {}",
-                        e
-                    );
-                    None
+        #[cfg(feature = "remote")]
+        let client: Option<HttpClient> = {
+            // TLS trust (SECURITY-100 #51). A configured but unusable trust
+            // setting disables the cache rather than falling back to the
+            // default roots.
+            let pinned_tls = if enabled && config.backend == "http" {
+                match crate::remote_tls::pinned_client_config(&config.trusted_certs, &config.spki_pins)
+                {
+                    Ok(tls) => tls,
+                    Err(e) => {
+                        tracing::error!("Remote cache: {e:#} — disabling the remote cache");
+                        enabled = false;
+                        None
+                    }
                 }
+            } else {
+                None
+            };
+            if enabled
+                && config.backend != "http"
+                && (!config.trusted_certs.is_empty() || !config.spki_pins.is_empty())
+            {
+                warn!(
+                    "Remote cache: trustedCerts/spkiPins apply to the http backend only; \
+                     the {} backend uses its CLI's TLS settings",
+                    config.backend
+                );
             }
-        } else {
-            None
+
+            let client = if enabled {
+                let builder = reqwest::blocking::Client::builder();
+                let builder = match pinned_tls.map(Ok).unwrap_or_else(crate::remote_tls::default_client_config) {
+                    Ok(tls) => builder.use_preconfigured_tls(tls),
+                    Err(e) => {
+                        tracing::error!("Remote cache: {e:#}");
+                        builder
+                    }
+                };
+                let timeout_secs = config.timeout_secs;
+                match off_async(move || {
+                    builder
+                        .timeout(std::time::Duration::from_secs(timeout_secs))
+                        .connect_timeout(std::time::Duration::from_secs(config.timeout_secs.min(10)))
+                        // A build cache endpoint is a project-configured, trusted
+                        // destination, not general web traffic — it should never be
+                        // routed through a corporate/system HTTP proxy. This also
+                        // sidesteps a well-known reqwest-on-Windows stall: without
+                        // `no_proxy()`, the client's first request (in some
+                        // environments, every request) can block for many seconds
+                        // to tens of seconds on a WinHTTP/WPAD proxy-autoconfig
+                        // lookup before it ever reaches the network — reproduced
+                        // against the real dev-server-adjacent build path even
+                        // though an isolated loopback test of this same code
+                        // completed in well under a second (see the tests below).
+                        .no_proxy()
+                        .build()
+                }) {
+                    Ok(c) => Some(c),
+                    Err(e) => {
+                        warn!(
+                            "Remote cache: failed to build HTTP client, disabling: {}",
+                            e
+                        );
+                        None
+                    }
+                }
+            } else {
+                None
+            };
+            client
         };
         let enabled = enabled && client.is_some();
         Self {
@@ -415,6 +442,7 @@ impl RemoteCache {
         }
     }
 
+#[cfg_attr(not(feature = "remote"), allow(dead_code))]
     fn build_url(&self, key: &str) -> String {
         let endpoint = self.config.endpoint.trim_end_matches('/');
         let ns = self
@@ -572,6 +600,7 @@ impl RemoteCache {
     }
 
     /// `Authorization: Bearer` header value when an auth token is configured.
+#[cfg_attr(not(feature = "remote"), allow(dead_code))]
     fn auth_header(&self) -> Option<String> {
         self.config
             .auth_token
@@ -580,6 +609,12 @@ impl RemoteCache {
             .map(|t| format!("Bearer {}", t))
     }
 
+    #[cfg(not(feature = "remote"))]
+    fn http_get(&self, _key: &str) -> Result<Option<RemoteCacheEntry>> {
+        bail!("remote cache client unavailable")
+    }
+
+    #[cfg(feature = "remote")]
     fn http_get(&self, key: &str) -> Result<Option<RemoteCacheEntry>> {
         let url = self.build_url(key);
         validate_url(&url)?;
@@ -639,6 +674,12 @@ impl RemoteCache {
         }
     }
 
+    #[cfg(not(feature = "remote"))]
+    fn http_set(&self, _key: &str, _entry: &RemoteCacheEntry) -> Result<()> {
+        bail!("remote cache client unavailable")
+    }
+
+    #[cfg(feature = "remote")]
     fn http_set(&self, key: &str, entry: &RemoteCacheEntry) -> Result<()> {
         let url = self.build_url(key);
         validate_url(&url)?;
@@ -907,7 +948,7 @@ mod tests {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "remote"))]
 mod hang_repro {
     use super::*;
     use std::io::{Read, Write};
@@ -916,6 +957,7 @@ mod hang_repro {
     /// A minimal HTTP/1.1 server (no framework): stores PUT bodies keyed by
     /// path, serves them back on GET, 404 otherwise. Runs until the test
     /// process exits.
+    #[cfg(feature = "remote")]
     fn spawn_mock_server() -> u16 {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
@@ -995,6 +1037,7 @@ mod hang_repro {
     }
 
     #[test]
+    #[cfg(feature = "remote")]
     fn http_round_trip_completes_within_five_seconds() {
         let port = spawn_mock_server();
         let config = RemoteCacheConfig {
@@ -1034,6 +1077,7 @@ mod hang_repro {
     }
 
     #[test]
+    #[cfg(feature = "remote")]
     fn many_sequential_requests_stay_fast() {
         let port = spawn_mock_server();
         let config = RemoteCacheConfig {
@@ -1201,6 +1245,7 @@ mod integrity_tests {
 
     /// A server that answers every request with `len` bytes, optionally
     /// without a Content-Length (chunked-like, close-delimited body).
+    #[cfg(feature = "remote")]
     fn spawn_big_body_server(len: usize, declare_length: bool) -> u16 {
         use std::io::{Read, Write};
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -1231,6 +1276,7 @@ mod integrity_tests {
     }
 
     #[test]
+    #[cfg(feature = "remote")]
     fn hostile_endpoint_cannot_force_unbounded_buffering() {
         for declare in [true, false] {
             let port = spawn_big_body_server(8 * 1024 * 1024, declare);
@@ -1265,6 +1311,7 @@ mod integrity_tests {
     }
 
     /// A one-request-per-connection HTTPS server using rustls.
+    #[cfg(feature = "remote")]
     fn spawn_tls_server(
         chain: Vec<rustls::pki_types::CertificateDer<'static>>,
         key: rustls::pki_types::PrivateKeyDer<'static>,
@@ -1309,6 +1356,7 @@ mod integrity_tests {
     /// with a wrong SPKI pin the same server is refused even though its chain
     /// is valid; with the right pin it is accepted.
     #[test]
+    #[cfg(feature = "remote")]
     fn remote_cache_tls_pinning_accepts_the_pinned_key_only() {
         use rcgen::{BasicConstraints, CertificateParams, IsCa, KeyPair};
         let ca_key = KeyPair::generate().unwrap();

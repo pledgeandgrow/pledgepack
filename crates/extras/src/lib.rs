@@ -3,5 +3,4 @@
 //! `pledge` binary does not contain them.
 
 pub mod playground;
-pub mod telemetry;
 pub mod visual_regression;

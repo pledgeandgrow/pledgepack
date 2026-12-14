@@ -76,9 +76,9 @@ The cuts:
   `rayon`, `schemars` and `pledgepack-resolver` from the CLI; `oxc` from the
   dev server; `serde` from the optimizer; `tracing` from the PledgeStack
   adapter. `workspace_has_no_unused_dependencies` keeps them out.
-- The playground, dashboard, visual-regression, telemetry, i18n and test
-  runner moved behind the `extras` feature (goal 25), so the default
-  binary does not compile them.
+- The playground, visual-regression, i18n and test runner moved behind
+  the `extras` feature (goal 25), so the default binary does not compile
+  them. The telemetry dashboard was removed in 0.5.0.
 
 Slowest units after the cuts: `pledgepack-core` 73.6s, `lightningcss`
 67.0s, the `pledge` binary 28.0s, `pledgepack-dev-server` 25.4s,

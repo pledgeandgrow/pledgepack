@@ -415,6 +415,7 @@ pub fn decompress_cache_entry(compressed: &[u8]) -> Result<Vec<u8>> {
 // ─── G9.13: Cache signing with ed25519 ───────────────────────────────
 
 use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
+use rand::RngCore;
 use rand::rngs::OsRng;
 
 /// G9.13: A signed cache entry
@@ -435,8 +436,11 @@ pub struct SignedCacheEntry {
 /// calls. Use [`derive_signing_keypair`] when a deterministic, reproducible
 /// keypair is required (e.g. reproducible builds / tests).
 pub fn generate_signing_keypair() -> (SigningKey, VerifyingKey) {
-    let mut rng = OsRng;
-    let signing_key = SigningKey::generate(&mut rng);
+    // What `SigningKey::generate` does: an Ed25519 secret key is 32 random
+    // bytes. The seed copy is wiped once the key holds it.
+    let mut seed = zeroize::Zeroizing::new([0u8; 32]);
+    OsRng.fill_bytes(seed.as_mut());
+    let signing_key = SigningKey::from_bytes(&seed);
     let verifying_key = signing_key.verifying_key();
     (signing_key, verifying_key)
 }

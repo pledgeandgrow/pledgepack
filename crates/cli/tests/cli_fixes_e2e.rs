@@ -737,7 +737,7 @@ fn offline_build_makes_no_network_request() {
 #[test]
 #[cfg(not(feature = "extras"))]
 fn side_features_are_not_in_the_default_binary() {
-    // ROADMAP goal 25: the playground, dashboard, visual regression, test
+    // ROADMAP goal 25: the playground, visual regression, test
     // runner and i18n are built only with `--features extras`; the default
     // binary names the feature instead of half-working.
     let t = tempfile::tempdir().unwrap();
@@ -750,7 +750,6 @@ fn side_features_are_not_in_the_default_binary() {
     write(r, "src/main.ts", "console.log(1);\n");
     for args in [
         &["test"][..],
-        &["dashboard"],
         &["playground"],
         &["test", "--visual"],
     ] {
@@ -771,6 +770,80 @@ fn side_features_are_not_in_the_default_binary() {
         out.contains("i18n is not built into this pledgepack binary"),
         "{out}"
     );
+}
+
+/// ROADMAP-2 goal 148: a build without an optional feature refuses the
+/// project that needs it and names the feature, instead of building
+/// something different from what was asked.
+#[test]
+#[cfg(not(feature = "sass"))]
+fn slim_build_names_the_sass_feature() {
+    let t = tempfile::tempdir().unwrap();
+    let r = t.path();
+    write(r, "pledge.json", r#"{"entry":["src/main.ts"],"outDir":"dist"}"#);
+    write(r, "src/main.ts", "import './a.scss';\n");
+    write(r, "src/a.scss", "$c: red;\nbody { color: $c; }\n");
+    let o = pledge(r, &["build"]);
+    let out = text(&o);
+    assert!(!o.status.success(), "{out}");
+    assert!(out.contains("Sass is not built into") && out.contains("--features sass"), "{out}");
+}
+
+#[test]
+#[cfg(not(feature = "images"))]
+fn slim_build_names_the_images_feature() {
+    let t = tempfile::tempdir().unwrap();
+    let r = t.path();
+    write(r, "pledge.json", r#"{"entry":["src/main.ts"],"outDir":"dist","image":{"enabled":true}}"#);
+    write(r, "src/main.ts", "console.log(1);\n");
+    let o = pledge(r, &["build"]);
+    let out = text(&o);
+    assert!(!o.status.success(), "{out}");
+    assert!(out.contains("image optimization is not built") && out.contains("--features images"), "{out}");
+}
+
+#[test]
+#[cfg(not(feature = "js-plugins"))]
+fn slim_build_names_the_js_plugins_feature() {
+    let t = tempfile::tempdir().unwrap();
+    let r = t.path();
+    write(r, "pledge.json", r#"{"entry":["src/main.ts"],"outDir":"dist","plugins":["plugins/p.js"]}"#);
+    write(r, "src/main.ts", "console.log(1);\n");
+    write(r, "plugins/p.js", "export default { name: 'p' };\n");
+    let o = pledge(r, &["build"]);
+    let out = text(&o);
+    assert!(!o.status.success(), "{out}");
+    assert!(out.contains("JS plugins are not built") && out.contains("--features js-plugins"), "{out}");
+}
+
+/// The remote cache only speeds builds up, so a slim build warns and
+/// builds without it.
+#[test]
+#[cfg(not(feature = "remote-cache"))]
+fn slim_build_warns_about_the_remote_cache_and_builds() {
+    let t = tempfile::tempdir().unwrap();
+    let r = t.path();
+    write(
+        r,
+        "pledge.json",
+        r#"{"entry":["src/main.ts"],"outDir":"dist","cache":{"remote":{"enabled":true,"endpoint":"https://cache.invalid","allowUnsigned":true}}}"#,
+    );
+    write(r, "src/main.ts", "console.log(1);\n");
+    let o = pledge(r, &["build"]);
+    let out = text(&o);
+    assert!(o.status.success(), "{out}");
+    assert!(out.contains("--features remote-cache"), "{out}");
+}
+
+/// The build telemetry dashboard was removed in 0.5.0: the command names
+/// the release instead of the parser's generic "unrecognized subcommand".
+#[test]
+fn removed_dashboard_command_says_so() {
+    let t = tempfile::tempdir().unwrap();
+    let o = pledge(t.path(), &["dashboard"]);
+    let out = text(&o);
+    assert_eq!(o.status.code(), Some(2), "{out}");
+    assert!(out.contains("`pledge dashboard`") && out.contains("removed in 0.5.0"), "{out}");
 }
 
 /// Every emitted `.js` file under `dir`, concatenated.

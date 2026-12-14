@@ -19,17 +19,17 @@ in CI when it is stale.
 |---|---|
 | Workspace crates | 13 |
 | Workspace dependencies (`[workspace.dependencies]`) | 68 |
-| Rust source files under `crates/` | 179 |
-| Non-blank Rust lines under `crates/` | 121079 |
-| `#[test]` / `#[tokio::test]` functions | 1413 |
-| Version | 0.6.0 |
+| Rust source files under `crates/` | 178 |
+| Non-blank Rust lines under `crates/` | 120054 |
+| `#[test]` / `#[tokio::test]` functions | 1395 |
+| Version | 0.5.0 |
 <!-- /generated:counts -->
 
-## Binary size (2026-12-11, Windows x86_64)
+## Binary size (2026-12-14, Windows x86_64)
 
 | Build | Size |
 |---|---|
-| `target/release/pledge.exe` (fat LTO, stripped) | 42.1 MB |
+| `target/release/pledge.exe`, default features (fat LTO, stripped) | 35.0 MB (was 41.8 MB) |
 | `target/debug/pledge.exe` (line-tables-only) | 91.3 MB (was 100.3 MB) |
 
 ## Known limitations

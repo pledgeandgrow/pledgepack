@@ -46,7 +46,7 @@ lightningcss = { workspace = true }
 base64 = { workspace = true }
 
 # Image processing (decode, resize, encode)
-image = { workspace = true }
+image = { workspace = true, optional = true }
 
 # Cache (function-level incremental cache with disk persistence)
 pledgepack-cache = { path = "../cache" }
@@ -64,12 +64,10 @@ pledgepack-native-sys = { path = "../../native-sys" }
 
 # Compression (gzip + brotli)
 flate2 = "1"
-brotli = "7"
+brotli = "8"
 
 # Serialization for module graph persistence
 bincode = { workspace = true }
-
-# Date/time formatting for telemetry dashboard (#101)
 
 # Fast glob pattern matching
 globset = { workspace = true }
@@ -99,7 +97,7 @@ humansize = { workspace = true }
 schemars = { workspace = true }
 
 # Pure Rust Sass/SCSS compiler
-grass = { workspace = true }
+grass = { workspace = true, optional = true }
 
 # TOML parsing
 toml = { workspace = true }
@@ -118,6 +116,11 @@ default = []
 # ROADMAP goal 25: locale-aware bundling and key extraction are optional
 # (enabled by the CLI's `extras` feature).
 i18n = []
+# ROADMAP-2 goal 148: heavy features outside the default binary. A build
+# without one refuses the config or file that needs it with a message
+# naming the feature.
+images = ["dep:image"]
+sass = ["dep:grass"]
 
 [dev-dependencies]
 tempfile = { workspace = true }

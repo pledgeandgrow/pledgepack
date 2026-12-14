@@ -137,6 +137,9 @@ export const sprite = `{}`;"#,
         });
     }
 
+    // Without the `images` feature an enabled `image` config is refused at
+    // load (`PledgeConfig::validate_raw`), so images are plain assets.
+    #[cfg(feature = "images")]
     if is_production
         && config.image.enabled
         && !is_inline
