@@ -371,6 +371,11 @@ jobs:
       - name: Check that the MSRV in Cargo.toml matches this job
         run: grep -q '^rust-version = "1.95"$' Cargo.toml
 
+      - name: Install Zig (pinned, sha256-verified; goal 178)
+        # native-sys's build script runs `zig build`, even under cargo check.
+        shell: bash
+        run: scripts/install-zig.sh
+
       - name: cargo check on the MSRV toolchain
         # RUSTUP_TOOLCHAIN wins over rust-toolchain.toml's `stable` channel.
         env:
@@ -567,15 +572,18 @@ jobs:
           tool: cargo-fuzz
 
       - name: Build fuzz targets
+        # cargo-fuzz defaults --target to the triple it was itself built
+        # for; the prebuilt binary is musl, which has no sanitizer support
+        # (and no nightly std installed here), so name the host triple.
         working-directory: fuzz
-        run: cargo +nightly fuzz build
+        run: cargo +nightly fuzz build --target x86_64-unknown-linux-gnu
 
       - name: Smoke-run each fuzz target (30s)
         working-directory: fuzz
         run: |
           for t in $(cargo +nightly fuzz list); do
             echo "== fuzzing $t =="
-            cargo +nightly fuzz run "$t" -- -max_total_time=30
+            cargo +nightly fuzz run --target x86_64-unknown-linux-gnu "$t" -- -max_total_time=30
           done
 
   # ── npm package dry-run (verify package.json is valid) ────────────────

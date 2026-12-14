@@ -72,6 +72,9 @@ globalThis.document = {
   getElementById: () => ({ set textContent(v) { console.log('DOM:', v); } }),
   querySelector: () => null,
 };
+// Browsers expose Web Crypto as a global; Node only does from v19, and the
+// engines floor is 18 (the clean-container job runs Node 18).
+if (!globalThis.crypto) globalThis.crypto = (await import('node:crypto')).webcrypto;
 try { eval(readFileSync(join(dir, '__pp_manifest.js'), 'utf8')); } catch {}
 if (globalThis.__pp && __pp.chunks) {
   for (const k of Object.keys(__pp.chunks)) {

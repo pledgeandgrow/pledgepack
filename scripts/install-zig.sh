@@ -59,7 +59,12 @@ mkdir -p "$dest"
 curl --proto '=https' --tlsv1.2 -fsSL -o "$dest/$file" "https://ziglang.org/download/$version/$file"
 verify "$dest/$file" "$key"
 case "$file" in
-  *.zip) unzip -q -o "$dest/$file" -d "$dest" ;;
+  *.zip)
+    # Windows runners' Git Bash ships no unzip; 7-Zip is preinstalled there.
+    if command -v unzip >/dev/null 2>&1; then unzip -q -o "$dest/$file" -d "$dest"
+    elif command -v 7z >/dev/null 2>&1; then 7z x -y -bd -o"$dest" "$dest/$file" >/dev/null
+    else powershell.exe -NoProfile -Command "Expand-Archive -Force -LiteralPath '$dest/$file' -DestinationPath '$dest'"
+    fi ;;
   *) tar -xJf "$dest/$file" -C "$dest" ;;
 esac
 bin="$dest/${file%.tar.xz}"

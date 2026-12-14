@@ -37,7 +37,7 @@ User installs pledgestack (framework)
 ```
 
 > **Note (2026-12-12):** contract v3
-> ([../../CONTRACT-V3.md](../../CONTRACT-V3.md)) makes 0.6.0 the version
+> (`CONTRACT-V3.md` in the parent `pledgestack/` workspace) makes 0.6.0 the version
 > pledgejs requires (policy v2, manifest v3, diagnostics v2). A v1 policy
 > still builds exactly as 0.5.0 did. Unpublished: pledgejs tests against
 > the handoff binary through `PLEDGEPACK_BINARY`.

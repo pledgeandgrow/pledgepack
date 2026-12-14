@@ -4,7 +4,7 @@
 > missing `docs/ROADMAP.md`, and 41 files cite a missing
 > `PRODUCTION-READINESS-100.md`. This file replaces both. Direction:
 > PledgePack is the build engine of PledgeStack
-> ([../pledgejs/VISION.md](../pledgejs/VISION.md)). Security goal register
+> (`VISION.md` in the pledgejs repository). Security goal register
 > (goal IDs cited in code): [docs/SECURITY-100.md](docs/SECURITY-100.md).
 > Next goals (101–200): [ROADMAP-2.md](ROADMAP-2.md).
 >
