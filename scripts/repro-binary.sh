@@ -81,6 +81,10 @@ build_copy() {
     export REPRO_SRC_DIR="$dir" REPRO_CARGO_HOME="$CARGO_HOME_DIR" REPRO_RUSTUP_HOME="$RUSTUP_HOME_DIR"
     local prefix_map="-ffile-prefix-map=$dir=/build/pledgepack -ffile-prefix-map=$CARGO_HOME_DIR=/cargo"
     export CFLAGS="${CFLAGS:-} $prefix_map" CXXFLAGS="${CXXFLAGS:-} $prefix_map"
+    # The native library the way release.yml builds it. Left to
+    # native-sys's build script, `zig build` runs in Debug mode, whose
+    # self-hosted backend does not give byte-identical code across runs.
+    "${ZIG_EXECUTABLE:-zig}" build -Doptimize=ReleaseFast
     cargo build "${ARGS[@]}"
   )
 }

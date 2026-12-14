@@ -190,8 +190,13 @@ impl axum::serve::Listener for UnixSocketListener {
 #[cfg(unix)]
 fn peer_uid_matches(stream: &tokio::net::UnixStream) -> bool {
     use std::os::unix::io::AsRawFd;
-    let fd = stream.as_raw_fd();
-    #[cfg(target_os = "linux")]
+    peer_uid(stream.as_raw_fd()).is_some_and(|uid| uid == unsafe { libc::geteuid() })
+}
+
+/// The effective uid of the process on the other end of `fd`, or `None`
+/// when the platform call fails.
+#[cfg(target_os = "linux")]
+fn peer_uid(fd: std::os::unix::io::RawFd) -> Option<libc::uid_t> {
     unsafe {
         let mut cred: libc::ucred = std::mem::zeroed();
         let mut len = std::mem::size_of::<libc::ucred>() as libc::socklen_t;
@@ -203,18 +208,21 @@ fn peer_uid_matches(stream: &tokio::net::UnixStream) -> bool {
             &mut len,
         ) != 0
         {
-            return false;
+            return None;
         }
-        return cred.uid == libc::geteuid();
+        Some(cred.uid)
     }
-    #[cfg(not(target_os = "linux"))]
+}
+
+#[cfg(all(unix, not(target_os = "linux")))]
+fn peer_uid(fd: std::os::unix::io::RawFd) -> Option<libc::uid_t> {
     unsafe {
         let mut uid: libc::uid_t = 0;
         let mut gid: libc::gid_t = 0;
         if libc::getpeereid(fd, &mut uid, &mut gid) != 0 {
-            return false;
+            return None;
         }
-        return uid == libc::geteuid();
+        Some(uid)
     }
 }
 

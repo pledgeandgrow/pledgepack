@@ -800,7 +800,7 @@ fn watch_macos(
 
     info!(
         "Native macOS FSEvents watcher started on {}",
-        pledgepack_core::display_path(&root)
+        pledgepack_core::display_path(root)
     );
 
     let mut debounce_path: Option<PathBuf> = None;

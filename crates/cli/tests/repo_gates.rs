@@ -224,7 +224,11 @@ fn reproducible_binary_job_builds_twice_and_compares() {
     // Two copies at different paths, remapped, with a fixed epoch, compared.
     for needle in [
         "git -C \"$ROOT\" archive",
-        "--remap-path-prefix=$dir=",
+        // Remapped by a rustc wrapper, not RUSTFLAGS (cargo would hash the
+        // per-copy paths into -C metadata).
+        "RUSTC_WRAPPER=\"$WRAPPER\"",
+        "--remap-path-prefix=$REPRO_SRC_DIR=",
+        "REPRO_SRC_DIR=\"$dir\"",
         "SOURCE_DATE_EPOCH",
         "build_copy \"$A\"",
         "build_copy \"$B\"",
@@ -588,7 +592,7 @@ fn setup_job_runs_in_a_clean_container() {
     if let Some(o) = bash(&["scripts/setup", "--check"], "pledgepack setup") {
         let out = String::from_utf8_lossy(&o.stdout);
         assert!(
-            out.contains(&format!("wants: rust >= {msrv}, zig {zig}, node >= 18")),
+            out.contains(&format!("wants: rust >= {msrv}, zig {zig}, node >= 20.19")),
             "{out}"
         );
     }

@@ -74,7 +74,7 @@ allow-wildcard-paths = true
 #
 # Root causes, grouped:
 #
-# (A) wasmtime 48.0.2's own vendored toolchain (cranelift / wasm-tools)
+# (A) wasmtime 48.0.11's own vendored toolchain (cranelift / wasm-tools)
 #     pins a newer sibling of a crate this workspace's other dependents
 #     (backtrace/miette, etc.) haven't caught up to yet. Re-check the exact
 #     versions on every wasmtime bump — they drift with each release.
@@ -89,7 +89,7 @@ name = "object"
 version = "0.37.3"
 [[bans.skip]]
 name = "wasm-encoder"
-version = "0.254.0"
+version = "0.254.2"
 [[bans.skip]]
 name = "wast"
 version = "35.0.2"

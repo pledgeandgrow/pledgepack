@@ -845,7 +845,11 @@ jobs:
         run: |
           apt-get update
           DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
-            ca-certificates curl git xz-utils build-essential pkg-config nodejs
+            ca-certificates curl git xz-utils build-essential pkg-config
+      - name: Node (Ubuntu 24.04 ships 18; setup wants >= 20.19)
+        uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5
+        with:
+          node-version: "20"
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
       - name: scripts/setup (installs Rust and Zig)
         run: bash scripts/setup

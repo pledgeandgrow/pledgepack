@@ -13,8 +13,11 @@
 #          rustfmt and the wasm32-wasip2 target the plugin tests use
 #   Zig    exactly the version pinned in toolchain/zig.sha256, installed by
 #          scripts/install-zig.sh (sha256-verified)
-#   Node   >= the `engines.node` floor in package.json (needed by the
-#          browser, contract and bench scripts; never installed by setup)
+#   Node   >= the `engines.node` floor in package.json and >= 20.19 (the
+#          test suite runs emitted ES modules with no "type": "module"
+#          package.json around them, which needs module syntax detection,
+#          on by default from Node 20.19; also used by the browser,
+#          contract and bench scripts; never installed by setup)
 #   C toolchain, git, bash: reported, never installed
 # On Windows it also warns about the two local build failures documented in
 # CONTRIBUTING.md: Git's link.exe shadowing MSVC's, and a commit limit too
@@ -52,6 +55,9 @@ esac
 MSRV=$(sed -n 's/^rust-version = "\([0-9.]*\)"$/\1/p' "$ROOT/Cargo.toml" | head -1)
 ZIG_WANT=$(sed -n 's/^ZIG_VERSION \([0-9.]*\).*/\1/p' "$ROOT/toolchain/zig.sha256" | head -1)
 NODE_MIN=$(sed -n 's/.*"node": ">=\([0-9.]*\)".*/\1/p' "$ROOT/package.json" | head -1)
+# The tests' own floor (see the header); the higher of the two applies.
+NODE_TESTS_MIN=20.19
+if [ -n "$NODE_MIN" ] && ver_ge "$NODE_TESTS_MIN" "$NODE_MIN"; then NODE_MIN=$NODE_TESTS_MIN; fi
 
 if [ -z "$MSRV" ] || [ -z "$ZIG_WANT" ] || [ -z "$NODE_MIN" ]; then
   echo "setup: cannot read the pinned versions under $ROOT (run scripts/setup from a checkout)" >&2
