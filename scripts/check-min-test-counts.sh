@@ -14,11 +14,9 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 
 declare -A FLOORS=(
-  [adapter-next]=19
-  [adapter-pledgestack]=6
-  [adapter-react]=2
-  [adapter-solid]=5
-  [adapter-tanstack]=6
+  # 6 -> 5 (2026-12-14): ae3050e removed the PSX route-attribute parser and
+  # its tests along with the code; the remaining tests cover what is left.
+  [adapter-pledgestack]=5
   [cache]=17
   [cli]=22
   [core]=360

@@ -494,5 +494,5 @@ Legend: `[ ]` open · `[~]` partial · `[x]` done.
 
 Each goal should land with: implementation + a named adversarial/regression
 test + doc update. When a goal completes, flip `[ ]` → `[x]` and reference the
-PR. The scorecard generator (`scripts/generate-scorecard.sh`) can be extended
-to count this file's checkboxes if we want the CI scorecard to track it.
+PR. The generated counts live in [STATUS.md](STATUS.md); the readiness review
+is [READINESS-1.0.md](READINESS-1.0.md).

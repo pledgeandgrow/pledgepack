@@ -11,7 +11,9 @@ here="$(cd "$(dirname "$0")/.." && pwd)"
 pins="$here/toolchain/zig.sha256"
 
 sha256() {
-  if command -v sha256sum >/dev/null 2>&1; then sha256sum "$1" | cut -d' ' -f1
+  # Git Bash's sha256sum prefixes the hash with `\` when the path holds a
+  # backslash (Windows temp dirs); strip it so the pin comparison works.
+  if command -v sha256sum >/dev/null 2>&1; then sha256sum "$1" | cut -d' ' -f1 | tr -d '\\'
   else shasum -a 256 "$1" | cut -d' ' -f1; fi
 }
 

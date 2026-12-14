@@ -377,26 +377,6 @@ jobs:
           RUSTUP_TOOLCHAIN: "1.95"
         run: cargo check --workspace --all-targets --locked
 
-  # ── Production-readiness scorecard (goal 100) ──────────────────────────
-  scorecard:
-    name: Production-readiness scorecard
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
-
-      - name: Generate scorecard
-        run: bash scripts/generate-scorecard.sh --out scorecard.md
-
-      - name: Print scorecard
-        run: cat scorecard.md
-
-      - name: Upload scorecard
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
-        with:
-          name: production-readiness-scorecard
-          path: scorecard.md
-          retention-days: 90
-
   # ── Cross-compile verification (no test, just build) ──────────────────
   cross-compile:
     name: Cross-compile (${{ matrix.target }})
