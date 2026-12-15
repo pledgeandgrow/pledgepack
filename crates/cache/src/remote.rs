@@ -359,7 +359,7 @@ impl RemoteCache {
                 );
             }
 
-            let client = if enabled {
+            if enabled {
                 let builder = reqwest::blocking::Client::builder();
                 let builder = match pinned_tls
                     .map(Ok)
@@ -403,8 +403,7 @@ impl RemoteCache {
                 }
             } else {
                 None
-            };
-            client
+            }
         };
         let enabled = enabled && client.is_some();
         Self {

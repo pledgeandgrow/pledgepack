@@ -614,6 +614,19 @@ pub struct BuildConfig {
     #[serde(default)]
     pub target: Option<String>,
 
+    /// Scope-hoist ES modules in production builds (default: false,
+    /// ROADMAP goal 61). An ES module that exactly one module of the same
+    /// chunk imports, through static imports only, is folded into that
+    /// importer's record: its top-level names are renamed apart and its
+    /// imports become direct references, instead of one `__pp.def` record
+    /// per module. Entry points, `import()` targets, CommonJS, `export *`,
+    /// namespace imports, top-level `await` and `eval` keep their own
+    /// record, as do folds that would change evaluation order.
+    /// Left out of the serialized config when off, so the config hash of
+    /// builds that do not use it is unchanged.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub scope_hoist: bool,
+
     /// Enable TypeScript legacy ("experimental") decorators (default: false)
     /// Mirrors tsconfig `compilerOptions.experimentalDecorators`; also
     /// auto-detected from tsconfig.json when not enabled here.
@@ -730,6 +743,7 @@ impl Default for BuildConfig {
             wasm_simd: "auto".to_string(),
             parallel: None,
             target: None,
+            scope_hoist: false,
             experimental_decorators: false,
             emit_decorator_metadata: false,
         }

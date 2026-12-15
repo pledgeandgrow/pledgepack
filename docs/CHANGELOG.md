@@ -10,9 +10,11 @@ Development history of the Pledge build system enhancements.
 - Dev server: `GET /__pledge_ssr/<path>` returns a project module transformed for Node (the build's TypeScript/JSX transform with a Node target, no Fast Refresh; `?jsx=` sets the JSX import source). PledgeStack's `pledge dev` renders pages with it instead of esbuild (pledgejs ROADMAP-2 goal 109). Same token, path and deny-list checks as other module requests; `node_modules` is refused.
 - Syntax lowering ships its own helpers: chunks that use class fields, private members, async generators and other lowered syntax get the `@oxc-project/runtime` helpers embedded, so apps no longer install that package (goal 128).
 - `"target": "node"` builds lower syntax to the oldest Node version `engines.node` allows, as PledgeStack server builds already did (goal 120).
+- `build.scopeHoist` (opt-in, default off): an ES module imported by exactly one module of its chunk, through static imports only, is folded into that importer's record. Its top-level names are renamed apart and its imports become direct references, so a chunk carries fewer `__pp.def` records and the minifier can work across the folded modules. Entry points, `import()` targets, CommonJS, `export *`, namespace imports, top-level `await` and `eval` keep their own record, as does any fold that would change evaluation order. Source maps stay accurate. The conformance suite runs every case with hoisting on and off against Node (goal 61).
 
 ### Fixed
 - `new X()` where `X` is a default import of a CommonJS package (`events`) constructed the module registry's accessor instead of `X`.
+- A minified module with an anonymous `export default function () {}` or `export default class {}` followed by another statement built into a syntax error (`exports.default=function(){…}console.log(…)`).
 - The cache's atomic write retries a refused Windows rename for about 2 s instead of 100 ms.
 - CI on main: formatting, the sha2 0.11 hex digest in `repo_gates`, the contract-v3 golden manifest version, three clippy lints, the removed `dashboard` command still in the JSON envelope schema, unused `extras` dependencies, a test fixture that called a name a re-export does not bind, and the cross-OS golden digest and STATUS counts after the 0.5.0 version bump.
 

@@ -29,7 +29,7 @@ see commit `2fa4aa1` and earlier); current goal IDs are this file and
 | Goals | 62 done, 21 partial, 17 open |
 
 Open problems that matter most: output is still the `__pp` module
-registry, not scope-hoisted ESM (61); no published benchmarks (66); cache
+registry; scope hoisting is opt-in and partial (61); no published benchmarks (66); cache
 integrity section E (56–60) untouched; release-pipeline goals need a real
 release to prove.
 
@@ -114,7 +114,7 @@ These are the PledgePack halves of PledgeStack's secure-core goals.
 
 ## F. Output quality and performance (61–68)
 
-61. [ ] **Scope-hoisted ESM output.** Replace the `__pp.def/__pp.req` registry for production builds. — Not started (2026-12-13): not attempted in the output-roadmap pass. A safe version needs per-chunk renaming of every top-level binding, live-binding rewrites for cycles and `export let`, and a CommonJS fallback (React and most npm packages stay registry-wrapped), behind an opt-in policy key with conformance tests that run the registry and hoisted builds of the existing fixtures (`conformance_e2e`, the real-package fixtures) side by side. The default output and Contract v3 keep the registry.
+61. [~] **Scope-hoisted ESM output.** Replace the `__pp.def/__pp.req` registry for production builds. — Opt-in `build.scopeHoist` (2026-12-15, `crates/core/src/hoist.rs`). An ES module that exactly one module of its chunk imports, through static imports only, folds into that importer's record. Its top-level bindings get names no member uses, and imports of it become direct references to the same variables, so bindings stay live. The registry stays for CommonJS, entries, `import()` targets, `export *` and namespace imports, top-level `await`, `eval`, cycles, and any fold that would move a module body across an import ESM evaluates later (inert bodies excepted) or across an async import. Source maps are composed through the renaming. The conformance cases (cycles, TLA, CJS interop, a hoisting corpus, a limits corpus), the contract-v3 app, the real-package fixtures and the source-map accuracy test run with hoisting on and off. Tests: `scope_hoisting_matches_node_and_folds_modules`, `scope_hoisting_keeps_records_where_semantics_need_them`, `v3_chunks_execute_in_node_with_scope_hoisting`, `real_packages_run_the_same_with_scope_hoisting`, `source_maps_stay_accurate_with_scope_hoisting`, `hoist::tests`. Open: hoisting is off by default; a module shared by two importers, and chunks themselves, still link through the registry, so the output is not runtime-free ESM. Turning it on by default needs measurements on real apps.
 62. [x] **Tree-shaking measurement.** Fixtures with known dead code; output size asserted. — Done: a fixture with an unused barrel member, a pure module behind it, an unused export and a dead branch emits within 200 bytes of the same app with the dead code deleted (1989 vs 1893 bytes), and no dead marker survives (`tree_shaking_fixture_output_size_matches_the_live_code_only_build`).
 63. [x] **Chunking strategy.** Shared-chunk splitting for multi-island dashboard pages, with a JS budget report per route. — `v3_multi_island_dashboard_splits_shared_chunks_and_reports_route_js`: three islands on one page share chunk code emitted once, with per-route preload lists and `js_transfer` equal to the preloaded bytes.
 64. [x] **Per-route JS budget enforcement.** Fail or warn when a route exceeds its budget (PledgeStack islands). — PP-BUD-001 (error in strict, warning in standard). Test: `js_budget_is_error_in_strict_and_warning_in_standard`.

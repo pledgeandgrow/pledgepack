@@ -1273,11 +1273,14 @@ where
                                     Out::Drop
                                 }
                             }
+                            // An anonymous declaration becomes an expression
+                            // statement: it needs its `;`, as minified code
+                            // can continue on the same line.
                             None => {
                                 if default_dead {
                                     Out::Drop
                                 } else {
-                                    Out::wrap("exports.default=", "")
+                                    Out::wrap("exports.default=", ";")
                                 }
                             }
                         },
@@ -1307,11 +1310,14 @@ where
                                     Out::Drop
                                 }
                             }
+                            // An anonymous declaration becomes an expression
+                            // statement: it needs its `;`, as minified code
+                            // can continue on the same line.
                             None => {
                                 if default_dead {
                                     Out::Drop
                                 } else {
-                                    Out::wrap("exports.default=", "")
+                                    Out::wrap("exports.default=", ";")
                                 }
                             }
                         },
@@ -2040,6 +2046,19 @@ mod tests {
             |_, _| true,
             None,
         )
+    }
+
+    #[test]
+    fn anonymous_default_declarations_end_their_statement() {
+        // Minified modules continue on the same line (found by goal 61's
+        // conformance corpus).
+        for src in [
+            "export default function(t){return t}console.log(1)",
+            "export default class{}console.log(1)",
+        ] {
+            let body = wrap_module("m", &lower(src).body, false);
+            assert!(chunk_syntax_errors(&body, "m.js").is_empty(), "{body}");
+        }
     }
 
     fn lower_keep(src: &str, keep: &[&str]) -> Lowered {

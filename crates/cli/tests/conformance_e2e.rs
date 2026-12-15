@@ -103,12 +103,14 @@ fn built_output(dir: &Path, mode: &str) -> String {
     let out = dir.join(format!("dist-{mode}"));
     let _ = std::fs::remove_dir_all(&out);
     let cfg = dir.join(format!("pledge.{mode}.json"));
-    let minify = mode != "unminified";
+    let minify = !mode.ends_with("unminified");
     let keep_names = mode == "keepnames";
+    // Goal 61: `hoisted` / `hoisted-unminified` turn on scope hoisting.
+    let hoist = mode.starts_with("hoisted");
     std::fs::write(
         &cfg,
         format!(
-            r#"{{"entry":["src/main.js"],"outDir":"dist-{mode}","optimize":{{"minify":{minify},"keepNames":{keep_names}}},"cache":{{"enabled":false}},"security":{{"sri":false}}}}"#
+            r#"{{"entry":["src/main.js"],"outDir":"dist-{mode}","optimize":{{"minify":{minify},"keepNames":{keep_names}}},"build":{{"scopeHoist":{hoist}}},"cache":{{"enabled":false}},"security":{{"sri":false}}}}"#
         ),
     )
     .unwrap();
@@ -159,7 +161,11 @@ fn case(files: &[(&str, &str)]) -> tempfile::TempDir {
 
 /// Node output == production build output == development build output.
 fn assert_conforms(name: &str, files: &[(&str, &str)]) {
-    assert_conforms_in(name, files, &["production", "unminified"]);
+    assert_conforms_in(
+        name,
+        files,
+        &["production", "unminified", "hoisted", "hoisted-unminified"],
+    );
 }
 
 /// [`assert_conforms`] in the given build modes (`production`,
@@ -480,4 +486,153 @@ fn require_pruning_never_drops_a_live_dependency() {
     if let Err(e) = result {
         panic!("{e}");
     }
+}
+
+// ── Goal 61: scope hoisting ──────────────────────────────────────────────
+
+/// `__pp.def(` records in a build's chunks.
+fn records_in(out: &Path) -> usize {
+    std::fs::read_dir(out)
+        .unwrap()
+        .filter_map(Result::ok)
+        .filter(|e| e.path().extension().is_some_and(|x| x == "js"))
+        .map(|e| {
+            std::fs::read_to_string(e.path())
+                .unwrap()
+                .matches("__pp.def(")
+                .count()
+        })
+        .sum()
+}
+
+#[test]
+fn scope_hoisting_matches_node_and_folds_modules() {
+    if !node_available() {
+        skip_e2e!("node not on PATH — skipping");
+        return;
+    }
+    let files: &[(&str, &str)] = &[
+        (
+            "src/main.js",
+            r#"import { total, bump, count, Shape } from './math.js';
+import greet, { NAME as who } from './greet.js';
+import { tag } from './tags.js';
+import * as ns from './ns.js';
+import './side.js';
+console.log('main', total([1, 2, 3]), greet(who), tag`a${1}b`);
+bump(); bump();
+console.log('live binding', count, new Shape(2).area(), Shape.unit().area());
+const { x, y = 'dflt' } = { x: 'X' };
+console.log('shorthand', JSON.stringify({ x, y, who }), ns.kind, Object.keys(ns).join());
+console.log('globals', typeof document, typeof window === 'undefined');
+"#,
+        ),
+        (
+            "src/math.js",
+            r#"import { sum as add } from './util.js';
+export { scale } from './util.js';
+const local = 'math-local';
+export let count = 0;
+export function bump() { count += 1; }
+export const total = (xs) => xs.reduce((a, b) => add(a, b), 0);
+export class Shape { constructor(s) { this.s = s; } area() { return this.s * this.s; } static unit() { return new Shape(1); } }
+console.log('math eval', local);
+"#,
+        ),
+        (
+            "src/util.js",
+            "console.log('util eval');\nexport function sum(a, b) { return a + b; }\nexport const scale = 2;\nconst local = 'util-local';\nexport { local as utilLocal };\n",
+        ),
+        (
+            "src/greet.js",
+            "import { scale } from './math.js';\nexport const NAME = 'world';\nexport default function (n) { return 'hello ' + n + ' x' + scale; }\nconsole.log('greet eval');\n",
+        ),
+        (
+            "src/tags.js",
+            "export const tag = (s, ...v) => s.raw.join('|') + v.join(',');\n",
+        ),
+        (
+            "src/ns.js",
+            "export const kind = 'namespace';\nexport const other = 1;\n",
+        ),
+        (
+            "src/side.js",
+            "import { shared } from './shared.js';\nconsole.log('side', shared);\n",
+        ),
+        (
+            "src/shared.js",
+            "console.log('shared eval');\nexport const shared = 'S';\n",
+        ),
+    ];
+    assert_conforms("hoist-corpus", files);
+
+    // The hoisted build folds most modules into the entry's record.
+    let t = case(files);
+    built_output(t.path(), "production");
+    built_output(t.path(), "hoisted");
+    let plain = records_in(&t.path().join("dist-production"));
+    let hoisted = records_in(&t.path().join("dist-hoisted"));
+    assert!(
+        hoisted + 4 <= plain,
+        "scope hoisting folded too little: {hoisted} records vs {plain}"
+    );
+}
+
+#[test]
+fn scope_hoisting_keeps_records_where_semantics_need_them() {
+    if !node_available() {
+        skip_e2e!("node not on PATH — skipping");
+        return;
+    }
+    // Shared modules, namespace imports, `export *`, dynamic import,
+    // CommonJS, top-level await and evaluation order around imports that
+    // cannot be folded.
+    assert_conforms(
+        "hoist-limits",
+        &[
+            (
+                "src/main.js",
+                r#"import { a } from './a.js';
+import { b } from './b.js';
+import * as star from './star.js';
+import cjs from './c.cjs';
+import { late } from './order.js';
+console.log('main', a, b, star.s1, star.s2, cjs.v, late);
+const lazy = await import('./lazy.js');
+console.log('lazy', lazy.value);
+"#,
+            ),
+            (
+                "src/a.js",
+                "import { common } from './common.js';\nexport const a = 'a+' + common;\n",
+            ),
+            (
+                "src/b.js",
+                "import { common } from './common.js';\nexport const b = 'b+' + common;\n",
+            ),
+            (
+                "src/common.js",
+                "console.log('common eval');\nexport const common = 'C';\n",
+            ),
+            (
+                "src/star.js",
+                "export * from './s1.js';\nexport const s2 = 's2';\n",
+            ),
+            ("src/s1.js", "export const s1 = 's1';\n"),
+            ("src/c.cjs", "exports.v = 'cjs';\n"),
+            (
+                "src/order.js",
+                "import './first.js';\nimport { ext } from './ext.cjs';\nconsole.log('order eval', ext);\nexport const late = 'late';\n",
+            ),
+            ("src/first.js", "console.log('first eval');\n"),
+            (
+                "src/ext.cjs",
+                "console.log('ext eval');\nexports.ext = 'E';\n",
+            ),
+            (
+                "src/lazy.js",
+                "import { common } from './common.js';\nexport const value = 'lazy+' + common;\n",
+            ),
+        ],
+    );
 }

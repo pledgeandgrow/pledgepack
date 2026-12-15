@@ -19,7 +19,7 @@ IDs: `R1-n` is ROADMAP.md, `R2-n` ROADMAP-2.md, `S-n` SECURITY-100.md.
 
 | Register | Done | Partial | Open |
 |---|---|---|---|
-| ROADMAP.md | 88 | 11 | 1 |
+| ROADMAP.md | 88 | 12 | 0 |
 | ROADMAP-2.md | 77 | 13 | 10 |
 | SECURITY-100.md | 92 | 8 | 0 |
 | pledgejs ROADMAP.md (read-only snapshot) | 89 | 11 | 0 |
@@ -94,7 +94,7 @@ behaviour; each needs something this repository cannot do on its own.
 
 | ID | Goal | State | Waits for | Decision needed |
 |---|---|---|---|---|
-| R1-61 | Scope-hoisted ESM output | [ ] | implementation | whether 1.0 needs it or ships the `__pp` registry |
+| R1-61 | Scope-hoisted ESM output | [~] | measurement | opt-in `build.scopeHoist` folds single-importer ES modules; whether to turn it on by default, and whether 1.0 needs runtime-free ESM |
 | R2-112 | Remove the dead path | [ ] | coverage report of emit modes | none |
 | R2-119 | Fast server rebuilds in dev | [ ] | implementation | none |
 | R2-120 | Node target versions | [ ] | implementation | none |

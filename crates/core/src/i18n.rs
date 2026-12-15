@@ -163,11 +163,7 @@ pub fn is_locale_message_file(path: &str, config: &I18nConfig) -> bool {
     }
 
     // Also check if the path contains the pattern base
-    if path_normalized.contains(&pattern_base.replace("./", "")) {
-        return true;
-    }
-
-    false
+    path_normalized.contains(&pattern_base.replace("./", ""))
 }
 
 // ─── Compile-time i18n key extraction (#13) ──────────────────────────────

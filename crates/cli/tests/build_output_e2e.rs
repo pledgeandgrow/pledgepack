@@ -1048,6 +1048,47 @@ fn browser_field_and_side_effects_hold_on_real_packages() {
     }
 }
 
+#[test]
+fn real_packages_run_the_same_with_scope_hoisting() {
+    // Goal 61: nanoid (ESM, several modules), picocolors (CommonJS) and
+    // debug (CommonJS) with `build.scopeHoist`.
+    if !node_available() {
+        skip_e2e!("node not on PATH — skipping");
+        return;
+    }
+    let t = tempfile::tempdir().unwrap();
+    let r = t.path();
+    scaffold(r);
+    write(
+        r,
+        "pledge.config.ts",
+        "export default {\n  entry: ['src/index.ts'],\n  outDir: '.pledge',\n  build: { scopeHoist: true },\n};\n",
+    );
+    install_real_packages(r);
+    write(
+        r,
+        "src/util.ts",
+        "export const pad = (s: string) => '[' + s + ']';\n",
+    );
+    write(
+        r,
+        "src/index.ts",
+        "import { nanoid, customAlphabet } from 'nanoid';\nimport pc from 'picocolors';\nimport createDebug from 'debug';\nimport { pad } from './util';\nconst log = createDebug('app');\nconsole.log('OUT', nanoid(12).length, customAlphabet('ab', 5)().length, pc.red('plain'), typeof log, pad('x'));\n",
+    );
+    let run = build_and_run(r, "entry");
+    assert!(run.contains("OUT 12 5 plain function [x]"), "{run}");
+    let js = built_js(&r.join(".pledge"));
+    let records: Vec<&str> = js
+        .match_indices("__pp.def(\"")
+        .map(|(i, _)| &js[i..(i + 40).min(js.len())])
+        .collect();
+    assert!(
+        !records.iter().any(|r| r.contains("util")),
+        "the local module was not folded: {records:?}"
+    );
+    assert!(records.iter().any(|r| r.contains("index")), "{records:?}");
+}
+
 // ── ROADMAP-2 goal 155: packages esbuild bundles and pledgepack did not ──
 
 /// Write a `node_modules/<name>` package: `package.json` plus files.

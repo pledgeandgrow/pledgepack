@@ -305,6 +305,15 @@ fn chunk_stem(file: &str) -> &str {
     }
 }
 
+/// Which modules of a chunk are folded into another (ROADMAP goal 61):
+/// `folded` get no record of their own; each `roots` entry is a record
+/// whose code is the combined tree (member module ids in member order).
+#[derive(Default)]
+struct HoistPlan {
+    folded: HashSet<ModuleId>,
+    roots: HashMap<ModuleId, (crate::hoist::Combined, Vec<ModuleId>)>,
+}
+
 /// The rendered body of one chunk: lowered JS content, extracted CSS, and
 /// `(line, module source map)` section offsets for the merged chunk map.
 struct RenderedChunk {
@@ -2821,7 +2830,308 @@ document.addEventListener("click", function(e) {
             crate::bundle::RUNTIME_PRELUDE,
             false,
             None,
+            &HashSet::new(),
         )
+    }
+
+    /// Goal 61: decide which modules of `chunk` fold into their importer
+    /// and build each tree's combined code. A module folds when it is a
+    /// JS module of this chunk that [`crate::hoist::analyze`] does not rule
+    /// out, is no entry point (`extra_roots` adds the caller's), no
+    /// `import()` target and no tree-shaken stub, and exactly one module
+    /// of the build imports it: one of this chunk, only through static
+    /// declarations, under the same Node interop. A fold that would run a
+    /// module's body before an import of its tree that ESM runs earlier is
+    /// undone, as is every tree [`crate::hoist::combine`] refuses.
+    #[allow(clippy::too_many_arguments)]
+    fn plan_hoisting(
+        &self,
+        chunk: &EmitChunk,
+        module_keys: &HashMap<ModuleId, String>,
+        res_memo: &mut HashMap<(String, PathBuf), Resolution>,
+        runner: Option<&HookRunner<'_>>,
+        asset_dir: Option<&Path>,
+        extra_roots: &HashSet<ModuleId>,
+        async_keys: &HashSet<String>,
+    ) -> HoistPlan {
+        struct Cand {
+            facts: crate::hoist::Facts,
+            /// Static specifier → target (None: external/unresolved).
+            deps: Vec<(String, Option<ModuleId>)>,
+            /// Targets of pinned specifiers.
+            pinned: HashSet<ModuleId>,
+        }
+        let mut inert: HashSet<ModuleId> = HashSet::new();
+        let mut cands: HashMap<ModuleId, Cand> = HashMap::new();
+        for &id in &chunk.modules {
+            let Some(module) = self.modules.get(&id) else {
+                continue;
+            };
+            let Some(cached) = self.cached_for(module) else {
+                continue;
+            };
+            if cached.is_css || (asset_dir.is_some() && module.kind == ModuleKind::Asset) {
+                inert.insert(id);
+                continue;
+            }
+            let code = if cached.source_map.is_some() {
+                strip_source_mapping_url(&cached.code)
+            } else {
+                cached.code.as_str()
+            };
+            let facts = crate::hoist::analyze(code);
+            let mut target =
+                |spec: &str| match self.resolve_memo(res_memo, spec, &module.path, runner) {
+                    Ok(Resolution::File(p)) => self.path_to_id.get(&p).copied(),
+                    _ => None,
+                };
+            let deps = facts
+                .static_specs
+                .iter()
+                .map(|s| (s.clone(), target(s)))
+                .collect();
+            let pinned = facts.pinned.iter().filter_map(|s| target(s)).collect();
+            cands.insert(
+                id,
+                Cand {
+                    facts,
+                    deps,
+                    pinned,
+                },
+            );
+        }
+        let mut importers: HashMap<ModuleId, HashSet<ModuleId>> = HashMap::new();
+        let mut dynamic: HashSet<ModuleId> = HashSet::new();
+        for node in self.module_graph.modules.values() {
+            for d in &node.dependencies {
+                importers.entry(*d).or_default().insert(node.id);
+            }
+            dynamic.extend(node.dynamic_dependencies.iter().copied());
+        }
+        let entries: HashSet<ModuleId> = self
+            .entry_ids()
+            .into_iter()
+            .chain(self.entry_module_ids.iter().copied())
+            .chain(extra_roots.iter().copied())
+            .collect();
+
+        let mut parent: HashMap<ModuleId, ModuleId> = HashMap::new();
+        let mut ids: Vec<ModuleId> = cands.keys().copied().collect();
+        ids.sort_unstable();
+        for &id in &ids {
+            let c = &cands[&id];
+            if c.facts.blocker.is_some()
+                || c.facts.attributes
+                || entries.contains(&id)
+                || dynamic.contains(&id)
+                || chunk.stubbed.contains(&id)
+            {
+                continue;
+            }
+            let Some(imps) = importers.get(&id) else {
+                continue;
+            };
+            let [x] = imps.iter().copied().collect::<Vec<_>>()[..] else {
+                continue;
+            };
+            let Some(xc) = cands.get(&x) else {
+                continue;
+            };
+            if xc.facts.attributes
+                || xc.pinned.contains(&id)
+                || !xc.deps.iter().any(|(_, t)| *t == Some(id))
+                || c.deps.iter().any(|(_, t)| *t == Some(x))
+                || self.node_esm(&self.modules[&id].path) != self.node_esm(&self.modules[&x].path)
+            {
+                continue;
+            }
+            parent.insert(id, x);
+        }
+
+        let children_of = |parent: &HashMap<ModuleId, ModuleId>| {
+            let mut ch: HashMap<ModuleId, Vec<ModuleId>> = HashMap::new();
+            for (&c, &p) in parent {
+                ch.entry(p).or_default().push(c);
+            }
+            ch
+        };
+        // Folds whose parent chain never reaches a root (a cycle) are undone.
+        loop {
+            let ch = children_of(&parent);
+            let mut reached: HashSet<ModuleId> = HashSet::new();
+            let mut stack: Vec<ModuleId> = ids
+                .iter()
+                .copied()
+                .filter(|i| !parent.contains_key(i))
+                .collect();
+            while let Some(i) = stack.pop() {
+                for &c in ch.get(&i).map(Vec::as_slice).unwrap_or(&[]) {
+                    if reached.insert(c) {
+                        stack.push(c);
+                    }
+                }
+            }
+            match ids
+                .iter()
+                .find(|i| parent.contains_key(i) && !reached.contains(i))
+            {
+                Some(&i) => {
+                    parent.remove(&i);
+                }
+                None => break,
+            }
+        }
+
+        // ESM evaluation order: in a tree, every import that is not folded
+        // runs (in the combined record's prologue) before any folded body.
+        // Undo the earliest folded body that is not inert while a fresh
+        // import follows it, or
+        // while the tree imports an async module (top-level await): ESM
+        // runs independent siblings while it is suspended, a combined
+        // record would wait for it first.
+        #[derive(Clone, PartialEq)]
+        enum Ev {
+            Req(Result<ModuleId, String>),
+            Body(ModuleId),
+        }
+        fn events(
+            x: ModuleId,
+            cands: &HashMap<ModuleId, Cand>,
+            parent: &HashMap<ModuleId, ModuleId>,
+            seen: &mut HashSet<ModuleId>,
+            out: &mut Vec<Ev>,
+        ) {
+            if let Some(c) = cands.get(&x) {
+                for (spec, t) in &c.deps {
+                    match t {
+                        Some(t) if parent.get(t) == Some(&x) => {
+                            if seen.insert(*t) {
+                                events(*t, cands, parent, seen, out);
+                            }
+                        }
+                        Some(t) => out.push(Ev::Req(Ok(*t))),
+                        None => out.push(Ev::Req(Err(spec.clone()))),
+                    }
+                }
+            }
+            if parent.contains_key(&x) {
+                out.push(Ev::Body(x));
+            }
+        }
+        let roots: Vec<ModuleId> = ids
+            .iter()
+            .copied()
+            .filter(|i| !parent.contains_key(i))
+            .collect();
+        for &r in &roots {
+            loop {
+                let mut evs = Vec::new();
+                events(r, &cands, &parent, &mut HashSet::new(), &mut evs);
+                let mut first_body = None;
+                let mut reqs: Vec<&Result<ModuleId, String>> = Vec::new();
+                let mut bad = evs.iter().any(|e| {
+                    matches!(e, Ev::Req(Ok(i)) if module_keys.get(i).is_some_and(|k| async_keys.contains(k)))
+                });
+                for e in &evs {
+                    match e {
+                        // Running an inert body early cannot be observed.
+                        Ev::Body(b) if !cands[b].facts.inert => {
+                            first_body.get_or_insert(*b);
+                        }
+                        Ev::Body(_) => {}
+                        Ev::Req(t) => {
+                            let fresh =
+                                !reqs.contains(&t) && !matches!(t, Ok(i) if inert.contains(i));
+                            if first_body.is_some() && fresh {
+                                bad = true;
+                                break;
+                            }
+                            reqs.push(t);
+                        }
+                    }
+                }
+                match (bad, first_body) {
+                    (true, Some(b)) => {
+                        parent.remove(&b);
+                    }
+                    _ => break,
+                }
+            }
+        }
+
+        let mut plan = HoistPlan::default();
+        let ch = children_of(&parent);
+        let all_roots: Vec<ModuleId> = ids
+            .iter()
+            .copied()
+            .filter(|i| !parent.contains_key(i) && ch.contains_key(i))
+            .collect();
+        for r in all_roots {
+            let mut members: Vec<ModuleId> = vec![r];
+            let mut i = 0;
+            while i < members.len() {
+                let mut c = ch.get(&members[i]).cloned().unwrap_or_default();
+                c.sort_unstable();
+                members.extend(c);
+                i += 1;
+            }
+            let index: HashMap<ModuleId, usize> =
+                members.iter().enumerate().map(|(i, m)| (*m, i)).collect();
+            let codes: Vec<_> = members
+                .iter()
+                .map(|id| self.modules.get(id).and_then(|m| self.cached_for(m)))
+                .collect();
+            if codes.iter().any(Option::is_none) {
+                continue;
+            }
+            let hm: Vec<crate::hoist::Member> = members
+                .iter()
+                .zip(&codes)
+                .map(|(id, c)| {
+                    let c = c.as_ref().expect("checked");
+                    let code = if c.source_map.is_some() {
+                        strip_source_mapping_url(&c.code)
+                    } else {
+                        c.code.as_str()
+                    };
+                    let inline = cands[id]
+                        .deps
+                        .iter()
+                        .filter_map(|(s, t)| {
+                            let t = (*t)?;
+                            (parent.get(&t) == Some(id)).then(|| (s.clone(), index[&t]))
+                        })
+                        .collect();
+                    crate::hoist::Member { code, inline }
+                })
+                .collect();
+            let paths: Vec<PathBuf> = members
+                .iter()
+                .map(|id| self.modules[id].path.clone())
+                .collect();
+            let mut resolve = |m: usize, spec: &str| match self
+                .resolve_memo(res_memo, spec, &paths[m], runner)
+            {
+                Ok(Resolution::File(p)) => self
+                    .path_to_id
+                    .get(&p)
+                    .and_then(|id| module_keys.get(id))
+                    .map(|k| crate::bundle::SpecResolution::Module(k.clone()))
+                    .unwrap_or_else(|| crate::bundle::SpecResolution::External(spec.to_string())),
+                _ => crate::bundle::SpecResolution::External(spec.to_string()),
+            };
+            match crate::hoist::combine(&hm, 0, &mut resolve) {
+                Ok(c) => {
+                    plan.folded.extend(members[1..].iter().copied());
+                    plan.roots.insert(r, (c, members));
+                }
+                Err(e) => tracing::debug!(
+                    "scope hoisting skipped for {}: {e}",
+                    crate::display_path(&self.modules[&r].path)
+                ),
+            }
+        }
+        plan
     }
 
     /// [`render_chunk`](Self::render_chunk) with an explicit runtime
@@ -2944,8 +3254,22 @@ document.addEventListener("click", function(e) {
         prelude: &str,
         always_dyn: bool,
         asset_dir: Option<&Path>,
+        extra_roots: &HashSet<ModuleId>,
     ) -> Result<RenderedChunk> {
         let async_keys = self.async_module_keys(module_keys, res_memo, runner);
+        let hoist = if self.config.build.scope_hoist {
+            self.plan_hoisting(
+                chunk,
+                module_keys,
+                res_memo,
+                runner,
+                asset_dir,
+                extra_roots,
+                &async_keys,
+            )
+        } else {
+            HoistPlan::default()
+        };
         let mut chunk_content = String::from(prelude);
         let mut chunk_css = String::new();
         let mut assets: Vec<String> = Vec::new();
@@ -3016,21 +3340,33 @@ document.addEventListener("click", function(e) {
                 } else {
                     cached.code.as_str()
                 };
+                // Goal 61: a folded module's code is part of its root's
+                // record; only its extracted CSS is still collected here.
+                let folded = hoist.folded.contains(&module_id);
+                let combined = hoist.roots.get(&module_id);
+                let code = match combined {
+                    Some((c, _)) => c.code.as_str(),
+                    None => code,
+                };
 
                 // Resolve each specifier this module references to its
                 // runtime module key (or leave external specifiers raw).
                 let importer = module.path.clone();
                 let mut resolve = |spec: &str| -> crate::bundle::SpecResolution {
-                    let res = match self.resolve_memo(res_memo, spec, &importer, runner) {
-                        Ok(Resolution::File(p)) => self
-                            .path_to_id
-                            .get(&p)
-                            .and_then(|id| module_keys.get(id))
-                            .map(|k| crate::bundle::SpecResolution::Module(k.clone()))
-                            .unwrap_or_else(|| {
-                                crate::bundle::SpecResolution::External(spec.to_string())
-                            }),
-                        _ => crate::bundle::SpecResolution::External(spec.to_string()),
+                    let decoded = crate::hoist::decode_spec(spec);
+                    let res = match decoded {
+                        Some(r) => r,
+                        None => match self.resolve_memo(res_memo, spec, &importer, runner) {
+                            Ok(Resolution::File(p)) => self
+                                .path_to_id
+                                .get(&p)
+                                .and_then(|id| module_keys.get(id))
+                                .map(|k| crate::bundle::SpecResolution::Module(k.clone()))
+                                .unwrap_or_else(|| {
+                                    crate::bundle::SpecResolution::External(spec.to_string())
+                                }),
+                            _ => crate::bundle::SpecResolution::External(spec.to_string()),
+                        },
                     };
                     if let crate::bundle::SpecResolution::External(s) = &res
                         && let Some(name) = crate::runtime_helpers::helper_name(s)
@@ -3063,28 +3399,50 @@ document.addEventListener("click", function(e) {
                     node_interop: self.node_esm(&module.path),
                     async_keys: Some(&async_keys),
                 };
-                let lowered = crate::bundle::lower_module_with(
-                    code,
-                    &mut resolve,
-                    &mut is_static_target,
-                    keep.as_ref(),
-                    &lower_opts,
-                );
-                let wrapped = crate::bundle::wrap_module(
-                    &module_key,
-                    &lowered.body,
-                    lowered.has_top_level_await,
-                );
+                if !folded {
+                    let lowered = crate::bundle::lower_module_with(
+                        code,
+                        &mut resolve,
+                        &mut is_static_target,
+                        keep.as_ref(),
+                        &lower_opts,
+                    );
+                    let wrapped = crate::bundle::wrap_module(
+                        &module_key,
+                        &lowered.body,
+                        lowered.has_top_level_await,
+                    );
 
-                // The section offset is the line of the module's first
-                // *body* line — the `__pp.def(` wrapper occupies `line`.
-                // Goal 132: the map describes `code`; lowering moved it.
-                if let Some(m) = self.effective_source_map(module, &cached) {
-                    let m = crate::bundle::remap_source_map(&m, code, &lowered).unwrap_or(m);
-                    map_sections.push((line + 1, m));
+                    // The section offset is the line of the module's first
+                    // *body* line — the `__pp.def(` wrapper occupies `line`.
+                    // Goal 132: the map describes `code`; lowering moved it.
+                    if let Some((c, ids)) = combined {
+                        let caches: Vec<_> = ids
+                            .iter()
+                            .map(|id| {
+                                self.modules
+                                    .get(id)
+                                    .and_then(|m| Some((m, self.cached_for(m)?)))
+                            })
+                            .collect();
+                        let maps: Vec<Option<(String, &str)>> = caches
+                            .iter()
+                            .map(|e| {
+                                let (m, c) = e.as_ref()?;
+                                let map = self.effective_source_map(m, c)?;
+                                Some((map, strip_source_mapping_url(&c.code)))
+                            })
+                            .collect();
+                        for (l, m) in crate::hoist::segment_maps(c, &lowered, &maps) {
+                            map_sections.push((line + 1 + l, m));
+                        }
+                    } else if let Some(m) = self.effective_source_map(module, &cached) {
+                        let m = crate::bundle::remap_source_map(&m, code, &lowered).unwrap_or(m);
+                        map_sections.push((line + 1, m));
+                    }
+                    line += wrapped.matches('\n').count();
+                    chunk_content.push_str(&wrapped);
                 }
-                line += wrapped.matches('\n').count();
-                chunk_content.push_str(&wrapped);
                 // Extract CSS from JS modules
                 if let Some(ref extracted_css) = cached.extracted_css {
                     match asset_dir {
@@ -3797,6 +4155,7 @@ document.addEventListener("click", function(e) {
             })
         });
         let prelude = crate::bundle::runtime_prelude_v3_with(server, lazy, asynchronous, interop);
+        let plan_entries: HashSet<ModuleId> = plan.entry_points.iter().map(|e| e.module).collect();
         let mut result = ClientEmit::default();
         let sri_of = |name: &str| -> Result<String> {
             let bytes = std::fs::read(client_dir.join(name))?;
@@ -3851,6 +4210,7 @@ document.addEventListener("click", function(e) {
                 &prelude,
                 true,
                 (!server).then_some(client_dir.as_path()),
+                &plan_entries,
             )?;
             let mut imports: Vec<String> = pc.imports.iter().map(|&d| files[d].clone()).collect();
             if let Some(e) = policy_entry

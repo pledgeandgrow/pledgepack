@@ -355,9 +355,31 @@ fn v3_chunks_execute_in_node() {
         skip_e2e!("node not installed; skipping");
         return;
     }
+    run_v3_orders(false);
+}
+
+/// Goal 61: the same app with `build.scopeHoist` runs the same, with
+/// fewer module records.
+#[test]
+fn v3_chunks_execute_in_node_with_scope_hoisting() {
+    if Command::new("node").arg("--version").output().is_err() {
+        skip_e2e!("node not installed; skipping");
+        return;
+    }
+    let plain = run_v3_orders(false);
+    let hoisted = run_v3_orders(true);
+    assert!(hoisted < plain, "{hoisted} records hoisted vs {plain}");
+}
+
+/// Build the example app, run `/orders`' entries in Node and check what
+/// they log; returns the number of module records in the client chunks.
+fn run_v3_orders(hoist: bool) -> usize {
     let t = tempfile::tempdir().unwrap();
     let dir = t.path();
     app(dir);
+    if hoist {
+        write(dir, "pledge.json", r#"{"build":{"scopeHoist":true}}"#);
+    }
     let out = build(dir);
     assert!(out.status.success(), "{}", text(&out));
     let m = manifest(dir);
@@ -392,6 +414,17 @@ fn v3_chunks_execute_in_node() {
         "lazy chunk loaded through __pp.dyn: {log:?}"
     );
     assert_eq!(log.len(), 4);
+    std::fs::read_dir(dir.join(".pledge/client"))
+        .unwrap()
+        .flatten()
+        .filter(|e| e.path().extension().is_some_and(|x| x == "js"))
+        .map(|e| {
+            std::fs::read_to_string(e.path())
+                .unwrap()
+                .matches("__pp.def(")
+                .count()
+        })
+        .sum()
 }
 
 /// A page written in JSX: the transform adds `import … from "react/jsx-runtime"`,

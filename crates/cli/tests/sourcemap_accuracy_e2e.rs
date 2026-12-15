@@ -88,12 +88,44 @@ const SAMPLES: &[(&str, &str)] = &[
 
 #[test]
 fn source_maps_point_to_the_original_line_and_column() {
+    check_accuracy(false);
+}
+
+/// Goal 61: folded modules keep accurate positions.
+#[test]
+fn source_maps_stay_accurate_with_scope_hoisting() {
+    let plain = check_accuracy(false);
+    let hoisted = check_accuracy(true);
+    // `./view` and `./math` fold into the entry's record.
+    assert!(hoisted + 2 <= plain, "{hoisted} records hoisted vs {plain}");
+}
+
+/// `__pp.def(` records in `dist`.
+fn records(dist: &Path) -> usize {
+    std::fs::read_dir(dist)
+        .unwrap()
+        .flatten()
+        .filter(|e| e.path().extension().is_some_and(|x| x == "js"))
+        .map(|e| {
+            std::fs::read_to_string(e.path())
+                .unwrap()
+                .matches("__pp.def(")
+                .count()
+        })
+        .sum()
+}
+
+/// Build the samples, check every marker's mapping; returns the number of
+/// module records in the output.
+fn check_accuracy(hoist: bool) -> usize {
     let t = tempfile::tempdir().unwrap();
     let r = t.path();
     write(
         r,
         "pledge.json",
-        r#"{"entry":["src/main.ts"],"outDir":"dist","cache":{"enabled":false},"sourceMaps":true,"jsx":{"runtime":"automatic","importSource":"preact"}}"#,
+        &format!(
+            r#"{{"entry":["src/main.ts"],"outDir":"dist","cache":{{"enabled":false}},"sourceMaps":true,"build":{{"scopeHoist":{hoist}}},"jsx":{{"runtime":"automatic","importSource":"preact"}}}}"#
+        ),
     );
     write(
         r,
@@ -232,4 +264,5 @@ fn source_maps_point_to_the_original_line_and_column() {
         checked.len(),
         failures.join("\n")
     );
+    records(&r.join("dist"))
 }

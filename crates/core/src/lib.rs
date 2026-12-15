@@ -61,6 +61,7 @@ pub mod export_check;
 #[cfg(feature = "images")]
 pub mod favicons;
 pub mod fonts;
+pub mod hoist;
 pub mod html;
 pub mod html_doc;
 #[cfg(feature = "i18n")]

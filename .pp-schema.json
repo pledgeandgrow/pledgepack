@@ -177,6 +177,10 @@
           "description": "Module preloading strategy for entry chunks (default: \"lazy\")\n\"eager\" — preload all entry + async chunks via <link rel=\"modulepreload\">\n\"lazy\" — only preload entry chunks, async chunks loaded on demand\n\"manual\" — don't auto-generate preload tags, user controls via HTML",
           "type": "string"
         },
+        "scopeHoist": {
+          "description": "Scope-hoist ES modules in production builds (default: false,\nROADMAP goal 61). An ES module that exactly one module of the same\nchunk imports, through static imports only, is folded into that\nimporter's record: its top-level names are renamed apart and its\nimports become direct references, instead of one `__pp.def` record\nper module. Entry points, `import()` targets, CommonJS, `export *`,\nnamespace imports, top-level `await` and `eval` keep their own\nrecord, as do folds that would change evaluation order.\nLeft out of the serialized config when off, so the config hash of\nbuilds that do not use it is unchanged.",
+          "type": "boolean"
+        },
         "sourceMapMode": {
           "default": "external",
           "description": "Source map mode: \"external\" (default), \"hidden\", \"inline\", \"nosources\"",

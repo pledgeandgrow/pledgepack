@@ -19,9 +19,9 @@ in CI when it is stale.
 |---|---|
 | Workspace crates | 13 |
 | Workspace dependencies (`[workspace.dependencies]`) | 68 |
-| Rust source files under `crates/` | 182 |
-| Non-blank Rust lines under `crates/` | 121569 |
-| `#[test]` / `#[tokio::test]` functions | 1417 |
+| Rust source files under `crates/` | 183 |
+| Non-blank Rust lines under `crates/` | 123431 |
+| `#[test]` / `#[tokio::test]` functions | 1432 |
 | Version | 0.5.0 |
 <!-- /generated:counts -->
 
@@ -39,7 +39,10 @@ cite the fixing test in ROADMAP.md.
 
 - **Output format.** Production output is a module registry
   (`__pp.def`/`__pp.req` wrapped in the `__pp` runtime,
-  `crates/core/src/bundle.rs`), not scope-hoisted ESM (ROADMAP goal 61).
+  `crates/core/src/bundle.rs`), not scope-hoisted ESM. The opt-in
+  `build.scopeHoist` folds single-importer ES modules into their
+  importer's record; shared modules and chunks still link through the
+  registry (ROADMAP goal 61).
 - **No published benchmarks.** `bench/` holds a working harness; no results
   are committed (ROADMAP goal 66). PledgePack makes no speed claim.
 - **JS plugin hooks.**
