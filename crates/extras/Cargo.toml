@@ -12,8 +12,6 @@ repository = "https://github.com/pledgeandgrow/pledgepack"
 pledgepack-core = { path = "../core" }
 anyhow = { workspace = true }
 serde = { workspace = true }
-serde_json = { workspace = true }
-tracing = { workspace = true }
 image = { workspace = true }
 
 [dev-dependencies]

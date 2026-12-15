@@ -858,14 +858,16 @@ pub fn atomic_write(path: &std::path::Path, data: &[u8]) -> std::io::Result<()> 
         f.flush()?;
         drop(f);
         // Windows can transiently refuse a replace-rename while another
-        // writer/reader has the destination open; retry briefly.
-        let mut attempt = 0;
+        // writer/reader has the destination open; retry with a growing
+        // pause (about 2 s in all: 100 ms was not enough under a loaded
+        // parallel test run).
+        let mut attempt: u64 = 0;
         loop {
             match std::fs::rename(&tmp, path) {
                 Ok(()) => break Ok(()),
-                Err(e) if attempt < 50 && e.kind() == std::io::ErrorKind::PermissionDenied => {
+                Err(e) if attempt < 200 && e.kind() == std::io::ErrorKind::PermissionDenied => {
                     attempt += 1;
-                    std::thread::sleep(std::time::Duration::from_millis(2));
+                    std::thread::sleep(std::time::Duration::from_millis((1 + attempt / 4).min(10)));
                 }
                 Err(e) => break Err(e),
             }

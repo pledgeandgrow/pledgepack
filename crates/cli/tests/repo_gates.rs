@@ -204,7 +204,7 @@ fn hash_tree_lists_files_in_a_stable_order() {
         return;
     };
     assert!(o.status.success(), "{o:?}");
-    let hex = |b: &[u8]| format!("{:x}", Sha256::digest(b));
+    let hex = |b: &[u8]| hex_digest(&Sha256::digest(b));
     assert_eq!(
         String::from_utf8_lossy(&o.stdout),
         format!("{}  a.js\n{}  b/c/z.js\n", hex(b"a"), hex(b"z"))
@@ -525,7 +525,7 @@ fn contract_v3_golden_files_match_their_pins() {
             !bytes.contains(&b'\r'),
             "{name} has CR bytes in this checkout"
         );
-        assert_eq!(format!("{:x}", Sha256::digest(&bytes)), want, "{name}");
+        assert_eq!(hex_digest(&Sha256::digest(&bytes)), want, "{name}");
         names.push(name.to_string());
     }
     for golden in [
@@ -666,4 +666,9 @@ fn readiness_review_lists_every_open_goal() {
         missing.is_empty(),
         "docs/READINESS-1.0.md has no row for these open goals: {missing:?}"
     );
+}
+
+/// Lowercase hex of a digest (sha2 0.11 digests are not `LowerHex`).
+fn hex_digest(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
 }

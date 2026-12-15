@@ -1955,3 +1955,83 @@ async fn test_headers_middleware_is_executed() {
         .unwrap();
     assert_eq!(resp.headers().get("x-foo").unwrap(), "bar");
 }
+
+// ── pledgejs ROADMAP-2 goal 109: dev SSR modules transformed for Node ──
+
+#[tokio::test]
+async fn ssr_endpoint_transforms_project_files_for_node() {
+    let tmp = TempDir::new().unwrap();
+    let app_dir = tmp.path().join("app");
+    fs::create_dir_all(&app_dir).unwrap();
+    fs::write(
+        app_dir.join("page.tsx"),
+        "import { helper } from './helper';\nexport default function Page(props: { n: number }): JSX.Element {\n  return <div>{helper(props.n)}</div>;\n}\n",
+    )
+    .unwrap();
+    fs::write(
+        app_dir.join("html.tsx"),
+        "export default function Page() { return <p>hi</p>; }\n",
+    )
+    .unwrap();
+    fs::write(
+        app_dir.join("own.tsx"),
+        "/** @jsxImportSource react */\nexport const X = () => <b>x</b>;\n",
+    )
+    .unwrap();
+
+    let port = find_free_port();
+    let config = make_test_config(tmp.path(), port);
+    let engine = BuildEngine::new(Arc::new(config.clone()));
+    let config_clone = config.clone();
+    let server_handle =
+        tokio::spawn(async move { pledgepack_dev_server::serve(engine, &config_clone).await });
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    ensure_crypto_provider();
+    let client = reqwest::Client::new();
+    let get = |path: &str| client.get(format!("http://127.0.0.1:{port}{path}")).send();
+
+    // TypeScript and JSX are gone; the relative import is left for Node's
+    // resolver (no browser rewriting) and there is no Fast Refresh.
+    let res = get("/__pledge_ssr/app/page.tsx").await.unwrap();
+    assert!(res.status().is_success(), "{}", res.status());
+    let body = res.text().await.unwrap();
+    assert!(
+        body.contains("from \"./helper\"") || body.contains("from './helper'"),
+        "{body}"
+    );
+    assert!(body.contains("react/jsx-dev-runtime"), "{body}");
+    assert!(!body.contains(": number"), "types stripped: {body}");
+    assert!(
+        !body.contains("import.meta.hot"),
+        "no Fast Refresh in Node: {body}"
+    );
+
+    // ?jsx= sets the import source of a file without its own pragma ...
+    let body = get("/__pledge_ssr/app/html.tsx?jsx=pledgestack/html")
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(body.contains("pledgestack/html/jsx-dev-runtime"), "{body}");
+    // ... and a file's own pragma wins.
+    let body = get("/__pledge_ssr/app/own.tsx?jsx=pledgestack/html")
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(body.contains("react/jsx-dev-runtime"), "{body}");
+    assert!(!body.contains("pledgestack/html"), "{body}");
+
+    // Path traversal, node_modules and non-TS files are refused.
+    for bad in [
+        "/__pledge_ssr/..%2F..%2Fsecret.ts",
+        "/__pledge_ssr/node_modules/x/index.ts",
+        "/__pledge_ssr/app/page.css",
+    ] {
+        let status = get(bad).await.unwrap().status();
+        assert!(status.is_client_error(), "{bad}: {status}");
+    }
+    server_handle.abort();
+}

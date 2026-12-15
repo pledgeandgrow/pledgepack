@@ -1195,7 +1195,7 @@ but the runner does not read the setting.
 
 ### Build telemetry (#101): removed
 
-The `pledgepack dashboard` command and its build history
+The build-telemetry dashboard command and its build history
 (`history.json`) were removed in 0.5.0. PledgePack records no build history.
 
 ### Bundle Size Budget CI (#102)

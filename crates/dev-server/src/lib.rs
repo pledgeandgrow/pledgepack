@@ -22,11 +22,11 @@ use pledgepack_core::{BuildEngine, PledgeConfig, normalize_path, normalize_path_
 #[cfg(not(feature = "js-plugins"))]
 pub mod js_plugins_off;
 #[cfg(not(feature = "js-plugins"))]
+use js_plugins_off as pledgepack_js_plugin_host;
+#[cfg(not(feature = "js-plugins"))]
 use js_plugins_off::JsPluginHost;
 #[cfg(feature = "js-plugins")]
 use pledgepack_js_plugin_host::JsPluginHost;
-#[cfg(not(feature = "js-plugins"))]
-use js_plugins_off as pledgepack_js_plugin_host;
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -815,6 +815,7 @@ pub fn try_create_app_with_plugin_hooks(
         .route("/__pledge_router", get(router_handler))
         .route("/__pledge_entry", get(entry_module_handler))
         .route("/__pledge_shell", get(shell_preview_handler))
+        .route("/__pledge_ssr/{*path}", get(ssr_module_handler))
         .route("/@fs/{*path}", get(virtual_fs_handler))
         .route("/@id/{*path}", get(virtual_id_handler))
         .route("/__pledge_public/{*path}", get(public_dir_handler))
@@ -1289,6 +1290,7 @@ pub async fn serve(engine: BuildEngine, config: &PledgeConfig) -> Result<()> {
         .route("/__pledge_router", get(router_handler))
         .route("/__pledge_entry", get(entry_module_handler))
         .route("/__pledge_shell", get(shell_preview_handler))
+        .route("/__pledge_ssr/{*path}", get(ssr_module_handler))
         .route("/@fs/{*path}", get(virtual_fs_handler))
         .route("/@id/{*path}", get(virtual_id_handler))
         .route("/__pledge_public/{*path}", get(public_dir_handler))
@@ -2544,6 +2546,101 @@ fn wants_module(query: Option<&str>, headers: &HeaderMap) -> bool {
 }
 
 /// Serve a transformed module on-demand
+/// A project module transformed for Node (pledgejs ROADMAP-2 goal 109).
+///
+/// `pledge dev` renders pages in Node from source; its module hook fetches
+/// every project file it imports from here instead of running esbuild in the
+/// Node process. The transform is the build's own (TypeScript, JSX, the
+/// project's decorators and `.env` defines) with a Node target: no Fast
+/// Refresh, no browser import rewriting; bare imports stay as written for
+/// Node to resolve. `?jsx=<import source>` sets the JSX import source for a
+/// file without its own `@jsxImportSource` pragma (`pledgestack/html` for
+/// `render: 'html'` apps). Same token, path and deny-list checks as every
+/// other module request; `node_modules` is refused (Node loads it itself).
+async fn ssr_module_handler(
+    State(state): State<Arc<DevServerState>>,
+    Path(path): Path<String>,
+    axum::extract::RawQuery(query): axum::extract::RawQuery,
+) -> Response {
+    let root = &state.config.root;
+    let full_path = root.join(&path);
+    if !is_path_within(&full_path, root) {
+        return (StatusCode::FORBIDDEN, "Path traversal denied").into_response();
+    }
+    if path.split(['/', '\\']).any(|seg| seg == "node_modules") {
+        return (StatusCode::FORBIDDEN, "node_modules is loaded by Node").into_response();
+    }
+    let kind = match full_path.extension().and_then(|e| e.to_str()) {
+        Some("ts" | "mts" | "cts") => ModuleKind::TypeScript,
+        Some("tsx") => ModuleKind::Tsx,
+        Some("jsx") => ModuleKind::Jsx,
+        _ => {
+            return (
+                StatusCode::BAD_REQUEST,
+                "Only .ts, .tsx, .jsx and .mts are transformed",
+            )
+                .into_response();
+        }
+    };
+    if let Err(d) = fs_guard::resolve_servable(root, &path, &full_path) {
+        return denied_response(d);
+    }
+    let source = match tokio::fs::read_to_string(&full_path).await {
+        Ok(s) if s.len() > MAX_RESPONSE_SIZE => {
+            return (StatusCode::PAYLOAD_TOO_LARGE, "Module too large").into_response();
+        }
+        Ok(s) => s,
+        Err(_) => return (StatusCode::NOT_FOUND, "Module not found").into_response(),
+    };
+    let jsx = query.as_deref().and_then(ssr_jsx_import_source);
+    let source = match jsx {
+        // A leading pragma comment keeps every line where it was, so the
+        // source map and stack traces still point at the right lines.
+        Some(import_source) if !source.contains("@jsxImportSource") => {
+            format!("/** @jsxImportSource {import_source} */ {source}")
+        }
+        _ => source,
+    };
+    let mut config = (*state.config).clone();
+    config.target =
+        pledgepack_core::config::TargetConfig::Single(pledgepack_core::config::Target::Node);
+    let file = normalize_path(&full_path);
+    match pledge_transform::transform(&source, kind, &file, false, &config) {
+        Ok(out) => {
+            let mut code = out.code;
+            if let Some(map) = out.source_map {
+                use base64::Engine as _;
+                code.push_str("\n//# sourceMappingURL=data:application/json;base64,");
+                code.push_str(&base64::engine::general_purpose::STANDARD.encode(map));
+                code.push('\n');
+            }
+            (
+                [
+                    (header::CONTENT_TYPE, "text/javascript; charset=utf-8"),
+                    (header::CACHE_CONTROL, "no-cache"),
+                ],
+                code,
+            )
+                .into_response()
+        }
+        Err(e) => (StatusCode::UNPROCESSABLE_ENTITY, format!("{file}: {e:#}")).into_response(),
+    }
+}
+
+/// The `jsx=` value of an SSR module request, when it is a package name
+/// (`react`, `pledgestack/html`, `@scope/pkg/sub`): anything else is ignored.
+fn ssr_jsx_import_source(query: &str) -> Option<&str> {
+    let value = query.split('&').find_map(|kv| kv.strip_prefix("jsx="))?;
+    let ok = !value.is_empty()
+        && value.len() <= 214
+        && !value.starts_with(['.', '/'])
+        && !value.contains("..")
+        && value
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '@' | '/' | '-' | '_' | '.'));
+    ok.then_some(value)
+}
+
 async fn module_handler(
     State(state): State<Arc<DevServerState>>,
     Path(path): Path<String>,
@@ -3703,7 +3800,10 @@ fn load_dev_plugin_host_with(
     #[cfg(not(feature = "js-plugins"))]
     {
         let _ = run_configure_server;
-        warn!("Skipping the plugins/ directory: {}", js_plugins_off::not_built());
+        warn!(
+            "Skipping the plugins/ directory: {}",
+            js_plugins_off::not_built()
+        );
         None
     }
     #[cfg(feature = "js-plugins")]

@@ -1281,7 +1281,8 @@ fn long_import_and_export_clauses_keep_their_dependency_in_the_graph() {
         r,
         &format!("{core}/index.js"),
         &format!(
-            "import {{ {} }} from 'reactivity';\nexport {{\n\t{}\n}} from './elements/attributes.js';\nexport const both = () => fn29() + ':' + attr29();\n",
+            // A re-export binds no local name: `both` reads the module itself.
+            "import {{ {} }} from 'reactivity';\nimport * as attrs from './elements/attributes.js';\nexport {{\n\t{}\n}} from './elements/attributes.js';\nexport const both = () => fn29() + ':' + attrs.fn29();\n",
             names
                 .iter()
                 .map(|n| format!("{n} as {n}Alias, {n}"))

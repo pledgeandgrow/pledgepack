@@ -88,6 +88,11 @@ pub fn effective_js_target(config: &PledgeConfig) -> Option<String> {
     if targets_browser(&config.target) {
         return root_settings(&config.root).browserslist_target;
     }
+    // Node builds lower to the oldest version package.json `engines.node`
+    // allows (goal 120), as PledgeStack server builds already do.
+    if matches!(config.target, TargetConfig::Single(Target::Node)) {
+        return crate::client_v3::node_target_from_engines(&config.root);
+    }
     None
 }
 
@@ -457,6 +462,8 @@ pub(super) fn transform_js(
                 | Framework::Auto
         )
         && is_react_component(source, file_path)
+        // Fast Refresh is a browser runtime: Node (dev SSR) modules skip it.
+        && targets_browser(&config.target)
     {
         code = inject_fast_refresh(&code, file_path);
     }

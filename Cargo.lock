@@ -4070,9 +4070,7 @@ dependencies = [
  "image",
  "pledgepack-core",
  "serde",
- "serde_json",
  "tempfile",
- "tracing",
 ]
 
 [[package]]

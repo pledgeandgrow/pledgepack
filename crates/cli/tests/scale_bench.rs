@@ -249,7 +249,11 @@ fn output_files(dir: &Path) -> std::collections::BTreeMap<String, Vec<u8>> {
             if p.is_dir() {
                 walk(base, &p, out);
             } else {
-                let rel = p.strip_prefix(base).unwrap().to_string_lossy().replace('\\', "/");
+                let rel = p
+                    .strip_prefix(base)
+                    .unwrap()
+                    .to_string_lossy()
+                    .replace('\\', "/");
                 out.insert(rel, std::fs::read(&p).unwrap());
             }
         }
@@ -314,7 +318,9 @@ fn graph_walk_output_is_identical_across_thread_counts() {
         "same output files"
     );
     for (name, bytes) in one {
-        assert!(eight[name] == *bytes, "{name} differs between 1 and 8 threads");
+        assert!(
+            eight[name] == *bytes,
+            "{name} differs between 1 and 8 threads"
+        );
     }
 }
-

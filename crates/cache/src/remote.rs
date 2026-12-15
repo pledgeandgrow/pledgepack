@@ -234,7 +234,7 @@ pub struct RemoteCache {
     /// Client` is `Clone` (cheap, `Arc`-backed) so this struct stays `Clone`.
     /// `None` when the client failed to build (e.g. TLS backend init
     /// failure) — every call then behaves as a miss/no-op, same as disabled.
-#[cfg_attr(not(feature = "remote"), allow(dead_code))]
+    #[cfg_attr(not(feature = "remote"), allow(dead_code))]
     client: Option<HttpClient>,
     /// Signing key derived from `signing_seed`/`PLEDGE_CACHE_SIGN_KEY`.
     signing_key: Option<SigningKey>,
@@ -334,8 +334,10 @@ impl RemoteCache {
             // setting disables the cache rather than falling back to the
             // default roots.
             let pinned_tls = if enabled && config.backend == "http" {
-                match crate::remote_tls::pinned_client_config(&config.trusted_certs, &config.spki_pins)
-                {
+                match crate::remote_tls::pinned_client_config(
+                    &config.trusted_certs,
+                    &config.spki_pins,
+                ) {
                     Ok(tls) => tls,
                     Err(e) => {
                         tracing::error!("Remote cache: {e:#} — disabling the remote cache");
@@ -359,7 +361,10 @@ impl RemoteCache {
 
             let client = if enabled {
                 let builder = reqwest::blocking::Client::builder();
-                let builder = match pinned_tls.map(Ok).unwrap_or_else(crate::remote_tls::default_client_config) {
+                let builder = match pinned_tls
+                    .map(Ok)
+                    .unwrap_or_else(crate::remote_tls::default_client_config)
+                {
                     Ok(tls) => builder.use_preconfigured_tls(tls),
                     Err(e) => {
                         tracing::error!("Remote cache: {e:#}");
@@ -370,7 +375,9 @@ impl RemoteCache {
                 match off_async(move || {
                     builder
                         .timeout(std::time::Duration::from_secs(timeout_secs))
-                        .connect_timeout(std::time::Duration::from_secs(config.timeout_secs.min(10)))
+                        .connect_timeout(std::time::Duration::from_secs(
+                            config.timeout_secs.min(10),
+                        ))
                         // A build cache endpoint is a project-configured, trusted
                         // destination, not general web traffic — it should never be
                         // routed through a corporate/system HTTP proxy. This also
@@ -442,7 +449,7 @@ impl RemoteCache {
         }
     }
 
-#[cfg_attr(not(feature = "remote"), allow(dead_code))]
+    #[cfg_attr(not(feature = "remote"), allow(dead_code))]
     fn build_url(&self, key: &str) -> String {
         let endpoint = self.config.endpoint.trim_end_matches('/');
         let ns = self
@@ -600,7 +607,7 @@ impl RemoteCache {
     }
 
     /// `Authorization: Bearer` header value when an auth token is configured.
-#[cfg_attr(not(feature = "remote"), allow(dead_code))]
+    #[cfg_attr(not(feature = "remote"), allow(dead_code))]
     fn auth_header(&self) -> Option<String> {
         self.config
             .auth_token

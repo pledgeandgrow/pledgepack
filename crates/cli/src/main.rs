@@ -32,10 +32,10 @@ use pledgepack_core::env::EnvVars;
 use pledgepack_core::html;
 use pledgepack_core::migrate;
 use pledgepack_core::{BuildEngine, PledgeConfig};
-#[cfg(feature = "js-plugins")]
-use pledgepack_js_plugin_host::JsPluginHost;
 #[cfg(not(feature = "js-plugins"))]
 use pledgepack_dev_server::js_plugins_off::JsPluginHost;
+#[cfg(feature = "js-plugins")]
+use pledgepack_js_plugin_host::JsPluginHost;
 use std::path::PathBuf;
 use std::sync::Arc;
 use tracing_subscriber::EnvFilter;
@@ -836,7 +836,12 @@ async fn async_main() {
         std::process::exit(2);
     }
     // Commands removed outright, with no replacement flag to migrate.
-    if raw_args.iter().find(|a| !a.starts_with('-')).map(String::as_str) == Some("dashboard") {
+    if raw_args
+        .iter()
+        .find(|a| !a.starts_with('-'))
+        .map(String::as_str)
+        == Some("dashboard")
+    {
         eprintln!(
             "error: `pledge dashboard` (the build telemetry dashboard) was removed in 0.5.0. \
              PledgePack no longer records build history."
@@ -1361,59 +1366,62 @@ async fn run(cli: Cli) -> Result<()> {
                 }
                 #[cfg(feature = "js-plugins")]
                 {
-                let mut host = JsPluginHost::new();
-                let (verifier, auditor) = config.plugin_security.policy();
-                if let Some(v) = verifier {
-                    host = host.with_signing_verifier(v);
-                }
-                if let Some(a) = auditor {
-                    host = host.with_capability_auditor(a);
-                }
-                // Plugin paths are project-relative (like `entry`), not
-                // cwd-relative: with `--root` the two differ. A configured
-                // plugin that does not exist is an error — silently building
-                // without it would ship output the plugin was meant to shape.
-                let plugin_paths: Vec<String> = config
-                    .plugins
-                    .iter()
-                    .map(|p| {
-                        let path = std::path::Path::new(p);
-                        if path.is_absolute() {
-                            p.clone()
-                        } else {
-                            config.root.join(path).to_string_lossy().into_owned()
-                        }
-                    })
-                    .collect();
-                if let Some(missing) = plugin_paths
-                    .iter()
-                    .find(|p| !std::path::Path::new(p.as_str()).is_file())
-                {
-                    anyhow::bail!("Configured plugin not found: {missing}");
-                }
-                // ROADMAP-2 goal 184: pinned plugins must match the lockfile.
-                if let pledgepack_core::plugin_lock::LockStatus::Verified(n) =
-                    pledgepack_core::plugin_lock::check_plugin_lock(&config.root, &config.plugins)?
-                {
-                    println!("  \x1b[32m✓\x1b[0m {n} plugin(s) match pledge-plugins.lock");
-                }
-                host.load_plugins(&plugin_paths).map_err(|e| {
+                    let mut host = JsPluginHost::new();
+                    let (verifier, auditor) = config.plugin_security.policy();
+                    if let Some(v) = verifier {
+                        host = host.with_signing_verifier(v);
+                    }
+                    if let Some(a) = auditor {
+                        host = host.with_capability_auditor(a);
+                    }
+                    // Plugin paths are project-relative (like `entry`), not
+                    // cwd-relative: with `--root` the two differ. A configured
+                    // plugin that does not exist is an error — silently building
+                    // without it would ship output the plugin was meant to shape.
+                    let plugin_paths: Vec<String> = config
+                        .plugins
+                        .iter()
+                        .map(|p| {
+                            let path = std::path::Path::new(p);
+                            if path.is_absolute() {
+                                p.clone()
+                            } else {
+                                config.root.join(path).to_string_lossy().into_owned()
+                            }
+                        })
+                        .collect();
+                    if let Some(missing) = plugin_paths
+                        .iter()
+                        .find(|p| !std::path::Path::new(p.as_str()).is_file())
+                    {
+                        anyhow::bail!("Configured plugin not found: {missing}");
+                    }
+                    // ROADMAP-2 goal 184: pinned plugins must match the lockfile.
+                    if let pledgepack_core::plugin_lock::LockStatus::Verified(n) =
+                        pledgepack_core::plugin_lock::check_plugin_lock(
+                            &config.root,
+                            &config.plugins,
+                        )?
+                    {
+                        println!("  \x1b[32m✓\x1b[0m {n} plugin(s) match pledge-plugins.lock");
+                    }
+                    host.load_plugins(&plugin_paths).map_err(|e| {
                     anyhow::anyhow!(
                         "{e}\n  → To load unsigned plugins set `plugin_security.require_signed = false`, \
                          or sign the plugin (`pledgepack plugin sign <path>`) and add the signer's \
                          public key to `plugin_security.trusted_keys`."
                     )
                 })?;
-                if host.plugins().len() != plugin_paths.len() {
-                    anyhow::bail!(
-                        "Only {} of {} configured plugins loaded (see the error above) — refusing to build without them",
-                        host.plugins().len(),
-                        plugin_paths.len()
-                    );
-                }
-                tracing::info!("Loaded {} JS plugins", host.plugins().len());
-                host.build_start()?;
-                Some(host)
+                    if host.plugins().len() != plugin_paths.len() {
+                        anyhow::bail!(
+                            "Only {} of {} configured plugins loaded (see the error above) — refusing to build without them",
+                            host.plugins().len(),
+                            plugin_paths.len()
+                        );
+                    }
+                    tracing::info!("Loaded {} JS plugins", host.plugins().len());
+                    host.build_start()?;
+                    Some(host)
                 }
             } else {
                 None
@@ -2351,15 +2359,13 @@ async fn run(cli: Cli) -> Result<()> {
             } else if template.is_none() && std::io::IsTerminal::is_terminal(&std::io::stdin()) {
                 use inquire::{Confirm, Select, Text};
 
-                println!(
-                    "\n  {} Pledgepack Create Wizard\n",
-                    "\x1b[1;36mpledgepack create\x1b[0m"
-                );
+                println!("\n  \x1b[1;36mpledgepack create\x1b[0m Pledgepack Create Wizard\n");
 
                 // Project name
                 let default_name = name.clone().unwrap_or_else(|| "my-app".to_string());
-                let project_name: String =
-                    Text::new("Project name").with_default(&default_name).prompt()?;
+                let project_name: String = Text::new("Project name")
+                    .with_default(&default_name)
+                    .prompt()?;
 
                 // Framework selection
                 let frameworks = [
@@ -2379,7 +2385,9 @@ async fn run(cli: Cli) -> Result<()> {
                 .to_string();
 
                 // TypeScript toggle
-                let typescript = Confirm::new("Use TypeScript?").with_default(true).prompt()?;
+                let typescript = Confirm::new("Use TypeScript?")
+                    .with_default(true)
+                    .prompt()?;
 
                 // CSS framework
                 let css_frameworks = [
@@ -2412,10 +2420,7 @@ async fn run(cli: Cli) -> Result<()> {
                 pm_choice = Some(pm.to_string());
 
                 // Summary
-                println!(
-                    "\n  {} Project will be created with:",
-                    "\x1b[2mSummary\x1b[0m"
-                );
+                println!("\n  \x1b[2mSummary\x1b[0m Project will be created with:");
                 println!("    Name:       {}", project_name);
                 println!("    Framework:  {}", template);
                 println!("    TypeScript: {}", if typescript { "yes" } else { "no" });
@@ -2424,7 +2429,7 @@ async fn run(cli: Cli) -> Result<()> {
                 let proceed = Confirm::new("Proceed?").with_default(true).prompt()?;
 
                 if !proceed {
-                    println!("\n  {}\n", "\x1b[2mCancelled.\x1b[0m");
+                    println!("\n  \x1b[2mCancelled.\x1b[0m\n");
                     return Ok(());
                 }
 

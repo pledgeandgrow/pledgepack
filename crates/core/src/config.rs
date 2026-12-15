@@ -1897,7 +1897,12 @@ impl PledgeConfig {
         }
         // Goal 148: image optimization is an optional feature.
         #[cfg(not(feature = "images"))]
-        if raw.get("image").and_then(|i| i.get("enabled")).and_then(|v| v.as_bool()) == Some(true) {
+        if raw
+            .get("image")
+            .and_then(|i| i.get("enabled"))
+            .and_then(|v| v.as_bool())
+            == Some(true)
+        {
             anyhow::bail!(
                 "image.enabled: image optimization is not built into this pledgepack binary \
                  (an optional feature since 0.5.0). Install a build with it \

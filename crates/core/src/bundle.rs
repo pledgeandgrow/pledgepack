@@ -1025,6 +1025,11 @@ where
                         oxc::ast::AstKind::CallExpression(c) if c.callee.span() == span => {
                             format!("(0,{access})")
                         }
+                        // `new X()` with X = `__pp.d(t)`: unparenthesized,
+                        // `new __pp.d(t)()` constructs `__pp.d` instead.
+                        oxc::ast::AstKind::NewExpression(ne) if ne.callee.span() == span => {
+                            format!("({access})")
+                        }
                         oxc::ast::AstKind::TaggedTemplateExpression(tt)
                             if tt.tag.span() == span =>
                         {

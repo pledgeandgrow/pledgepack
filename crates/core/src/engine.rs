@@ -484,7 +484,10 @@ fn scan_module_deps(
     // that is not in the source.
     let jsx_runtime =
         crate::transform::jsx_runtime_import(module.kind, &source_str, None, config, is_production);
-    ScannedDeps { specifiers, jsx_runtime }
+    ScannedDeps {
+        specifiers,
+        jsx_runtime,
+    }
 }
 
 /// A module's content hash: its bytes plus, for goals 160/161, the content
@@ -2949,6 +2952,10 @@ document.addEventListener("click", function(e) {
         // (0-based line in the chunk where the module starts, module map)
         let mut map_sections: Vec<(usize, String)> = Vec::new();
         let mut line = prelude.matches('\n').count();
+        // Goal 128: lowering helpers the chunk's modules import from
+        // `@oxc-project/runtime/helpers/*` that no installed package
+        // provides; the embedded copies are registered after the modules.
+        let mut helpers: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
 
         for &module_id in &chunk.modules {
             let module = self.modules.get(&module_id).ok_or_else(|| {
@@ -3014,7 +3021,7 @@ document.addEventListener("click", function(e) {
                 // runtime module key (or leave external specifiers raw).
                 let importer = module.path.clone();
                 let mut resolve = |spec: &str| -> crate::bundle::SpecResolution {
-                    match self.resolve_memo(res_memo, spec, &importer, runner) {
+                    let res = match self.resolve_memo(res_memo, spec, &importer, runner) {
                         Ok(Resolution::File(p)) => self
                             .path_to_id
                             .get(&p)
@@ -3024,7 +3031,13 @@ document.addEventListener("click", function(e) {
                                 crate::bundle::SpecResolution::External(spec.to_string())
                             }),
                         _ => crate::bundle::SpecResolution::External(spec.to_string()),
+                    };
+                    if let crate::bundle::SpecResolution::External(s) = &res
+                        && let Some(name) = crate::runtime_helpers::helper_name(s)
+                    {
+                        helpers.insert(name.to_string());
                     }
+                    res
                 };
                 // Dynamic `import()` targets in any static (already-loaded)
                 // chunk resolve locally; targets in async chunks go through
@@ -3085,6 +3098,13 @@ document.addEventListener("click", function(e) {
                     }
                     chunk_css.push('\n');
                 }
+            }
+        }
+
+        for name in crate::runtime_helpers::closure(helpers.iter().map(String::as_str)) {
+            if let Some(body) = crate::runtime_helpers::module_body(name) {
+                let key = crate::runtime_helpers::module_key(name);
+                chunk_content.push_str(&crate::bundle::wrap_module(&key, &body, false));
             }
         }
 
