@@ -830,20 +830,27 @@ fn watch_macos(
             Ok(Ok(event)) => {
                 for raw in &event.paths {
                     let path = spell(raw);
-                    // Deletes used to be dropped, and renames (FSEvents
-                    // `Modify(Name)`, one event per name) reported as edits:
-                    // a renamed name is created if it exists now, else removed.
+                    // FSEvents flags carry a path's history (a deleted file
+                    // arrives as created + modified + removed, in any order),
+                    // so whether the path exists now decides: gone is a
+                    // remove (deletes used to be dropped), a renamed or
+                    // created name that exists is a create, else an edit.
                     let kind = match event.kind {
-                        NotifyEventKind::Create(_) => EventKind::Create,
-                        NotifyEventKind::Remove(_) => EventKind::Remove,
-                        NotifyEventKind::Modify(notify::event::ModifyKind::Name(_)) => {
-                            if path.exists() {
+                        NotifyEventKind::Create(_)
+                        | NotifyEventKind::Remove(_)
+                        | NotifyEventKind::Modify(_) => {
+                            if !path.exists() {
+                                EventKind::Remove
+                            } else if matches!(
+                                event.kind,
+                                NotifyEventKind::Create(_)
+                                    | NotifyEventKind::Modify(notify::event::ModifyKind::Name(_))
+                            ) {
                                 EventKind::Create
                             } else {
-                                EventKind::Remove
+                                EventKind::Modify
                             }
                         }
-                        NotifyEventKind::Modify(_) => EventKind::Modify,
                         _ => continue,
                     };
                     if !should_watch(&path, root, config) {
