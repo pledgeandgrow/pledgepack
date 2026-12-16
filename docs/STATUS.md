@@ -20,8 +20,8 @@ in CI when it is stale.
 | Workspace crates | 13 |
 | Workspace dependencies (`[workspace.dependencies]`) | 68 |
 | Rust source files under `crates/` | 183 |
-| Non-blank Rust lines under `crates/` | 123431 |
-| `#[test]` / `#[tokio::test]` functions | 1432 |
+| Non-blank Rust lines under `crates/` | 124281 |
+| `#[test]` / `#[tokio::test]` functions | 1440 |
 | Version | 0.5.0 |
 <!-- /generated:counts -->
 
@@ -39,12 +39,15 @@ cite the fixing test in ROADMAP.md.
 
 - **Output format.** Production output is a module registry
   (`__pp.def`/`__pp.req` wrapped in the `__pp` runtime,
-  `crates/core/src/bundle.rs`), not scope-hoisted ESM. The opt-in
-  `build.scopeHoist` folds single-importer ES modules into their
-  importer's record; shared modules and chunks still link through the
-  registry (ROADMAP goal 61).
-- **No published benchmarks.** `bench/` holds a working harness; no results
-  are committed (ROADMAP goal 66). PledgePack makes no speed claim.
+  `crates/core/src/bundle.rs`), not runtime-free ESM. `build.scopeHoist`
+  (on by default) folds the ES modules of a chunk into as few records as
+  evaluation order allows; chunks, and CommonJS modules, still link
+  through the registry (ROADMAP goal 61).
+- **Benchmarks are local runs only.** `bench/` holds the harness; results
+  from one Windows machine are committed under `docs/benchmarks/`, without
+  rolldown or rspack; the weekly `bench` job has not run yet (ROADMAP goal
+  66, partial). On those runs esbuild builds faster: PledgePack makes no
+  speed claim.
 - **JS plugin hooks.**
   - `enforce: "post"` transforms run on compiled JavaScript and are not
     cached; imports they add are not followed (goal 68).

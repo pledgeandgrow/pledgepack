@@ -16,7 +16,7 @@ goal 96 below tracks repointing them.
 extended secret scanning (`.map`/escaped/`${VAR}` provenance), codegen escaping
 at all known sinks, dev-server UNC/overlay/proxy hardening, Ed25519-signed
 remote cache + MAC'd local packs, CSP raw-byte hashes + meta fallback,
-`security: "strict"` preset, OSV.dev vulnerability scanning, WASI selective
+`security.preset: "strict"`, OSV.dev vulnerability scanning, WASI selective
 linking, default-deny capability audit, SHA-pinned CI actions, `SECURITY.md`.
 
 Legend: `[ ]` open · `[~]` partial · `[x]` done.
@@ -186,6 +186,9 @@ Legend: `[ ]` open · `[~]` partial · `[x]` done.
 
 ## D. JS plugin runtime isolation
 
+JS plugins load only in a `pledge` built with the `js-plugins` Cargo
+feature; the default binary refuses a config that lists plugins.
+
 31. [x] **Per-plugin QuickJS realm.** `JsPluginHost.contexts` is a
     `Vec<Context>` index-aligned with `plugins` — each plugin evaluates in a
     private realm (`init_realm`) and every hook call runs via
@@ -230,8 +233,8 @@ Legend: `[ ]` open · `[~]` partial · `[x]` done.
     Tests: `keyring_save_load_default_and_revoke_lifecycle`,
     `revoked_key_fails_verification_even_when_trusted`,
     `load_revocations_parses_list_and_skips_junk`.
-38. [x] **Unsigned-plugin loud mode.** `require_signed = false` now warns
-    in `doctor` output ("Plugin signatures disabled") plus empty
+38. [x] **Unsigned-plugin loud mode.** `requireSigned = false` warns at
+    plugin load and in `doctor` output ("Plugin signatures disabled") plus empty
     `trusted_keys` under verification warns too; the manifest's
     `pluginSecurity` block records the posture (goal 39). Test:
     `doctor_warns_when_plugin_signing_is_off_or_keyless`.
@@ -247,6 +250,10 @@ Legend: `[ ]` open · `[~]` partial · `[x]` done.
     `typosquat_guard_flags_lookalike_names`, `edit_distance_*`.
 
 ## E. WASM plugin capabilities
+
+These controls live in the `wasm-plugin-host` crate and its tests. No other
+crate depends on it, so the `pledge` CLI cannot load WASM plugins today;
+the items below hold for that crate, not for a shipped load path.
 
 41. [x] **Manifest-driven WASI linking.** The plugin's signed sidecar
     declares capabilities; the linker binds WASI filesystem only for a
@@ -355,10 +362,9 @@ Legend: `[ ]` open · `[~]` partial · `[x]` done.
     config + plugin option handling.
     Done (config input): test `config_rejects_prototype_keys_and_non_json_defines`.
 67. [x] **Scaffold + sitemap input validation.** `pledgepack create` rejects
-    project names that are absolute paths, drive letters, or contain `..`
-    (`cli/main.rs:1932` uses the raw name as a `Path`); `sitemap.xml`/`robots`
-    XML-escape emitted URLs (`advanced.rs:481` interpolates raw).
-    Done: tests `create_rejects_path_like_project_names`, `sitemap_escapes_hostile_page_names`.
+    project names that are absolute paths, drive letters, or contain `..`;
+    `sitemap.xml` XML-escapes emitted URLs.
+    Done: `validate_project_name`, `xml_escape`. Tests `create_rejects_path_like_project_names`, `sitemap_escapes_hostile_page_names`.
 68. [x] **i18n locale file containment.** Locale loading constrained to the
     locales dir; file format validated before codegen.
     Done: locale tags, contained `./` pattern. Test: `i18n_locale_files_are_contained_in_the_project`.
@@ -382,7 +388,7 @@ Legend: `[ ]` open · `[~]` partial · `[x]` done.
 74. [x] **Session/auth helper hardening** — handed to pledgejs per CONTRACT §8 (ROADMAP goal 76).
 75. [x] **`.psx` route codegen validation** — removed with `.psx` (CONTRACT
     §8, ROADMAP goal 77): the adapter no longer discovers or copies `.psx`
-    files. Test: `test_backend_ext_from_str`.
+    files. Tests: `psx_files_are_not_routes`, `psx_is_not_a_module_kind`.
 76. [x] **SSR single-serialize rule** — handed to pledgejs per CONTRACT §8; pledgepack has no SSR path.
 77. [x] **Adapter codegen sweep.** The remaining generated client code is
     the core router module and the `__pp` runtime; both embed names only
@@ -408,7 +414,9 @@ Legend: `[ ]` open · `[~]` partial · `[x]` done.
     Partial: release.yml publishes with `--provenance`. Remaining: a real publish.
 83. [~] **crates.io trusted publishing.** OIDC-based publish (no long-lived
     API tokens).
-    Partial: `scripts/crates-io-trusted-token.sh`. Remaining: trusted-publisher setup on crates.io and a publish.
+    Partial: `scripts/crates-io-trusted-token.sh` (no workflow calls it
+    yet). Remaining: trusted-publisher setup on crates.io, a release step
+    and a publish.
 84. [~] **SBOM attached + signed.** `anchore/sbom-action` exists in
     release.yml — verify the SBOM is actually uploaded and cosign-signed.
     Partial: SBOM is in the cosign-signed artifact set. Remaining: a real release run.
@@ -428,10 +436,14 @@ Legend: `[ ]` open · `[~]` partial · `[x]` done.
 89. [~] **Binary hardening flags.** Release profile: `control-flow-guard`,
     stack protector, `strip` symbols, `panic=abort` evaluation — per-OS
     documented set.
-    Partial: CFG via release.yml, `scripts/check-hardening.sh` in CI/release. Remaining: first release run.
+    Partial: CFG via release.yml, `strip = true` in the release profile
+    (`panic` stays `unwind`), `scripts/check-hardening.sh` in CI/release.
+    Remaining: first release run.
 90. [~] **OpenSSF Scorecard.** Scorecard workflow + badge; disclosure SLA in
     SECURITY.md.
-    Partial: `.github/workflows/scorecard.yml`, disclosure SLA in SECURITY.md. Remaining: public run + badge.
+    Partial: `.github/workflows/scorecard.yml` (weekly, uploads the JSON
+    result as an artifact), disclosure SLA in docs/SECURITY.md. Remaining:
+    public run + badge.
 
 ## J. Tooling, tests & docs
 
@@ -474,9 +486,12 @@ Legend: `[ ]` open · `[~]` partial · `[x]` done.
     Done: test `every_done_goal_names_an_existing_test`.
 98. [x] **Extend `strict` coverage.** `validate_strict_remote_policy`
     runs at build start: `allowUnsigned`, `allowInsecureHttp`, and
-    `http://` remote endpoints are hard errors under strict. Remaining:
-    capability-allowlist freeze decision (ignore vs. explicit ack).
-    Done (explicit ack): `plugin_security.acknowledgeCapabilities`. Test: `strict_requires_acknowledging_high_risk_plugin_capabilities`.
+    `http://` remote endpoints are hard errors under strict, and so is a
+    high-risk `pluginSecurity.allowCapabilities` entry (`fs:write`,
+    `network`, `process:spawn`) that is not also listed in
+    `pluginSecurity.acknowledgeCapabilities`. Tests:
+    `strict_preset_refuses_insecure_remote_cache`,
+    `strict_requires_acknowledging_high_risk_plugin_capabilities`.
 99. [x] **Ops hardening guide.** Deployment matrix: recommended headers per
     host type, reverse-proxy notes, what `_headers` covers vs. what needs
     server config — security users deploy on heterogeneous infra.

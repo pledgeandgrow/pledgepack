@@ -4,7 +4,10 @@
 > [../ROADMAP.md](../ROADMAP.md) and [STATUS.md](STATUS.md); this file makes
 > no "Done" claims (ROADMAP goal 16). Production emit lowers modules into
 > `__pp.def`/`__pp.req` records wrapped in the `__pp` runtime
-> (`crates/core/src/bundle.rs`); chunks are content-hashed and keyed in
+> (`crates/core/src/bundle.rs`); with `build.scopeHoist` (on by default) ES
+> modules that only one tree of the chunk imports are first folded into
+> their importer's record (`crates/core/src/hoist.rs`). Chunks are
+> content-hashed and keyed in
 > `manifest.json`. The PledgeStack contract (`--framework pledgestack`,
 > `--policy`, manifest v2) is [CONTRACT.md](CONTRACT.md).
 
@@ -36,14 +39,17 @@ User source files (src/*.tsx, *.ts)
    └── Manual chunks + route splitting
         │
         ▼
-   Emitter ──► out_dir (`__pp` runtime chunks, manifest.json, index.html)
+   Emitter
+   ├── Scope hoisting (hoist.rs: fold ES modules into one record per tree)
+   ├── Lowering (bundle.rs: ESM → `__pp.def`/`__pp.req` records)
+   └── out_dir (`__pp` runtime chunks, manifest.json, index.html)
 ```
 
 ## Crate Dependency Graph
 
 ```
 pledgepack-cli (binary `pledge`)
-├── pledgepack-core (a11y, advanced, analyzer, api, asset_pipeline, ast_pool, bench, budgets, bundle, client_v3, compression, config, config_validate, css_advanced, css_features, css_frameworks, css_in_js, dep_bundler, detect, determinism, diagnostics, doctor, drizzle, ecosystem, edge, encrypt, engine, env, estree, examples_gallery, export_check, favicons, fonts, html, html_doc, i18n, image_pipeline, integrity, js_config, lsp_server, migrate, module, module_graph, output_distribution, performance, pipeline, plugin_docs, plugin_hooks, plugin_lock, plugin_registry, plugin_system, plugin_template, plugin_types, policy, policy_graph, polyfills, postcss, prisma, profile, refresh, router, rtl, security, service_worker, sourcemap_compose, svg, tailwind_v4, task_transform, transform/*, transform_optimizations, type_check, webhooks)
+├── pledgepack-core (a11y, advanced, analyzer, api, asset_pipeline, ast_pool, bench, budgets, bundle, client_v3, compression, config, config_validate, css_advanced, css_features, css_frameworks, css_in_js, dep_bundler, detect, determinism, diagnostics, doctor, drizzle, ecosystem, edge, encrypt, engine, env, estree, examples_gallery, export_check, favicons, fonts, hoist, html, html_doc, i18n, image_pipeline, integrity, js_config, lsp_server, migrate, module, module_graph, output_distribution, performance, pipeline, plugin_docs, plugin_hooks, plugin_lock, plugin_registry, plugin_system, plugin_template, plugin_types, policy, policy_graph, polyfills, postcss, prisma, profile, refresh, router, rtl, runtime_helpers/*, security, service_worker, sourcemap_compose, svg, syntax_level, tailwind_v4, task_transform, transform/*, transform_optimizations, transparency, type_check, webhooks; `favicons` and `image_pipeline` only with the core feature `images`, and `i18n` is the stub `i18n_off.rs` without the feature `i18n`)
 │   ├── pledgepack-cache (function-level cache, memory + disk)
 │   ├── pledgepack-native-sys (FFI to Zig)
 │   ├── pledgepack-resolver (tsconfig, exports, node_modules; single resolution implementation — engine delegates to it)
@@ -58,12 +64,12 @@ pledgepack-cli (binary `pledge`)
 ├── pledgepack-dev-server (axum, notify, tokio-tungstenite, reqwest, rustls; fs_guard, origin_guard, watcher, hmr_diff, lazy_pipeline, middleware, plugin_hooks, shell_generator)
 │   ├── pledgepack-core
 │   ├── pledgepack-resolver
-│   ├── pledgepack-js-plugin-host
+│   ├── pledgepack-js-plugin-host (optional, dev-server feature `js-plugins`)
 │   └── pledgepack-native-sys
-├── pledgepack-cache (function-level cache, memory + disk; remote.rs S3/GCS/HTTP backends, git_cache.rs tree-hash invalidation)
+├── pledgepack-cache (function-level cache, memory + disk; remote.rs S3/GCS/HTTP backends behind the cache feature `remote` / CLI feature `remote-cache`, git_cache.rs tree-hash invalidation)
 ├── pledgepack-optimizer (tree shaking, chunk splitting)
 │   └── pledgepack-core
-├── pledgepack-js-plugin-host (QuickJS/rquickjs JS runtime, Vite-compatible plugin API; test runner behind the `test-runner` feature)
+├── pledgepack-js-plugin-host (optional, CLI feature `js-plugins`; QuickJS/rquickjs JS runtime, Vite-compatible plugin API; test runner behind the `test-runner` feature)
 ├── pledgepack-adapter-pledgestack (React frontend route discovery + manifest)
 ├── pledgepack-extras (optional, CLI feature `extras`: playground, visual regression)
 ├── axum + tower-http (serve/analyze commands)
@@ -75,6 +81,17 @@ pledgepack-wasm-plugin-host ── pledgepack-core, wasmtime 48 (no other worksp
 
 There is no React, Solid, Next.js or TanStack adapter crate; those were
 removed (ROADMAP goals 21–23).
+
+The default CLI build is slim (`default = []` in `crates/cli/Cargo.toml`).
+Optional features: `images` (image pipeline, favicons), `sass` (`grass`),
+`js-plugins` (QuickJS plugin host), `remote-cache`; `full` enables all four.
+`extras` adds the playground, visual regression, i18n and the test runner.
+Without `images`, `sass` or `i18n` the config or file that needs it is
+refused with a message naming the feature; without `remote-cache` an
+enabled `cache.remote` is reported and skipped; without `js-plugins`
+`pledgepack build` with configured `plugins` fails
+(`js_plugins_off::not_built()` in `pledgepack-dev-server`) and the dev
+server skips `plugins/` with a warning.
 
 ## External Dependencies
 
@@ -322,8 +339,17 @@ TanStack adapter crates no longer exist.
 - **Reachability**: BFS from entry modules, mark all reachable
 - **Side effects**: Heuristic detection (top-level assignments, console.log, etc.)
 - **Chunk types**: Entry, Vendor (node_modules), Async (dynamic `import()`), Shared (2+ entries)
-- **Export-demand shake**: reachable modules whose imports are all dead are recorded in a stub registry; emit writes `__pp.def` stubs for them so `__pp.req` never throws
-- **Module wrapping**: emit lowers each module into `__pp.def`/`__pp.req` records in the `__pp` runtime — no raw ESM specifiers survive into output
+- **Export-demand shake**: reachable modules whose imports are all dead are recorded in a stub registry (`EmitChunk.stubbed`); emit writes empty `__pp.def` stubs for them so `__pp.req` never throws, then removes each stub record no chunk names any more
+- **Module wrapping**: emit lowers each module (or each scope-hoisted tree) into `__pp.def`/`__pp.req` records in the `__pp` runtime — no raw ESM specifiers survive into output
+
+### Scope Hoisting (`crates/core/src/hoist.rs`, `BuildEngine::plan_hoisting` in `engine.rs`)
+- On by default: `build.scopeHoist` (`BuildConfig.scope_hoist`, default `true`); `false` gives every module its own record. Production chunk emit only (`render_chunk_with`)
+- **Planning** (`plan_hoisting`): per chunk, a JS module folds into its importer when `hoist::analyze` finds no blocker, it is no entry point, no `import()` target and no tree-shaken stub, and every importer is a JS module of the same chunk that imports it only through static `import` / `export … from` under the same Node interop, with all of them in one tree. Entry points, `import()` targets, CommonJS, `export *`, namespace imports, top-level `await` and `eval` keep their own record. A fold that would change ESM evaluation order (a fresh import after a folded body, an async import in the tree) or close an import cycle inside a tree is undone
+- **Combining** (`hoist::combine`): each tree becomes one ES module text, which the normal lowering (`bundle::lower_module_with`) turns into one `__pp.def` record. Top-level bindings of folded members get fresh names no member uses (short names `a`, `b`, … in minified production builds unless `optimize.keepNames`; `name$N` otherwise); imports of folded members become direct references to the exporter's binding (same variable, so live bindings hold); other imports are regenerated with encoded specifiers (`\0pp:<key>` / `\0ppx:<spec>`) and deduplicated, so a record many members import is bound once
+- **Dead exports**: `Member.keep` (from the optimizer's export demand, `export_demand.keep_set`) lists the exports still read; a folded member drops declarations only dead exports need
+- **Pure stubs**: `Member.pure` holds keys of tree-shaken stub records; an import of one that binds nothing still read, or an unread re-export of one, is dropped
+- Chunks still link through the `__pp` registry; CommonJS modules stay records. `hoist::segment_maps` keeps per-member source maps accurate
+- When `combine` refuses a tree, its modules are emitted as plain records
 
 ### Dev Server (`crates/dev-server/src/lib.rs`)
 - **Axum** router: `/` → index.html, `/__pledge_hmr` → WebSocket, `/__pledge_hmr_client.js` → HMR client, `/__pledge_error` → error overlay, `/{*path}` → `app_route_handler` (modules and app routes); each `proxy[].path` prefix is its own route
@@ -366,7 +392,7 @@ TanStack adapter crates no longer exist.
 - **Hook execution**: `transform()` hook calls JS function and parses JSON result
 - **Build lifecycle**: `buildStart()` / `buildEnd()` / `generateBundle()` called during build
 - **Content-addressed transform caching**: `BuildEngine::plugin_transform_cache: HashMap<[u8; 32], …>` in `crates/core/src/engine.rs`, keyed by blake3 of (plugin fingerprint, module id, code)
-- **Build integration**: the CLI creates a `JsPluginHost` and passes it to the engine through the `PluginHooks` trait (`crates/core/src/plugin_hooks.rs`)
+- **Build integration**: with the CLI feature `js-plugins` (not in the default build; without it a build with configured `plugins` fails), the CLI creates a `JsPluginHost` and passes it to the engine through the `PluginHooks` trait (`crates/core/src/plugin_hooks.rs`)
 
 ### Plugin System Security (`crates/core/src/plugin_system.rs`)
 - **Rich error messages** (G12.16): `SourceError` with source context, line numbers, caret pointers, and `SuggestedFix` suggestions
@@ -466,6 +492,8 @@ Built only with the `test-runner` feature (CLI feature `extras`).
 - **HTML report**: `pledgepack analyze` serves interactive HTML at `localhost:4200`
 
 ### Transform Optimizations (`crates/core/src/transform_optimizations.rs`)
+Library functions only: nothing in the build or dev server calls this module
+(see "Transform Optimizations Pipeline" below).
 - **WASM target compilation**: `?wasm` import suffix detects WASM modules and generates JS glue code
 - **Tree shaking with side-effects**: `analyze_side_effects()` checks for global writes, DOM access, console calls
 - **Cross-chunk variable hoisting**: `analyze_cross_chunk_hoisting()` tracks variables imported across chunks
@@ -555,6 +583,7 @@ Built only with the `test-runner` feature (CLI feature `extras`).
 ### Remote Cache (`crates/cache/src/remote.rs`)
 - **S3/GCS/HTTP backends**: `RemoteCache` with automatic fallback
 - **3-tier cache**: Memory → disk → remote, integrated in `BuildEngine`
+- Compiled only with the cache feature `remote` (CLI feature `remote-cache`)
 
 ### Git Cache Invalidation (`crates/cache/src/git_cache.rs`)
 - **Git tree hashes**: `GitCacheInvalidator` uses `git ls-files` and `git rev-parse HEAD^{tree}`
@@ -596,6 +625,25 @@ Built only with the `test-runner` feature (CLI feature `extras`).
 - **Custom environment plugins** (G5.12): `EnvironmentPlugin` and `EnvironmentPluginRegistry` in `crates/task-system/src/environment.rs` — pluggable environment detection for task-aware builds.
 - **Asset pipeline enhancements**: Font subsetting in `fonts.rs`, enabled via `build.fontSubsetting` (#76). SVG sprite `?sprite` suffix in `transform_asset()` (#77). Video poster frame extraction in `transform_video_asset()` — exports `poster` URL (#78). Responsive image srcset via `image.responsiveWidths` (#79). Asset inlining threshold via `build.assetsInlineLimit` (#80).
 
+### Other Core Modules (`crates/core/src/`)
+- **Scope hoisting** (`hoist.rs`): see "Scope Hoisting" above.
+- **Syntax lowering helpers** (`runtime_helpers/`, ROADMAP-2 goal 128): when `build.target` (or browserslist) is older than the syntax a module uses, Oxc lowers it into calls to `@oxc-project/runtime/helpers/<name>`; the emitter registers embedded copies of every helper a chunk references (and their dependencies) as modules under that specifier.
+- **Syntax check** (`syntax_level.rs`, goals 120/128): parses emitted code and reports syntax the target engines lack — an independent check that lowering happened.
+- **CONTRACT-V3 client chunks** (`client_v3.rs`): chunk planning for policy entries (`runtime`, `route`, `island`) and dynamic imports of v3 client builds.
+- **Build policy** (`policy.rs`, `policy_graph.rs`): the PledgeStack build policy and build diagnostics (CONTRACT §3–§4, CONTRACT-V3 §2), and the static import-graph checks it drives (capabilities, client secret leaks, server/client boundary).
+- **Bundle report** (`bundle_report.rs`, goal 192): bundle analysis read from `__pledge_ps_manifest.json` and the chunk files next to it.
+- **Export check** (`export_check.rs`): a static `import { x } from './mod'` whose name the target does not export fails the build instead of yielding `undefined`.
+- **Diagnostics** (`diagnostics.rs`): turns Oxc parser errors into readable source diagnostics.
+- **Source map composition** (`sourcemap_compose.rs`): composes a plugin `transform` map with the built-in transform's map.
+- **Chrome trace profiling** (`profile.rs`, goal 147): `--profile=<file>` records build phases as Chrome trace events.
+- **HTML injection** (`html_doc.rs`): structural helpers so injected tags land inside `<head>`/`<html>` (CONTRACT §6).
+- **Plugin lockfile** (`plugin_lock.rs`, goal 184): `pledge plugin lock` writes `pledge-plugins.lock` (sha256 of each plugin and its `.sig.json`); when it exists, the build refuses unlisted or changed plugins.
+- **Transparency log** (`transparency.rs`, goal 175): inclusion checks for release artifacts' Sigstore bundles.
+- **ESTree** (`estree.rs`): Oxc AST → ESTree JSON for plugins.
+- **AST pool** (`ast_pool.rs`): parse-once cache of pre-transform programs.
+- Smaller helpers: `api.rs` (programmatic build/dev-server options), `config_validate.rs`, `detect.rs` (`detect_project`), `router.rs` (app-directory routes), `type_check.rs` (`--type-check`), `svg.rs`, `postcss.rs` (Tailwind config parsing), `css_frameworks.rs`, `prisma.rs`, `drizzle.rs` (schema parsing), `plugin_docs.rs`, `plugin_registry.rs`, `plugin_template.rs`, `plugin_types.rs`, `examples_gallery.rs`.
+- `paths.rs` and `plugin_schema.rs` exist in the directory but are not declared in `lib.rs`, so they are not compiled.
+
 ---
 
 # Build System
@@ -631,9 +679,13 @@ Built only with the `test-runner` feature (CLI feature `extras`).
    ├── Split chunks (entry / vendor / shared)
    └── Return Vec<Chunk>
 5. Emit to .pledge/
+   ├── Scope-hoist each chunk (build.scopeHoist, default on): fold ES modules
+   │   into one record per tree (crates/core/src/hoist.rs)
    ├── Lower each module's ESM into `__pp.def`/`__pp.req` records and wrap
    │   chunks in the `__pp` runtime (crates/core/src/bundle.rs) — dynamic
    │   `import()` resolves via `__pp.dyn` + `__pp_manifest.js`
+   ├── Trim the runtime to the helpers some chunk calls (trim_runtime) and
+   │   drop tree-shaken stub records no chunk names
    ├── Write each chunk as a content-hashed .js file
    ├── Generate index.html (with hashed asset references)
    ├── Generate manifest.json (chunk-id keyed entry-to-file mapping)
@@ -660,19 +712,20 @@ Built only with the `test-runner` feature (CLI feature `extras`).
 
 ## Transform Optimizations Pipeline
 
-During step 3 (transform), the following optimizations are applied in order:
+During step 3 (transform), after the Oxc transform, `BuildEngine` applies:
 
 ```
-1. CSS tree shaking — extract_used_class_names() from JS/JSX/TSX, shake_css() removes unused selectors
-2. Dead code elimination — eliminate_dead_code() removes unreachable branches (if false, if true)
-3. Constant folding — fold_constants() evaluates compile-time expressions (1 + 2 → 3)
-4. Optional chaining optimization — optimize_optional_chaining() simplifies redundant null checks
-5. Cross-chunk variable hoisting — analyze_cross_chunk_hoisting() prepares shared variable declarations
-6. Module-level memoization — ModuleTransformCache checks content + config hash before re-transforming
-7. WASM target compilation — ?wasm import suffix generates JS glue code for WASM modules
-8. i18n import transform (#106) — ${locale} patterns replaced with runtime locale detection shims
-9. String encryption (#109) — sensitive string values encrypted with XOR + base64, runtime decrypt shim injected
+1. i18n import transform (#106) — crate::i18n::transform_i18n_imports(): ${locale} patterns replaced with runtime locale detection shims (core feature `i18n`)
+2. String obfuscation (#109) — crate::encrypt::encrypt_strings(): configured string values XOR + base64, runtime decrypt shim injected
 ```
+
+`.wasm` modules go through `transform/assets.rs:transform_wasm()`. The
+functions in `crates/core/src/transform_optimizations.rs`
+(`shake_css`, `eliminate_dead_code`, `fold_constants`,
+`optimize_optional_chaining`, `analyze_cross_chunk_hoisting`,
+`ModuleTransformCache`) are not called from the build or the dev server;
+dead-code elimination and constant folding in production come from the Oxc
+minifier, and cross-module hoisting is `hoist.rs` (see Scope Hoisting).
 
 ## CSS Processing Pipeline
 
@@ -960,7 +1013,7 @@ make_key(content_hash, "transform", &(path, env_fingerprint))
 ```
 .pledge/
 ├── index.html            # Generated HTML shell (with hashed asset references)
-├── entry-0.<hash>.js     # Wrapped chunk: __pp runtime + __pp.def module records
+├── entry-0.<hash>.js     # Wrapped chunk: __pp runtime (2 lines) + __pp.def records (one per module or hoisted tree)
 ├── entry-0.<hash>.js.map # Per-chunk source map (module maps merged into sections)
 ├── __pp_manifest.js      # Runtime manifest: module key → async chunk URL
 ├── manifest.json         # Chunk-id → output file mapping
@@ -1055,14 +1108,38 @@ Route chunks:  Per-route modules (#71) — split_by_routes() extracts shared rou
 - **Module prefetch (#72)**: `generate_prefetch_tags()` creates `<link rel="modulepreload">` and `<link rel="prefetch">` based on route chunks and prefetch strategy
 
 ### Module Wrapping
-- Each module's ESM is lowered into a `__pp.def(key, fn)` factory record
-  (`crates/core/src/bundle.rs`) — imports become `__pp.req(key)` calls and
-  exports install getters on the module's exports object
+- Each module's ESM (or, with scope hoisting, each folded tree) is lowered
+  into a `__pp.def(key, function(module,exports,require){…})` factory record
+  (`crates/core/src/bundle.rs`, `wrap_module`) — imports become
+  `__pp.req(key)` calls (`__pp.reqa` for async modules, `__pp.ns` /
+  `__pp.dn` for namespace and Node-interop default imports) and exports
+  install getters on the module's exports object (`__pp.live(exports,…)`)
+- The record prologue writes `__pp.E(module);` for ES modules (sets
+  `__esModule` on the exports and `module.esm`, which the interop helpers
+  read) and `var __pp_meta={…}` only when the module reads `import.meta`
 - Tree-shaken modules register empty factories so `__pp.req` resolves to
-  `{}` instead of throwing
+  `{}` instead of throwing; after rendering, a stub record that no chunk
+  names any more (its importers were folded and dropped the import) is
+  removed
 - `import()` of a same-chunk target lowers to
-  `Promise.resolve().then(() => __pp.req(key))`; cross-chunk targets go
-  through `__pp.dyn(key)` + `__pp_manifest.js`
+  `Promise.resolve().then(function(){return __pp.req(key)})`; cross-chunk
+  targets go through `__pp.dyn(key)` + `__pp_manifest.js`
+
+### Runtime Prelude
+- `RUNTIME_PRELUDE` (`bundle.rs`) defines the registry `globalThis.__pp`
+  (`m` factories, `c` instances, `chunks`) and the helpers `def`, `req`,
+  `reqa`, `dn`, `ns`, `d`, `E`, `live`, `star`, `dyn`; every chunk carries
+  it and the first to run installs it
+- `compact_runtime()` emits it as two lines: the `// pledgepack module
+  runtime` comment, then the code on one line, so the line count does not
+  depend on which helpers are kept and source maps do not move
+- Non-v3 builds: `trim_runtime()` (`engine.rs`) replaces the full runtime in
+  every chunk with `runtime_prelude_for(code)`, which keeps `def` and `req`
+  plus only the helpers some chunk of the build calls (`ns`/`star` pull in
+  `live`)
+- CONTRACT-V3 builds use `RUNTIME_PRELUDE_V3` (adds `P.pre` modulepreload +
+  SRI for lazy chunks) trimmed by `runtime_prelude_v3_with(server, lazy,
+  asynchronous, interop)`
 
 ## Parallel Transforms
 
@@ -1501,7 +1578,11 @@ The dev server serves source files from `src/` with on-demand Oxc transforms. Un
 | `GET /__pledge_hmr_client.js` | `hmr_client_handler` | HMR client (`crates/dev-server/src/hmr_client.js`) |
 | `GET /__pledge_refresh_runtime.js` | `refresh_runtime_handler` | React Refresh runtime glue |
 | `GET /__pledge_error` | `error_overlay_handler` | Error overlay endpoint |
+| `GET /__pledge_dev_cache` | `dev_cache_stats_handler` | Persistent transform cache counters |
 | `GET /__pledge_router` | `router_handler` | Virtual router module for file-based routing |
+| `GET /__pledge_entry` | `entry_module_handler` | Auto-generated entry module |
+| `GET /__pledge_shell` | `shell_preview_handler` | Generated HTML shell, for debugging |
+| `GET /__pledge_ssr/{*path}` | `ssr_module_handler` | Module transformed for Node (no Fast Refresh or browser import rewriting) |
 | `GET /@fs/{*path}`, `/@id/{*path}` | `virtual_fs_handler`, `virtual_id_handler` | Files by absolute path, modules by virtual id (Vite-style) |
 | `GET /__pledge_public/{*path}` | `public_dir_handler` | Public dir files |
 | `POST /__pledge_csp_report` | `csp_report_handler` | CSP violation reports (logged) |
@@ -1872,9 +1953,10 @@ This enables browser DevTools to show original source code instead of transforme
 
 ## `pledgepack serve` — Production Server
 
-Simple static file server for `.pledge/`:
+Simple static file server for `.pledge/` (`serve` is an alias for
+`preview`):
 - **Crate**: `axum` + `tower-http::ServeDir`
-- **Port**: 4000 (configurable)
+- **Port**: 4000 (`--port`), host `127.0.0.1` (`--host`)
 - **Purpose**: Preview production build locally
 - **No transforms**: Serves pre-built files as-is
 

@@ -9,13 +9,19 @@ verified, not just claimed. See PR-100 goal 48.
 | | `wasm-plugin-host` | `js-plugin-host` |
 |---|---|---|
 | Runtime | `wasmtime` (WASM Component Model) | QuickJS (via `rquickjs`) |
-| Sandboxing | Yes — no filesystem/network by default, CPU fuel limit, memory cap | No — runs with the host process's own privileges |
+| Sandboxing | Yes — no filesystem/network by default, CPU fuel limit, memory cap, 64 MiB per-hook output cap | No OS sandbox; resource limits only (hook deadline, heap cap, output cap — ROADMAP-2 goal 173). Trust comes from signing (below) |
 | Plugin format | A compiled `.wasm` component implementing the `pledgepack-plugin` world | A `.js`/`.ts` file exporting a plugin object (Vite/Rollup-shaped) |
+| Loaded by the `pledge` CLI | No (library crate only, see below) | Yes, with the `js-plugins` feature |
 | Recommended for | New plugins, anything untrusted or third-party | Fast local iteration, porting an existing Vite/Rollup plugin |
 
-If you don't have a reason to pick one, use `wasm-plugin-host` — it's the
-one PledgePack is consolidating on (see "Which host should I target?"
-below).
+**What the `pledge` binary loads today: JS plugins only.** Paths listed in
+`plugins` are loaded by `js-plugin-host`, and only in a binary built with
+the `js-plugins` feature (`--features js-plugins` or `full`; the default npm
+binary leaves it out and names the feature in its error). The
+`pledgepack-wasm-plugin-host` crate is a library: no other workspace crate
+depends on it, so the CLI does not load `.wasm` components. The WASM host
+is the long-term target (see "Which host should I target?" below), but a
+WASM plugin cannot be used from `pledgepack build` or `dev` yet.
 
 > **Update 2026-09-17:** `wasm-plugin-host` compiles and is fully green —
 > the `task_transform`/`ast_pool` wiring gap was closed, the WASI code was
@@ -51,8 +57,14 @@ aborts the build with a message of the form
 `async` hooks are awaited (microtasks only). `transform` sees the *source* module text
 (TypeScript/JSX included) because hooks run before the built-in transform; that keeps
 dependency discovery and every cache keyed on what the plugin produced. Plugin
-`transform` results are re-computed each build, and returned source maps are ignored.
-Plugin paths in `plugins` are resolved against the project root (`--root`).
+`transform` results are re-computed each build unless every plugin with a (non-post)
+`transform` opts in with `cacheable: true`; then the chain's output is cached under a
+fingerprint of each plugin's name, `version`, full source and config, so editing or
+reconfiguring a plugin invalidates it. A `map` returned by `transform` is composed with the maps of
+the plugins before it and with the built-in transform's map; if any plugin in
+the chain changes the code without returning a map, no map is reported for
+that module. Plugin paths in `plugins` are resolved against the project root
+(`--root`); a configured plugin that does not exist is an error.
 
 **JS host lifecycle semantics.** `buildStart`, `buildEnd` and `generateBundle` run in
 plugin load order; `async` hooks are awaited (microtasks only — QuickJS has no timers or
@@ -62,16 +74,23 @@ output directory). `handleHotUpdate` runs in the dev server for files changed un
 project root.
 
 **Trust policy.** Every plugin must carry a `<file>.sig.json` Ed25519 sidecar from a signer
-listed in `plugin_security.trustedKeys` (default: `requireSigned: true`; set it to `false`
-only for local development). See [STATUS.md](STATUS.md#known-limitations).
+listed in `pluginSecurity.trustedKeys` (default: `requireSigned: true`; set it to `false`
+only for local development). `pledgepack plugin keygen` makes a key pair, `plugin sign`
+writes the sidecar and `plugin revoke` adds a key to the revocation list
+(`~/.pledge/keys/revoked`). `pledgepack plugin lock` pins the configured plugins by hash in
+`pledge-plugins.lock`; when that file exists, a build refuses a plugin that changed or is
+not listed. See [STATUS.md](STATUS.md#known-limitations).
 
 **Plugin ordering** (`enforce`): for **WASM** plugins a plugin can declare
 `enforce: "pre"` to run before PledgePack's built-in transform, or
 `enforce: "post"` (the default) to run after. This only affects `transform`'s
 position relative to the built-in transform pipeline — it doesn't reorder
 plugins relative to each other within the "pre" or "post" group.
-For **JS** plugins in `pledgepack build` the `enforce` field is currently ignored:
-`transform` always runs before the built-in transform (see above).
+For **JS** plugins in `pledgepack build` the default is the other way round: a plugin
+without `enforce` (or with `enforce: "pre"`) has its `transform` run on the source,
+before the built-in transform, and `enforce: "post"` runs it on the compiled
+JavaScript after it. Any other value is a load error. Post transforms are not
+cached, and imports they add are not followed (STATUS.md, goal 68).
 
 **Batch-load failure semantics differ between hosts** — worth knowing if
 you're loading several plugins at once:

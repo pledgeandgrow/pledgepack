@@ -15,6 +15,8 @@ The WIT (WASM Interface Type) contract defines the plugin ABI for PledgePack. Th
 
 Both tiers implement the same hook shapes. The JS shim wraps Vite/Rollup plugins and translates their output to the WIT contract's types.
 
+The `pledge` CLI loads only the JS tier today (`plugins` in config, with the `js-plugins` feature). The WASM host (`crates/wasm-plugin-host`) implements this world and is tested against guest components, but no other workspace crate depends on it, so `pledgepack build` and `dev` do not load `.wasm` plugins yet. See [docs/PLUGINS.md](../docs/PLUGINS.md).
+
 ## Hooks
 
 ### Module Pipeline (sequential)
@@ -72,7 +74,7 @@ Plugins can call three functions the host provides:
 Every hook output includes a `cache-key: string` field. This is a hash of all inputs that affect the result. The host uses this to cache the hook output as a task graph node (`Task<T>`).
 
 - **WASM plugins**: The plugin computes the cache key from its inputs. The host trusts this key for caching.
-- **JS shim plugins**: The shim computes a coarse cache key (hash of input code + plugin path). The plugin's internal reads are opaque, so invalidation is coarse.
+- **JS shim plugins**: The host cannot see what a JS plugin reads, so its `transform` output is not cached unless the plugin opts in with `cacheable: true`. Then the key is a blake3 fingerprint of the plugin's name, `version`, full source and config (`crates/js-plugin-host`), and the plugin is trusted to be a pure function of `(code, id)`.
 - **Cache key format**: Hex-encoded blake3 hash (64 chars). The host may use a different hash internally but the contract specifies blake3 for cross-plugin consistency.
 
 ## AST Access (Phase 0/2 Extension)

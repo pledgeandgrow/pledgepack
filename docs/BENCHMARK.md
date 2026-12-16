@@ -50,8 +50,38 @@ Four runnable benchmark tools exist in this codebase today:
   limits.
 
 The comparative harness is the only one that measures other tools. It does
-not cover Turbopack or webpack, CSS, JSX, dev-server start or HMR. This
-document quotes no numbers from it; run it on your own machine.
+not cover Turbopack or webpack, CSS, JSX, dev-server start or HMR. Dated
+results with machine details are committed under
+[benchmarks/](benchmarks/) (for example
+[bench-2026-12-13-windows.md](benchmarks/bench-2026-12-13-windows.md),
+against esbuild 0.28.1 and Vite 7.3.6). On that synthetic fixture
+pledgepack is slower than both and, in that run, its output was larger.
+Read the harness's known limits before quoting any of it.
+
+## Output size and scope hoisting (ROADMAP goal 61)
+
+`build.scopeHoist` is on by default since 2026-12-15. It folds the ES
+modules of a chunk into as few `__pp.def` records as evaluation order
+allows, drops declarations that only unused exports need, and gives
+folded top-level names short names in minified builds. Module records
+write the `__pp_meta` object only when the module reads `import.meta`,
+ES modules are marked with one `__pp.E(module)` call, and the runtime
+prelude is written on one line and keeps only the helpers the build's
+chunks call. Chunks still link through the `__pp` runtime, and CommonJS
+modules stay as their own records.
+
+On the `bench/` fixture at 2,000 modules (all JS chunks, 2026-12-15, one
+machine):
+
+| Output | JS | brotli |
+|---|---|---|
+| pledgepack before these changes | 975.6 KB | 30.6 KB |
+| pledgepack with scope hoisting | 118.5 KB | 15.4 KB |
+| esbuild 0.28.1 | 113.4 KB | 13.7 KB |
+
+These are size numbers only, from one run, measured the way the harness does (each file compressed on its own at brotli quality 11, KB = 1,024 bytes; the esbuild row is the committed run); the dated files under
+`benchmarks/` predate them. `"build": { "scopeHoist": false }` gives
+every module its own record again.
 
 ## Compile time of pledgepack itself (ROADMAP goal 28)
 

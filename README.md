@@ -32,7 +32,7 @@ PledgePack bundles and serves React and TypeScript apps. It does two jobs:
 
 It's built on [Oxc](https://oxc.rs) for JS/TS, [Lightning CSS](https://lightningcss.dev) for styles, [Axum](https://github.com/tokio-rs/axum) for the dev server, and Zig behind a C ABI for hot-path file I/O, hashing and SIMD scanning.
 
-> PledgePack makes **no speed claims**. The benchmark harness is in [`bench/`](bench/README.md), and results get published only once they can be reproduced ([ROADMAP](ROADMAP.md) goal 66).
+> PledgePack makes **no speed claims**. The benchmark harness is in [`bench/`](bench/README.md), and dated results with machine details are committed under [`docs/benchmarks/`](docs/benchmarks/) ([ROADMAP](ROADMAP.md) goal 66). On that synthetic fixture pledgepack builds slower than esbuild and Vite. See [docs/BENCHMARK.md](docs/BENCHMARK.md).
 
 ## Install
 
@@ -65,7 +65,7 @@ cargo install pledgepack-cli --features full
 pledgepack dev                 # dev server with HMR and React Fast Refresh (port 3000)
 pledgepack build               # production build into .pledge/
 pledgepack preview             # check a build locally (not a production server)
-pledgepack create my-app       # new project (templates: pledge, react, vanilla)
+pledgepack create react my-app # new project: create [template] [name] (templates: pledge, react, vanilla)
 ```
 
 <details>
@@ -96,19 +96,22 @@ Add `--help` to any command to see its flags. The help text is snapshot-tested, 
 import { defineConfig } from 'pledgepack';
 
 export default defineConfig({
-  app_dir: 'app',
-  source_maps: true,
+  entry: ['src/index.tsx'],
+  appDir: 'app',
+  sourceMaps: true,
   strict: true,                 // unknown or misspelled keys are errors
+  build: { scopeHoist: true },  // the default; `false` keeps one record per module
   security: {
     sri: true,                  // integrity="sha384-…" on script and link tags
     csp: 'auto',                // generate a CSP from the build output
     secretScan: true,           // refuse to emit credentials or private .env values
   },
-  dev_server: { port: 3000, proxy: [{ path: '/api', target: 'http://localhost:8080' }] },
+  devServer: { port: 3000 },
+  proxy: [{ path: '/api', target: 'http://localhost:8080' }],
 });
 ```
 
-The binary never runs this file. It reads literal values statically, so `path.resolve()` and other calls are ignored. `defineConfig` only gives you typed autocompletion. Config is looked up as `pledge.config.ts` → `.js` → `.mjs` → `pledge.json`. `pledgepack schema` prints every key.
+Keys are camelCase; a snake_case key such as `app_dir` is reported as unknown, with a did-you-mean. The binary never runs this file. It reads literal values statically, so `path.resolve()` and other calls are ignored. `defineConfig` only gives you typed autocompletion. The supported config files are `pledge.config.ts` and `pledge.json` (the same object as JSON). `pledge.config.js`, `pledge.config.mjs`, `pledge.config.json` and `.pledge.json` still load, with a deprecation warning; `pledgepack migrate` renames them. `pledgepack config` validates the config, and `pledgepack schema` prints every key (also in [`.pp-schema.json`](.pp-schema.json) and [`index.d.ts`](index.d.ts)).
 
 ## Policy checks
 
@@ -119,9 +122,9 @@ When PledgeStack drives the build, each policy rule maps to a diagnostic code. E
 | [`PP-CAP-001`](docs/diagnostics/PP-CAP-001.md) | a module or package uses a capability it wasn't granted (`db`, `net:<host>`, `fs`, `env`, …) |
 | [`PP-SEC-001`](docs/diagnostics/PP-SEC-001.md) · [`002`](docs/diagnostics/PP-SEC-002.md) · [`003`](docs/diagnostics/PP-SEC-003.md) | a secret module, a private env var or a secret-looking token reaches client output |
 | [`PP-BND-001`](docs/diagnostics/PP-BND-001.md) · [`002`](docs/diagnostics/PP-BND-002.md) | client code imports server-only code |
-| [`PP-BUD-001`](docs/diagnostics/PP-BUD-001.md) | a route ships more JS than its budget |
-| [`PP-CSP-001`](docs/diagnostics/PP-CSP-001.md) | output needs an inline script the CSP forbids |
-| [`PP-INT-001`](docs/diagnostics/PP-INT-001.md) | a `node_modules` package doesn't match its lockfile integrity |
+| [`PP-BUD-001`](docs/diagnostics/PP-BUD-001.md) | a route ships more JS than its budget (a warning unless the policy's `mode` is `strict`) |
+| [`PP-CSP-001`](docs/diagnostics/PP-CSP-001.md) | output needs an inline script the CSP forbids (a warning unless `mode` is `strict`) |
+| [`PP-INT-001`](docs/diagnostics/PP-INT-001.md) | a `node_modules` package doesn't match its lockfile integrity (`integrity.node_modules`: `warn` or `error`) |
 | [`PP-ENT-001`](docs/diagnostics/PP-ENT-001.md) · [`PP-POL-001`](docs/diagnostics/PP-POL-001.md) | a build entry or the policy itself is invalid |
 
 Diagnostics go to `.pledge/build-diagnostics.json`, with file, line, column and a code frame. PledgeStack shows them in its CLI and its dev overlay. Exit codes: [docs/EXIT-CODES.md](docs/EXIT-CODES.md).
@@ -173,7 +176,7 @@ Details: [docs/SECURITY.md](docs/SECURITY.md). To report a vulnerability, see [S
 
 ## Building from source
 
-Requires [Rust](https://rustup.rs/) stable (edition 2024) and [Zig](https://ziglang.org/) ≥ 0.16.0.
+Requires [Rust](https://rustup.rs/) (edition 2024; `rust-toolchain.toml` pins 1.100.1, the minimum is 1.95) and [Zig](https://ziglang.org/) ≥ 0.16.0. `bash scripts/setup` installs both when missing.
 
 ```bash
 git clone https://github.com/pledgeandgrow/pledgepack
@@ -189,10 +192,11 @@ The Rust crates aren't published to crates.io (`publish = false`). npm is the on
 
 ## Status
 
-**0.5.0** in this repo implements [contract v3](docs/CONTRACT.md) with PledgeStack, and isn't on npm yet; the latest npm release is 0.4.x. Contract v3 covers per-route and island entries, a manifest with sizes and preload order, server bundles, and the dev server with live diagnostics.
+**0.5.0** in this repo implements contract v3 with PledgeStack (`CONTRACT-V3.md`, kept in the parent `pledgestack/` workspace; [docs/CONTRACT.md](docs/CONTRACT.md) is the v2 contract it extends), and isn't on npm yet; the latest npm release is 0.4.x. Contract v3 covers per-route and island entries, a manifest with sizes and preload order, server bundles, and the dev server with live diagnostics.
 
 - [ROADMAP.md](ROADMAP.md) and [ROADMAP-2.md](ROADMAP-2.md) list the goals. A goal is ticked only when a named test proves it.
-- [docs/STATUS.md](docs/STATUS.md) has generated counts and the known limitations, such as module-registry output instead of scope-hoisted ESM, and no published benchmarks yet.
+- [docs/STATUS.md](docs/STATUS.md) has generated counts and the known limitations.
+- Output format: production builds are scope-hoisted by default (`build.scopeHoist`). The ES modules of a chunk are folded into as few records as evaluation order allows, exports nothing uses are dropped, and minified builds get short names. Chunks still link through the small `__pp` runtime, which keeps only the helpers a build calls, and CommonJS modules stay as their own records. It is not runtime-free ESM.
 - Supported: React and TypeScript. Vue, Svelte, Astro and Solid sources are rejected as unsupported.
 
 ## License

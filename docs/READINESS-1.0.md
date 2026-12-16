@@ -15,20 +15,21 @@ in a register has no row here. When a goal is closed, delete its row.
 
 IDs: `R1-n` is ROADMAP.md, `R2-n` ROADMAP-2.md, `S-n` SECURITY-100.md.
 
-## 1. Counts (2026-12-13, this branch)
+## 1. Counts (2026-12-13; pledgepack registers recounted 2026-12-15)
 
 | Register | Done | Partial | Open |
 |---|---|---|---|
 | ROADMAP.md | 88 | 12 | 0 |
-| ROADMAP-2.md | 77 | 13 | 10 |
+| ROADMAP-2.md | 80 | 17 | 3 |
 | SECURITY-100.md | 92 | 8 | 0 |
 | pledgejs ROADMAP.md (read-only snapshot) | 89 | 11 | 0 |
 | pledgejs ROADMAP-2.md (read-only snapshot) | 56 | 4 | 40 |
 | pledgejs SECURITY-100.md (read-only snapshot) | 96 | 3 | 1 |
 
-A parallel branch (`roadmap-3-out`) works on the output and performance
+A parallel branch (`roadmap-3-out`) worked on the output and performance
 goals (R1-61, R2-112, 119, 120, 122, 124, 128, 137, 148, 152, 163, 166,
-193); their rows below describe the state on `main` at ae3050e.
+193). Their rows below were brought up to date with the registers on
+2026-12-15; R2-122, R2-124 and R2-193 are done and their rows are gone.
 
 ## 2. What blocks 1.0
 
@@ -75,7 +76,7 @@ behaviour; each needs something this repository cannot do on its own.
 | R1-66 | Publish benchmarks | [~] | weekly `bench` job (rolldown, rspack); local esbuild/Vite results are committed | none; the numbers show pledgepack slower and larger than esbuild on the synthetic fixture |
 | R1-84 | Minimum release age for dependencies | [~] | a pull request run (needs crates.io API) | none |
 | R2-150 | rustc crash on Windows | [~] | 20 consecutive Windows CI builds | none: cause found (commit limit), documented |
-| R2-155 | Differential testing vs esbuild | [~] | weekly `differential` job on the full corpus | fix or accept the 8 pledgepack-only failures found locally (`bench/differential/triage.json`) |
+| R2-155 | Differential testing vs esbuild | [~] | weekly `differential` job on the full corpus | none: the 8 pledgepack-only failures found locally were fixed 2026-12-14 and `triage.json` is empty |
 | R2-188 | MSRV policy | [~] | the `msrv` job (Rust 1.95 not installed locally) | none |
 | R1-88 | OpenSSF Scorecard | [~] | a public repository | when to make the repository public |
 | S-90 | OpenSSF Scorecard | [~] | same as R1-88 | |
@@ -94,20 +95,17 @@ behaviour; each needs something this repository cannot do on its own.
 
 | ID | Goal | State | Waits for | Decision needed |
 |---|---|---|---|---|
-| R1-61 | Scope-hoisted ESM output | [~] | measurement | opt-in `build.scopeHoist` folds single-importer ES modules; whether to turn it on by default, and whether 1.0 needs runtime-free ESM |
-| R2-112 | Remove the dead path | [ ] | coverage report of emit modes | none |
-| R2-119 | Fast server rebuilds in dev | [ ] | implementation | none |
-| R2-120 | Node target versions | [ ] | implementation | none |
-| R2-122 | Server bundle size and cold start | [ ] | CI metrics | threshold value |
-| R2-124 | Tree-shaking across CommonJS | [ ] | implementation | none |
+| R1-61 | Scope-hoisted ESM output | [~] | design | `build.scopeHoist` is on by default and folds ES modules within a chunk (2,000-module fixture: 15.4 KB brotli, esbuild 13.7 KB); chunks and CommonJS still go through the `__pp` runtime: whether 1.0 needs runtime-free ESM between chunks |
+| R2-112 | Remove the dead path | [~] | a contract change dropping policy v1; a coverage job | agree in the contract to drop policy v1 / manifest v2 |
+| R2-119 | Fast server rebuilds in dev | [ ] | a dev-time server build and a contract consumer for it | whether pledgejs wants dev server bundles at all |
+| R2-120 | Node target versions | [~] | the `output-gates` job on Node 20 | none |
 | R2-125 | Measure against other bundlers | [~] | rolldown and two large npm apps; a regression threshold | which two apps |
-| R2-128 | Downlevel per browserslist | [ ] | implementation | oldest supported engine |
+| R2-128 | Downlevel per browserslist | [~] | a run in the oldest target engine (none available locally) | oldest supported engine |
 | R2-137 | Dev cold start under 1 s | [~] | default rate limit | raise the default dev rate limit or not |
-| R2-148 | Binary under 20 MB | [ ] | feature-gating wasmtime and QuickJS | which features leave the default binary |
-| R2-152 | Parallel graph walk measured | [~] | scaling result | accept the measured scaling |
+| R2-148 | Binary under 20 MB | [~] | 15 MB more (default release binary is 35.0 MB; sass, images, JS plugins and remote cache are already optional) | what else leaves the default binary |
+| R2-152 | Parallel graph walk measured | [~] | scaling result (×1.64 at 8 threads) | accept the measured scaling |
 | R2-163 | Unicode and long file paths | [~] | cross-OS fixture run | none |
 | R2-166 | No panics on any input | [~] | CLI fuzz job run | none |
-| R2-193 | JSON output for every command | [ ] | schemas | which commands are in scope for 1.0 |
 
 ### Needs people
 

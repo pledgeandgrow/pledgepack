@@ -15,13 +15,15 @@ node run.mjs --modules 300 --runs 3 --tools pledgepack,esbuild
 node run.mjs --pledge-bin /path/to/pledge
 ```
 
+`--timeout <s>` caps each build (default 300 s).
+
 The pledgepack binary is looked up in this order: `--pledge-bin`, `$PLEDGE_BIN`,
 `../target-bench/release/pledge`, `../target/release/pledge`. **Use a release
 build.** The harness labels debug builds and prints a warning, but their numbers
 are meaningless. On Windows without MSVC:
 
 ```powershell
-$env:CARGO_TARGET_DIR = "target-bench"; $env:RUSTUP_TOOLCHAIN = "stable-x86_64-pc-windows-gnu"
+$env:CARGO_TARGET_DIR = "target-bench"; $env:RUSTUP_TOOLCHAIN = "1.100.1-x86_64-pc-windows-gnu"
 cargo build --release -p pledgepack-cli
 ```
 
@@ -65,9 +67,7 @@ persistent cache at all and would re-run it on every invocation. It is
 cold/warm columns already show (Tier 3's cache work covers this too) — it
 exists to make the plugin-specific share of that saving visible on its own,
 since a fixture with only cheap built-in transforms wouldn't show much
-difference either way. `runs in Node and correct` on this row reflects the
-same known linker bug as the plain `pledgepack` row, not anything
-plugin-specific.
+difference either way.
 
 The fixture's `pledge.plugin.json` sets `pluginSecurity.requireSigned:
 false` so it can load an unsigned plugin — a benchmark-only simplification;
@@ -79,12 +79,37 @@ signing deliberately themselves, not inherit it from here.
 `--gate` (optionally with `--max-cold-ratio <n>`) exits non-zero if
 pledgepack's output regresses: fails to run, dead code survives, the dynamic
 import isn't split, or (with `--max-cold-ratio`) its cold build is more than
-`n`x the fastest competitor. Wire this into CI once the linker/tree-shaking
-work lands, so a regression fails the build instead of quietly slipping in:
+`n`x the fastest competitor. CI does not use it yet: the weekly `bench` job
+(`.github/workflows/weekly.yml`) runs `--modules 300,2000 --runs 5` without
+`--gate` and uploads `bench/results/` as an artifact.
 
 ```bash
 node run.mjs --modules 300,2000 --runs 5 --gate --max-cold-ratio 3
 ```
+
+## Committed results
+
+Results with machine details are committed under
+[`docs/benchmarks/`](../docs/benchmarks/), dated (for example
+`bench-2026-12-13-windows.md`: pledgepack, esbuild 0.28.1 and Vite 7.3.6;
+rolldown and rspack were not installed). Those files are records of one
+run and are not updated afterwards.
+
+## Differential test against esbuild
+
+`differential/run.mjs` (ROADMAP-2 goal 155) bundles each package of
+`differential/corpus.json` with pledgepack and with esbuild, runs both
+bundles in Node and compares what the package exposes. Nothing is
+downloaded: point it at an existing install.
+
+```bash
+node differential/run.mjs --pledge-bin PATH --pnpm DIR/node_modules/.pnpm
+node differential/run.mjs --pledge-bin PATH --node-modules DIR --gate
+```
+
+`--gate` fails on any difference, or a pledgepack-only failure, that has no
+decision in `differential/triage.json`. Results go to `<out>/latest.md` and
+`.json`. The weekly `differential` job runs it with `--gate`.
 
 ## What is measured
 

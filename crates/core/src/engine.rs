@@ -48,6 +48,23 @@ fn remove_entry_script_tags(html: &str, entries: &[String]) -> String {
     html
 }
 
+/// Replace the full runtime at the start of each chunk with one that keeps
+/// only the helpers these chunks call ([`crate::bundle::runtime_prelude_for`]).
+fn trim_runtime<'a>(chunks: impl Iterator<Item = &'a mut String>) {
+    let full = crate::bundle::compact_runtime(crate::bundle::RUNTIME_PRELUDE);
+    let chunks: Vec<&mut String> = chunks.collect();
+    let mut code = String::new();
+    for c in &chunks {
+        code.push_str(c.strip_prefix(full.as_str()).unwrap_or(c));
+    }
+    let trimmed = crate::bundle::runtime_prelude_for(&code);
+    for c in chunks {
+        if c.starts_with(full.as_str()) {
+            c.replace_range(..full.len(), &trimmed);
+        }
+    }
+}
+
 /// Maximum number of modules the engine will hold before bailing.
 /// Protects against unbounded memory growth on pathological builds.
 /// Bump when a change to the transform pipeline changes its output for the
@@ -2769,6 +2786,7 @@ document.addEventListener("click", function(e) {
             None,
         )?;
         let mut bundle = rendered.content;
+        trim_runtime(std::iter::once(&mut bundle));
         if !rendered.css.is_empty() {
             bundle.push_str("\n/* === CSS === */\n");
             bundle.push_str(&rendered.css);
@@ -2827,7 +2845,7 @@ document.addEventListener("click", function(e) {
             chunks,
             res_memo,
             runner,
-            crate::bundle::RUNTIME_PRELUDE,
+            &crate::bundle::compact_runtime(crate::bundle::RUNTIME_PRELUDE),
             false,
             None,
             &HashSet::new(),
@@ -2915,9 +2933,12 @@ document.addEventListener("click", function(e) {
             .chain(extra_roots.iter().copied())
             .collect();
 
-        let mut parent: HashMap<ModuleId, ModuleId> = HashMap::new();
+        // Which modules may fold at all, whatever tree their importers end
+        // up in: every importer is a JS module of this chunk that imports
+        // it only through static declarations, under the same Node interop.
         let mut ids: Vec<ModuleId> = cands.keys().copied().collect();
         ids.sort_unstable();
+        let mut foldable: HashMap<ModuleId, Vec<ModuleId>> = HashMap::new();
         for &id in &ids {
             let c = &cands[&id];
             if c.facts.blocker.is_some()
@@ -2931,102 +2952,165 @@ document.addEventListener("click", function(e) {
             let Some(imps) = importers.get(&id) else {
                 continue;
             };
-            let [x] = imps.iter().copied().collect::<Vec<_>>()[..] else {
-                continue;
-            };
-            let Some(xc) = cands.get(&x) else {
-                continue;
-            };
-            if xc.facts.attributes
-                || xc.pinned.contains(&id)
-                || !xc.deps.iter().any(|(_, t)| *t == Some(id))
-                || c.deps.iter().any(|(_, t)| *t == Some(x))
-                || self.node_esm(&self.modules[&id].path) != self.node_esm(&self.modules[&x].path)
-            {
-                continue;
+            let mut imps: Vec<ModuleId> = imps.iter().copied().collect();
+            imps.sort_unstable();
+            let ok = imps.iter().all(|x| {
+                cands.get(x).is_some_and(|xc| {
+                    !xc.facts.attributes
+                        && !xc.pinned.contains(&id)
+                        && xc.deps.iter().any(|(_, t)| *t == Some(id))
+                        && !c.deps.iter().any(|(_, t)| *t == Some(*x))
+                        && self.node_esm(&self.modules[&id].path)
+                            == self.node_esm(&self.modules[x].path)
+                })
+            });
+            if ok && !imps.is_empty() {
+                foldable.insert(id, imps);
             }
-            parent.insert(id, x);
         }
 
-        let children_of = |parent: &HashMap<ModuleId, ModuleId>| {
-            let mut ch: HashMap<ModuleId, Vec<ModuleId>> = HashMap::new();
-            for (&c, &p) in parent {
-                ch.entry(p).or_default().push(c);
-            }
-            ch
-        };
-        // Folds whose parent chain never reaches a root (a cycle) are undone.
-        loop {
-            let ch = children_of(&parent);
-            let mut reached: HashSet<ModuleId> = HashSet::new();
-            let mut stack: Vec<ModuleId> = ids
-                .iter()
-                .copied()
-                .filter(|i| !parent.contains_key(i))
-                .collect();
-            while let Some(i) = stack.pop() {
-                for &c in ch.get(&i).map(Vec::as_slice).unwrap_or(&[]) {
-                    if reached.insert(c) {
-                        stack.push(c);
+        // A foldable module joins the tree of its importers when they all
+        // belong to one tree (a module imported from one place is the
+        // common case; a module several members of a tree share is folded
+        // too and runs at its first import, as ESM runs it). Folds that
+        // break ESM order, or would close an import cycle inside a tree,
+        // are banned and the assignment is recomputed.
+        // `banned` holds (module, root) pairs: that module may not join that
+        // tree, but may still root a tree of its own or join another.
+        let assign = |banned: &HashSet<(ModuleId, ModuleId)>| -> HashMap<ModuleId, ModuleId> {
+            let mut root_of: HashMap<ModuleId, ModuleId> = HashMap::new();
+            let mut unfolded: HashSet<ModuleId> = HashSet::new();
+            let pending = |id: &ModuleId| foldable.contains_key(id);
+            loop {
+                let mut changed = false;
+                for &id in &ids {
+                    if !pending(&id) || root_of.contains_key(&id) || unfolded.contains(&id) {
+                        continue;
+                    }
+                    let mut common: Option<ModuleId> = None;
+                    let mut unknown = false;
+                    let mut split = false;
+                    for x in &foldable[&id] {
+                        let r = if let Some(r) = root_of.get(x) {
+                            *r
+                        } else if !pending(x) || unfolded.contains(x) {
+                            *x
+                        } else {
+                            unknown = true;
+                            continue;
+                        };
+                        if common.is_some_and(|c| c != r) {
+                            split = true;
+                        }
+                        common.get_or_insert(r);
+                    }
+                    if split
+                        || common == Some(id)
+                        || common.is_some_and(|r| banned.contains(&(id, r)))
+                    {
+                        unfolded.insert(id);
+                        changed = true;
+                    } else if !unknown && let Some(r) = common {
+                        root_of.insert(id, r);
+                        changed = true;
                     }
                 }
-            }
-            match ids
-                .iter()
-                .find(|i| parent.contains_key(i) && !reached.contains(i))
-            {
-                Some(&i) => {
-                    parent.remove(&i);
+                if changed {
+                    continue;
                 }
-                None => break,
+                // Only modules waiting on each other are left (a cycle):
+                // the first one stays a record.
+                match ids
+                    .iter()
+                    .find(|id| pending(id) && !root_of.contains_key(id) && !unfolded.contains(id))
+                {
+                    Some(&id) => {
+                        unfolded.insert(id);
+                    }
+                    None => break,
+                }
             }
-        }
+            root_of
+        };
 
         // ESM evaluation order: in a tree, every import that is not folded
         // runs (in the combined record's prologue) before any folded body.
-        // Undo the earliest folded body that is not inert while a fresh
-        // import follows it, or
-        // while the tree imports an async module (top-level await): ESM
-        // runs independent siblings while it is suspended, a combined
-        // record would wait for it first.
+        // Ban the earliest folded body that is not inert while a fresh
+        // import follows it, or while the tree imports an async module
+        // (top-level await): ESM runs independent siblings while it is
+        // suspended, a combined record would wait for it first. An import
+        // cycle inside a tree bans the module that closes it.
         #[derive(Clone, PartialEq)]
         enum Ev {
             Req(Result<ModuleId, String>),
             Body(ModuleId),
+            Cycle(ModuleId),
         }
         fn events(
             x: ModuleId,
+            root: ModuleId,
             cands: &HashMap<ModuleId, Cand>,
-            parent: &HashMap<ModuleId, ModuleId>,
+            root_of: &HashMap<ModuleId, ModuleId>,
             seen: &mut HashSet<ModuleId>,
+            active: &mut Vec<ModuleId>,
             out: &mut Vec<Ev>,
         ) {
+            active.push(x);
             if let Some(c) = cands.get(&x) {
                 for (spec, t) in &c.deps {
                     match t {
-                        Some(t) if parent.get(t) == Some(&x) => {
-                            if seen.insert(*t) {
-                                events(*t, cands, parent, seen, out);
+                        Some(t) if root_of.get(t) == Some(&root) => {
+                            if active.contains(t) {
+                                out.push(Ev::Cycle(*t));
+                            } else if seen.insert(*t) {
+                                events(*t, root, cands, root_of, seen, active, out);
                             }
                         }
+                        Some(t) if *t == root => out.push(Ev::Cycle(*t)),
                         Some(t) => out.push(Ev::Req(Ok(*t))),
                         None => out.push(Ev::Req(Err(spec.clone()))),
                     }
                 }
             }
-            if parent.contains_key(&x) {
+            active.pop();
+            if x != root {
                 out.push(Ev::Body(x));
             }
         }
-        let roots: Vec<ModuleId> = ids
-            .iter()
-            .copied()
-            .filter(|i| !parent.contains_key(i))
-            .collect();
-        for &r in &roots {
-            loop {
+        let mut banned: HashSet<(ModuleId, ModuleId)> = HashSet::new();
+        let root_of = loop {
+            let root_of = assign(&banned);
+            let mut roots: Vec<ModuleId> = root_of.values().copied().collect();
+            roots.sort_unstable();
+            roots.dedup();
+            let mut ban = None;
+            for &r in &roots {
                 let mut evs = Vec::new();
-                events(r, &cands, &parent, &mut HashSet::new(), &mut evs);
+                events(
+                    r,
+                    r,
+                    &cands,
+                    &root_of,
+                    &mut HashSet::new(),
+                    &mut Vec::new(),
+                    &mut evs,
+                );
+                if let Some(Ev::Cycle(t)) = evs.iter().find(|e| matches!(e, Ev::Cycle(_))) {
+                    // The root itself cannot be banned; ban a folded module
+                    // on the cycle instead.
+                    let on_cycle = if *t == r {
+                        evs.iter().rev().find_map(|e| match e {
+                            Ev::Body(b) => Some(*b),
+                            _ => None,
+                        })
+                    } else {
+                        Some(*t)
+                    };
+                    if let Some(b) = on_cycle {
+                        ban = Some((b, r));
+                        break;
+                    }
+                }
                 let mut first_body = None;
                 let mut reqs: Vec<&Result<ModuleId, String>> = Vec::new();
                 let mut bad = evs.iter().any(|e| {
@@ -3038,7 +3122,7 @@ document.addEventListener("click", function(e) {
                         Ev::Body(b) if !cands[b].facts.inert => {
                             first_body.get_or_insert(*b);
                         }
-                        Ev::Body(_) => {}
+                        Ev::Body(_) | Ev::Cycle(_) => {}
                         Ev::Req(t) => {
                             let fresh =
                                 !reqs.contains(&t) && !matches!(t, Ok(i) if inert.contains(i));
@@ -3050,31 +3134,40 @@ document.addEventListener("click", function(e) {
                         }
                     }
                 }
-                match (bad, first_body) {
-                    (true, Some(b)) => {
-                        parent.remove(&b);
-                    }
-                    _ => break,
+                if bad && let Some(b) = first_body {
+                    ban = Some((b, r));
+                    break;
                 }
             }
-        }
-
-        let mut plan = HoistPlan::default();
-        let ch = children_of(&parent);
-        let all_roots: Vec<ModuleId> = ids
-            .iter()
-            .copied()
-            .filter(|i| !parent.contains_key(i) && ch.contains_key(i))
-            .collect();
-        for r in all_roots {
-            let mut members: Vec<ModuleId> = vec![r];
-            let mut i = 0;
-            while i < members.len() {
-                let mut c = ch.get(&members[i]).cloned().unwrap_or_default();
-                c.sort_unstable();
-                members.extend(c);
-                i += 1;
+            match ban {
+                Some(b) if banned.insert(b) => {}
+                _ => break root_of,
             }
+        };
+
+        // Minified builds give folded bindings short names; `keepNames`
+        // keeps `fn.name` readable, so it keeps the `name$N` form.
+        let opt = self.config.optimize.as_ref();
+        let short_names = self.config.mode == crate::config::BuildMode::Production
+            && opt.and_then(|o| o.minify).unwrap_or(true)
+            && opt.and_then(|o| o.keep_names) != Some(true);
+        let mut plan = HoistPlan::default();
+        let mut trees: std::collections::BTreeMap<ModuleId, Vec<ModuleId>> =
+            std::collections::BTreeMap::new();
+        for (&m, &r) in &root_of {
+            trees.entry(r).or_default().push(m);
+        }
+        // Tree-shaken stubs of this chunk, by key: side-effect free with no
+        // export anyone reads, so unread imports of them can go.
+        let pure: HashSet<String> = chunk
+            .stubbed
+            .iter()
+            .filter_map(|id| module_keys.get(id).cloned())
+            .collect();
+        for (r, mut folded) in trees {
+            folded.sort_unstable();
+            let mut members: Vec<ModuleId> = vec![r];
+            members.extend(folded);
             let index: HashMap<ModuleId, usize> =
                 members.iter().enumerate().map(|(i, m)| (*m, i)).collect();
             let codes: Vec<_> = members
@@ -3099,10 +3192,15 @@ document.addEventListener("click", function(e) {
                         .iter()
                         .filter_map(|(s, t)| {
                             let t = (*t)?;
-                            (parent.get(&t) == Some(id)).then(|| (s.clone(), index[&t]))
+                            (root_of.get(&t) == Some(&r)).then(|| (s.clone(), index[&t]))
                         })
                         .collect();
-                    crate::hoist::Member { code, inline }
+                    crate::hoist::Member {
+                        code,
+                        inline,
+                        keep: chunk.export_demand.as_ref().and_then(|d| d.keep_set(*id)),
+                        pure: pure.clone(),
+                    }
                 })
                 .collect();
             let paths: Vec<PathBuf> = members
@@ -3120,7 +3218,7 @@ document.addEventListener("click", function(e) {
                     .unwrap_or_else(|| crate::bundle::SpecResolution::External(spec.to_string())),
                 _ => crate::bundle::SpecResolution::External(spec.to_string()),
             };
-            match crate::hoist::combine(&hm, 0, &mut resolve) {
+            match crate::hoist::combine(&hm, 0, short_names, &mut resolve) {
                 Ok(c) => {
                     plan.folded.extend(members[1..].iter().copied());
                     plan.roots.insert(r, (c, members));
@@ -3647,10 +3745,9 @@ document.addEventListener("click", function(e) {
             } else {
                 chunks.iter().map(|_| None).collect()
             };
-
-        // Emit each chunk as a single file of `__pp.def`-wrapped modules.
+        let mut rendered_all: Vec<RenderedChunk> = Vec::with_capacity(chunks.len());
         for (ci, chunk) in chunks.iter().enumerate() {
-            let rendered = match prerendered[ci].take() {
+            rendered_all.push(match prerendered[ci].take() {
                 Some(r) => r?,
                 None => self.render_chunk(
                     chunk,
@@ -3661,7 +3758,35 @@ document.addEventListener("click", function(e) {
                     &mut res_memo,
                     runner,
                 )?,
-            };
+            });
+        }
+        // Every chunk carries the runtime and whichever loads first installs
+        // it, so it keeps the helpers any chunk of the build calls. Same line
+        // count as the full runtime: source maps do not move.
+        trim_runtime(rendered_all.iter_mut().map(|r| &mut r.content));
+        // A stub no chunk names any more (its importers were folded and
+        // dropped the import) needs no record. Stubs follow every module's
+        // code, so taking one out moves no source-map line.
+        for (ci, chunk) in chunks.iter().enumerate() {
+            for &stub_id in &chunk.stubbed {
+                let Some(key) = module_keys.get(&stub_id) else {
+                    continue;
+                };
+                let def = crate::bundle::wrap_module(key, "", false);
+                let lit = crate::bundle::js_str_pub(key);
+                let named = rendered_all.iter().any(|r| {
+                    r.content.matches(lit.as_str()).count() > usize::from(r.content.contains(&def))
+                });
+                if !named && let Some(at) = rendered_all[ci].content.find(&def) {
+                    rendered_all[ci]
+                        .content
+                        .replace_range(at..at + def.len(), "");
+                }
+            }
+        }
+
+        // Emit each chunk as a single file of `__pp.def`-wrapped modules.
+        for (chunk, rendered) in chunks.iter().zip(rendered_all) {
             let mut chunk_content = rendered.content;
             // Goal 129: repeated rules (a stylesheet `@import`ed by several
             // modules of the chunk) ship once; unused selectors only when
@@ -3843,6 +3968,7 @@ document.addEventListener("click", function(e) {
             if let Some(key) = module_keys.get(&wid) {
                 content.push_str(&format!("__pp.req({});\n", crate::bundle::js_str_pub(key)));
             }
+            trim_runtime(std::iter::once(&mut content));
             // `worker_url` maps `./x.ts` → `/dir/x.js` — mirror that here.
             let rel = self.output_rel_path(&module.path).with_extension("js");
             let wpath = out_dir.join(&rel);
@@ -4154,7 +4280,12 @@ document.addEventListener("click", function(e) {
                 !c.is_css && crate::bundle::needs_interop_helpers(&c.code, self.node_esm(&m.path))
             })
         });
-        let prelude = crate::bundle::runtime_prelude_v3_with(server, lazy, asynchronous, interop);
+        let prelude = crate::bundle::compact_runtime(&crate::bundle::runtime_prelude_v3_with(
+            server,
+            lazy,
+            asynchronous,
+            interop,
+        ));
         let plan_entries: HashSet<ModuleId> = plan.entry_points.iter().map(|e| e.module).collect();
         let mut result = ClientEmit::default();
         let sri_of = |name: &str| -> Result<String> {

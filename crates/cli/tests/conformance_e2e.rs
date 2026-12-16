@@ -579,6 +579,85 @@ console.log('math eval', local);
 }
 
 #[test]
+fn scope_hoisting_folds_shared_modules_in_esm_order() {
+    if !node_available() {
+        skip_e2e!("node not on PATH — skipping");
+        return;
+    }
+    // Modules several members of one tree import (run once, at their first
+    // import), a live binding read through two of them, a CommonJS module
+    // the tree imports first (it stays a record; `hoist-limits` covers one
+    // between folded bodies) and a barrel whose unused exports are dropped.
+    let files: &[(&str, &str)] = &[
+        (
+            "src/main.js",
+            r#"import legacy from './legacy.cjs';
+import { a } from './a.js';
+import { b, bumpB } from './b.js';
+import { c } from './c.js';
+import { used } from './barrel.js';
+console.log('main', a, b, c, legacy.v, used());
+bumpB();
+import { counter } from './shared.js';
+console.log('after bump', counter);
+"#,
+        ),
+        (
+            "src/a.js",
+            "import { counter, label } from './shared.js';\nconsole.log('a eval', counter, label);\nexport const a = 'A' + counter;\n",
+        ),
+        (
+            "src/b.js",
+            "import { counter, bump } from './shared.js';\nimport { deep } from './deep.js';\nconsole.log('b eval', counter, deep);\nexport const b = 'B' + counter;\nexport function bumpB() { bump(); bump(); }\n",
+        ),
+        (
+            "src/c.js",
+            "import { deep } from './deep.js';\nconsole.log('c eval', deep);\nexport const c = 'C' + deep;\n",
+        ),
+        (
+            "src/shared.js",
+            "console.log('shared eval');\nexport let counter = 0;\nexport function bump() { counter += 1; }\nexport const label = 'shared';\n",
+        ),
+        (
+            "src/deep.js",
+            "console.log('deep eval');\nexport const deep = 'D';\n",
+        ),
+        (
+            "src/legacy.cjs",
+            "console.log('legacy eval');\nmodule.exports = { v: 'L' };\n",
+        ),
+        (
+            "src/barrel.js",
+            "export { used, unused } from './impl.js';\nexport { other } from './other.js';\n",
+        ),
+        (
+            "src/impl.js",
+            "export function used() { return 'used'; }\nexport function unused() { return '__UNUSED_MARKER__'; }\n",
+        ),
+        ("src/other.js", "export const other = '__OTHER_MARKER__';\n"),
+    ];
+    assert_conforms("hoist-shared", files);
+
+    let t = case(files);
+    built_output(t.path(), "production");
+    built_output(t.path(), "hoisted");
+    let plain = records_in(&t.path().join("dist-production"));
+    let hoisted = records_in(&t.path().join("dist-hoisted"));
+    assert!(
+        hoisted + 4 <= plain,
+        "shared modules were not folded: {hoisted} records vs {plain}"
+    );
+    let out = std::fs::read_dir(t.path().join("dist-hoisted"))
+        .unwrap()
+        .flatten()
+        .filter(|e| e.path().extension().is_some_and(|x| x == "js"))
+        .map(|e| std::fs::read_to_string(e.path()).unwrap())
+        .collect::<String>();
+    assert!(!out.contains("__UNUSED_MARKER__"), "dead export kept");
+    assert!(!out.contains("__OTHER_MARKER__"), "dead module kept");
+}
+
+#[test]
 fn scope_hoisting_keeps_records_where_semantics_need_them() {
     if !node_available() {
         skip_e2e!("node not on PATH — skipping");

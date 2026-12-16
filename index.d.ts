@@ -162,16 +162,17 @@ Set to a specific number to limit concurrency and prevent OOM on large projects 
    */
   "preloadStrategy"?: string;
   /**
-   * Scope-hoist ES modules in production builds (default: false,
-ROADMAP goal 61). An ES module that exactly one module of the same
-chunk imports, through static imports only, is folded into that
-importer's record: its top-level names are renamed apart and its
-imports become direct references, instead of one `__pp.def` record
-per module. Entry points, `import()` targets, CommonJS, `export *`,
-namespace imports, top-level `await` and `eval` keep their own
-record, as do folds that would change evaluation order.
-Left out of the serialized config when off, so the config hash of
-builds that do not use it is unchanged.
+   * Scope-hoist ES modules in production builds (default: true,
+ROADMAP goal 61). ES modules of a chunk whose importers all fold
+into one record are merged into it: their top-level names are
+renamed apart (short names in minified builds), imports become
+direct references, and declarations only unused exports need are
+dropped, instead of one `__pp.def` record per module. Entry points,
+`import()` targets, CommonJS, `export *`, namespace imports,
+top-level `await` and `eval` keep their own record, as do folds that
+would change evaluation order. `false` gives every module its own
+record.
+   * @default true
    */
   "scopeHoist"?: boolean;
   /**

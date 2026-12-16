@@ -1,6 +1,7 @@
 //! Production bundling: lowers transformed ESM modules into wrapped
 //! CommonJS-style module records that execute under the embedded
-//! `__pp` runtime (webpack-style, rather than scope hoisting).
+//! `__pp` runtime (webpack-style). Within a chunk, `crate::hoist` first
+//! folds ES modules into one record where it can (scope hoisting).
 //!
 //! Pipeline per module:
 //!   1. Re-parse the already-transformed code with Oxc — positions in the
@@ -129,6 +130,7 @@ pub const RUNTIME_PRELUDE: &str = concat!(
     "  for(var p in Object(e))p!==\"default\"&&H.call(e,p)&&function(p){P.live(o,p,function(){return e[p]})}(p);\n",
     "  o.default=e;return o};\n",
     "P.d=function(m){return m&&m.__esModule?m.default:m};\n",
+    "P.E=function(m){Object.defineProperty(m.exports,\"__esModule\",{value:!0});m.esm=!0};\n",
     "P.live=function(e){var A=arguments;\n",
     "  for(var i=1;i+1<A.length;i+=2)\n",
     "    Object.defineProperty(e,A[i],{enumerable:true,configurable:true,get:A[i+1]})\n",
@@ -184,6 +186,7 @@ pub const RUNTIME_PRELUDE_V3: &str = concat!(
     "  for(var p in Object(e))p!==\"default\"&&H.call(e,p)&&function(p){P.live(o,p,function(){return e[p]})}(p);\n",
     "  o.default=e;return o};\n",
     "P.d=function(m){return m&&m.__esModule?m.default:m};\n",
+    "P.E=function(m){Object.defineProperty(m.exports,\"__esModule\",{value:!0});m.esm=!0};\n",
     "P.live=function(e){var A=arguments;\n",
     "  for(var i=1;i+1<A.length;i+=2)\n",
     "    Object.defineProperty(e,A[i],{enumerable:true,configurable:true,get:A[i+1]})\n",
@@ -209,6 +212,71 @@ pub const RUNTIME_PRELUDE_V3: &str = concat!(
     "};\n",
     "})();\n",
 );
+
+/// A runtime prelude as two lines: its comment, then the code on one line.
+/// The line count no longer depends on which helpers a build keeps, so a
+/// chunk rendered with one runtime can take a smaller one afterwards
+/// without moving its source maps. Joining is safe: no line of the
+/// runtime ends where automatic semicolon insertion would change meaning.
+pub fn compact_runtime(runtime: &str) -> String {
+    let mut lines = runtime.lines();
+    let mut out = String::with_capacity(runtime.len());
+    if let Some(first) = lines.next() {
+        out.push_str(first);
+        out.push('\n');
+    }
+    for l in lines {
+        out.push_str(l.trim_start());
+    }
+    out.push('\n');
+    out
+}
+
+/// The helpers of [`RUNTIME_PRELUDE`] a build's chunks call, each with
+/// the helpers it calls itself.
+fn helpers_used(code: &str) -> std::collections::HashSet<&'static str> {
+    const DIRECT: &[&str] = &["reqa", "dn", "ns", "d", "E", "live", "star", "dyn"];
+    let mut used: std::collections::HashSet<&'static str> = DIRECT
+        .iter()
+        .copied()
+        .filter(|h| code.contains(&format!("__pp.{h}(")))
+        .collect();
+    if used.contains("ns") || used.contains("star") {
+        used.insert("live");
+    }
+    used
+}
+
+/// [`RUNTIME_PRELUDE`], compacted, keeping only the helpers `code` (every
+/// chunk of one build: whichever chunk loads first installs the runtime
+/// for all of them) calls. `def` and `req` always stay.
+pub fn runtime_prelude_for(code: &str) -> String {
+    let used = helpers_used(code);
+    let mut s = RUNTIME_PRELUDE.to_string();
+    // (helper, end marker after its start)
+    const SPANS: &[(&str, &str)] = &[
+        ("reqa", "};\n"),
+        ("dn", "};\n"),
+        ("ns", "return o};\n"),
+        ("d", "};\n"),
+        ("E", "};\n"),
+        ("live", "\n};\n"),
+        ("star", "\n};\n"),
+        ("dyn", "\n};\n"),
+    ];
+    for (h, end) in SPANS {
+        if used.contains(h) {
+            continue;
+        }
+        let from = format!("P.{h}=function");
+        if let Some(a) = s.find(&from)
+            && let Some(len) = s[a..].find(end)
+        {
+            s.replace_range(a..a + len + end.len(), "");
+        }
+    }
+    compact_runtime(&s)
+}
 
 /// The v3 runtime for one build (ROADMAP-2 goal 108). Client chunks never
 /// fall back to a host `require` (browsers have none; server chunks load
@@ -882,6 +950,7 @@ where
     };
     scanner.visit_program(&program);
     let mut expr_edits = std::mem::take(&mut scanner.edits);
+    let uses_meta = expr_edits.iter().any(|e| e.text == "__pp_meta");
     // Take the dynamic-import records out of the scanner so its `&mut resolve`
     // borrow ends — Pass 2 calls `resolve` directly instead of
     // `scanner.resolve_key` (a partially-moved `scanner` can't be borrowed).
@@ -1370,12 +1439,17 @@ where
     // `import.meta.url`: the page (or worker) URL in a browser, so
     // `new URL("/src/x.js", import.meta.url)` has a valid same-origin base
     // (goal 162); server chunks replace it with their own module URL.
-    prologue.push_str("\nvar __pp_meta={url:typeof location<\"u\"?location.href:\"\",env:{MODE:\"production\",DEV:!1,PROD:!0,SSR:!1,BASE_URL:\"/\"}};\n");
+    // Written only when the module reads `import.meta`: most never do, and
+    // the object cost every record ~115 bytes.
+    prologue.push('\n');
+    if uses_meta {
+        prologue.push_str("var __pp_meta={url:typeof location<\"u\"?location.href:\"\",env:{MODE:\"production\",DEV:!1,PROD:!0,SSR:!1,BASE_URL:\"/\"}};\n");
+    }
     if is_esm {
-        // `module.esm` tells interop helpers this is real ESM, not CommonJS
-        // that sets `__esModule` (goal 156).
-        prologue
-            .push_str("Object.defineProperty(exports,\"__esModule\",{value:!0});module.esm=!0;\n");
+        // `__pp.E` marks the exports as ES module (`__esModule`, for CommonJS
+        // consumers) and sets `module.esm`, which tells the interop helpers
+        // this is real ESM, not CommonJS that sets `__esModule` (goal 156).
+        prologue.push_str("__pp.E(module);\n");
     }
     if let Some(live) = &live_block {
         prologue.push_str(live);

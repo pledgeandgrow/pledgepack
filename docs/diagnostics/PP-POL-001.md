@@ -4,7 +4,7 @@
 
 ## Cause
 
-`--policy` points at a file that cannot be read, is not JSON, has an unsupported `schema_version`, an unknown top-level key, a prototype key (`__proto__`, `constructor`, `prototype`), an unknown capability, a bad glob or another invalid value. A v1 policy may not use v2 keys (`entries`, `server`, `integrity`, `dev`).
+`--policy` points at a file that cannot be read, is not JSON, has an unsupported `schema_version`, an unknown top-level key, a prototype key (`__proto__`, `constructor`, `prototype`), an unknown capability, a bad glob or another invalid value. A v1 policy may not use v2 keys (`entries`, `server`, `integrity`, `dev`, `chunk_imports`).
 
 ## Fix
 

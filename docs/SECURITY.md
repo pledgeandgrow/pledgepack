@@ -17,9 +17,13 @@ via `bin/postinstall.js`:
   release workflow's OIDC identity. When `cosign` is installed, the
   installer verifies `.sig` + `.pem`, pinning the signer to the repo's
   `release.yml`. A verification failure is fatal.
-- **`PLEDGE_REQUIRE_SIGNATURE=1`** — makes "cosign not installed" or "no
-  `.sig`/`.pem` published" a hard failure instead of a warning. Use it in
-  locked-down environments where unverified provenance is unacceptable.
+- **`PLEDGE_REQUIRE_SIGNATURE=1`** — makes "cosign not installed", "no
+  `.sig`/`.pem` published" or "no `.sigstore.json` bundle published" a hard
+  failure instead of a warning. Use it in locked-down environments where
+  unverified provenance is unacceptable.
+- **Transparency-log bundle** — the installer keeps the archive's
+  `.sigstore.json` (Rekor entry and inclusion proof) next to it, and
+  `pledge update` checks that inclusion for the binary it replaces.
 - **HTTPS only** — downloads and the curl fallback never use plain HTTP.
 - **SBOM** — each release attaches `sbom.cdx.json` (CycloneDX), checksummed
   and signed like the archives.
@@ -45,6 +49,8 @@ cosign verify-blob \
 ## 2. Remote build cache — signed entries
 
 The remote cache (HTTP/S3/GCS) shares transform results across machines.
+It needs the `remote-cache` Cargo feature: the default `pledge` binary
+warns that an enabled `cache.remote` is not built in and builds without it.
 **A fetched cache entry is executable output — an attacker who can write
 to the endpoint could inject code into every build.** Entries are
 therefore Ed25519-signed envelopes, not bare payloads.
@@ -94,14 +100,27 @@ Behavior:
 
 ## 3. Plugin sandboxing
 
-Plugins (`js-plugin-host`, `wasm-plugin-host`) are third-party code but
-run inside the build:
+Plugins are third-party code but run inside the build. JS plugins
+(`js-plugin-host`) need the `js-plugins` Cargo feature; the default binary
+refuses a config that lists plugins and names the feature. The
+`wasm-plugin-host` crate is not a dependency of any other crate, so `pledge`
+cannot load WASM plugins today; its limits below are tested in that crate
+only.
+
+- **Signatures and capabilities** — `pluginSecurity.requireSigned` is on by
+  default: a plugin needs a `.sig.json` sidecar from a key in
+  `pluginSecurity.trustedKeys`, and its declared capabilities must be in
+  the default grant (`fs:read`, `cache`, `stdout:write`) or
+  `pluginSecurity.allowCapabilities`. `process:spawn` is always denied.
+  Setting `requireSigned` to `false` skips both checks and logs a warning.
 
 - **Plugin lockfile** — `pledge plugin lock` writes `pledge-plugins.lock`
   with the sha256 of every configured plugin file and its `.sig.json`
   sidecar. Once the lockfile exists, `pledge build` refuses a plugin that
   changed or is not listed, naming it. Commit the lockfile and re-run
-  `pledge plugin lock` only after reviewing a plugin change.
+  `pledge plugin lock` only after reviewing a plugin change. `pledge dev`
+  loads plugins from `<root>/plugins/` with the same signature check but
+  does not read the lockfile.
 - **Resource limits** — WASM plugins get a fuel budget per hook call, a
   memory cap (128 MiB) and a 64 MiB output cap per call; QuickJS plugins
   get a hook deadline, a heap cap and the same output cap. A plugin that
@@ -131,7 +150,7 @@ serve, and what bounds it. This table is checked against the code by
 | `dev_server.middleware` `proxy` | refused at startup | — | use top-level `proxy` |
 | `dev_server.middleware` `rewrite` | refused at startup | — | — |
 | `dev_server.middleware` custom JS | refused at startup | — | — |
-| top-level `proxy` | yes | only what the upstream returns | upstream must be http(s) on an allowed host and port (no metadata IPs, no other schemes) |
+| top-level `proxy` | yes | only what the upstream returns | upstream must be http(s) on port 80, 443 or 1024 and above; other schemes and privileged ports are refused (the host is not checked) |
 | plugin `configureServer` | registration logged, not executed | no | — |
 | plugin `resolveId` / `load` (build) | yes | only files inside the project root | ids that canonicalize outside the root are refused |
 | static and module serving | yes | project files | `fs_guard`: no path outside the root, no dotfiles except `.pledge/gen/`, `node_modules` only when resolved (v2 policy), `\\?\`, device and encoded-separator paths refused |
@@ -145,23 +164,26 @@ before it is executed, and must be added to this table.
 The static server emits the same security headers as the PledgeStack Node
 server (`nosniff`, `X-Frame-Options: DENY`, `Permissions-Policy`, COOP,
 CORP, `Origin-Agent-Cluster`, `X-Permitted-Cross-Domain-Policies`,
-`Referrer-Policy`, `X-XSS-Protection: 0`), 404s dot-paths except
+`Referrer-Policy`, `X-DNS-Prefetch-Control`, `X-XSS-Protection: 0`), 404s dot-paths except
 `/.well-known/`, and never serves hidden files. CSP arrives via the
 build's `<meta>` injection or `_headers` file; HSTS is TLS-terminator
 territory (this server is plain HTTP).
 
 ## 5. Build-time protections
 
-- **Secret scan** — emitted output is scanned for credential patterns;
-  `security.preset: "strict"` fails the build on any finding.
-- **Advisory scan** — dependency vulnerabilities checked against OSV
+- **Secret scan** — on by default; emitted output (JS, CSS, HTML, JSON,
+  `.map`, `.svg`, `sw.js`) is scanned for credential patterns. Recognized
+  credentials and non-public `.env` values fail the build in every mode;
+  high-entropy findings warn, and `security.preset: "strict"` fails the
+  build on them too.
+- **Advisory scan** — `pledge doctor` checks npm dependencies against OSV
   (`security.rs`); CI runs `cargo audit` + `cargo deny` (advisories,
   licenses, bans, sources) on every push/PR, and the release workflow
   re-gates at tag time so a late disclosure blocks the release.
 - **`pledge dev`** — host allowlist/DNS-rebinding handling in the dev
   server (`origin_guard.rs`).
-- **CSP/SRI generation** (`security.csp: "auto"`, `security.sri: true`) —
-  hashes inline blocks, injects integrity on scripts, stylesheets, and
+- **CSP/SRI generation** (`security.csp: "auto"` or `"strict-dynamic"`;
+  `security.sri` is on by default) — hashes inline blocks, injects integrity on scripts, stylesheets, and
   `modulepreload`/`preload` hints, emits `wasm-src`/`'wasm-unsafe-eval'`
   when `.wasm` is produced. Under `strict`, inline `on*=` event handlers
   in emitted HTML fail the build. `security.coep: true` opts into
@@ -222,7 +244,7 @@ generator by `ops_guide_lists_every_generated_header`.
 
 **What the build emits**
 
-- `_headers` (Netlify / Cloudflare Pages format, written when `security.csp` is `"auto"`):
+- `_headers` (Netlify / Cloudflare Pages format, written when `security.csp` is `"auto"` or `"strict-dynamic"`):
   <!-- ops-headers -->`Content-Security-Policy`, `X-Content-Type-Options`, `X-Frame-Options`, `Referrer-Policy`, `Permissions-Policy`, `Cross-Origin-Opener-Policy`, `Cross-Origin-Resource-Policy`, `X-Permitted-Cross-Domain-Policies`, `X-DNS-Prefetch-Control`<!-- /ops-headers -->
   (plus `Cross-Origin-Embedder-Policy` when `coep` is on).
 - A `<meta http-equiv="Content-Security-Policy">` copy of the policy without
@@ -259,8 +281,9 @@ no "audited" claim until one does.
 
 | Asset | Attacker | Entry point | Control (proof) |
 |---|---|---|---|
-| Developer machine | malicious npm package or plugin | plugin load, build-time code | Ed25519-signed plugins by default; WASM plugins get only declared WASI interfaces and confined preopens (SECURITY-100 E) |
-| Server secrets | app code shipped to the browser | client bundle | PP-SEC-001/002 and PP-BND-001 graph checks with `--policy` (CONTRACT §4) |
+| Developer machine | malicious npm package or plugin | plugin load, build-time code | Ed25519-signed JS plugins and a capability allowlist by default, `pledge-plugins.lock` for `build`; WASM plugins cannot be loaded by `pledge` (SECURITY-100 E) |
+| Server secrets | app code shipped to the browser | client bundle | PP-SEC-001/002 and PP-BND-001 graph checks with `--policy` (CONTRACT §4); PP-SEC-003 output scan when a v2 policy sets `secrets.scan_output` |
+| Bundled dependencies | a `node_modules` package changed after install | package files | PP-INT-001 compares packages with the lockfile when the v2 policy sets `integrity.node_modules` (`v3_modified_package_is_int_001`) |
 | Server capabilities | dependency reaching `fs`/`net`/`process` | import graph | PP-CAP-001: packages get no capabilities by default |
 | End users | script injection through build output | HTML, generated JS | no inline scripts in forbid mode, SRI on every asset, CSP hashes, `js_str` escaping, Trusted Types-safe HMR client |
 | Build output | tampered artifact or cache entry | deploy pipeline, remote cache | signed `.pledge-manifest.json`, `verify-dist --against`, signed remote-cache entries |
@@ -288,7 +311,7 @@ loading. Each threat names the test that fails if its mitigation breaks;
 | Dev server | A web page on another origin reads modules or opens the HMR socket (CSRF, DNS rebinding) | Host and Origin checks on HTTP and WebSocket | `contract_allowed_hosts_gate_host_and_websocket_origin` |
 | Dev server | Another local user or page calls the dev server without the session token | token gate on every request; rotation replaces the old token | `token_rotation_replaces_the_accepted_credential` |
 | Dev server | `/@fs/` or `/@id/` paths read files outside the project | `fs_guard` path containment | `fs_guard_only_allows_files_inside_the_root` |
-| Dev server | A tampered plugin runs per module in dev | the same signature and lockfile checks as `build` | `tampered_plugin_source_is_refused` |
+| Dev server | A tampered plugin runs per module in dev | the same signature check as `build` (the plugin lockfile is checked by `build` only) | `tampered_plugin_source_is_refused` |
 | Dev server | Stalled connections exhaust workers | header read timeout | `header_read_timeout_closes_stalled_connection` |
 | Island loading | A page loads another route's island code and data | islands are their own entries; a page preloads only its closure | `v3_island_page_loads_runtime_and_its_island_only` |
 | Island loading | A CDN or proxy swaps a chunk | SRI on every script and preload, checked in a real browser | `built_csp_sri_and_trusted_types_hold_in_the_browser` |

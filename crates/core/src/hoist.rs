@@ -1,5 +1,5 @@
-//! Scope hoisting for production chunks (ROADMAP goal 61, opt-in through
-//! `build.scopeHoist`).
+//! Scope hoisting for production chunks (ROADMAP goal 61; on by default,
+//! `build.scopeHoist: false` turns it off).
 //!
 //! The default bundle format gives every module its own `__pp.def` record
 //! and links modules through `__pp.req` at run time. With scope hoisting,
@@ -340,6 +340,20 @@ pub struct Member<'a> {
     /// target's index in the member list. Every other specifier is
     /// regenerated through the resolver given to [`combine`].
     pub inline: HashMap<String, usize>,
+    /// The exports some module still reads, from the optimizer's demand
+    /// data; `None` keeps them all. A folded member drops the inert
+    /// declarations that only dead exports need.
+    pub keep: Option<HashSet<String>>,
+    /// Keys of record modules the optimizer proved have no side effects
+    /// and no export anyone reads (tree-shaken stubs): an import of one
+    /// that binds nothing still read is dropped instead of kept for its
+    /// side effects, and a re-export of one that no one reads is dropped.
+    pub pure: HashSet<String>,
+}
+
+/// Whether `res` names a record module listed in `pure`.
+fn is_pure(member: &Member<'_>, res: &SpecResolution) -> bool {
+    matches!(res, SpecResolution::Module(k) if member.pure.contains(k))
 }
 
 /// Where one member's own code sits in the combined text.
@@ -383,13 +397,104 @@ fn names_of(code: &str) -> Result<HashSet<String>, String> {
     Ok(out)
 }
 
-/// Name a fresh binding: `base$N`, unused by every member.
+/// Name a fresh binding, unused by every member: `base$N`, or with
+/// `short` the next short name (`a`, `b`, …, `aa`, …) that no member uses.
 struct Names {
     used: HashSet<String>,
+    short: bool,
+    next: usize,
+}
+
+/// Words a binding cannot be named, and names the lowering adds.
+const RESERVED: &[&str] = &[
+    "do",
+    "if",
+    "in",
+    "for",
+    "let",
+    "new",
+    "try",
+    "var",
+    "case",
+    "else",
+    "enum",
+    "eval",
+    "null",
+    "this",
+    "true",
+    "void",
+    "with",
+    "await",
+    "break",
+    "catch",
+    "class",
+    "const",
+    "false",
+    "super",
+    "throw",
+    "while",
+    "yield",
+    "delete",
+    "export",
+    "import",
+    "public",
+    "return",
+    "static",
+    "switch",
+    "typeof",
+    "default",
+    "extends",
+    "finally",
+    "package",
+    "private",
+    "continue",
+    "debugger",
+    "function",
+    "arguments",
+    "interface",
+    "protected",
+    "implements",
+    "instanceof",
+    "NaN",
+    "Infinity",
+    "undefined",
+    "module",
+    "exports",
+    "require",
+    "async",
+    "of",
+    "get",
+    "set",
+];
+
+/// The `n`th short identifier: one of 54 leading characters, then 64.
+fn short_name(mut n: usize) -> String {
+    const HEAD: &[u8] = b"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ_$";
+    const TAIL: &[u8] = b"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ_$0123456789";
+    let mut s = vec![HEAD[n % HEAD.len()]];
+    n /= HEAD.len();
+    while n > 0 {
+        n -= 1;
+        s.push(TAIL[n % TAIL.len()]);
+        n /= TAIL.len();
+    }
+    String::from_utf8(s).expect("ascii")
 }
 
 impl Names {
     fn fresh(&mut self, base: &str) -> String {
+        if self.short {
+            loop {
+                let c = short_name(self.next);
+                self.next += 1;
+                if !c.starts_with("__pp")
+                    && !RESERVED.contains(&c.as_str())
+                    && self.used.insert(c.clone())
+                {
+                    return c;
+                }
+            }
+        }
         let base = base.trim_end_matches(|c: char| c.is_ascii_digit() || c == '$');
         let base = if base.is_empty() { "_" } else { base };
         let mut n = 1usize;
@@ -476,13 +581,27 @@ struct Ctx<'r, 'm> {
     members: &'m [Member<'m>],
     resolve: &'r mut dyn FnMut(usize, &str) -> SpecResolution,
     names: Names,
-    /// Export name → combined binding name, per expanded member.
+    /// Export name → combined binding name, per expanded member. An empty
+    /// name marks an export whose declaration was dropped as dead.
     exports: Vec<Option<HashMap<String, String>>>,
     out: String,
     segments: Vec<Segment>,
     /// Names the root declares at top level: a folded member must not
     /// read a global of the same name.
     root_names: HashSet<String>,
+    /// Imports of modules that stay records, by encoded specifier: what
+    /// folded members already bound (reused by later members, so a record
+    /// many members import is read once) and whether any import of it was
+    /// written.
+    imported: HashMap<String, Imported>,
+}
+
+#[derive(Default)]
+struct Imported {
+    written: bool,
+    default: Option<String>,
+    ns: Option<String>,
+    named: HashMap<String, String>,
 }
 
 /// Fold the tree rooted at `root` into one ES module. `resolve(member,
@@ -491,6 +610,7 @@ struct Ctx<'r, 'm> {
 pub fn combine(
     members: &[Member<'_>],
     root: usize,
+    short_names: bool,
     resolve: &mut dyn FnMut(usize, &str) -> SpecResolution,
 ) -> Result<Combined, String> {
     let mut used = HashSet::new();
@@ -513,11 +633,16 @@ pub fn combine(
     let mut ctx = Ctx {
         members,
         resolve,
-        names: Names { used },
+        names: Names {
+            used,
+            short: short_names,
+            next: 0,
+        },
         exports: vec![None; members.len()],
         out: String::new(),
         segments: Vec::new(),
         root_names,
+        imported: HashMap::new(),
     };
     let mut visiting = vec![false; members.len()];
     expand(&mut ctx, root, true, &mut visiting)?;
@@ -589,6 +714,19 @@ fn expand(ctx: &mut Ctx, idx: usize, is_root: bool, visiting: &mut [bool]) -> Re
         }
     }
 
+    // Inert declarations only dead exports need are dropped.
+    let dead: HashSet<usize> = match (&member.keep, is_root) {
+        (Some(keep), false) => dead_statements(program, scoping, nodes, keep),
+        _ => HashSet::new(),
+    };
+    let dead_span = |s: Span| {
+        program
+            .body
+            .iter()
+            .enumerate()
+            .any(|(i, st)| dead.contains(&i) && st.span() == s)
+    };
+
     // ── 1. Dependencies in ESM order: folded bodies and regenerated
     // import declarations, before this member's own code.
     let mut expanded_here: HashSet<usize> = HashSet::new();
@@ -607,6 +745,12 @@ fn expand(ctx: &mut Ctx, idx: usize, is_root: bool, visiting: &mut [bool]) -> Re
     let mut edits = EditBuf { edits: Vec::new() };
     // Statements replaced whole: references inside them are not renamed.
     let mut replaced: Vec<Span> = Vec::new();
+    for (i, st) in program.body.iter().enumerate() {
+        if dead.contains(&i) {
+            replaced.push(st.span());
+            edits.push(st.span().start, st.span().end, "");
+        }
+    }
 
     for stmt in &program.body {
         match stmt {
@@ -634,47 +778,87 @@ fn expand(ctx: &mut Ctx, idx: usize, is_root: bool, visiting: &mut [bool]) -> Re
                             .get(&imported)
                             .ok_or_else(|| format!("folded module has no export `{imported}`"))?;
                         let sym = local.symbol_id.get().ok_or("unbound import")?;
+                        if target.is_empty() {
+                            // A dropped export: only an unused import may bind it.
+                            if !scoping.get_resolved_reference_ids(sym).is_empty() {
+                                return Err(format!("dropped export `{imported}` is read"));
+                            }
+                            continue;
+                        }
                         rename.insert(sym, target.clone());
                     }
                 } else {
                     let res = (ctx.resolve)(idx, spec);
+                    if is_pure(member, &res)
+                        && specs.iter().all(|s| {
+                            let local = match s {
+                                ImportDeclarationSpecifier::ImportSpecifier(i) => &i.local,
+                                ImportDeclarationSpecifier::ImportDefaultSpecifier(i) => &i.local,
+                                ImportDeclarationSpecifier::ImportNamespaceSpecifier(i) => &i.local,
+                            };
+                            local.symbol_id.get().is_some_and(|sym| {
+                                scoping.get_resolved_reference_ids(sym).is_empty()
+                            })
+                        })
+                    {
+                        // Nothing to run and nothing read: the import goes.
+                        continue;
+                    }
+                    let lit = spec_literal(&res);
                     let mut default = None;
                     let mut ns = None;
                     let mut named = Vec::new();
+                    let mut seen = std::mem::take(ctx.imported.entry(lit.clone()).or_default());
                     for s in specs {
-                        let (local, sym) = match s {
-                            ImportDeclarationSpecifier::ImportSpecifier(i) => (&i.local, i),
+                        let (local, key) = match s {
+                            ImportDeclarationSpecifier::ImportSpecifier(i) => {
+                                (&i.local, Some(mod_name(&i.imported)))
+                            }
                             ImportDeclarationSpecifier::ImportDefaultSpecifier(i) => {
-                                let sym = i.local.symbol_id.get().ok_or("unbound import")?;
-                                let n = if is_root {
-                                    i.local.name.to_string()
-                                } else {
-                                    ctx.names.fresh(&i.local.name)
-                                };
-                                rename.insert(sym, n.clone());
-                                default = Some(n);
-                                continue;
+                                (&i.local, None)
                             }
                             ImportDeclarationSpecifier::ImportNamespaceSpecifier(i) => {
                                 let sym = i.local.symbol_id.get().ok_or("unbound import")?;
                                 let n = if is_root {
                                     i.local.name.to_string()
+                                } else if let Some(n) = &seen.ns {
+                                    rename.insert(sym, n.clone());
+                                    continue;
                                 } else {
-                                    ctx.names.fresh(&i.local.name)
+                                    let n = ctx.names.fresh(&i.local.name);
+                                    seen.ns = Some(n.clone());
+                                    n
                                 };
                                 rename.insert(sym, n.clone());
                                 ns = Some(n);
                                 continue;
                             }
                         };
-                        let symid = local.symbol_id.get().ok_or("unbound import")?;
+                        let sym = local.symbol_id.get().ok_or("unbound import")?;
+                        let bound = match &key {
+                            Some(k) => seen.named.get(k),
+                            None => seen.default.as_ref(),
+                        };
                         let n = if is_root {
                             local.name.to_string()
+                        } else if let Some(n) = bound {
+                            rename.insert(sym, n.clone());
+                            continue;
                         } else {
-                            ctx.names.fresh(&local.name)
+                            let n = ctx.names.fresh(&local.name);
+                            match &key {
+                                Some(k) => {
+                                    seen.named.insert(k.clone(), n.clone());
+                                }
+                                None => seen.default = Some(n.clone()),
+                            }
+                            n
                         };
-                        rename.insert(symid, n.clone());
-                        named.push(format!("{} as {n}", name_text(&mod_name(&sym.imported))));
+                        rename.insert(sym, n.clone());
+                        match key {
+                            Some(k) => named.push(format!("{} as {n}", name_text(&k))),
+                            None => default = Some(n),
+                        }
                     }
                     let mut clause = Vec::new();
                     if let Some(d) = default {
@@ -686,16 +870,15 @@ fn expand(ctx: &mut Ctx, idx: usize, is_root: bool, visiting: &mut [bool]) -> Re
                     if !named.is_empty() {
                         clause.push(format!("{{{}}}", named.join(",")));
                     }
-                    if clause.is_empty() {
+                    if !clause.is_empty() {
+                        // A subset of the original clause, so still valid.
                         ctx.out
-                            .push_str(&format!("import {};\n", spec_literal(&res)));
-                    } else {
-                        ctx.out.push_str(&format!(
-                            "import {} from {};\n",
-                            clause.join(","),
-                            spec_literal(&res)
-                        ));
+                            .push_str(&format!("import {} from {lit};\n", clause.join(",")));
+                    } else if !seen.written {
+                        ctx.out.push_str(&format!("import {lit};\n"));
                     }
+                    seen.written = true;
+                    ctx.imported.insert(lit, seen);
                 }
             }
             Statement::ExportNamedDeclaration(d) if d.source.is_some() => {
@@ -713,6 +896,9 @@ fn expand(ctx: &mut Ctx, idx: usize, is_root: bool, visiting: &mut [bool]) -> Re
                             .clone();
                         let exported = mod_name(&s.exported);
                         if is_root {
+                            if target.is_empty() {
+                                return Err(format!("root re-exports dropped `{local}`"));
+                            }
                             root_reexports.push(format!("{target} as {}", name_text(&exported)));
                         } else {
                             exports.insert(exported, target);
@@ -737,6 +923,17 @@ fn expand(ctx: &mut Ctx, idx: usize, is_root: bool, visiting: &mut [bool]) -> Re
                             list.join(","),
                             spec_literal(&res)
                         ));
+                    } else if is_pure(member, &res)
+                        && let Some(keep) = &member.keep
+                        && d.specifiers
+                            .iter()
+                            .all(|s| !keep.contains(&mod_name(&s.exported)))
+                    {
+                        // Re-exports no one reads, of a module with nothing
+                        // to run: dropped like a dead export.
+                        for s in &d.specifiers {
+                            exports.insert(mod_name(&s.exported), String::new());
+                        }
                     } else {
                         let mut list = Vec::new();
                         for s in &d.specifiers {
@@ -789,13 +986,38 @@ fn expand(ctx: &mut Ctx, idx: usize, is_root: bool, visiting: &mut [bool]) -> Re
         if rename.contains_key(&sym) || scoping.symbol_flags(sym).is_import() {
             continue;
         }
-        if !is_root {
+        let span = scoping.symbol_span(sym);
+        let gone = program
+            .body
+            .iter()
+            .enumerate()
+            .any(|(i, st)| dead.contains(&i) && st.span().contains_inclusive(span));
+        if !is_root && !gone {
             rename.insert(sym, ctx.names.fresh(name));
         }
     }
 
     // ── 3. Export declarations of this member.
     for stmt in &program.body {
+        if dead_span(stmt.span()) {
+            // Importers see these exports as dropped.
+            match stmt {
+                Statement::ExportNamedDeclaration(d) => {
+                    if let Some(decl) = &d.declaration {
+                        let mut bound = Vec::new();
+                        declared_names(decl, &mut bound);
+                        for (name, _) in bound {
+                            exports.insert(name, String::new());
+                        }
+                    }
+                }
+                Statement::ExportDefaultDeclaration(_) => {
+                    exports.insert("default".into(), String::new());
+                }
+                _ => {}
+            }
+            continue;
+        }
         match stmt {
             Statement::ExportNamedDeclaration(d) if d.source.is_none() => {
                 if let Some(decl) = &d.declaration {
@@ -816,12 +1038,16 @@ fn expand(ctx: &mut Ctx, idx: usize, is_root: bool, visiting: &mut [bool]) -> Re
                     let ModuleExportName::IdentifierReference(r) = &s.local else {
                         return Err("export of a string-named local".into());
                     };
-                    let target = r
+                    let sym = r
                         .reference_id
                         .get()
-                        .and_then(|rid| scoping.get_reference(rid).symbol_id())
-                        .and_then(|sym| rename.get(&sym).cloned())
-                        .unwrap_or_else(|| r.name.to_string());
+                        .and_then(|rid| scoping.get_reference(rid).symbol_id());
+                    let target = match sym.and_then(|sym| rename.get(&sym).cloned()) {
+                        Some(n) => n,
+                        // A folded member's binding that was dropped as dead.
+                        None if !is_root && sym.is_some() => String::new(),
+                        None => r.name.to_string(),
+                    };
                     let exported = mod_name(&s.exported);
                     if is_root {
                         list.push(format!("{target} as {}", name_text(&exported)));
@@ -1000,6 +1226,143 @@ pub fn segment_maps(
     out
 }
 
+/// Top-level statements of a folded member that only dead exports need:
+/// inert declarations (see [`inert_stmt`]) that no kept export and no
+/// statement that stays references, to a fixed point. Imports and
+/// re-exports are never in it ([`combine`] rewrites those itself).
+fn dead_statements(
+    program: &Program,
+    scoping: &oxc::semantic::Scoping,
+    nodes: &oxc::semantic::AstNodes,
+    keep: &HashSet<String>,
+) -> HashSet<usize> {
+    use oxc::semantic::SymbolId;
+    let body = &program.body;
+    let stmt_at = |pos: u32| -> Option<usize> {
+        let i = body.partition_point(|st| st.span().start <= pos);
+        let i = i.checked_sub(1)?;
+        (pos < body[i].span().end).then_some(i)
+    };
+    // Per statement: removable, and the export names it declares.
+    let mut removable = vec![false; body.len()];
+    let mut neutral = vec![false; body.len()];
+    // Export name → symbols (or the statement of an anonymous default).
+    let mut export_syms: HashMap<String, Vec<SymbolId>> = HashMap::new();
+    let mut export_stmt: HashMap<String, usize> = HashMap::new();
+    for (i, st) in body.iter().enumerate() {
+        match st {
+            Statement::ImportDeclaration(_) | Statement::ExportAllDeclaration(_) => {
+                neutral[i] = true;
+            }
+            Statement::ExportNamedDeclaration(d) => match &d.declaration {
+                Some(decl) if d.source.is_none() => {
+                    removable[i] = inert_decl(decl);
+                    let mut bound = Vec::new();
+                    declared_names(decl, &mut bound);
+                    for (n, sym) in bound {
+                        export_syms.entry(n).or_default().push(sym);
+                    }
+                }
+                _ => {
+                    neutral[i] = true;
+                    if d.source.is_none() {
+                        for sp in &d.specifiers {
+                            if let ModuleExportName::IdentifierReference(r) = &sp.local
+                                && let Some(sym) = r
+                                    .reference_id
+                                    .get()
+                                    .and_then(|rid| scoping.get_reference(rid).symbol_id())
+                            {
+                                export_syms
+                                    .entry(mod_name(&sp.exported))
+                                    .or_default()
+                                    .push(sym);
+                            }
+                        }
+                    }
+                }
+            },
+            Statement::ExportDefaultDeclaration(d) => {
+                removable[i] = inert_stmt(st);
+                let id = match &d.declaration {
+                    ExportDefaultDeclarationKind::FunctionDeclaration(f) => f.id.as_ref(),
+                    ExportDefaultDeclarationKind::ClassDeclaration(c) => c.id.as_ref(),
+                    _ => None,
+                };
+                match id.and_then(|id| id.symbol_id.get()) {
+                    Some(sym) => export_syms.entry("default".into()).or_default().push(sym),
+                    None => {
+                        export_stmt.insert("default".into(), i);
+                    }
+                }
+            }
+            Statement::FunctionDeclaration(_)
+            | Statement::ClassDeclaration(_)
+            | Statement::VariableDeclaration(_) => removable[i] = inert_stmt(st),
+            _ => {}
+        }
+    }
+    // Statements that declare each top-level symbol, and the top-level
+    // symbols each statement references.
+    let mut decl_stmts: HashMap<SymbolId, Vec<usize>> = HashMap::new();
+    let mut refs: Vec<Vec<SymbolId>> = vec![Vec::new(); body.len()];
+    for (_, &sym) in scoping.get_bindings(scoping.root_scope_id()) {
+        let mut spans = vec![scoping.symbol_span(sym)];
+        spans.extend(scoping.symbol_redeclarations(sym).iter().map(|r| r.span));
+        for sp in spans {
+            if let Some(i) = stmt_at(sp.start) {
+                decl_stmts.entry(sym).or_default().push(i);
+            }
+        }
+        for &rid in scoping.get_resolved_reference_ids(sym) {
+            let span = nodes.get_node(scoping.get_reference(rid).node_id()).span();
+            if let Some(i) = stmt_at(span.start) {
+                refs[i].push(sym);
+            }
+        }
+    }
+    let mut live = vec![false; body.len()];
+    let mut live_syms: HashSet<SymbolId> = HashSet::new();
+    let mut work: Vec<usize> = Vec::new();
+    for i in 0..body.len() {
+        if !removable[i] && !neutral[i] {
+            live[i] = true;
+            work.push(i);
+        }
+    }
+    let mut syms: Vec<SymbolId> = Vec::new();
+    for name in keep {
+        if let Some(v) = export_syms.get(name) {
+            syms.extend(v);
+        }
+        if let Some(&i) = export_stmt.get(name)
+            && !live[i]
+        {
+            live[i] = true;
+            work.push(i);
+        }
+    }
+    loop {
+        for sym in syms.drain(..) {
+            if live_syms.insert(sym) {
+                for &i in decl_stmts.get(&sym).map(Vec::as_slice).unwrap_or(&[]) {
+                    if !live[i] {
+                        live[i] = true;
+                        work.push(i);
+                    }
+                }
+            }
+        }
+        let Some(i) = work.pop() else { break };
+        if !neutral[i] {
+            syms.extend(refs[i].iter().copied());
+        }
+    }
+    (0..body.len())
+        .filter(|&i| removable[i] && !live[i])
+        .collect()
+}
+
 /// Names (and symbols) a declaration binds.
 fn declared_names(decl: &Declaration, out: &mut Vec<(String, oxc::semantic::SymbolId)>) {
     fn pat(p: &BindingPattern, out: &mut Vec<(String, oxc::semantic::SymbolId)>) {
@@ -1062,9 +1425,11 @@ mod tests {
             .map(|(code, inline)| Member {
                 code,
                 inline: inline.iter().map(|(s, i)| (s.to_string(), *i)).collect(),
+                keep: None,
+                pure: HashSet::new(),
             })
             .collect();
-        combine(&members, root, &mut |_, s| {
+        combine(&members, root, false, &mut |_, s| {
             SpecResolution::Module(format!("key:{s}"))
         })
     }
@@ -1278,5 +1643,225 @@ mod tests {
             "{}",
             c.code
         );
+    }
+
+    /// One test member: its code, folded specifiers, and kept exports.
+    type TestMember<'a> = (&'a str, &'a [(&'a str, usize)], Option<&'a [&'a str]>);
+
+    /// Members as `(code, inline, keep)`; `short` gives short names.
+    fn run_keep(mods: &[TestMember<'_>], short: bool) -> Result<Combined, String> {
+        let members: Vec<Member> = mods
+            .iter()
+            .map(|(code, inline, keep)| Member {
+                code,
+                inline: inline.iter().map(|(s, i)| (s.to_string(), *i)).collect(),
+                keep: keep.map(|k| k.iter().map(|s| s.to_string()).collect()),
+                pure: ["./pure".to_string()].into_iter().collect(),
+            })
+            .collect();
+        combine(&members, 0, short, &mut |_, s| {
+            if s == "./pure" {
+                SpecResolution::Module(s.to_string())
+            } else {
+                SpecResolution::External(s.to_string())
+            }
+        })
+    }
+
+    #[test]
+    fn dead_exports_of_folded_members_are_dropped() {
+        let c = run_keep(
+            &[
+                ("import { used } from './b';\nconsole.log(used());", &[("./b", 1)], None),
+                (
+                    "export function used() { return keepMe(); }\nfunction keepMe() { return 1; }\nexport function dead() { return 2; }\nexport const K = 3;\nexport default class {}\nconsole.log('side effect stays');",
+                    &[],
+                    Some(&["used"]),
+                ),
+            ],
+            false,
+        )
+        .unwrap();
+        assert!(c.code.contains("function used$1()"), "{}", c.code);
+        assert!(c.code.contains("function keepMe$1()"), "{}", c.code);
+        assert!(!c.code.contains("dead"), "{}", c.code);
+        assert!(!c.code.contains("K$1"), "{}", c.code);
+        assert!(!c.code.contains("class"), "{}", c.code);
+        assert!(c.code.contains("side effect stays"), "{}", c.code);
+    }
+
+    #[test]
+    fn a_dead_export_that_live_code_reads_stays() {
+        let c = run_keep(
+            &[
+                ("import { used } from './b';\nused();", &[("./b", 1)], None),
+                (
+                    "export function dead() { return 2; }\nexport const used = () => dead();",
+                    &[],
+                    Some(&["used"]),
+                ),
+            ],
+            false,
+        )
+        .unwrap();
+        assert!(c.code.contains("function dead$1()"), "{}", c.code);
+    }
+
+    #[test]
+    fn barrels_re_export_past_dropped_exports() {
+        let c = run_keep(
+            &[
+                (
+                    "import { x } from './barrel';\nconsole.log(x);",
+                    &[("./barrel", 1)],
+                    None,
+                ),
+                ("export { x, y } from './c';", &[("./c", 2)], Some(&["x"])),
+                (
+                    "export const x = 1;\nexport const y = 2;",
+                    &[],
+                    Some(&["x"]),
+                ),
+            ],
+            false,
+        )
+        .unwrap();
+        assert!(c.code.contains("const x$1 = 1;"), "{}", c.code);
+        assert!(!c.code.contains("= 2"), "{}", c.code);
+        assert!(c.code.contains("console.log(x$1);"), "{}", c.code);
+        // A dropped export that is read refuses the tree.
+        assert!(
+            run_keep(
+                &[
+                    (
+                        "import { y } from './c';\nconsole.log(y);",
+                        &[("./c", 1)],
+                        None
+                    ),
+                    ("export const y = 2;", &[], Some(&[])),
+                ],
+                false,
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn short_names_avoid_every_name_a_member_uses() {
+        let c = run_keep(
+            &[
+                (
+                    "import { f } from './b';\nconst a = 1;\nf(a);",
+                    &[("./b", 1)],
+                    None,
+                ),
+                (
+                    "export function f(b) { return c + b; }\nexport const g = 1;",
+                    &[],
+                    None,
+                ),
+            ],
+            true,
+        )
+        .unwrap();
+        // `a` (root), `b` (a parameter) and `c` (a global) are taken.
+        assert!(
+            c.code.contains("function d(b) { return c + b; }"),
+            "{}",
+            c.code
+        );
+        assert!(c.code.contains("const e = 1;"), "{}", c.code);
+        assert!(c.code.contains("d(a);"), "{}", c.code);
+        assert_eq!(short_name(0), "a");
+        assert_eq!(short_name(53), "$");
+        assert_eq!(short_name(54), "aa");
+    }
+
+    #[test]
+    fn a_module_several_members_share_runs_once_at_its_first_import() {
+        let c = run(
+            &[
+                (
+                    "import { one } from './one';\nimport { two } from './two';\nconsole.log(one, two);",
+                    &[("./one", 1), ("./two", 2)],
+                ),
+                ("import { s } from './shared';\nexport const one = s + 1;", &[("./shared", 3)]),
+                ("import { s } from './shared';\nexport const two = s + 2;", &[("./shared", 3)]),
+                ("console.log('shared');\nexport const s = 10;", &[]),
+            ],
+            0,
+        )
+        .unwrap();
+        assert_eq!(
+            c.code.matches("console.log('shared')").count(),
+            1,
+            "{}",
+            c.code
+        );
+        let shared = c.code.find("console.log('shared')").unwrap();
+        assert!(shared < c.code.find("one$1 =").unwrap(), "{}", c.code);
+        assert!(c.code.contains("const two$1 = s$1 + 2;"), "{}", c.code);
+    }
+
+    #[test]
+    fn records_several_members_import_are_imported_once() {
+        let c = run(
+            &[
+                (
+                    "import { a } from './a';\nimport { b } from './b';\nimport 'react';\nconsole.log(a, b);",
+                    &[("./a", 1), ("./b", 2)],
+                ),
+                ("import { useState } from 'react';\nexport const a = useState;", &[]),
+                (
+                    "import { useState as us, useMemo } from 'react';\nexport const b = [us, useMemo];",
+                    &[],
+                ),
+            ],
+            0,
+        )
+        .unwrap();
+        assert_eq!(c.code.matches("{useState as").count(), 1, "{}", c.code);
+        assert!(c.code.contains("{useMemo as useMemo$1}"), "{}", c.code);
+        assert!(
+            c.code.contains("const b$1 = [useState$1, useMemo$1];"),
+            "{}",
+            c.code
+        );
+        // The root's own side-effect import is written once as well.
+        assert_eq!(c.code.matches("key:react").count(), 2, "{}", c.code);
+    }
+
+    #[test]
+    fn unread_imports_of_tree_shaken_stubs_are_dropped() {
+        // `./pure` is a stub: nothing to run, no export read. The barrel's
+        // re-export of it and the root's unread import of it go; a read
+        // binding keeps its import.
+        let c = run_keep(
+            &[
+                (
+                    "import { live } from './lib';\nimport { unread } from './pure';\nimport './pure';\nconsole.log(live);",
+                    &[("./lib", 1)],
+                    None,
+                ),
+                (
+                    "export { heavy } from './pure';\nexport const live = 1;",
+                    &[],
+                    Some(&["live"]),
+                ),
+            ],
+            false,
+        )
+        .unwrap();
+        assert!(!c.code.contains("pure"), "{}", c.code);
+        let c = run_keep(
+            &[(
+                "import { read } from './pure';\nconsole.log(read);",
+                &[],
+                None,
+            )],
+            false,
+        )
+        .unwrap();
+        assert!(c.code.contains("pure"), "{}", c.code);
     }
 }

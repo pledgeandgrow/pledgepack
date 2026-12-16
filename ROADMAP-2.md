@@ -1,8 +1,8 @@
 # PledgePack Roadmap 2: goals 101–200
 
 The next 100 goals after [ROADMAP.md](ROADMAP.md) (goals 1–100). That file
-still tracks its open and partial goals (cache hardening 56–60, output
-format 61–68, supply chain 79–90 and others); this one holds only new work.
+still tracks its partial goals (scope hoisting 61, benchmarks 66, supply
+chain and release 79–90, external review 100); this one holds only new work.
 Cross-repo rules: [../CONTRACT.md](../CONTRACT.md).
 
 **Rules** (same as ROADMAP.md):
@@ -16,13 +16,18 @@ Cross-repo rules: [../CONTRACT.md](../CONTRACT.md).
 "Known limitations" in docs/STATUS.md, the CONTRACT-NOTES entries from
 2026-12-11 and 2026-12-12, and what PledgeStack needs next.
 
-**Biggest gaps today:**
+**Biggest gaps when this list was written (2026-12-12):**
 - PledgeStack's served client and server bundles are built by esbuild:
   pledgepack's chunks, budgets, SRI and capability reports cover files the
-  browser does not load.
+  browser does not load. (Closed by goals 101 and 113.)
 - Production mangling and dead-`require` pruning only started working on
   2026-12-12, and nothing measures output quality against other bundlers.
+  (Goals 131 and 164 cover the first; goal 125 is partial.)
 - The dev server is not PledgeStack's default (Vite is, until 2027-06-30).
+  (Goal 133: the dev contract passes with no Vite fallback.)
+
+Open now (2026-12-15): goals 119, 189 and 190; partial: 112, 120, 125,
+128, 137, 148, 150, 152, 155, 163, 166, 183, 185, 188, 196, 197 and 200.
 
 ---
 

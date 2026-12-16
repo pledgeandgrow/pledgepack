@@ -11,7 +11,7 @@ change.
   "command": "cache stats",
   "ok": true,
   "exit_code": 0,
-  "data": { "cache_dir": ".pledge/cache", "exists": true, "entries": 4 },
+  "data": { "cache_dir": "node_modules/.pledge-cache", "exists": true, "entries": 4 },
   "error": null
 }
 ```
@@ -25,7 +25,7 @@ change.
 - `<command>.schema.json` (spaces become `-`, as in
   `cache-stats.schema.json`): the `data` of a successful run.
 - Commands that serve until stopped (`dev`, `preview`, `serve`,
-  `analyze` without `--manifest`, `dashboard`, `playground`) and watch
+  `analyze` without `--manifest`, `playground`) and watch
   modes write the envelope when they exit.
 - Commands whose schema is only `"type": "object"` return `{}` today.
   New fields are additive; a removed or renamed field raises

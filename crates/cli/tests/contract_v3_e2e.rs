@@ -377,9 +377,11 @@ fn run_v3_orders(hoist: bool) -> usize {
     let t = tempfile::tempdir().unwrap();
     let dir = t.path();
     app(dir);
-    if hoist {
-        write(dir, "pledge.json", r#"{"build":{"scopeHoist":true}}"#);
-    }
+    write(
+        dir,
+        "pledge.json",
+        &format!(r#"{{"build":{{"scopeHoist":{hoist}}}}}"#),
+    );
     let out = build(dir);
     assert!(out.status.success(), "{}", text(&out));
     let m = manifest(dir);

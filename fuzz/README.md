@@ -11,7 +11,12 @@ production-readiness register, kept in git history; see
 ```bash
 rustup install nightly
 cargo install cargo-fuzz
+zig build -Doptimize=ReleaseFast   # from the repo root: the targets link native-sys
 ```
+
+On Linux, if cargo-fuzz picks a target without sanitizer support (the
+prebuilt binary is built for musl), add `--target x86_64-unknown-linux-gnu`
+as CI does.
 
 ## Running
 

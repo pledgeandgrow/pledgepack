@@ -6,7 +6,7 @@ Thank you for your interest in contributing to PledgePack! This document outline
 
 ### Prerequisites
 
-- [Rust](https://rustup.rs/) (stable, edition 2024)
+- [Rust](https://rustup.rs/) (edition 2024; `rust-toolchain.toml` pins 1.100.1, the MSRV is 1.95)
 - [Zig](https://ziglang.org/) (0.16.0+)
 - [Node.js](https://nodejs.org/) (>=18)
 
@@ -36,11 +36,11 @@ zig build bench              # Zig-side micro-benchmarks
 cargo bench -p pledgepack-core  # criterion benchmarks for the transform pipeline
 ```
 
-> **Windows + Git Bash:** `rust-toolchain.toml` pins `channel = "stable"`,
-> which resolves to the MSVC toolchain on Windows. In Git Bash, Git's
+> **Windows + Git Bash:** `rust-toolchain.toml` pins a stable release
+> (`channel = "1.100.1"`), which resolves to the MSVC toolchain on Windows. In Git Bash, Git's
 > coreutils `link.exe` (`/usr/bin/link`) shadows the MSVC linker in PATH and
 > every build fails with `link: extra operand ...`. Either build with the
-> GNU toolchain explicitly (`cargo +stable-x86_64-pc-windows-gnu build`),
+> GNU toolchain explicitly (`cargo +1.100.1-x86_64-pc-windows-gnu build`),
 > run cargo from PowerShell/cmd instead of Git Bash, or put MSVC's `link.exe`
 > ahead of `Git\usr\bin` in PATH. Do **not** pin a host-specific toolchain
 > string in `rust-toolchain.toml` — it applies on every OS and breaks
@@ -151,7 +151,8 @@ Use the following prefixes:
 - Add tests for new functionality
 - Update documentation as needed
 - Ensure `cargo test` passes
-- Ensure `cargo clippy` passes without warnings
+- Ensure `cargo clippy --workspace --all-targets -- -D warnings` passes (CI also runs it with `--features pledgepack-cli/full`)
+- Ensure `cargo fmt --all -- --check` passes
 
 ### 3. Commit Your Changes
 
@@ -215,7 +216,8 @@ crates/
 ├── wasm-plugin-host/    # WASM plugin host (wasmtime, Component Model)
 ├── task-system/         # Parallel task execution engine
 ├── task-system-macros/  # #[task] proc macros for task-system
-└── adapter-pledgestack/ # PledgeStack adapter (route discovery + manifest)
+├── adapter-pledgestack/ # PledgeStack adapter (route discovery + manifest)
+└── extras/              # Optional side features (playground, visual regression, i18n, test runner); `--features extras`
 native-sys/              # Zig hot paths behind a C ABI, plus Rust FFI bindings
 wit/                     # WIT world for WASM plugins
 fuzz/                    # cargo-fuzz targets

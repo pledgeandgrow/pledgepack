@@ -7,7 +7,7 @@
 - **Repository:** `https://github.com/pledgeandgrow/pledgepack`
 - **npm package:** `pledgepack` (repo version <!-- pkg-version -->`0.5.0`<!-- /pkg-version -->, unpublished; latest published: `0.4.x`)
 - **Binary:** Native Rust binary (`pledge.exe` / `pledge`) distributed via GitHub Releases + postinstall download
-- **Language:** Rust (Oxc parser, Lightning CSS, QuickJS JS runtime for plugin host and tests, wasmtime for WASM plugins)
+- **Language:** Rust and Zig (Oxc parser, Lightning CSS, QuickJS for JS plugins and `pledgepack test`; the wasmtime WASM plugin host is a library crate the CLI does not load yet, see [PLUGINS.md](PLUGINS.md))
 - **CLI:** `pledgepack dev`, `pledgepack build`, `pledgepack serve`, `pledgepack preview`, `pledgepack test`, `pledgepack analyze`, `pledgepack create`, `pledgepack init`, `pledgepack migrate`, `pledgepack doctor`, `pledgepack bench`, `pledgepack cache`, `pledgepack clean`, `pledgepack config`, `pledgepack update`, `pledgepack why`, `pledgepack schema`, `pledgepack generate-env-types`, `pledgepack completions`, `pledgepack manpages`, `pledgepack playground`, `pledgepack explain`, `pledgepack verify-dist`, `pledgepack env` (`audit`/`example`), `pledgepack hooks` (`install`/`run`), `pledgepack plugin` (`create`/`docs`/`install`/`keygen`/`list`/`lock`/`revoke`/`search`/`sign`)
 
 ### PledgeStack (React Framework)
@@ -59,11 +59,11 @@ User installs pledgestack (framework)
 | Dev server (HTTP, WebSocket, HMR) | Yes | |
 | Transform pipeline (JS/TS/JSX/CSS) | Yes | |
 | Asset pipeline (images, fonts, SVG, MDX) | Yes | |
-| Plugin system (JS via QuickJS, WASM via wasmtime) | Yes | |
+| Plugin system (JS via QuickJS; WASM host as a library, not loaded by the CLI) | Yes | |
 | Output formats (ESM, CJS, IIFE, edge) | Yes | |
 | Source maps | Yes | |
 | CSS processing (Tailwind, CSS Modules, Lightning CSS) | Yes | |
-| Test runner (Vitest-compatible) | Yes | |
+| Test runner (Vitest-compatible, `extras` feature) | Yes | |
 | Bundle analyzer | Yes | |
 | Cache (memory, disk, remote) | Yes | |
 | File-based routing (`app/` directory) | | Yes |
@@ -494,10 +494,10 @@ Inside each archive: a single binary named `pledge` (Unix) or `pledge.exe` (Wind
 PR-100 goal 86. This is the actual mechanism, and the
 actual verified-together versions as of this writing — **not** a claim that
 every listed PledgePack version has been tested against every listed
-PledgeStack version. There is no cross-repo CI yet enforcing this (see the
-"Cross-Repo CI" section below); until there is, treat this table as "these
-were the versions in each repo's `package.json` on the date shown," not as
-independently verified compatibility.
+PledgeStack version. The cross-repo CI jobs (see "Cross-Repo CI" below)
+test the current heads of both repos, not the older rows; treat this table
+as "these were the versions in each repo's `package.json` on the date
+shown," not as independently verified compatibility.
 
 | PledgePack | `bundler-pledgepack` | PledgeStack (`pledgestack` CLI) | Manifest schema version | Date | Verified together? |
 |---|---|---|---|---|---|
@@ -561,18 +561,24 @@ proposal (CONTRACT-V3 §9).
 
 ## Cross-Repo CI
 
-PR-100 goal 87 — **not implemented.** Each repo's CI
-(`pledgepack/.github/workflows/ci.yml`, and pledgejs's own CI) tests itself
-in isolation; nothing runs PledgeStack's dev/build flow against a freshly
-built PledgePack binary (or vice versa) before either side ships. This is
-real, open work — the compatibility matrix above and the schema-version
-checks (goal 81) are the runtime safety net for a mismatch that already
-shipped; they're not a substitute for catching one before it ships. A
-reasonable shape for this (not yet built): a workflow in one repo that
-checks out the other at a pinned ref, builds it, and runs a real
-`pledge dev` + a PledgeStack page request against it — attempted; blocked
-on this pass by the same repo-in-flux constraints noted elsewhere in
-PR-100 (Phase 3-4's verification notes).
+PledgePack's CI (`.github/workflows/ci.yml`) has two jobs that check out
+pledgejs:
+
+- `contract` (ROADMAP goal 98): runs the contract tests and golden-file
+  parsers, then, when the pledgejs checkout succeeds, builds a release
+  binary and runs pledgejs's `scripts/contract-e2e.mjs --require-binary`
+  against it (manifests v2/v3, SRI, CSP hashes, reproducibility, server
+  bundles). The pledgejs checkout step is `continue-on-error`, so the
+  cross-repo half is skipped, not failed, when the sibling repo cannot be
+  checked out.
+- `verify-default-template` (ROADMAP-2 goal 183): scaffolds pledgejs's
+  default template, builds it with this repo's binary and runs
+  `scripts/verify-default-template.mjs` (`pledge verify` cold and warm, and
+  a failure after one built chunk is changed).
+
+Neither runs a live `pledge dev` session with page requests against the
+binary. The compatibility matrix above and the schema-version checks
+(goal 81) remain the runtime safety net for a mismatch that ships anyway.
 
 ---
 
