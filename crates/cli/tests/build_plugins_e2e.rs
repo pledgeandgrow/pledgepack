@@ -301,7 +301,15 @@ fn js_plugin_hooks_run_per_module_in_pledge_dev() {
         std::thread::sleep(std::time::Duration::from_millis(100));
     }
 
-    let (status, body) = http_get(port, "/src/index.ts");
+    // The port accepts before the first request is always answered (seen
+    // once on a macOS runner): retry while there is no response at all.
+    let (status, body) = loop {
+        let (status, body) = http_get(port, "/src/index.ts");
+        if status != 0 || std::time::Instant::now() >= deadline {
+            break (status, body);
+        }
+        std::thread::sleep(std::time::Duration::from_millis(250));
+    };
     assert_eq!(status, 200, "{body}");
     assert!(
         body.contains("plugin-transformed"),

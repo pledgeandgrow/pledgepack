@@ -29,6 +29,7 @@ PledgeStack 0.3.0 requires 0.5.0 or later.
 - A minified module with an anonymous `export default function () {}` or `export default class {}` followed by another statement built into a syntax error (`exports.default=function(){…}console.log(…)`).
 - The cache's atomic write retries a refused Windows rename for about 2 s instead of 100 ms.
 - CI on main: formatting, the sha2 0.11 hex digest in `repo_gates`, the contract-v3 golden manifest version, three clippy lints, the removed `dashboard` command still in the JSON envelope schema, unused `extras` dependencies, a test fixture that called a name a re-export does not bind, and the cross-OS golden digest and STATUS counts after the 0.5.0 version bump.
+- `pledge dev` on Linux: a file renamed away was reported as modified instead of removed under its old name (inotify `IN_MOVED_FROM`).
 - Scope hoisting overflowed the stack on a long import chain (a few dozen modules on Windows' 1 MB main thread in a debug build, 1,500 in CI): deep trees are combined on a thread with a 64 MB stack, and a tree deeper than 512 imports stays as records.
 - Config files with a quote, backtick or brace inside a comment (PledgeStack's default template) failed to load with "EOF while parsing", so every command in such an app failed.
 

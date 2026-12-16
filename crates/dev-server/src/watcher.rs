@@ -549,6 +549,7 @@ fn watch_linux(
     const IN_CREATE: u32 = 0x100;
     const IN_DELETE: u32 = 0x200;
     const IN_MOVED_TO: u32 = 0x80;
+    const IN_MOVED_FROM: u32 = 0x40;
     const IN_Q_OVERFLOW: u32 = 0x4000;
 
     // inotify_init1
@@ -675,7 +676,8 @@ fn watch_linux(
 
                 let kind = if mask & (IN_CREATE | IN_MOVED_TO) != 0 {
                     EventKind::Create
-                } else if mask & IN_DELETE != 0 {
+                } else if mask & (IN_DELETE | IN_MOVED_FROM) != 0 {
+                    // A file renamed away is gone under its old name.
                     EventKind::Remove
                 } else {
                     EventKind::Modify

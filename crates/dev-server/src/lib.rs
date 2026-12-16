@@ -5854,7 +5854,10 @@ mod security_100_c_tests {
         drop(client);
 
         // A stale file from a previous run is replaced, not a bind error.
+        // (Dropping the listener leaves its socket file, and writing to a
+        // socket file fails with ENXIO on Linux: replace it with a file.)
         drop(listener);
+        std::fs::remove_file(&path).unwrap();
         std::fs::write(&path, b"stale").unwrap();
         let listener = bind_unix_listener(path.to_str().unwrap()).unwrap();
         drop(listener);
