@@ -210,7 +210,12 @@ fn tag_attr<'a>(tag: &'a str, attr: &str) -> Option<&'a str> {
         // name `i` already sits at the following attribute, and +1 would
         // eat its first character (`<script src=` → attr `rc` missed).
         if i == start {
+            // Skip one character, not one byte: a non-ASCII character here
+            // (`<script 𐭀 src=…>`) would leave `i` inside it.
             i += 1;
+            while i < bytes.len() && !tag.is_char_boundary(i) {
+                i += 1;
+            }
         }
     }
     None
@@ -2162,6 +2167,16 @@ pub fn verify_dist_manifest_with(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// CLI fuzz crash (2026-12-16): a non-ASCII character between
+    /// attributes made the scanner slice inside it.
+    #[test]
+    fn tag_attr_skips_non_ascii_between_attributes() {
+        let tag = "<script type=\"module\" \u{10b40}src=\"/src/index.ts\">";
+        assert_eq!(tag_attr(tag, "type"), Some("module"));
+        assert_eq!(tag_attr("<a \u{e9}=1 \u{10b40} b=2>", "b"), Some("2"));
+        assert_eq!(tag_attr("<x \u{10b40}>", "src"), None);
+    }
 
     #[test]
     fn test_sri_hash() {

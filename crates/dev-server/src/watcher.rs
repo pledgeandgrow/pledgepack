@@ -813,32 +813,58 @@ fn watch_macos(
     let mut debounce_kind = EventKind::Modify;
     let debounce_dur = Duration::from_millis(config.debounce_ms);
 
+    // FSEvents reports real paths (`/private/var/…` for a root under
+    // `/var/…`): spell paths under the root the way the caller spelled the
+    // root, or nothing below it (ignored directories, relative paths)
+    // can be computed.
+    let real_root = std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+    let spell = |p: &Path| -> PathBuf {
+        match p.strip_prefix(&real_root) {
+            Ok(rel) => root.join(rel),
+            Err(_) => p.to_path_buf(),
+        }
+    };
+
     loop {
         match notify_rx.recv_timeout(debounce_dur) {
             Ok(Ok(event)) => {
-                if let NotifyEventKind::Modify(_) | NotifyEventKind::Create(_) = event.kind {
-                    for path in &event.paths {
-                        if should_watch(path, root, config) {
-                            let now = Instant::now();
-                            if let (Some(prev_path), Some(prev_time)) =
-                                (&debounce_path, debounce_time)
-                                && (prev_path != path
-                                    || now.duration_since(prev_time) > debounce_dur)
-                            {
-                                let _ = tx.send(FileEvent {
-                                    path: prev_path.clone(),
-                                    kind: debounce_kind,
-                                });
-                            }
-                            debounce_path = Some(path.clone());
-                            debounce_time = Some(now);
-                            debounce_kind = if matches!(event.kind, NotifyEventKind::Create(_)) {
+                for raw in &event.paths {
+                    let path = spell(raw);
+                    // Deletes used to be dropped, and renames (FSEvents
+                    // `Modify(Name)`, one event per name) reported as edits:
+                    // a renamed name is created if it exists now, else removed.
+                    let kind = match event.kind {
+                        NotifyEventKind::Create(_) => EventKind::Create,
+                        NotifyEventKind::Remove(_) => EventKind::Remove,
+                        NotifyEventKind::Modify(notify::event::ModifyKind::Name(_)) => {
+                            if path.exists() {
                                 EventKind::Create
                             } else {
-                                EventKind::Modify
-                            };
+                                EventKind::Remove
+                            }
                         }
+                        NotifyEventKind::Modify(_) => EventKind::Modify,
+                        _ => continue,
+                    };
+                    if !should_watch(&path, root, config) {
+                        continue;
                     }
+                    let now = Instant::now();
+                    if let (Some(prev_path), Some(prev_time)) = (&debounce_path, debounce_time)
+                        && (*prev_path != path || now.duration_since(prev_time) > debounce_dur)
+                    {
+                        let _ = tx.send(FileEvent {
+                            path: prev_path.clone(),
+                            kind: debounce_kind,
+                        });
+                    }
+                    debounce_kind = if debounce_path.as_ref() == Some(&path) {
+                        merge_event_kind(debounce_kind, kind)
+                    } else {
+                        kind
+                    };
+                    debounce_path = Some(path);
+                    debounce_time = Some(now);
                 }
             }
             Ok(Err(e)) => {

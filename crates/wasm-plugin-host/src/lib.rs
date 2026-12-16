@@ -278,12 +278,15 @@ fn is_safe_emitted_name(name: &str) -> bool {
     if name.len() >= 2 && name.as_bytes()[1] == b':' && name.as_bytes()[0].is_ascii_alphabetic() {
         return false;
     }
-    !std::path::Path::new(name).components().any(|c| {
-        matches!(
-            c,
-            std::path::Component::ParentDir | std::path::Component::RootDir
-        )
-    })
+    // Both separators, on every OS: `Path` on Unix treats a backslash as a
+    // plain character, so `..\evil.js` passed there yet climbs out on Windows.
+    !name.split(['/', '\\']).any(|seg| seg == "..")
+        && !std::path::Path::new(name).components().any(|c| {
+            matches!(
+                c,
+                std::path::Component::ParentDir | std::path::Component::RootDir
+            )
+        })
 }
 
 /// SECURITY-100 goal 43: a sidecar preopen's mount name must be a plain
