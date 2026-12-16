@@ -26,11 +26,13 @@ fn find_free_port() -> u16 {
 }
 
 /// Diagnostics follow the content of `lib/util.ts`: a `BAD` marker there is
-/// one PP-SEC-001 error.
+/// one PP-SEC-001 error. Its frame makes the document larger than 4 KiB,
+/// as a real one with import chains and code frames can be: such messages
+/// were once sent as binary frames, which the browser client cannot parse.
 fn diagnose_for(root: &Path) -> serde_json::Value {
     let util = std::fs::read_to_string(root.join("lib/util.ts")).unwrap_or_default();
     let diags = if util.contains("BAD") {
-        serde_json::json!([{ "code": "PP-SEC-001", "severity": "error", "message": "marker", "module": "lib/util.ts" }])
+        serde_json::json!([{ "code": "PP-SEC-001", "severity": "error", "message": "marker", "module": "lib/util.ts", "frame": "x".repeat(5000) }])
     } else {
         serde_json::json!([])
     };
@@ -156,7 +158,12 @@ async fn next_matching(
         };
         let text = match msg {
             Message::Text(t) => t.to_string(),
-            Message::Binary(b) => String::from_utf8_lossy(&b).to_string(),
+            // The HMR client parses `event.data` as JSON: a binary frame
+            // (a Blob in the browser) is lost.
+            Message::Binary(b) => panic!(
+                "binary HMR frame ({} bytes): the client cannot read it",
+                b.len()
+            ),
             _ => continue,
         };
         if let Ok(v) = serde_json::from_str::<serde_json::Value>(&text)

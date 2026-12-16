@@ -3709,7 +3709,6 @@ async fn handle_hmr_connection(socket: axum::extract::ws::WebSocket, state: Arc<
     drop(client_tx);
 
     // Spawn a task to forward HMR updates to this WebSocket client
-    // Uses binary messages for larger payloads (compression benefit)
     let send_task = tokio::spawn(async move {
         while let Some(update) = client_rx.recv().await {
             let json = match update.to_wire() {
@@ -3719,20 +3718,12 @@ async fn handle_hmr_connection(socket: axum::extract::ws::WebSocket, state: Arc<
                     continue; // Skip this update instead of sending garbage
                 }
             };
-            // For small messages, use text; for larger ones, use binary
-            // (per-message-deflate is not enabled — see the known-limitation note above)
-            if json.len() < 4096 {
-                if socket_tx.send(Message::Text(json.into())).await.is_err() {
-                    break;
-                }
-            } else {
-                if socket_tx
-                    .send(Message::Binary(json.into_bytes().into()))
-                    .await
-                    .is_err()
-                {
-                    break;
-                }
+            // Always a text frame: the client reads `JSON.parse(event.data)`,
+            // which fails on a binary frame's Blob, so large messages (a
+            // diagnostics document with import chains and code frames) used
+            // to be dropped. Binary saved nothing: there is no compression.
+            if socket_tx.send(Message::Text(json.into())).await.is_err() {
+                break;
             }
         }
     });

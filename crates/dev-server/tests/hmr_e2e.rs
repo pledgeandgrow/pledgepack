@@ -82,7 +82,10 @@ async fn next_of_type(
         };
         let text = match msg {
             Message::Text(t) => t.to_string(),
-            Message::Binary(b) => String::from_utf8_lossy(&b).to_string(),
+            Message::Binary(b) => panic!(
+                "binary HMR frame ({} bytes): the client cannot read it",
+                b.len()
+            ),
             _ => continue,
         };
         if let Ok(v) = serde_json::from_str::<serde_json::Value>(&text)
