@@ -182,6 +182,18 @@ function __pledge_contract_update(data) {
             window.dispatchEvent(new CustomEvent('pledge:hmr-success'));
         })
         .catch((err) => {
+            // A module that failed to compile is served as one that throws
+            // `Transform error: …`. Reloading would lose the error (and the
+            // reloaded page would fail to link against the module's missing
+            // exports), so keep the page: the error is shown, and the next
+            // `pledge:update` refreshes once the file is fixed. The error is
+            // also raised on window, for overlays that missed `pledge:error`.
+            const message = String((err && err.message) || err);
+            if (message.indexOf('Transform error: ') !== -1) {
+                console.error('[pledge] Build error, keeping the page:', message);
+                window.dispatchEvent(new ErrorEvent('error', { message: message, error: err }));
+                return;
+            }
             console.error('[pledge] Fast Refresh failed, reloading:', err);
             location.reload();
         });

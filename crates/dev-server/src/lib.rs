@@ -3683,29 +3683,30 @@ async fn handle_hmr_connection(socket: axum::extract::ws::WebSocket, state: Arc<
         return;
     }
 
-    // CONTRACT-V3 §6: a new client gets the current diagnostics document.
-    if let Some(c) = state.config.dev_server.contract.as_ref()
-        && c.live_diagnostics
-    {
-        let doc = c.last_diagnostics.lock().ok().and_then(|d| d.clone());
-        if let Some(doc) = doc
-            && let Ok(msg) = HmrUpdate::contract("pledge:diagnostics", doc).to_wire()
-        {
-            let _ = socket_tx.send(Message::Text(msg.into())).await;
-        }
-    }
-
     // Register this client to receive HMR updates
     let (client_tx, mut client_rx) = mpsc::unbounded_channel::<HmrUpdate>();
     {
         let mut clients = state.hmr_clients.write().await;
-        clients.push(client_tx);
+        clients.push(client_tx.clone());
         // Goal 76: a "currently connected clients" diagnostic — logged on
         // every connect/disconnect rather than only queryable on demand, so
         // it shows up in the same terminal output a developer is already
         // watching, without needing a separate endpoint to poll.
         info!("HMR client connected ({} total)", clients.len());
     }
+
+    // CONTRACT-V3 §6: a new client gets the current diagnostics document.
+    // Read only once the client is registered, and queued like any update:
+    // a document pushed while the client connected (a page reloading right
+    // after an edit) then reaches it either way, and only once the set
+    // changes again would it be sent otherwise.
+    if let Some(c) = state.config.dev_server.contract.as_ref()
+        && c.live_diagnostics
+        && let Some(doc) = c.last_diagnostics.lock().ok().and_then(|d| d.clone())
+    {
+        let _ = client_tx.send(HmrUpdate::contract("pledge:diagnostics", doc));
+    }
+    drop(client_tx);
 
     // Spawn a task to forward HMR updates to this WebSocket client
     // Uses binary messages for larger payloads (compression benefit)
@@ -4056,14 +4057,20 @@ fn contract_update_kind(root: &std::path::Path, module: &str, fast_refresh: bool
     if lower.ends_with(".css") || lower.ends_with(".scss") || lower.ends_with(".sass") {
         return "css";
     }
-    if fast_refresh
-        && (lower.ends_with(".tsx") || lower.ends_with(".jsx"))
-        && std::fs::read_to_string(root.join(module))
-            .ok()
-            .and_then(|src| pledgepack_core::refresh::component_exports(&src, module))
-            .is_some()
-    {
-        return "refresh";
+    if fast_refresh && (lower.ends_with(".tsx") || lower.ends_with(".jsx")) {
+        let Ok(src) = std::fs::read_to_string(root.join(module)) else {
+            return "reload";
+        };
+        // A component, or a file that no longer parses: refresh. For the
+        // second, the re-import gets the transform error (`pledge:error`),
+        // the page stays as it was, and the fix refreshes it; a reload
+        // would only render the same error again, without the overlay's
+        // build item.
+        if pledgepack_core::refresh::component_exports(&src, module).is_some()
+            || !pledgepack_core::refresh::parses(&src, module)
+        {
+            return "refresh";
+        }
     }
     "reload"
 }
@@ -5274,6 +5281,28 @@ mod review_regression_tests {
         // The unrelated string literal must not be treated as the import's
         // specifier.
         assert!(out.contains("foo('./bar')"), "got: {out}");
+    }
+
+    #[test]
+    fn a_component_file_that_stops_parsing_refreshes_instead_of_reloading() {
+        let dir = tempfile::tempdir().unwrap();
+        let write = |name: &str, src: &str| std::fs::write(dir.path().join(name), src).unwrap();
+        write(
+            "Counter.tsx",
+            "export function Counter() { return <b>1</b>; }\n",
+        );
+        write(
+            "Broken.tsx",
+            "export function Counter() { return (\n<div>>>; }\n",
+        );
+        write("util.tsx", "export const n = 1;\n");
+        write("style.css", "a{}\n");
+        let kind = |m: &str, fr: bool| contract_update_kind(dir.path(), m, fr);
+        assert_eq!(kind("Counter.tsx", true), "refresh");
+        assert_eq!(kind("Broken.tsx", true), "refresh");
+        assert_eq!(kind("util.tsx", true), "reload");
+        assert_eq!(kind("Broken.tsx", false), "reload");
+        assert_eq!(kind("style.css", true), "css");
     }
 
     #[test]

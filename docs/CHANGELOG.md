@@ -6,6 +6,11 @@ Development history of the Pledge build system enhancements.
 
 ## [Unreleased]
 
+### Fixed
+
+- `pledge dev` (contract v3): a `.tsx`/`.jsx` file that stops parsing now gets a `pledge:update` of kind `refresh` instead of `reload`, and the HMR client keeps the page when the re-import fails with the transform error. The page used to reload, render the same error on the server and lose the overlay's build item (pledgejs E2E Smoke check 118, timing-dependent across OSes).
+- `pledge dev`: a new HMR client is registered before it gets the current diagnostics document, so a page that reloads right after an edit no longer misses a `pledge:diagnostics` push (pledgejs E2E Smoke check 119).
+
 ### Added
 - Dev server: `GET /__pledge_ssr/<path>` returns a project module transformed for Node (the build's TypeScript/JSX transform with a Node target, no Fast Refresh; `?jsx=` sets the JSX import source). PledgeStack's `pledge dev` renders pages with it instead of esbuild (pledgejs ROADMAP-2 goal 109). Same token, path and deny-list checks as other module requests; `node_modules` is refused.
 - Syntax lowering ships its own helpers: chunks that use class fields, private members, async generators and other lowered syntax get the `@oxc-project/runtime` helpers embedded, so apps no longer install that package (goal 128).

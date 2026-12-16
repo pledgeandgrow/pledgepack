@@ -14,6 +14,16 @@ fn is_component_name(name: &str) -> bool {
     name.chars().next().is_some_and(|c| c.is_ascii_uppercase())
 }
 
+/// Whether `source` parses as a module (by `path`'s extension). A file that
+/// does not is a build error, not a reason to reload the page.
+pub fn parses(source: &str, path: &str) -> bool {
+    let allocator = oxc::allocator::Allocator::default();
+    let st =
+        oxc::span::SourceType::from_path(path).unwrap_or_else(|_| oxc::span::SourceType::tsx());
+    let ret = oxc::parser::Parser::new(&allocator, source, st).parse();
+    !ret.panicked && ret.diagnostics.is_empty()
+}
+
 /// `(export name, local binding)` pairs to register with the React Refresh
 /// runtime, or `None` when the module is not a refresh boundary.
 pub fn component_exports(source: &str, path: &str) -> Option<Vec<(String, String)>> {
