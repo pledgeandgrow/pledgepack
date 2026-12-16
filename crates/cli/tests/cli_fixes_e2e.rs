@@ -520,6 +520,7 @@ fn forced_panic_writes_a_redacted_crash_report() {
 /// ROADMAP-2 goal 184: `pledge plugin lock` pins the configured plugins;
 /// a plugin modified afterwards fails the build until it is re-locked.
 #[test]
+#[cfg(feature = "js-plugins")]
 fn modified_plugin_fails_the_build_against_the_lockfile() {
     let t = tempfile::tempdir().unwrap();
     let r = t.path();
@@ -843,7 +844,7 @@ fn slim_build_warns_about_the_remote_cache_and_builds() {
     write(
         r,
         "pledge.json",
-        r#"{"entry":["src/main.ts"],"outDir":"dist","cache":{"remote":{"enabled":true,"endpoint":"https://cache.invalid","allowUnsigned":true}}}"#,
+        r#"{"entry":["src/main.ts"],"outDir":"dist","cache":{"remote":{"enabled":true,"backend":"http","endpoint":"https://cache.invalid","allowUnsigned":true}}}"#,
     );
     write(r, "src/main.ts", "console.log(1);\n");
     let o = pledge(r, &["build"]);

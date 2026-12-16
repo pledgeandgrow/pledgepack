@@ -143,9 +143,10 @@ pub fn normalize_document(html: &str) -> String {
     if !trailing.is_empty() {
         out.truncate(html_close_end);
         out.push('\n');
-        if let Some(body_close) = rfind_close_tag(&out, "body") {
-            out.insert_str(body_close, &format!("{trailing}\n"));
-        }
+        // Malformed input can leave no `</body>` here (`</html` before
+        // `<html`): put the markup before `</html>` rather than drop it.
+        let at = rfind_close_tag(&out, "body").unwrap_or(html_close);
+        out.insert_str(at, &format!("{trailing}\n"));
     }
     out
 }
@@ -205,6 +206,29 @@ pub fn inject_body_start(html: &str, snippet: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Fuzz crash (html_doc target, 2026-12-16): `</html` before `<html`
+    /// left no `</body>`, and the markup after `</html>` was dropped instead
+    /// of moved, taking an existing tag with it.
+    #[test]
+    fn markup_after_html_close_is_kept_without_a_body_close() {
+        use base64::Engine;
+        let bytes = base64::engine::general_purpose::STANDARD
+            .decode("QDwNDQ0NAAA8PGg8L2h0bWwNDQ11DSYNDQAAPFg8/////////////////////////////z7///////8x//////////////////////////8BADw8Pi08aHRtbA0NDXr/////////Pv/////i////////////////////QEA8PDw8PEBAPP88PDw8Wzw8bf9ldGEgbmFtZT0iZnoiPjwKPDw8PDxARDxAPDw8PDx0YSBuYW1lPSIxDWZ6Ii0NQEA8PDw8XTxAQDz/Wzw8bWV0YSBuYW1lPSJmeiI+PDw8")
+            .unwrap();
+        let html = String::from_utf8_lossy(&bytes);
+        let tag = "<meta name=\"fz\">";
+        let before = html.matches(tag).count();
+        assert_eq!(normalize_document(&html).matches(tag).count(), before);
+        for out in [
+            inject_head_end(&html, tag),
+            inject_head_start(&html, tag),
+            inject_body_end(&html, tag),
+            inject_body_start(&html, tag),
+        ] {
+            assert_eq!(out.matches(tag).count(), before + 1, "{out:?}");
+        }
+    }
 
     /// Parse with html5ever (via scraper) and return its parse errors. An
     /// empty list means the document is well formed per the HTML spec's

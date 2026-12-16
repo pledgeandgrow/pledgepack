@@ -1976,8 +1976,25 @@ impl PledgeConfig {
         let mut in_string = false;
         let mut string_char = b' ';
         let mut escaped = false;
+        // Comments are skipped: a quote or brace in one (`// this process's
+        // memory`, as in PledgeStack's default template) is not syntax.
+        let mut in_line_comment = false;
+        let mut in_block_comment = false;
+        let mut block_open = 0usize;
 
         for (i, &b) in bytes.iter().enumerate().skip(start) {
+            if in_line_comment {
+                if b == b'\n' {
+                    in_line_comment = false;
+                }
+                continue;
+            }
+            if in_block_comment {
+                if b == b'/' && i >= block_open + 3 && bytes[i - 1] == b'*' {
+                    in_block_comment = false;
+                }
+                continue;
+            }
             if escaped {
                 escaped = false;
                 continue;
@@ -1985,6 +2002,20 @@ impl PledgeConfig {
             if b == b'\\' {
                 escaped = true;
                 continue;
+            }
+            if !in_string && b == b'/' {
+                match bytes.get(i + 1) {
+                    Some(b'/') => {
+                        in_line_comment = true;
+                        continue;
+                    }
+                    Some(b'*') => {
+                        in_block_comment = true;
+                        block_open = i;
+                        continue;
+                    }
+                    _ => {}
+                }
             }
             if in_string {
                 if b == string_char {
@@ -2476,6 +2507,25 @@ mod base_path_tests {
 
 #[cfg(test)]
 mod raw_input_tests {
+    #[test]
+    fn quotes_and_braces_in_comments_do_not_end_the_config_object() {
+        // PledgeStack's default template: an apostrophe and backticks in
+        // comments used to open a "string" that swallowed the closing brace,
+        // so every command in that app failed with "EOF while parsing".
+        let src = r#"import { defineConfig } from 'pledgestack';
+
+export default defineConfig({
+  outDir: 'out',
+  // Rate limits live in this process's memory. Use `redis` with } several
+  /* instances ' " } */ entry: ['src/a.ts'], /*/ still a comment */
+  define: { URL: '"http://x"' },
+});
+"#;
+        let cfg = super::PledgeConfig::parse_ts_config(src).unwrap();
+        assert_eq!(cfg.out_dir, std::path::PathBuf::from("out"));
+        assert_eq!(cfg.entry, vec!["src/a.ts".to_string()]);
+    }
+
     #[test]
     fn json_and_ts_configs_load_the_same_object() {
         // ROADMAP goal 30: pledge.json and pledge.config.ts carry one object.

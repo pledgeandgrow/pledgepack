@@ -6,11 +6,10 @@ Development history of the Pledge build system enhancements.
 
 ## [Unreleased]
 
-### Fixed
+## [0.5.0] - 2026-12-16
 
-- `pledge dev` (contract v3): a `.tsx`/`.jsx` file that stops parsing now gets a `pledge:update` of kind `refresh` instead of `reload`, and the HMR client keeps the page when the re-import fails with the transform error. The page used to reload, render the same error on the server and lose the overlay's build item (pledgejs E2E Smoke check 118, timing-dependent across OSes).
-- `pledge dev`: a new HMR client is registered before it gets the current diagnostics document, so a page that reloads right after an edit no longer misses a `pledge:diagnostics` push (pledgejs E2E Smoke check 119).
-- `pledge dev`: HMR messages of 4 KiB or more were sent as binary WebSocket frames, which the browser client (`JSON.parse(event.data)`) cannot read, so a large `pledge:diagnostics` document or a large update was lost. Every message is now a text frame.
+First release since 0.4.2, and the first with PledgeStack's contract v3.
+PledgeStack 0.3.0 requires 0.5.0 or later.
 
 ### Added
 - Dev server: `GET /__pledge_ssr/<path>` returns a project module transformed for Node (the build's TypeScript/JSX transform with a Node target, no Fast Refresh; `?jsx=` sets the JSX import source). PledgeStack's `pledge dev` renders pages with it instead of esbuild (pledgejs ROADMAP-2 goal 109). Same token, path and deny-list checks as other module requests; `node_modules` is refused.
@@ -23,15 +22,14 @@ Development history of the Pledge build system enhancements.
 - The module runtime at the top of each chunk is written on one line after its comment, and keeps only the helpers some chunk of the build calls (contract-v3 builds already did this): about 0.2 KB brotli less on the 2,000-module benchmark. A module the optimizer emptied (`chunk.stubbed`) is no longer imported by hoisted code that reads nothing from it, and its empty record is left out when no chunk names it: the dead-code fixture of goal 62 now emits the same bytes as the hand-cleaned app.
 
 ### Fixed
+- `pledge dev` (contract v3): a `.tsx`/`.jsx` file that stops parsing now gets a `pledge:update` of kind `refresh` instead of `reload`, and the HMR client keeps the page when the re-import fails with the transform error. The page used to reload, render the same error on the server and lose the overlay's build item (pledgejs E2E Smoke check 118, timing-dependent across OSes).
+- `pledge dev`: a new HMR client is registered before it gets the current diagnostics document, so a page that reloads right after an edit no longer misses a `pledge:diagnostics` push (pledgejs E2E Smoke check 119).
+- `pledge dev`: HMR messages of 4 KiB or more were sent as binary WebSocket frames, which the browser client (`JSON.parse(event.data)`) cannot read, so a large `pledge:diagnostics` document or a large update was lost. Every message is now a text frame.
 - `new X()` where `X` is a default import of a CommonJS package (`events`) constructed the module registry's accessor instead of `X`.
 - A minified module with an anonymous `export default function () {}` or `export default class {}` followed by another statement built into a syntax error (`exports.default=function(){…}console.log(…)`).
 - The cache's atomic write retries a refused Windows rename for about 2 s instead of 100 ms.
 - CI on main: formatting, the sha2 0.11 hex digest in `repo_gates`, the contract-v3 golden manifest version, three clippy lints, the removed `dashboard` command still in the JSON envelope schema, unused `extras` dependencies, a test fixture that called a name a re-export does not bind, and the cross-OS golden digest and STATUS counts after the 0.5.0 version bump.
-
-## [0.5.0] - 2026-12-14
-
-First release since 0.4.2, and the first with PledgeStack's contract v3.
-PledgeStack 0.3.0 requires 0.5.0 or later.
+- Config files with a quote, backtick or brace inside a comment (PledgeStack's default template) failed to load with "EOF while parsing", so every command in such an app failed.
 
 **Upgrading from 0.4.x:**
 - Function and class names are now mangled. Set `optimize.keepNames: true`

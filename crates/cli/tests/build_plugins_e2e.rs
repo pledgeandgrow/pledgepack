@@ -3,6 +3,10 @@
 //! a subprocess with `--root` pointing at a project that is NOT the working
 //! directory (which also covers the `--root` output-anchoring fix).
 
+// Needs a binary built with JS plugins (`--features js-plugins`): the
+// default binary refuses JS plugins since 0.5.0.
+#![cfg(feature = "js-plugins")]
+
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 

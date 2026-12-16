@@ -164,7 +164,9 @@ fn sfc_sources_are_rejected_as_unsupported() {
 #[test]
 fn hostile_route_param_names_are_refused() {
     let cases: &[(&[&str], &str)] = &[
-        (&["[a\";evil()//]"], "must be an identifier"),
+        // No `/` in the name: it would split it into nested directories.
+        (&["[a\";evil()]"], "must be an identifier"),
+        (&["[a-b]"], "must be an identifier"),
         (&["[__proto__]"], "prototype key"),
         (&["[id]", "[id]"], "appears twice"),
         (&["[...rest]", "tail"], "must be the last segment"),
