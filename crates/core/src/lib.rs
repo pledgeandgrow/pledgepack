@@ -350,10 +350,20 @@ mod watcher_handle_tests {
         let dir = tempfile::tempdir().unwrap();
         let watcher = create_debounced_watcher(dir.path(), 50).unwrap();
         std::fs::write(dir.path().join("a.txt"), "1").unwrap();
-        let changed = watcher
-            .recv_timeout(std::time::Duration::from_secs(10))
-            .expect("expected a change event");
-        assert!(changed.to_string_lossy().contains("a.txt"), "{changed:?}");
+        // macOS (FSEvents) may first report the directory itself, from
+        // its creation just before the watch started: wait for the file.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        let mut seen = Vec::new();
+        loop {
+            let left = deadline.saturating_duration_since(std::time::Instant::now());
+            let changed = watcher
+                .recv_timeout(left)
+                .unwrap_or_else(|_| panic!("no change event for a.txt; got {seen:?}"));
+            if changed.to_string_lossy().contains("a.txt") {
+                break;
+            }
+            seen.push(changed);
+        }
         // Dropping the handle tears down the watcher (previously leaked via
         // `mem::forget`); the receiver-side channel is closed with it.
         drop(watcher);

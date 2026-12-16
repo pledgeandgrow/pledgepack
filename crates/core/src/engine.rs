@@ -3207,18 +3207,62 @@ document.addEventListener("click", function(e) {
                 .iter()
                 .map(|id| self.modules[id].path.clone())
                 .collect();
-            let mut resolve = |m: usize, spec: &str| match self
-                .resolve_memo(res_memo, spec, &paths[m], runner)
-            {
-                Ok(Resolution::File(p)) => self
-                    .path_to_id
-                    .get(&p)
-                    .and_then(|id| module_keys.get(id))
-                    .map(|k| crate::bundle::SpecResolution::Module(k.clone()))
-                    .unwrap_or_else(|| crate::bundle::SpecResolution::External(spec.to_string())),
-                _ => crate::bundle::SpecResolution::External(spec.to_string()),
+            // Resolved up front (`combine` asks only about the static
+            // import/export sources `analyze` lists), so the resolver is a
+            // plain table a big-stack thread can use.
+            let table: Vec<HashMap<String, crate::bundle::SpecResolution>> = members
+                .iter()
+                .enumerate()
+                .map(|(m, id)| {
+                    cands[id]
+                        .facts
+                        .static_specs
+                        .iter()
+                        .map(|spec| {
+                            let res = match self.resolve_memo(res_memo, spec, &paths[m], runner) {
+                                Ok(Resolution::File(p)) => self
+                                    .path_to_id
+                                    .get(&p)
+                                    .and_then(|id| module_keys.get(id))
+                                    .map(|k| crate::bundle::SpecResolution::Module(k.clone()))
+                                    .unwrap_or_else(|| {
+                                        crate::bundle::SpecResolution::External(spec.clone())
+                                    }),
+                                _ => crate::bundle::SpecResolution::External(spec.clone()),
+                            };
+                            (spec.clone(), res)
+                        })
+                        .collect()
+                })
+                .collect();
+            let mut resolve = |m: usize, spec: &str| {
+                table[m]
+                    .get(spec)
+                    .cloned()
+                    .unwrap_or_else(|| crate::bundle::SpecResolution::External(spec.to_string()))
             };
-            match crate::hoist::combine(&hm, 0, short_names, &mut resolve) {
+            // `combine` recurses once per folded import with a large frame:
+            // a long import chain needs more stack than a thread has by
+            // default (Windows' main thread: 1 MB), so a tree with many
+            // members runs on a thread with room for the deepest one.
+            let combined = if hm.len() <= 8 {
+                crate::hoist::combine(&hm, 0, short_names, &mut resolve)
+            } else {
+                std::thread::scope(|s| {
+                    std::thread::Builder::new()
+                        .name("pledge-hoist".into())
+                        .stack_size(64 << 20)
+                        .spawn_scoped(s, || {
+                            crate::hoist::combine(&hm, 0, short_names, &mut resolve)
+                        })
+                        .map_err(|e| format!("hoisting thread: {e}"))
+                        .and_then(|h| {
+                            h.join()
+                                .map_err(|_| "hoisting thread panicked".to_string())?
+                        })
+                })
+            };
+            match combined {
                 Ok(c) => {
                     plan.folded.extend(members[1..].iter().copied());
                     plan.roots.insert(r, (c, members));

@@ -645,7 +645,7 @@ pub fn combine(
         imported: HashMap::new(),
     };
     let mut visiting = vec![false; members.len()];
-    expand(&mut ctx, root, true, &mut visiting)?;
+    expand(&mut ctx, root, true, &mut visiting, 0)?;
     Ok(Combined {
         code: ctx.out,
         segments: ctx.segments,
@@ -683,9 +683,25 @@ impl EditBuf {
     }
 }
 
-fn expand(ctx: &mut Ctx, idx: usize, is_root: bool, visiting: &mut [bool]) -> Result<(), String> {
+/// How deep [`expand`] may recurse: one level per folded import, each
+/// holding a parsed member. A deeper tree is refused (its modules stay
+/// records) instead of overflowing the 64 MB stack the engine gives deep trees.
+pub const MAX_TREE_DEPTH: usize = 512;
+
+fn expand(
+    ctx: &mut Ctx,
+    idx: usize,
+    is_root: bool,
+    visiting: &mut [bool],
+    depth: usize,
+) -> Result<(), String> {
     if visiting[idx] {
         return Err("import cycle inside a hoisting tree".into());
+    }
+    if depth > MAX_TREE_DEPTH {
+        return Err(format!(
+            "hoisting tree deeper than {MAX_TREE_DEPTH} imports"
+        ));
     }
     visiting[idx] = true;
     let member = &ctx.members[idx];
@@ -732,7 +748,7 @@ fn expand(ctx: &mut Ctx, idx: usize, is_root: bool, visiting: &mut [bool]) -> Re
     let mut expanded_here: HashSet<usize> = HashSet::new();
     let mut ensure = |ctx: &mut Ctx, child: usize, visiting: &mut [bool]| -> Result<(), String> {
         if ctx.exports[child].is_none() && expanded_here.insert(child) {
-            expand(ctx, child, false, visiting)?;
+            expand(ctx, child, false, visiting, depth + 1)?;
         }
         Ok(())
     };
