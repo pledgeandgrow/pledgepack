@@ -5393,8 +5393,11 @@ mod review_regression_tests {
         // An absolute request part replaces the root in `join`, which is
         // exactly the case under test.
         #[cfg(unix)]
-        #[allow(clippy::join_absolute_paths)]
-        assert!(!is_path_within(&root.join("/etc/passwd"), &root));
+        {
+            #[allow(clippy::join_absolute_paths)]
+            let absolute = root.join("/etc/passwd");
+            assert!(!is_path_within(&absolute, &root));
+        }
         // `GET /%5c%5chost%5cshare%5cx.js`: refused lexically, so the UNC
         // path is never canonicalized (which would contact `host`).
         // The absolute argument to `join` is the point of the test.

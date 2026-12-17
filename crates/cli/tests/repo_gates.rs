@@ -683,7 +683,7 @@ fn hex_digest(bytes: &[u8]) -> String {
 /// first now, and the PowerShell fallback makes errors fatal.
 #[test]
 fn postinstall_extracts_windows_zips_with_system_tar_first() {
-    let js = read("bin/postinstall.js");
+    let js = read("bin/postinstall.js").replace("\r\n", "\n");
     let f = &js[js.find("function extractZip(").expect("extractZip")..];
     let f = &f[..f.find("\n}\n").expect("end of extractZip")];
     let tar = f.find("'System32', 'tar.exe'").expect("System32 tar.exe");
