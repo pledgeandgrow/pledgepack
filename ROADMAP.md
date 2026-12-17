@@ -26,7 +26,7 @@ see commit `2fa4aa1` and earlier); current goal IDs are this file and
 | Debug `pledge.exe` | 91.3 MB (was 100.3 MB) |
 | pledgejs contract | v2: `--framework`/`--policy`, diagnostics + exit 3, manifest `schema_version` 2; golden files in `tests/fixtures/contract/` |
 | Counts | generated in [docs/STATUS.md](docs/STATUS.md) |
-| Goals (recounted 2026-12-15) | 88 done, 12 partial, 0 open |
+| Goals (recounted 2026-12-17) | 93 done, 7 partial, 0 open |
 
 Open problems that matter most: output is still the `__pp` module
 registry between chunks and for CommonJS; scope hoisting (61) is on by
@@ -139,17 +139,17 @@ These are the PledgePack halves of PledgeStack's secure-core goals.
 
 ## H. Supply chain and release (79–90) — SECURITY-100 section I
 
-79. [~] **SLSA provenance (#81).** — `scripts/slsa-provenance.sh` + a release step attach a cosign-signed SLSA v1 attestation per archive. Remaining: a real release run (needs publishing).
-80. [~] **npm `--provenance` with sigstore bundle (#82).** — `npm publish --provenance` is in release.yml. Remaining: a real publish.
+79. [x] **SLSA provenance (#81).** — `scripts/slsa-provenance.sh` + a release step attach a cosign-signed SLSA v1 attestation per archive. Done 2026-12-17: the v0.5.0 release run (49876908479) attached a `.intoto.bundle` to each of the six archives and to the SBOM.
+80. [x] **npm `--provenance` with sigstore bundle (#82).** — `npm publish --provenance` is in release.yml. Done 2026-12-17: `npm view pledgepack@0.5.0 dist.attestations` shows an SLSA v1 provenance attestation. Test: `release_publishes_with_provenance_and_signs_the_sbom`.
 81. [~] **crates.io trusted publishing (#83).** — `scripts/crates-io-trusted-token.sh` (OIDC → short-lived token). Remaining: configure the trusted publisher on crates.io and publish.
-82. [~] **Signed SBOM attached to releases (#84).** — The SBOM is generated and cosign-signed with the other release artifacts. Remaining: a real release run.
+82. [x] **Signed SBOM attached to releases (#84).** — The SBOM is generated and cosign-signed with the other release artifacts. Done 2026-12-17: the v0.5.0 release has `sbom.cdx.json` with its `.sha256`, `.sig`, `.pem`, `.sigstore.json` and `.intoto.bundle`. Test: `release_publishes_with_provenance_and_signs_the_sbom`.
 83. [x] **Zig dependency pinning check (#85).** — Test: `zig_dependencies_are_hash_pinned`.
 84. [~] **Minimum release-age policy for new dependencies (#86).** — `scripts/check-dependency-age.sh` runs in CI on pull requests (7 days). Run locally 2026-12-13 against `HEAD`: "no new crate versions", exit 0 (the only path that needs no crates.io API). Remaining: its first PR run (needs network). New crate versions now also need an audit or exemption in `supply-chain/` (ROADMAP-2 goal 185).
 85. [x] **Deterministic plugin installs (#87).** — Installs pin exact versions and print a lockfile diff. Test: `plugin_install_pins_exact_versions_and_summarizes_lockfile`.
 86. [x] **Verified self-update (#88).** — `pledge update` sets `PLEDGE_REQUIRE_SIGNATURE=1`. Test: `self_update_requires_signatures`.
-87. [~] **Binary hardening flags (#89).** Control-flow guard, RELRO, PIE where the platform supports them. — CFG on Windows (`-C control-flow-guard` in release.yml); `scripts/check-hardening.sh` checks PIE/RELRO/BIND_NOW/NX (Linux), PIE (macOS), CFG/ASLR/NX (Windows) in CI. Run locally 2026-12-13: it refuses a Windows release binary built without the release workflow's flag (`missing GUARD_CF`, exit 1), the negative path. A local build with `-C control-flow-guard` for the positive path failed with the out-of-memory abort of ROADMAP-2 goal 150. Remaining: first release run.
-88. [~] **OpenSSF Scorecard (#90).** — `.github/workflows/scorecard.yml` + disclosure SLA in docs/SECURITY.md. Remaining: a public repo run and the badge.
-89. [~] **Cosign signature required, not best-effort,** in `postinstall.js` once signatures are published. — `PLEDGE_REQUIRE_SIGNATURE=1` enforces it (and `pledge update` sets it). Remaining: make it the default once signatures are published.
+87. [x] **Binary hardening flags (#89).** Control-flow guard, RELRO, PIE where the platform supports them. — CFG on Windows (`-C control-flow-guard` in release.yml); `scripts/check-hardening.sh` checks PIE/RELRO/BIND_NOW/NX (Linux), PIE (macOS), CFG/ASLR/NX (Windows) in CI. Run locally 2026-12-13: it refuses a Windows release binary built without the release workflow's flag (`missing GUARD_CF`, exit 1), the negative path. A local build with `-C control-flow-guard` for the positive path failed with the out-of-memory abort of ROADMAP-2 goal 150. Done 2026-12-17: the v0.5.0 release run passed the check on all five natively built targets (both Windows, both macOS, Linux x86-64). The cross-built Linux ARM64 binary skipped it; the step now runs for it too, since `readelf` reads ARM64 ELF on the x86-64 runner.
+88. [~] **OpenSSF Scorecard (#90).** — `.github/workflows/scorecard.yml` + disclosure SLA in docs/SECURITY.md. The repository is public now. The first scheduled run (2026-12-14) failed before scoring: the `gcr.io/openssf/scorecard` image refuses anonymous pulls ("requires billing"). The workflow now uses `ossf/scorecard-action` v2.6.0 (pinned to its commit), runs on every push to main as well, and publishes the result. Remaining: a green run and the README badge.
+89. [x] **Cosign signature required, not best-effort,** in `postinstall.js` once signatures are published. — Done 2026-12-17, as far as an npm install can go. Every release since 0.5.0 publishes `.sig`, `.pem` and `.sigstore.json`, so a missing one is now refused by default (`PLEDGE_ALLOW_UNSIGNED=1` opts out for a mirror of an older release); a signature that fails `cosign verify-blob` was already fatal. `cosign` itself stays optional: requiring it would break installs on most machines, which do not have it. Without it the install keeps the Sigstore bundle and `pledge update` verifies it. `PLEDGE_REQUIRE_SIGNATURE=1` (which `pledge update` sets) also requires `cosign`. Integrity failures now exit 1 cleanly instead of aborting Node on Windows. Checked against a local mirror with and without the bundle; test: `self_update_requires_signatures`.
 90. [~] **Release channels in step with PledgeStack.** `canary`, `stable`, `lts`, with a compatibility table. — The compatibility table is in docs/CONNECTION.md. Remaining: channels in practice (needs releases).
 
 ## I. Proof and operations (91–100) — SECURITY-100 section J

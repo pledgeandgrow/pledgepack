@@ -1,31 +1,39 @@
 # ROADMAP goal 88 / SECURITY-100 #90: OpenSSF Scorecard.
-# Runs the published Scorecard container (no third-party action to pin)
-# and uploads the JSON result as an artifact. Publishing to the Scorecard
-# API and the README badge need a public repository: see SECURITY.md.
+# Runs the official Scorecard action (pinned to a commit) on the public
+# repository, publishes the result to the Scorecard API (which backs the
+# README badge) and keeps the SARIF as an artifact. The container image on
+# gcr.io used before refuses anonymous pulls ("requires billing").
 name: Scorecard
 
 on:
   schedule:
     - cron: "17 4 * * 1"
+  push:
+    branches: [main]
   workflow_dispatch:
 
-permissions:
-  contents: read
+permissions: read-all
 
 jobs:
   scorecard:
     runs-on: ubuntu-latest
+    permissions:
+      # publish_results signs the result with the workflow's OIDC identity.
+      id-token: write
+      contents: read
+      actions: read
     steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
       - name: Run OpenSSF Scorecard
-        env:
-          GITHUB_AUTH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: |
-          docker run --rm -e GITHUB_AUTH_TOKEN \
-            gcr.io/openssf/scorecard:stable \
-            --repo="github.com/${GITHUB_REPOSITORY}" --format=json > scorecard.json
-          jq '.score, [.checks[] | {name, score}]' scorecard.json
+        uses: ossf/scorecard-action@23f22cd43608bae7a1f1fa2603d7314dee9538a5 # v2.6.0
+        with:
+          results_file: scorecard.sarif
+          results_format: sarif
+          publish_results: true
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: openssf-scorecard
-          path: scorecard.json
+          path: scorecard.sarif
           retention-days: 90

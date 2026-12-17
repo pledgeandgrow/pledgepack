@@ -672,3 +672,32 @@ fn readiness_review_lists_every_open_goal() {
 fn hex_digest(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
+
+/// ROADMAP goals 80 and 82 (SECURITY-100 #82, #84): the release publishes to
+/// npm with provenance, and the SBOM sits in `artifacts/` before the signing
+/// loop runs, so it gets a checksum, a cosign signature, a certificate and a
+/// Sigstore bundle like the archives. The v0.5.0 release carries all of them.
+#[test]
+fn release_publishes_with_provenance_and_signs_the_sbom() {
+    let yml = read(".github/workflows/release.yml").replace("\r\n", "\n");
+    assert!(
+        yml.contains("npm publish --access public --provenance"),
+        "the npm publish step lost --provenance"
+    );
+    let sbom = yml
+        .find("output-file: artifacts/sbom.cdx.json")
+        .expect("the SBOM is not written into artifacts/");
+    let sign = yml
+        .find("- name: Sign artifacts")
+        .expect("release.yml has no signing step");
+    assert!(sbom < sign, "the SBOM is generated after the signing step");
+    let signing = &yml[sign..];
+    assert!(signing.contains("for f in *; do"));
+    assert!(signing.contains("--bundle \"$f.sigstore.json\""));
+    // The SBOM is not on the skip list of the signing loop.
+    let skip = signing
+        .lines()
+        .find(|l| l.trim_start().starts_with("*.sha256|"))
+        .expect("signing loop skip list");
+    assert!(!skip.contains("sbom"), "the signing loop skips the SBOM");
+}

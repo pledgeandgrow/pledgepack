@@ -4723,6 +4723,15 @@ mod tests {
         // bin/postinstall.js honours exactly this variable.
         let post = include_str!("../../../bin/postinstall.js");
         assert!(post.contains("process.env.PLEDGE_REQUIRE_SIGNATURE === '1'"));
+        // ROADMAP goal 89: since 0.5.0 a missing .sig/.pem/.sigstore.json is
+        // refused by default; only an explicit opt-out installs without them,
+        // and PLEDGE_REQUIRE_SIGNATURE overrides that opt-out.
+        assert!(post.contains("process.env.PLEDGE_ALLOW_UNSIGNED === '1' && !signatureRequired()"));
+        assert!(
+            post.contains(
+                "'No .sig/.pem could be fetched for this release — refusing to install. '"
+            )
+        );
     }
 
     #[test]

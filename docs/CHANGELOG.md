@@ -8,9 +8,9 @@ Development history of the Pledge build system enhancements.
 
 ### Removed
 
-- **`pledgepack create`.** Pledgepack is a bundler and no longer scaffolds
+- **The `create` command.** Pledgepack is a bundler and no longer scaffolds
   apps: the `pledge`, `react` and `vanilla` templates, the create wizard and
-  the template cache are gone. `pledgepack create` now exits with code 2 and
+  the template cache are gone. Running `create` now exits with code 2 and
   a message (like `dashboard`) that points to `npm create pledge-app@latest` for new PledgeStack apps and
   `pledgepack init` for existing projects. `pledgepack init` and
   `pledgepack plugin create` are unchanged. `pledgepack doctor` now suggests
@@ -613,7 +613,7 @@ PledgeStack 0.3.0 requires 0.5.0 or later.
   quality ranges, https cert/key pairing).
 
 ### Fixed
-- **`pledgepack create` generated unrunnable projects.** Scripts called `pledge`
+- **The `create` command generated unrunnable projects.** Scripts called `pledge`
   (the internal native binary name) but the npm bin is `pledgepack`, and the
   package itself was never declared. Generated `package.json` now uses
   `pledgepack` for the dev/build/preview scripts and adds `pledgepack` to `devDependencies`;

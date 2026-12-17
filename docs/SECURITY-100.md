@@ -361,12 +361,12 @@ the items below hold for that crate, not for a shipped load path.
     `__proto__`/`constructor`/`prototype` keys — audit every deep-merge in
     config + plugin option handling.
     Done (config input): test `config_rejects_prototype_keys_and_non_json_defines`.
-67. [x] **Scaffold + sitemap input validation.** `pledgepack create` rejects
+67. [x] **Scaffold + sitemap input validation.** The `create` command rejects
     project names that are absolute paths, drive letters, or contain `..`
     (`cli/main.rs:1932` uses the raw name as a `Path`); `sitemap.xml`/`robots`
     XML-escape emitted URLs (`advanced.rs:481` interpolates raw).
     Done: tests `create_rejects_path_like_project_names`, `sitemap_escapes_hostile_page_names`.
-    Update (Unreleased): `pledgepack create` was removed, and its name check
+    Update (Unreleased): the `create` command was removed, and its name check
     with it; scaffolding is `create-pledge-app`'s job.
 68. [x] **i18n locale file containment.** Locale loading constrained to the
     locales dir; file format validated before codegen.
@@ -409,20 +409,22 @@ the items below hold for that crate, not for a shipped load path.
 
 ## I. Supply chain & release
 
-81. [~] **SLSA provenance.** `actions/attest-build-provenance` attestation on
+81. [x] **SLSA provenance.** `actions/attest-build-provenance` attestation on
     release binaries + npm tarball.
-    Partial: `scripts/slsa-provenance.sh` + release step (cosign SLSA v1 attestation). Remaining: a real release run.
-82. [~] **npm publish `--provenance`** + published sigstore bundle linking
+    Done: `scripts/slsa-provenance.sh` + release step (cosign SLSA v1 attestation); the v0.5.0 release carries an `.intoto.bundle` per archive, and the npm tarball an SLSA v1 provenance attestation.
+82. [x] **npm publish `--provenance`** + published sigstore bundle linking
     the tarball to the release workflow.
-    Partial: release.yml publishes with `--provenance`. Remaining: a real publish.
+    Done: release.yml publishes with `--provenance`; `pledgepack@0.5.0` on npm has the attestation.
+    Test: `release_publishes_with_provenance_and_signs_the_sbom`.
 83. [~] **crates.io trusted publishing.** OIDC-based publish (no long-lived
     API tokens).
     Partial: `scripts/crates-io-trusted-token.sh` (no workflow calls it
     yet). Remaining: trusted-publisher setup on crates.io, a release step
     and a publish.
-84. [~] **SBOM attached + signed.** `anchore/sbom-action` exists in
+84. [x] **SBOM attached + signed.** `anchore/sbom-action` exists in
     release.yml — verify the SBOM is actually uploaded and cosign-signed.
-    Partial: SBOM is in the cosign-signed artifact set. Remaining: a real release run.
+    Done: the v0.5.0 release has `sbom.cdx.json` with its checksum, cosign signature, certificate, Sigstore bundle and SLSA attestation.
+    Test: `release_publishes_with_provenance_and_signs_the_sbom`.
 85. [x] **Zig dep pinning audit.** `build.zig.zon` hashes pinned; CI check
     that refuses unpinned Zig deps.
     Done: test `zig_dependencies_are_hash_pinned`.
@@ -436,17 +438,20 @@ the items below hold for that crate, not for a shipped load path.
     `PLEDGE_REQUIRE_SIGNATURE=1` semantics — the npm postinstall's cosign
     check becomes mandatory for the update path.
     Done: test `self_update_requires_signatures`.
-89. [~] **Binary hardening flags.** Release profile: `control-flow-guard`,
+89. [x] **Binary hardening flags.** Release profile: `control-flow-guard`,
     stack protector, `strip` symbols, `panic=abort` evaluation — per-OS
     documented set.
     Partial: CFG via release.yml, `strip = true` in the release profile
     (`panic` stays `unwind`), `scripts/check-hardening.sh` in CI/release.
-    Remaining: first release run.
+    Done: the v0.5.0 release run passed it on every natively built target;
+    it now runs on the cross-built Linux ARM64 binary as well.
 90. [~] **OpenSSF Scorecard.** Scorecard workflow + badge; disclosure SLA in
     SECURITY.md.
     Partial: `.github/workflows/scorecard.yml` (weekly, uploads the JSON
-    result as an artifact), disclosure SLA in docs/SECURITY.md. Remaining:
-    public run + badge.
+    result as an artifact), disclosure SLA in docs/SECURITY.md. The
+    repository is public; the workflow now uses `ossf/scorecard-action`
+    (the gcr.io image refused the pull) and publishes the result.
+    Remaining: a green run + badge.
 
 ## J. Tooling, tests & docs
 

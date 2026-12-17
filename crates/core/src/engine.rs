@@ -97,8 +97,11 @@ const WARN_MODULES: usize = 10_000;
 ///
 /// Two `pledge build` processes writing to the same `out_dir` can corrupt
 /// each other's output (both wipe and recreate the directory). The lock
-/// file lives NEXT TO the output directory — not inside it — because emit()
-/// deletes and recreates `out_dir`, which would remove a lock placed within.
+/// file lives in the build cache (`<cache.dir>/locks/<hash of out_dir>.lock`),
+/// not inside `out_dir` (emit() deletes and recreates it) and not next to it:
+/// PledgeStack's output dirs are `.pledge/client` and `.pledge/server`, so a
+/// lock beside them landed inside `.pledge/`, the tree `pledge verify`
+/// compares, and every build differed from the last.
 ///
 /// The lock is an OS file lock (`File::try_lock`) on that file
 /// (BUGS-2026-12-17 pledgepack #31): the kernel releases it when the holder
@@ -114,16 +117,22 @@ struct OutputLock {
 impl OutputLock {
     /// Acquire the output lock for `out_dir`, or bail if another build
     /// holds it.
-    fn acquire(out_dir: &Path) -> Result<Self> {
+    fn acquire(out_dir: &Path, cache_dir: &Path) -> Result<Self> {
+        use sha2::Digest;
         use std::io::Write;
-        let dir_name = out_dir
-            .file_name()
-            .map(|n| n.to_string_lossy().into_owned())
-            .unwrap_or_else(|| "out".to_string());
-        let lock_path = out_dir
-            .parent()
-            .unwrap_or_else(|| Path::new("."))
-            .join(format!(".{}.pledge.lock", dir_name));
+        // Key the lock on the output dir's real path, so two builds that
+        // spell it differently (relative, via a symlink) share one lock.
+        let parent = out_dir.parent().unwrap_or_else(|| Path::new("."));
+        std::fs::create_dir_all(parent)?;
+        let parent = parent
+            .canonicalize()
+            .unwrap_or_else(|_| parent.to_path_buf());
+        let real = match out_dir.file_name() {
+            Some(name) => parent.join(name),
+            None => parent,
+        };
+        let key = hex::encode(&sha2::Sha256::digest(real.to_string_lossy().as_bytes())[..16]);
+        let lock_path = cache_dir.join("locks").join(format!("{key}.lock"));
 
         if let Some(parent) = lock_path.parent() {
             std::fs::create_dir_all(parent)?;
@@ -3080,8 +3089,10 @@ impl BuildEngine {
                         }
                         Ev::Body(_) | Ev::Cycle(_) => {}
                         Ev::Req(t) => {
-                            let fresh =
-                                !reqs.contains(&t) && !matches!(t, Ok(i) if inert.contains(i));
+                            // A tree-shaken stub is an empty record: running
+                            // it later than ESM would cannot be observed.
+                            let fresh = !reqs.contains(&t)
+                                && !matches!(t, Ok(i) if inert.contains(i) || chunk.stubbed.contains(i));
                             if first_body.is_some() && fresh {
                                 bad = true;
                                 break;
@@ -3658,7 +3669,7 @@ impl BuildEngine {
         // Acquire the output lock BEFORE wiping out_dir — two concurrent
         // builds writing to the same directory would corrupt each other.
         ensure_safe_out_dir(out_dir, &self.config)?;
-        let _output_lock = OutputLock::acquire(out_dir)?;
+        let _output_lock = OutputLock::acquire(out_dir, &self.config.cache.dir)?;
         if out_dir.exists() {
             let canonical = out_dir.canonicalize().unwrap_or(out_dir.to_path_buf());
             if canonical.parent().is_none() {
@@ -4274,7 +4285,7 @@ impl BuildEngine {
         let client_dir = out_dir.join(sub);
         ensure_safe_out_dir(&client_dir, &self.config)?;
         std::fs::create_dir_all(out_dir)?;
-        let _output_lock = OutputLock::acquire(&client_dir)?;
+        let _output_lock = OutputLock::acquire(&client_dir, &self.config.cache.dir)?;
         if client_dir.exists() {
             std::fs::remove_dir_all(&client_dir)?;
         }
@@ -4593,7 +4604,7 @@ impl BuildEngine {
         }
         // Acquire the output lock BEFORE wiping out_dir (see emit_with_chunks).
         ensure_safe_out_dir(out_dir, &self.config)?;
-        let _output_lock = OutputLock::acquire(out_dir)?;
+        let _output_lock = OutputLock::acquire(out_dir, &self.config.cache.dir)?;
         // Safety: refuse to delete root or filesystem root
         if out_dir.exists() {
             let canonical = out_dir.canonicalize().unwrap_or(out_dir.to_path_buf());
@@ -5582,7 +5593,7 @@ impl BuildEngine {
         }
         // Acquire the output lock BEFORE wiping out_dir (see emit_with_chunks).
         ensure_safe_out_dir(out_dir, &self.config)?;
-        let _output_lock = OutputLock::acquire(out_dir)?;
+        let _output_lock = OutputLock::acquire(out_dir, &self.config.cache.dir)?;
         if out_dir.exists() {
             // Safety: refuse to delete root, home, or empty paths
             let canonical = out_dir.canonicalize().unwrap_or(out_dir.to_path_buf());
@@ -6428,16 +6439,41 @@ mod tests {
     fn output_lock_is_an_os_lock() {
         let dir = tempfile::tempdir().unwrap();
         let out = dir.path().join("dist");
-        let lock_file = dir.path().join(".dist.pledge.lock");
-        std::fs::write(&lock_file, "pid 1\n").unwrap();
-        let first = OutputLock::acquire(&out).expect("leftover unlocked file is reusable");
-        let err = OutputLock::acquire(&out)
+        let cache = dir.path().join("cache");
+        let first = OutputLock::acquire(&out, &cache).expect("first build locks");
+        drop(first);
+        // A leftover unlocked file (crashed build, any age) is reusable.
+        let leftover: Vec<_> = std::fs::read_dir(cache.join("locks")).unwrap().collect();
+        assert_eq!(leftover.len(), 1);
+        let first = OutputLock::acquire(&out, &cache).expect("leftover unlocked file is reusable");
+        let err = OutputLock::acquire(&out, &cache)
             .err()
             .expect("second build refused");
         assert!(err.to_string().contains("Another build"), "{err}");
+        // The same dir spelled another way is the same lock.
+        let other = dir.path().join(".").join("dist");
+        assert!(OutputLock::acquire(&other, &cache).is_err());
         drop(first);
-        let again = OutputLock::acquire(&out).expect("released on drop");
+        let again = OutputLock::acquire(&out, &cache).expect("released on drop");
         drop(again);
+    }
+
+    /// `pledge verify` compares PledgeStack's whole `.pledge/` tree: the
+    /// locks of its `client`/`server` builds must not land in it.
+    #[test]
+    fn output_lock_stays_out_of_the_output_tree() {
+        let dir = tempfile::tempdir().unwrap();
+        let pledge = dir.path().join(".pledge");
+        let cache = dir.path().join("node_modules").join(".pledge-cache");
+        let client = OutputLock::acquire(&pledge.join("client"), &cache).unwrap();
+        let server = OutputLock::acquire(&pledge.join("server"), &cache).unwrap();
+        assert_eq!(
+            std::fs::read_dir(&pledge).unwrap().count(),
+            0,
+            "lock files in .pledge/"
+        );
+        assert_eq!(std::fs::read_dir(cache.join("locks")).unwrap().count(), 2);
+        drop((client, server));
     }
 
     /// BUGS-2026-12-17 pledgepack #32: an app-router project (no `entry`)

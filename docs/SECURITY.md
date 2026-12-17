@@ -17,10 +17,17 @@ via `bin/postinstall.js`:
   release workflow's OIDC identity. When `cosign` is installed, the
   installer verifies `.sig` + `.pem`, pinning the signer to the repo's
   `release.yml`. A verification failure is fatal.
-- **`PLEDGE_REQUIRE_SIGNATURE=1`** — makes "cosign not installed", "no
-  `.sig`/`.pem` published" or "no `.sigstore.json` bundle published" a hard
-  failure instead of a warning. Use it in locked-down environments where
-  unverified provenance is unacceptable.
+- **Missing signatures — fail-closed since 0.5.0.** Every release from 0.5.0
+  on publishes `.sig`, `.pem` and `.sigstore.json` next to each archive, so
+  the installer refuses an archive whose signature files cannot be fetched.
+  `PLEDGE_ALLOW_UNSIGNED=1` is an explicit opt-out for a mirror of an older,
+  unsigned release.
+- **`PLEDGE_REQUIRE_SIGNATURE=1`** — also makes "cosign not installed" a
+  hard failure instead of a warning, and overrides `PLEDGE_ALLOW_UNSIGNED`.
+  Use it in locked-down environments where unverified provenance is
+  unacceptable. Without it, a machine without `cosign` installs with the
+  checksum and the kept Sigstore bundle, and `pledge update` verifies that
+  bundle.
 - **Transparency-log bundle** — the installer keeps the archive's
   `.sigstore.json` (Rekor entry and inclusion proof) next to it, and
   `pledge update` checks that inclusion for the binary it replaces.

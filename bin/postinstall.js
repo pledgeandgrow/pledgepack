@@ -210,11 +210,19 @@ async function verifyChecksum(buffer, expectedChecksum) {
 // in transit; it just doesn't prove provenance the way cosign does). See
 // PR-100 goal 25 — the cosign signing step in
 // release.yml previously had no consumer at all.
-// PLEDGE_REQUIRE_SIGNATURE=1 turns "cosign missing" / "no published
-// signature" into a hard failure — for locked-down environments that
-// would rather not install than install a provenance-unverified binary.
+// PLEDGE_REQUIRE_SIGNATURE=1 also turns "cosign missing" into a hard
+// failure — for locked-down environments that would rather not install than
+// install a provenance-unverified binary.
 function signatureRequired() {
   return process.env.PLEDGE_REQUIRE_SIGNATURE === '1';
+}
+
+// Every release since 0.5.0 publishes `.sig`, `.pem` and `.sigstore.json`
+// next to each archive (ROADMAP goal 89), so a missing one now means a
+// tampered or incomplete mirror: refuse by default. PLEDGE_ALLOW_UNSIGNED=1
+// opts out, e.g. for an internal mirror of a release older than 0.5.0.
+function unsignedAllowed() {
+  return process.env.PLEDGE_ALLOW_UNSIGNED === '1' && !signatureRequired();
 }
 
 function escapeRegex(text) {
@@ -253,13 +261,14 @@ async function verifyCosignSignature(archivePath, downloadUrl) {
   }
 
   if (!sigOk) {
-    if (signatureRequired()) {
+    if (!unsignedAllowed()) {
       throw new IntegrityError(
-        'No .sig/.pem published for this release and PLEDGE_REQUIRE_SIGNATURE=1 — refusing to install.',
+        'No .sig/.pem could be fetched for this release — refusing to install. ' +
+          'Set PLEDGE_ALLOW_UNSIGNED=1 to install a release published without signatures.',
       );
     }
     console.warn(
-      '  \x1b[33mpledge\x1b[0m: cosign is installed but no .sig/.pem was published for this release — skipping signature verification.',
+      '  \x1b[33mpledge\x1b[0m: no .sig/.pem for this release — skipping signature verification (PLEDGE_ALLOW_UNSIGNED=1).',
     );
     return;
   }
@@ -328,9 +337,10 @@ async function downloadAndExtract() {
     try {
       writeFileSync(archivePath + '.sigstore.json', await httpGet(downloadUrl + '.sigstore.json'));
     } catch {
-      if (signatureRequired()) {
+      if (!unsignedAllowed()) {
         throw new IntegrityError(
-          'No .sigstore.json transparency-log bundle published for this release and PLEDGE_REQUIRE_SIGNATURE=1 — refusing to install.',
+          'No .sigstore.json transparency-log bundle could be fetched for this release — refusing to install. ' +
+            'Set PLEDGE_ALLOW_UNSIGNED=1 to install a release published without one.',
         );
       }
     }
@@ -341,7 +351,11 @@ async function downloadAndExtract() {
       console.error('  \x1b[31mpledge\x1b[0m: ' + err.message);
       console.error('');
       rmSync(archivePath, { force: true });
-      process.exit(1);
+      // Return with a failing exit code rather than process.exit(): exiting
+      // while fetch's sockets are still closing aborts Node on Windows
+      // (libuv "UV_HANDLE_CLOSING" assertion, exit 127).
+      process.exitCode = 1;
+      return;
     }
     console.warn('');
     console.warn('  \x1b[33mpledge\x1b[0m: Failed to download binary: ' + err.message);

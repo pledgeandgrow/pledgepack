@@ -7,7 +7,6 @@ Commands:
   build               Create a production build
   preview             Preview a production build with compression
   serve               Serve a production build (alias for preview)
-  create              Scaffold a new project (defaults to PledgeStack if no template given)
   init                Add Pledgepack to an existing project (migrates config from Vite/webpack/CRA)
   doctor              Diagnose build issues, config problems, and performance bottlenecks
   migrate             Migrate config from Vite/webpack/CRA/Next.js to pledge.config.ts

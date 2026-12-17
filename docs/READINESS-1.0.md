@@ -15,16 +15,16 @@ in a register has no row here. When a goal is closed, delete its row.
 
 IDs: `R1-n` is ROADMAP.md, `R2-n` ROADMAP-2.md, `S-n` SECURITY-100.md.
 
-## 1. Counts (2026-12-13; pledgepack registers recounted 2026-12-15)
+## 1. Counts (recounted 2026-12-17)
 
 | Register | Done | Partial | Open |
 |---|---|---|---|
-| ROADMAP.md | 88 | 12 | 0 |
-| ROADMAP-2.md | 80 | 17 | 3 |
-| SECURITY-100.md | 92 | 8 | 0 |
-| pledgejs ROADMAP.md (read-only snapshot) | 89 | 11 | 0 |
-| pledgejs ROADMAP-2.md (read-only snapshot) | 56 | 4 | 40 |
-| pledgejs SECURITY-100.md (read-only snapshot) | 96 | 3 | 1 |
+| ROADMAP.md | 93 | 7 | 0 |
+| ROADMAP-2.md | 80 | 18 | 2 |
+| SECURITY-100.md | 96 | 4 | 0 |
+| pledgejs ROADMAP.md (read-only snapshot) | 93 | 7 | 0 |
+| pledgejs ROADMAP-2.md (read-only snapshot) | 89 | 11 | 0 |
+| pledgejs SECURITY-100.md (read-only snapshot) | 98 | 1 | 1 |
 
 A parallel branch (`roadmap-3-out`) worked on the output and performance
 goals (R1-61, R2-112, 119, 120, 122, 124, 128, 137, 148, 152, 163, 166,
@@ -53,21 +53,12 @@ behaviour; each needs something this repository cannot do on its own.
 
 | ID | Goal | State | Waits for | Decision needed |
 |---|---|---|---|---|
-| R1-79 | SLSA provenance | [~] | a real release run | none: publish 0.5.0 |
-| R1-80 | npm `--provenance` | [~] | a real `npm publish` | none: publish 0.5.0 |
 | R1-81 | crates.io trusted publishing | [~] | trusted publisher on crates.io | whether any crate is published at all (CONTRIBUTING says none are) |
-| R1-82 | Signed SBOM on releases | [~] | a real release run | none |
-| R1-87 | Binary hardening flags | [~] | the release workflow's hardening step on real artifacts | none |
-| R1-89 | Cosign signature required | [~] | published signatures | make `PLEDGE_REQUIRE_SIGNATURE=1` the default once a signed release exists |
 | R1-90 | Release channels | [~] | releases | channel policy (canary/stable/lts cadence) |
-| R2-189 | Publish 0.5.0 | [ ] | a maintainer with npm and GitHub release rights | go / no-go for 0.5.0 |
-| R2-190 | pledgejs on the published version | [ ] | R2-189 | none |
+| R2-189 | Publish 0.5.0 | [~] | crates.io (R1-81) and a recorded `pledge update` check | 0.5.0 is on GitHub and npm (2026-12-17) |
+| R2-190 | pledgejs on the published version | [ ] | pledgejs CI on the published binary | none |
 | R2-197 | Deprecation process | [~] | a warning release before removals | accept that 0.5.0's removals (federation, graphql, `build --codegen`) ship without one; migrate rules exist for all three |
-| S-81 | SLSA provenance | [~] | same as R1-79 | |
-| S-82 | npm publish `--provenance` | [~] | same as R1-80 | |
 | S-83 | crates.io trusted publishing | [~] | same as R1-81 | |
-| S-84 | SBOM attached and signed | [~] | same as R1-82 | |
-| S-89 | Binary hardening flags | [~] | same as R1-87 | |
 
 ### Needs a first CI run
 
@@ -78,7 +69,7 @@ behaviour; each needs something this repository cannot do on its own.
 | R2-150 | rustc crash on Windows | [~] | 20 consecutive Windows CI builds | none: cause found (commit limit), documented |
 | R2-155 | Differential testing vs esbuild | [~] | weekly `differential` job on the full corpus | none: the 8 pledgepack-only failures found locally were fixed 2026-12-14 and `triage.json` is empty |
 | R2-188 | MSRV policy | [~] | the `msrv` job (Rust 1.95 not installed locally) | none |
-| R1-88 | OpenSSF Scorecard | [~] | a public repository | when to make the repository public |
+| R1-88 | OpenSSF Scorecard | [~] | a green run of the new `ossf/scorecard-action` workflow, then the badge | none: the repository is public |
 | S-90 | OpenSSF Scorecard | [~] | same as R1-88 | |
 | S-86 | Minimum release-age policy | [~] | same as R1-84 | |
 

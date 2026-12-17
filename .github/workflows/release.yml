@@ -251,8 +251,8 @@ jobs:
           CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS: -C control-flow-guard
           CARGO_TARGET_AARCH64_PC_WINDOWS_MSVC_RUSTFLAGS: -C control-flow-guard
 
+      # readelf reads the cross-built ARM64 ELF on the x86-64 runner too.
       - name: Check binary hardening
-        if: matrix.cross != true
         shell: bash
         run: bash scripts/check-hardening.sh target/${{ matrix.target }}/release/${{ matrix.binary }}
 
