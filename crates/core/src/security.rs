@@ -107,6 +107,10 @@ pub fn inline_blocks(html: &str) -> InlineBlocks {
 /// (case-insensitive) in `html`, returned as `(tag_start, tag_end_exclusive)`
 /// where `tag_end` is just past the closing `>`. Attribute values may contain
 /// `>` inside quotes, so the scan is quote-aware rather than a naive find.
+///
+/// Like the HTML tokenizer, it never looks inside `<!-- comments -->` or the
+/// raw text of `<script>`/`<style>` elements: a commented-out `<script>`, or
+/// `"<script src=x>"` in a JS string, is not a tag (BUGS-2026-12-17 #5).
 fn tag_spans(html: &str, wanted_names: &[&str]) -> Vec<(usize, usize)> {
     let bytes = html.as_bytes();
     let mut spans = Vec::new();
@@ -114,6 +118,10 @@ fn tag_spans(html: &str, wanted_names: &[&str]) -> Vec<(usize, usize)> {
     while i < bytes.len() {
         if bytes[i] != b'<' {
             i += 1;
+            continue;
+        }
+        if bytes[i..].starts_with(b"<!--") {
+            i = comment_end(bytes, i);
             continue;
         }
         let name_start = i + 1;
@@ -126,9 +134,12 @@ fn tag_spans(html: &str, wanted_names: &[&str]) -> Vec<(usize, usize)> {
             j += 1;
         }
         let name = &html[name_start..j];
+        let raw_text = name.eq_ignore_ascii_case("script") || name.eq_ignore_ascii_case("style");
         // An empty wanted list scans every tag (used by inline-handler
         // detection, which cares about attributes, not element names).
-        if !wanted_names.is_empty() && !wanted_names.iter().any(|w| name.eq_ignore_ascii_case(w)) {
+        let wanted =
+            wanted_names.is_empty() || wanted_names.iter().any(|w| name.eq_ignore_ascii_case(w));
+        if !wanted && !raw_text {
             i = j;
             continue;
         }
@@ -152,10 +163,53 @@ fn tag_spans(html: &str, wanted_names: &[&str]) -> Vec<(usize, usize)> {
         if k >= bytes.len() {
             break;
         }
-        spans.push((i, k + 1));
+        if wanted {
+            spans.push((i, k + 1));
+        }
         i = k + 1;
+        if raw_text {
+            // Skip the element's raw text up to its end tag.
+            let close = format!("</{}", name.to_ascii_lowercase());
+            i = find_ascii_ci(bytes, i, close.as_bytes()).unwrap_or(bytes.len());
+        }
     }
     spans
+}
+
+/// Offset just past the comment that starts at `start` (`<!--`), using the
+/// HTML tokenizer's rules: `<!-->` and `<!--->` close at once, otherwise the
+/// first `-->` or `--!>` ends it. An unterminated comment runs to the end.
+fn comment_end(bytes: &[u8], start: usize) -> usize {
+    let body = start + 4;
+    if bytes[body..].starts_with(b">") {
+        return body + 1;
+    }
+    if bytes[body..].starts_with(b"->") {
+        return body + 2;
+    }
+    let mut p = body;
+    while p < bytes.len() {
+        if bytes[p..].starts_with(b"-->") {
+            return p + 3;
+        }
+        if bytes[p..].starts_with(b"--!>") {
+            return p + 4;
+        }
+        p += 1;
+    }
+    bytes.len()
+}
+
+/// First index `>= from` where `needle` (lowercase ASCII) occurs in `hay`,
+/// ignoring ASCII case.
+fn find_ascii_ci(hay: &[u8], from: usize, needle: &[u8]) -> Option<usize> {
+    if from > hay.len() || needle.is_empty() {
+        return None;
+    }
+    hay[from..]
+        .windows(needle.len())
+        .position(|w| w.eq_ignore_ascii_case(needle))
+        .map(|p| from + p)
 }
 
 /// Extract an attribute value from a tag's text (handles `'`/`"` quoted and
@@ -478,15 +532,10 @@ impl CspGenerator {
         directives.join("; ")
     }
 
-    /// CSP usable inside a `<meta http-equiv>` tag: `frame-ancestors` is
-    /// invalid there (browsers ignore the whole directive with a warning),
-    /// so it is dropped — the rest is identical to the header policy.
+    /// CSP usable inside a `<meta http-equiv>` tag: see [`meta_csp`] —
+    /// the rest is identical to the header policy.
     pub fn generate_meta(&self) -> String {
-        self.generate()
-            .split("; ")
-            .filter(|d| !d.starts_with("frame-ancestors"))
-            .collect::<Vec<_>>()
-            .join("; ")
+        meta_csp(&self.generate())
     }
 
     pub fn generate_headers_file(&self, _out_dir: &Path) -> String {
@@ -579,9 +628,32 @@ pub fn strict_dynamic_bootstrap(html: &str) -> String {
     out
 }
 
+/// A policy reduced to what a `<meta http-equiv>` CSP may carry: browsers
+/// ignore `frame-ancestors`, `report-uri`, `report-to` and `sandbox` there
+/// (with a console warning each), so they only belong in the header.
+pub fn meta_csp(csp: &str) -> String {
+    csp.split(';')
+        .map(str::trim)
+        .filter(|d| {
+            let name = d
+                .split_whitespace()
+                .next()
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            !d.is_empty()
+                && !matches!(
+                    name.as_str(),
+                    "frame-ancestors" | "report-uri" | "report-to" | "sandbox"
+                )
+        })
+        .collect::<Vec<_>>()
+        .join("; ")
+}
+
 /// Insert `<meta http-equiv="Content-Security-Policy" content="csp">` right
 /// after `<head ...>` — the `_headers` file only works on Netlify-style
-/// static hosts; the meta tag carries the same policy everywhere else.
+/// static hosts; the meta tag carries the same policy everywhere else,
+/// minus the header-only directives (see [`meta_csp`]).
 /// If the HTML already has a CSP meta tag it is left untouched.
 pub fn inject_csp_meta(html: &str, csp: &str) -> String {
     if html.contains("http-equiv=\"Content-Security-Policy\"")
@@ -589,6 +661,7 @@ pub fn inject_csp_meta(html: &str, csp: &str) -> String {
     {
         return html.to_string();
     }
+    let csp = meta_csp(csp);
     let escaped = csp
         .replace('&', "&amp;")
         .replace('"', "&quot;")
@@ -2226,6 +2299,28 @@ mod tests {
         assert!(detect_inline_handlers("<a href=\"/\">clean</a>").is_empty());
     }
 
+    /// BUGS-2026-12-17 (left out, pledgepack): the meta CSP carries no
+    /// header-only directives; the `_headers` policy keeps them.
+    #[test]
+    fn csp_meta_tag_has_no_header_only_directives() {
+        let mut g = CspGenerator::new();
+        g.set_report_uri(Some("https://r.example/csp"));
+        let full = g.generate();
+        assert!(
+            full.contains("frame-ancestors 'none'") && full.contains("report-uri"),
+            "{full}"
+        );
+        let html = inject_csp_meta("<html><head></head><body></body></html>", &full);
+        assert!(!html.contains("frame-ancestors"), "{html}");
+        assert!(!html.contains("report-uri"), "{html}");
+        assert!(html.contains("script-src 'self'"), "{html}");
+        assert_eq!(meta_csp(&full), g.generate_meta());
+        assert_eq!(
+            meta_csp("sandbox; default-src 'self'"),
+            "default-src 'self'"
+        );
+    }
+
     #[test]
     fn csp_wasm_and_trusted_types_directives() {
         // goals 4 + 6: wasm adds wasm-src/'wasm-unsafe-eval'; trusted types
@@ -2685,6 +2780,46 @@ mod tests {
             vk.verify(&super::canonical_json(&tampered), &sig).is_err(),
             "tampered payload must not verify"
         );
+    }
+}
+
+#[cfg(test)]
+mod tag_scan_tests {
+    use super::*;
+
+    /// BUGS-2026-12-17 pledgepack #5: a commented-out `<script>` is not a
+    /// tag, so the strict-dynamic bootstrap lands at the real first script.
+    #[test]
+    fn strict_dynamic_ignores_commented_out_scripts() {
+        let html = "<html><head><!-- <script src=\"/old.js\"></script> -->\
+                    <script type=\"module\" src=\"/app.js\"></script></head></html>";
+        let out = strict_dynamic_bootstrap(html);
+        let comment_end = out.find("-->").unwrap();
+        let boot = out.find("(function(){").unwrap();
+        assert!(boot > comment_end, "bootstrap inside the comment: {out}");
+        assert!(out.contains("/app.js"));
+        assert!(
+            !out.contains("\"/old.js\",\""),
+            "commented script was loaded: {out}"
+        );
+        assert!(out.contains("<!-- <script src=\"/old.js\"></script> -->"));
+    }
+
+    #[test]
+    fn tag_scan_skips_comments_and_raw_text() {
+        let html = "<!--><script src=a></script>\
+                    <script>var s = \"<script src=b>\";</script>\
+                    <style>a::after{content:\"<link rel=x>\"}</style>\
+                    <!-- <link rel=stylesheet href=c> --!><link rel=stylesheet href=d>";
+        let tags: Vec<&str> = tag_spans(html, &["script", "link"])
+            .into_iter()
+            .map(|(s, e)| &html[s..e])
+            .collect();
+        assert_eq!(
+            tags,
+            vec!["<script src=a>", "<script>", "<link rel=stylesheet href=d>"]
+        );
+        assert!(detect_inline_handlers("<!-- <a onclick=x> --><p>").is_empty());
     }
 }
 

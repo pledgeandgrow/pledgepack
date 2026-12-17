@@ -40,10 +40,6 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use tracing_subscriber::EnvFilter;
 
-/// Centralized framework dependency versions for project templates.
-///
-/// Keeping these in one place makes it trivial to bump versions across all
-/// templates (cached and from-scratch) without hunting through string literals.
 mod contract;
 mod contract_v3;
 mod crash;
@@ -51,116 +47,8 @@ mod env_cmds;
 mod json_out;
 mod redact;
 
-mod template_versions {
-    /// React + ReactDOM (used by the pledge and react templates)
-    pub const REACT: &str = "^19.0.0";
-
-    // CSS framework devDependencies
-    pub const TAILWINDCSS: &str = "^3.4.0";
-    pub const POSTCSS: &str = "^8.4.0";
-    pub const AUTOPREFIXER: &str = "^10.4.0";
-    pub const UNOCSS: &str = "^0.58.0";
-    pub const PANDA_CSS: &str = "^0.30.0";
-    pub const VANILLA_EXTRACT: &str = "^1.14.0";
-}
-
-/// Build the framework dependencies JSON object for a given template name.
-fn framework_deps(template: &str) -> serde_json::Value {
-    match template {
-        "pledge" | "react" => serde_json::json!({
-            "react": template_versions::REACT,
-            "react-dom": template_versions::REACT
-        }),
-        _ => serde_json::json!({}),
-    }
-}
-
-/// Package.json scripts for a scaffolded template.
-///
-/// The npm bin name is `pledgepack` (`pledge` is only the internal Rust
-/// binary name). The `pledge` template is the exception: it scaffolds a
-/// PledgeStack app whose SSR server and route execution live in the
-/// `pledgestack` package — its bin is `pledge`.
-fn template_scripts(template: &str) -> serde_json::Value {
-    if template == "pledge" {
-        serde_json::json!({
-            "dev": "pledge dev",
-            "build": "pledge build",
-            "start": "pledge start"
-        })
-    } else {
-        serde_json::json!({
-            "dev": "pledgepack dev",
-            "build": "pledgepack build",
-            "preview": "pledgepack preview"
-        })
-    }
-}
-
-/// Runtime dependencies for a scaffolded template: the framework packages,
-/// plus `pledgestack` for the `pledge` template (matching create-pledge-app,
-/// which puts pledgestack in dependencies and pledgepack in devDependencies).
-fn template_deps(template: &str) -> serde_json::Value {
-    let mut deps = framework_deps(template);
-    if template == "pledge" {
-        // `latest` matches create-pledge-app's registry fallback — pledgestack
-        // versions independently of pledgepack.
-        deps["pledgestack"] = serde_json::Value::String("latest".to_string());
-    }
-    deps
-}
-
-/// The `pledge.config.ts` shipped with a scaffolded template. The `pledge`
-/// template is a PledgeStack app — its config is loaded by the `pledgestack`
-/// runtime, which owns `defineConfig` and the `framework: 'pledge'` mode.
-/// Every other template is a standalone pledgepack SPA keyed off `entry`.
-fn template_config(template: &str) -> &'static str {
-    match template {
-        "pledge" => {
-            r#"import { defineConfig } from 'pledgestack';
-
-export default defineConfig({
-  framework: 'pledge',
-  rsc: true,
-});
-"#
-        }
-        _ => {
-            r#"import { defineConfig } from 'pledgepack';
-
-export default defineConfig({
-  entry: ['src/index.tsx'],
-  framework: 'react',
-  devServer: {
-    port: 3000,
-    hmr: true,
-  },
-});
-"#
-        }
-    }
-}
-
-/// devDependencies for a scaffolded template: pledgepack itself, plus the
-/// optional CSS framework.
-fn template_dev_deps(_template: &str, css: Option<&str>) -> serde_json::Value {
-    let mut dev_deps = serde_json::json!({
-        "pledgepack": format!("^{}", env!("CARGO_PKG_VERSION"))
-    });
-    if let Some(css) = css {
-        let css_deps = css_framework_dev_deps(css);
-        if let (Some(obj), Some(css_obj)) = (dev_deps.as_object_mut(), css_deps.as_object()) {
-            for (k, v) in css_obj {
-                obj.insert(k.clone(), v.clone());
-            }
-        }
-    }
-    dev_deps
-}
-
-/// The `tsconfig.json` shipped with every scaffolded template. All templates
-/// use a TypeScript entry (`src/index.tsx`), so all of them get one; only the
-/// JSX settings differ per framework.
+/// The `tsconfig.json` `pledgepack init` writes into a TypeScript project
+/// that has none; only the JSX settings differ per framework.
 fn template_tsconfig(template: &str) -> serde_json::Value {
     let mut opts = serde_json::json!({
         "target": "ES2022",
@@ -191,8 +79,7 @@ fn template_tsconfig(template: &str) -> serde_json::Value {
     })
 }
 
-/// Write `tsconfig.json` into a freshly scaffolded project unless one exists
-/// (e.g. copied from a template cache that predates it).
+/// Write `tsconfig.json` into a project unless one exists.
 fn ensure_tsconfig(project_dir: &std::path::Path, template: &str) -> Result<()> {
     let path = project_dir.join("tsconfig.json");
     if !path.exists() {
@@ -204,27 +91,6 @@ fn ensure_tsconfig(project_dir: &std::path::Path, template: &str) -> Result<()> 
         )?;
     }
     Ok(())
-}
-
-/// Build the CSS framework devDependencies JSON object for a given CSS choice.
-fn css_framework_dev_deps(css: &str) -> serde_json::Value {
-    match css {
-        "tailwind" => serde_json::json!({
-            "tailwindcss": template_versions::TAILWINDCSS,
-            "postcss": template_versions::POSTCSS,
-            "autoprefixer": template_versions::AUTOPREFIXER
-        }),
-        "unocss" => serde_json::json!({
-            "unocss": template_versions::UNOCSS
-        }),
-        "panda-css" => serde_json::json!({
-            "@pandacss/dev": template_versions::PANDA_CSS
-        }),
-        "vanilla-extract" => serde_json::json!({
-            "@vanilla-extract/css": template_versions::VANILLA_EXTRACT
-        }),
-        _ => serde_json::json!({}),
-    }
 }
 
 #[derive(Parser)]
@@ -371,20 +237,6 @@ enum Commands {
         /// Output directory to serve (overrides config.out_dir)
         #[arg(long)]
         out_dir: Option<PathBuf>,
-    },
-
-    /// Scaffold a new project (defaults to PledgeStack if no template given)
-    Create {
-        /// Template name (pledge, react, vanilla; alias: pledgestack)
-        /// If omitted, defaults to pledge
-        template: Option<String>,
-
-        /// Project name / directory
-        name: Option<String>,
-
-        /// Flash create — skip wizard, git init, README; just get coding
-        #[arg(long)]
-        flash: bool,
     },
 
     /// Add Pledgepack to an existing project (migrates config from Vite/webpack/CRA)
@@ -718,32 +570,6 @@ fn unsupported_framework(f: &Framework) -> Option<&'static str> {
     }
 }
 
-/// `pledge create <name>` (SECURITY-100 #67, ROADMAP goal 74): the name
-/// becomes a directory under the current one and the package.json `name`,
-/// so it must be one plain path component: no absolute path, drive
-/// letter, separator, `..`, control character or reserved device name.
-fn validate_project_name(name: &str) -> anyhow::Result<()> {
-    let reserved = [
-        "con", "prn", "aux", "nul", "com1", "com2", "com3", "lpt1", "lpt2", "lpt3",
-    ];
-    let stem = name.split('.').next().unwrap_or("").to_ascii_lowercase();
-    let bad = name.is_empty()
-        || name.len() > 214
-        || name == "."
-        || name == ".."
-        || name.starts_with('.')
-        || name.contains(['/', '\\', ':', '<', '>', '"', '|', '?', '*'])
-        || name.chars().any(|c| c.is_control())
-        || name.ends_with([' ', '.'])
-        || reserved.contains(&stem.as_str());
-    if bad {
-        anyhow::bail!(
-            "invalid project name {name:?}: use one plain directory name (letters, digits, '-', '_', '.')"
-        );
-    }
-    Ok(())
-}
-
 /// Environment for `pledge update`'s npm install (ROADMAP goal 86): the
 /// npm postinstall refuses binaries without a verified cosign signature.
 const SELF_UPDATE_ENV: &[(&str, &str)] = &[("PLEDGE_REQUIRE_SIGNATURE", "1")];
@@ -821,6 +647,24 @@ fn main() {
     }
 }
 
+/// The error for a command removed outright (`dashboard` in 0.5.0, `create`
+/// after it), so old docs and scripts get a pointer instead of clap's
+/// "unrecognized subcommand".
+fn removed_command_error(raw_args: &[String]) -> Option<&'static str> {
+    match raw_args.iter().find(|a| !a.starts_with('-'))?.as_str() {
+        "dashboard" => Some(
+            "`pledge dashboard` (the build telemetry dashboard) was removed in 0.5.0. \
+             PledgePack no longer records build history.",
+        ),
+        "create" => Some(
+            "`pledgepack create` was removed: Pledgepack is a bundler and no longer \
+             scaffolds apps. For a new PledgeStack app run `npm create pledge-app@latest`; \
+             to add Pledgepack to an existing project run `pledgepack init`.",
+        ),
+        _ => None,
+    }
+}
+
 async fn async_main() {
     // ROADMAP-2 goal 195: a panic writes a redacted local crash report.
     crash::install();
@@ -836,16 +680,8 @@ async fn async_main() {
         std::process::exit(2);
     }
     // Commands removed outright, with no replacement flag to migrate.
-    if raw_args
-        .iter()
-        .find(|a| !a.starts_with('-'))
-        .map(String::as_str)
-        == Some("dashboard")
-    {
-        eprintln!(
-            "error: `pledge dashboard` (the build telemetry dashboard) was removed in 0.5.0. \
-             PledgePack no longer records build history."
-        );
+    if let Some(msg) = removed_command_error(&raw_args) {
+        eprintln!("error: {msg}");
         std::process::exit(2);
     }
     let cli = Cli::parse();
@@ -910,7 +746,6 @@ fn command_name(c: &Commands) -> &'static str {
         Commands::Build { .. } => "build",
         Commands::Preview { .. } => "preview",
         Commands::Serve { .. } => "serve",
-        Commands::Create { .. } => "create",
         Commands::Init { .. } => "init",
         Commands::Doctor => "doctor",
         Commands::Migrate { .. } => "migrate",
@@ -963,7 +798,6 @@ const ALL_COMMANDS: &[&str] = &[
     "build",
     "preview",
     "serve",
-    "create",
     "init",
     "doctor",
     "migrate",
@@ -2333,791 +2167,6 @@ async fn run(cli: Cli) -> Result<()> {
             let addr = format!("{}:{}", host, port);
             let listener = tokio::net::TcpListener::bind(&addr).await?;
             axum::serve(listener, app).await?;
-        }
-
-        Commands::Create {
-            template,
-            name,
-            flash,
-        } => {
-            // CSS framework and package manager choices from wizard
-            let mut css_choice: Option<String> = None;
-            let mut pm_choice: Option<String> = None;
-
-            // Templates `create` can scaffold. `pledgestack` is accepted as an
-            // alias for `pledge` (it *is* the PledgeStack app template).
-            // ROADMAP goals 21-24: PledgeStack is React-only; the Vue,
-            // Svelte, Solid, Next and TanStack templates were removed.
-            const KNOWN_TEMPLATES: &[&str] = &["pledge", "react", "vanilla"];
-            let explicit_template = template.is_some();
-
-            // #12: Flash create — skip wizard, use defaults, minimal output
-            let (template, project_name) = if flash {
-                let project_name = name.unwrap_or_else(|| "my-app".to_string());
-                let template = template.unwrap_or_else(|| "pledge".to_string());
-                (template, project_name)
-            } else if template.is_none() && std::io::IsTerminal::is_terminal(&std::io::stdin()) {
-                use inquire::{Confirm, Select, Text};
-
-                println!("\n  \x1b[1;36mpledgepack create\x1b[0m Pledgepack Create Wizard\n");
-
-                // Project name
-                let default_name = name.clone().unwrap_or_else(|| "my-app".to_string());
-                let project_name: String = Text::new("Project name")
-                    .with_default(&default_name)
-                    .prompt()?;
-
-                // Framework selection
-                let frameworks = [
-                    "PledgeStack (secure React framework)",
-                    "React",
-                    "Vanilla (no framework)",
-                ];
-                let framework_idx = Select::new("Select framework", frameworks.to_vec())
-                    .raw_prompt()?
-                    .index;
-
-                let template = match framework_idx {
-                    0 => "pledge",
-                    1 => "react",
-                    _ => "vanilla",
-                }
-                .to_string();
-
-                // TypeScript toggle
-                let typescript = Confirm::new("Use TypeScript?")
-                    .with_default(true)
-                    .prompt()?;
-
-                // CSS framework
-                let css_frameworks = [
-                    "None (plain CSS)",
-                    "Tailwind CSS",
-                    "UnoCSS",
-                    "Panda CSS",
-                    "Vanilla Extract",
-                ];
-                let css_idx = Select::new("CSS framework", css_frameworks.to_vec())
-                    .raw_prompt()?
-                    .index;
-
-                let css = match css_idx {
-                    1 => "tailwind",
-                    2 => "unocss",
-                    3 => "panda-css",
-                    4 => "vanilla-extract",
-                    _ => "none",
-                };
-                css_choice = Some(css.to_string());
-
-                // Package manager
-                let pkg_managers = ["npm", "yarn", "pnpm", "bun"];
-                let pm_idx = Select::new("Package manager", pkg_managers.to_vec())
-                    .raw_prompt()?
-                    .index;
-
-                let pm = pkg_managers[pm_idx];
-                pm_choice = Some(pm.to_string());
-
-                // Summary
-                println!("\n  \x1b[2mSummary\x1b[0m Project will be created with:");
-                println!("    Name:       {}", project_name);
-                println!("    Framework:  {}", template);
-                println!("    TypeScript: {}", if typescript { "yes" } else { "no" });
-                println!();
-
-                let proceed = Confirm::new("Proceed?").with_default(true).prompt()?;
-
-                if !proceed {
-                    println!("\n  \x1b[2mCancelled.\x1b[0m\n");
-                    return Ok(());
-                }
-
-                (template, project_name)
-            } else {
-                let project_name = name.unwrap_or_else(|| "my-app".to_string());
-                let template = template.unwrap_or_else(|| {
-                    // Default to pledge, but auto-detect if existing project files suggest otherwise
-                    let detection = detect::detect_project(std::path::Path::new("."));
-                    if detection.framework == detect::DetectedFramework::Vanilla {
-                        "pledge".to_string()
-                    } else {
-                        detection.framework.as_str().to_string()
-                    }
-                });
-                (template, project_name)
-            };
-
-            // Normalize aliases and reject unknown templates — a typo must not
-            // silently scaffold the React fallback.
-            let template = match template.as_str() {
-                "pledgestack" => "pledge".to_string(),
-                t => t.to_string(),
-            };
-            if !KNOWN_TEMPLATES.contains(&template.as_str()) {
-                if explicit_template {
-                    anyhow::bail!(
-                        "Unknown template '{}'. Valid templates: {} (alias: pledgestack)",
-                        template,
-                        KNOWN_TEMPLATES.join(", ")
-                    );
-                }
-                // Auto-detected framework with no matching template — fall back
-                // to the dependency-free vanilla scaffold.
-                eprintln!(
-                    "  \x1b[33m!\x1b[0m No '{}' template — using 'vanilla' instead",
-                    template
-                );
-            }
-            let template = if KNOWN_TEMPLATES.contains(&template.as_str()) {
-                template
-            } else {
-                "vanilla".to_string()
-            };
-
-            validate_project_name(&project_name)?;
-            let project_dir = std::path::Path::new(&project_name);
-
-            if project_dir.exists() {
-                println!(
-                    "\n  \x1b[31mError\x1b[0m Directory '{}' already exists\n",
-                    project_name
-                );
-                return Ok(());
-            }
-
-            // #5: Cached create templates — check if template is cached locally
-            let cache_dir = dirs::cache_dir()
-                .or_else(|| std::env::var_os("HOME").map(std::path::PathBuf::from))
-                .map(|d| d.join(".pledge").join("templates").join(&template));
-            let cached = cache_dir
-                .as_ref()
-                .map(|d| d.join("package.json").exists())
-                .unwrap_or(false);
-
-            if cached {
-                // Copy from cache — instant template reuse
-                std::fs::create_dir_all(project_dir)?;
-                std::fs::create_dir_all(project_dir.join("src"))?;
-                if let Some(ref cache_dir) = cache_dir {
-                    copy_dir_recursive(cache_dir, project_dir)?;
-                }
-
-                // Update package.json with actual project name
-                let pkg_path = project_dir.join("package.json");
-                let mut pkg: serde_json::Value =
-                    serde_json::from_str(&std::fs::read_to_string(&pkg_path)?)?;
-                if let Some(obj) = pkg.as_object_mut() {
-                    obj.insert(
-                        "name".to_string(),
-                        serde_json::Value::String(project_name.clone()),
-                    );
-                }
-                std::fs::write(pkg_path, serde_json::to_string_pretty(&pkg)?)?;
-
-                if template == "pledge" {
-                    // PledgeStack apps have no SPA entry — drop the stale
-                    // index.html/src/ tree that older template caches copied in.
-                    let _ = std::fs::remove_file(project_dir.join("index.html"));
-                    let _ = std::fs::remove_dir_all(project_dir.join("src"));
-                } else {
-                    // Regenerate index.html with actual project name
-                    std::fs::write(
-                        project_dir.join("index.html"),
-                        html::generate_default_html("src/index.tsx", &project_name),
-                    )?;
-
-                    // Update entry file project name for vue/svelte/solid templates
-                    let entry_path = project_dir.join("src/index.tsx");
-                    let entry_content = std::fs::read_to_string(&entry_path).unwrap_or_default();
-                    // Replace any previous project name placeholder with the new one
-                    let updated_entry =
-                        entry_content.replace("__PLEDGE_PROJECT_NAME__", &project_name);
-                    std::fs::write(entry_path, updated_entry)?;
-                }
-
-                // Also replace placeholder in app/page.tsx for PledgeStack
-                let page_path = project_dir.join("app/page.tsx");
-                if page_path.exists() {
-                    let page_content = std::fs::read_to_string(&page_path).unwrap_or_default();
-                    let updated_page =
-                        page_content.replace("__PLEDGE_PROJECT_NAME__", &project_name);
-                    std::fs::write(page_path, updated_page)?;
-                }
-
-                // Rewrite the config — caches written by older binaries may hold
-                // an out-of-date pledge.config.ts.
-                std::fs::write(
-                    project_dir.join("pledge.config.ts"),
-                    template_config(&template),
-                )?;
-
-                // Re-inject dependencies/scripts/devDependencies (cache may hold a
-                // stale package.json). The npm bin name is `pledgepack`.
-                let deps = template_deps(&template);
-                let pkg_path = project_dir.join("package.json");
-                let mut pkg: serde_json::Value = serde_json::from_str(
-                    &std::fs::read_to_string(&pkg_path).unwrap_or_else(|_| "{}".to_string()),
-                )?;
-                if let Some(obj) = pkg.as_object_mut() {
-                    if !deps.as_object().map(|o| o.is_empty()).unwrap_or(true) {
-                        obj.insert("dependencies".to_string(), deps);
-                    } else {
-                        obj.remove("dependencies");
-                    }
-                    obj.insert("scripts".to_string(), template_scripts(&template));
-                    obj.insert(
-                        "devDependencies".to_string(),
-                        template_dev_deps(&template, None),
-                    );
-                }
-                std::fs::write(pkg_path, serde_json::to_string_pretty(&pkg)?)?;
-            } else {
-                // Generate from scratch and cache
-                std::fs::create_dir_all(project_dir)?;
-                if template != "pledge" {
-                    // `pledge` apps keep everything under app/ + server/.
-                    std::fs::create_dir_all(project_dir.join("src"))?;
-                }
-
-                // Create package.json with framework dependencies and devDependencies
-                // (pledgepack itself + optional CSS framework). The npm bin name is
-                // `pledgepack` — `pledge` is only the internal Rust binary name.
-                // Exception: the `pledge` template scaffolds a PledgeStack app, whose
-                // scripts must call the `pledge` bin from the `pledgestack` package.
-                let mut pkg = serde_json::json!({
-                    "name": project_name,
-                    "version": "0.1.0",
-                    "scripts": template_scripts(&template)
-                });
-
-                // Add framework dependencies based on template (skip the empty
-                // object for dependency-free templates like vanilla)
-                let deps = template_deps(&template);
-                if let Some(obj) = pkg.as_object_mut()
-                    && !deps.as_object().map(|o| o.is_empty()).unwrap_or(true)
-                {
-                    obj.insert("dependencies".to_string(), deps);
-                }
-
-                if let Some(obj) = pkg.as_object_mut() {
-                    obj.insert(
-                        "devDependencies".to_string(),
-                        template_dev_deps(&template, css_choice.as_deref()),
-                    );
-                }
-                std::fs::write(
-                    project_dir.join("package.json"),
-                    serde_json::to_string_pretty(&pkg)?,
-                )?;
-
-                // Create pledge.config.ts
-                std::fs::write(
-                    project_dir.join("pledge.config.ts"),
-                    template_config(&template),
-                )?;
-
-                // Create .env file
-                std::fs::write(
-                    project_dir.join(".env"),
-                    r#"# Pledge environment variables
-PLEDGE_APP_NAME=My App
-PLEDGE_API_URL=http://localhost:8080
-"#,
-                )?;
-
-                // Create .env.local (gitignored)
-                std::fs::write(
-                    project_dir.join(".env.local"),
-                    r#"# Local environment variables (not committed)
-PLEDGE_API_URL=http://localhost:3000
-"#,
-                )?;
-
-                // SPA templates get an index.html shell; the `pledge` template is
-                // a PledgeStack app — routing lives in app/ and is rendered by the
-                // `pledgestack` runtime, so there is no static entry HTML.
-                if template != "pledge" {
-                    std::fs::write(
-                        project_dir.join("index.html"),
-                        html::generate_default_html("src/index.tsx", &project_name),
-                    )?;
-                }
-
-                // Create entry file based on template
-                // Use __PLEDGE_PROJECT_NAME__ placeholder for cache-friendly templates
-                let entry = match template.as_str() {
-                    // `pledge` apps render app/ routes — no src/index.tsx entry.
-                    "pledge" => "",
-                    "vanilla" => {
-                        r#"// Vanilla template
-const root = document.getElementById("root");
-if (root) {
-  root.innerHTML = `
-    <div style="display:flex;flex-direction:column;align-items:center;justify-content:center;min-height:100vh;margin:0;font-family:system-ui,-apple-system,sans-serif;background:#000;color:#e0e0e0;overflow:hidden;position:relative;">
-      <div style="position:absolute;top:50%;left:50%;transform:translate(-50%,-50%);width:600px;height:600px;border-radius:50%;background:radial-gradient(circle,rgba(251,191,36,0.12) 0%,transparent 70%);filter:blur(60px);pointer-events:none;"></div>
-      <div style="position:relative;z-index:1;text-align:center;">
-        <h1 style="font-size:clamp(3rem,12vw,7rem);font-weight:900;letter-spacing:-0.05em;margin:0;color:#fbbf24;line-height:1;">PledgePack</h1>
-        <div style="display:inline-block;margin-top:1rem;padding:0.3rem 1rem;border-radius:9999px;background:rgba(251,191,36,0.12);border:1px solid rgba(251,191,36,0.3);font-size:0.9rem;font-weight:600;color:#fbbf24;letter-spacing:0.05em;">Vanilla</div>
-        <p style="font-size:clamp(0.9rem,2vw,1.1rem);color:#666;margin-top:1.5rem;max-width:480px;line-height:1.6;">Native-speed bundler powered by Rust + Oxc. Zero config, instant HMR, and on-demand transforms — no framework required.</p>
-        <div style="margin-top:2rem;display:flex;gap:0.5rem;flex-wrap:wrap;justify-content:center;">
-          <span style="padding:0.25rem 0.75rem;border-radius:6px;background:rgba(255,255,255,0.05);border:1px solid rgba(255,255,255,0.08);font-size:0.75rem;color:#888;">Rust Engine</span>
-          <span style="padding:0.25rem 0.75rem;border-radius:6px;background:rgba(255,255,255,0.05);border:1px solid rgba(255,255,255,0.08);font-size:0.75rem;color:#888;">Oxc Parser</span>
-          <span style="padding:0.25rem 0.75rem;border-radius:6px;background:rgba(255,255,255,0.05);border:1px solid rgba(255,255,255,0.08);font-size:0.75rem;color:#888;">Instant HMR</span>
-          <span style="padding:0.25rem 0.75rem;border-radius:6px;background:rgba(255,255,255,0.05);border:1px solid rgba(255,255,255,0.08);font-size:0.75rem;color:#888;">Zero Config</span>
-        </div>
-      </div>
-    </div>
-  `;
-}
-export default {};
-"#
-                    }
-                    _ => {
-                        r##"// React template
-import { createRoot } from 'react-dom/client';
-
-function App() {
-  return (
-    <div style={{
-      display: "flex",
-      flexDirection: "column",
-      alignItems: "center",
-      justifyContent: "center",
-      minHeight: "100vh",
-      margin: 0,
-      fontFamily: "system-ui, -apple-system, sans-serif",
-      background: "#000",
-      color: "#e0e0e0",
-      overflow: "hidden",
-      position: "relative",
-    }}>
-      <div style={{
-        position: "absolute",
-        top: "50%",
-        left: "50%",
-        transform: "translate(-50%, -50%)",
-        width: "600px",
-        height: "600px",
-        borderRadius: "50%",
-        background: "radial-gradient(circle, rgba(99,102,241,0.15) 0%, transparent 70%)",
-        filter: "blur(60px)",
-        pointerEvents: "none",
-      }} />
-      <div style={{ position: "relative", zIndex: 1, textAlign: "center" }}>
-        <h1 style={{
-          fontSize: "clamp(3rem, 12vw, 7rem)",
-          fontWeight: 900,
-          letterSpacing: "-0.05em",
-          margin: 0,
-          background: "linear-gradient(135deg, #6366f1 0%, #a855f7 50%, #ec4899 100%)",
-          WebkitBackgroundClip: "text",
-          WebkitTextFillColor: "transparent",
-          backgroundClip: "text",
-          lineHeight: 1,
-        }}>PledgePack</h1>
-        <div style={{
-          display: "inline-block",
-          marginTop: "1rem",
-          padding: "0.3rem 1rem",
-          borderRadius: "9999px",
-          background: "rgba(99,102,241,0.15)",
-          border: "1px solid rgba(99,102,241,0.3)",
-          fontSize: "0.9rem",
-          fontWeight: 600,
-          color: "#a5b4fc",
-          letterSpacing: "0.05em",
-        }}>React</div>
-        <p style={{
-          fontSize: "clamp(0.9rem, 2vw, 1.1rem)",
-          color: "#666",
-          marginTop: "1.5rem",
-          maxWidth: "480px",
-          lineHeight: 1.6,
-        }}>Native-speed bundler powered by Rust + Oxc. Zero config, instant HMR, and on-demand transforms — built for React.</p>
-        <div style={{
-          marginTop: "2rem",
-          display: "flex",
-          gap: "0.5rem",
-          flexWrap: "wrap",
-          justifyContent: "center",
-        }}>
-          {["Rust Engine", "Oxc Parser", "Instant HMR", "Zero Config"].map((tag) => (
-            <span key={tag} style={{
-              padding: "0.25rem 0.75rem",
-              borderRadius: "6px",
-              background: "rgba(255,255,255,0.05)",
-              border: "1px solid rgba(255,255,255,0.08)",
-              fontSize: "0.75rem",
-              color: "#888",
-            }}>{tag}</span>
-          ))}
-        </div>
-      </div>
-    </div>
-  );
-}
-
-const root = document.getElementById("root");
-if (root) {
-  createRoot(root).render(<App />);
-}
-export default App;
-"##
-                    }
-                };
-
-                // `pledge` apps have no src/index.tsx (app/ dir routing).
-                if template != "pledge" {
-                    let entry_content = entry.replace("__PLEDGE_PROJECT_NAME__", &project_name);
-                    std::fs::write(project_dir.join("src/index.tsx"), entry_content)?;
-                }
-
-                // PledgeStack app/page.tsx content (declared here so it's accessible in cache block)
-                let page_content: Option<&str> = if template == "pledge" {
-                    Some(
-                        r##"export default function Home() {
-  return (
-    <div style={{
-      display: "flex",
-      flexDirection: "column",
-      alignItems: "center",
-      justifyContent: "center",
-      minHeight: "100vh",
-      margin: 0,
-      fontFamily: "system-ui, -apple-system, sans-serif",
-      background: "#000",
-      color: "#e0e0e0",
-      overflow: "hidden",
-      position: "relative",
-    }}>
-      <div style={{
-        position: "absolute",
-        top: "50%",
-        left: "50%",
-        transform: "translate(-50%, -50%)",
-        width: "600px",
-        height: "600px",
-        borderRadius: "50%",
-        background: "radial-gradient(circle, rgba(99,102,241,0.15) 0%, transparent 70%)",
-        filter: "blur(60px)",
-        pointerEvents: "none",
-      }} />
-      <div style={{ position: "relative", zIndex: 1, textAlign: "center" }}>
-        <h1 style={{
-          fontSize: "clamp(3rem, 12vw, 7rem)",
-          fontWeight: 900,
-          letterSpacing: "-0.05em",
-          margin: 0,
-          background: "linear-gradient(135deg, #6366f1 0%, #a855f7 50%, #ec4899 100%)",
-          WebkitBackgroundClip: "text",
-          WebkitTextFillColor: "transparent",
-          backgroundClip: "text",
-          lineHeight: 1,
-        }}>PledgePack</h1>
-        <div style={{
-          display: "inline-block",
-          marginTop: "1rem",
-          padding: "0.3rem 1rem",
-          borderRadius: "9999px",
-          background: "rgba(99,102,241,0.15)",
-          border: "1px solid rgba(99,102,241,0.3)",
-          fontSize: "0.9rem",
-          fontWeight: 600,
-          color: "#a5b4fc",
-          letterSpacing: "0.05em",
-        }}>PledgeStack</div>
-        <p style={{
-          fontSize: "clamp(0.9rem, 2vw, 1.1rem)",
-          color: "#666",
-          marginTop: "1.5rem",
-          maxWidth: "480px",
-          lineHeight: 1.6,
-        }}>Native-speed bundler powered by Rust + Oxc. Zero config, instant HMR, file-based routing — React frontend with a Rust backend.</p>
-        <div style={{
-          marginTop: "2rem",
-          display: "flex",
-          gap: "0.5rem",
-          flexWrap: "wrap",
-          justifyContent: "center",
-        }}>
-          {["Rust Engine", "Oxc Parser", "Instant HMR", "File Routing"].map((tag) => (
-            <span key={tag} style={{
-              padding: "0.25rem 0.75rem",
-              borderRadius: "6px",
-              background: "rgba(255,255,255,0.05)",
-              border: "1px solid rgba(255,255,255,0.08)",
-              fontSize: "0.75rem",
-              color: "#888",
-            }}>{tag}</span>
-          ))}
-        </div>
-      </div>
-    </div>
-  );
-}
-"##,
-                    )
-                } else {
-                    None
-                };
-
-                // Create PledgeStack app directory structure (Next.js-style file-based routing)
-                if template == "pledge" {
-                    std::fs::create_dir_all(project_dir.join("app"))?;
-                    // Root layout
-                    std::fs::write(
-                        project_dir.join("app/layout.tsx"),
-                        r#"export default function RootLayout({ children }: { children: React.ReactNode }) {
-  return (
-    <html lang="en">
-      <body>{children}</body>
-    </html>
-  );
-}
-"#,
-                    )?;
-                    // Home page
-                    if let Some(page) = page_content {
-                        std::fs::write(
-                            project_dir.join("app/page.tsx"),
-                            page.replace("__PLEDGE_PROJECT_NAME__", &project_name),
-                        )?;
-                    }
-                    // API route example
-                    std::fs::create_dir_all(project_dir.join("app/api/hello"))?;
-                    std::fs::write(
-                        project_dir.join("app/api/hello/route.ts"),
-                        r#"export async function GET() {
-  return Response.json({ message: "Hello from PledgeStack API!" });
-}
-"#,
-                    )?;
-                    // Server entry point (Rust backend)
-                    std::fs::create_dir_all(project_dir.join("server"))?;
-                    std::fs::write(
-                        project_dir.join("server/main.rs"),
-                        r#"// PledgeStack server entry point
-// This file is compiled with cargo and runs the Rust backend
-
-fn main() {
-    println!("PledgeStack server starting...");
-    // Add your server logic here
-}
-"#,
-                    )?;
-                    // Cargo.toml for the server
-                    std::fs::write(
-                        project_dir.join("server/Cargo.toml"),
-                        r#"[package]
-name = "pledgestack-server"
-version = "0.1.0"
-edition = "2021"
-
-[dependencies]
-"#,
-                    )?;
-                    // Update .gitignore for PledgeStack
-                    std::fs::write(
-                        project_dir.join(".gitignore"),
-                        ".pledge/\ntarget/\nnode_modules/\n.env.local\npledge-env.d.ts\nserver/target/\n",
-                    )?;
-                }
-
-                // Create utils.ts (SPA templates only — `pledge` apps have no src/)
-                if template != "pledge" {
-                    std::fs::write(
-                        project_dir.join("src/utils.ts"),
-                        r#"export function greet(name: string): string {
-  return `Hello, ${name}!`;
-}
-"#,
-                    )?;
-                }
-
-                // Create .gitignore (skip if already created for pledge)
-                if template != "pledge" {
-                    std::fs::write(
-                        project_dir.join(".gitignore"),
-                        ".pledge/\ntarget/\nnode_modules/\n.env.local\npledge-env.d.ts\n",
-                    )?;
-                }
-
-                // Create CSS framework config files based on wizard selection
-                if let Some(ref css) = css_choice {
-                    match css.as_str() {
-                        "tailwind" => {
-                            std::fs::write(
-                                project_dir.join("tailwind.config.js"),
-                                r#"/** @type {import('tailwindcss').Config} */
-export default {
-  content: ['./index.html', './src/**/*.{ts,tsx,js,jsx}'],
-  theme: { extend: {} },
-  plugins: [],
-};
-"#,
-                            )?;
-                            std::fs::write(
-                                project_dir.join("postcss.config.js"),
-                                r#"export default {
-  plugins: {
-    tailwindcss: {},
-    autoprefixer: {},
-  },
-};
-"#,
-                            )?;
-                        }
-                        "unocss" => {
-                            std::fs::write(
-                                project_dir.join("uno.config.ts"),
-                                r#"import { defineConfig } from 'unocss';
-
-export default defineConfig({
-  presets: [],
-});
-"#,
-                            )?;
-                        }
-                        _ => {}
-                    }
-                }
-
-                // Cache template for instant reuse (#5)
-                if let Some(ref cache_dir) = cache_dir {
-                    let _ = std::fs::create_dir_all(cache_dir);
-                    let _ = copy_dir_recursive(project_dir, cache_dir);
-                    if template != "pledge" {
-                        // Write placeholder version of entry file to cache
-                        let _ = std::fs::create_dir_all(cache_dir.join("src"));
-                        let _ = std::fs::write(cache_dir.join("src/index.tsx"), entry);
-                    } else {
-                        // Never cache stale SPA files for `pledge` templates.
-                        let _ = std::fs::remove_file(cache_dir.join("index.html"));
-                        let _ = std::fs::remove_dir_all(cache_dir.join("src"));
-                    }
-                    // Write placeholder version of app/page.tsx to cache (PledgeStack)
-                    if let Some(pc) = page_content {
-                        let _ = std::fs::write(cache_dir.join("app/page.tsx"), pc);
-                    }
-                }
-            }
-
-            // Ship a tsconfig.json (the doctor warns without one); also covers
-            // template caches created before tsconfig was part of the scaffold.
-            ensure_tsconfig(project_dir, &template)?;
-
-            // #8: Pre-warmed module graph — scan source files on create
-            let pledge_dir = project_dir.join(".pledge");
-            let _ = std::fs::create_dir_all(&pledge_dir);
-            prewarm_module_graph(project_dir, &pledge_dir);
-
-            // Auto-install dependencies if package.json has them
-            let pkg_json_path = project_dir.join("package.json");
-            let has_deps = std::fs::read_to_string(&pkg_json_path)
-                .map(|c| c.contains("\"dependencies\""))
-                .unwrap_or(false);
-            if has_deps {
-                // On Windows, npm/yarn/pnpm are .cmd files — must use cmd /c
-                let is_windows = cfg!(target_os = "windows");
-
-                let pm_check = |bin: &str| -> bool {
-                    if is_windows {
-                        std::process::Command::new("cmd")
-                            .args(["/c", &format!("{} --version", bin)])
-                            .stdout(std::process::Stdio::null())
-                            .stderr(std::process::Stdio::null())
-                            .status()
-                            .map(|s| s.success())
-                            .unwrap_or(false)
-                    } else {
-                        std::process::Command::new(bin)
-                            .arg("--version")
-                            .stdout(std::process::Stdio::null())
-                            .stderr(std::process::Stdio::null())
-                            .status()
-                            .map(|s| s.success())
-                            .unwrap_or(false)
-                    }
-                };
-
-                let pm = if let Some(ref pm) = pm_choice {
-                    pm.clone()
-                } else if pm_check("pnpm") {
-                    "pnpm".to_string()
-                } else if pm_check("yarn") {
-                    "yarn".to_string()
-                } else {
-                    "npm".to_string()
-                };
-
-                let install_cmd = match pm.as_str() {
-                    "yarn" => "yarn",
-                    "pnpm" => "pnpm install",
-                    "bun" => "bun install",
-                    _ => "npm install",
-                };
-
-                print!("  \x1b[90mInstalling dependencies with {}...\x1b[0m", pm);
-                let install_result = if is_windows {
-                    std::process::Command::new("cmd")
-                        .args(["/c", install_cmd])
-                        .current_dir(project_dir)
-                        .stdout(std::process::Stdio::null())
-                        .stderr(std::process::Stdio::null())
-                        .status()
-                } else {
-                    let parts: Vec<&str> = install_cmd.split_whitespace().collect();
-                    std::process::Command::new(parts[0])
-                        .args(&parts[1..])
-                        .current_dir(project_dir)
-                        .stdout(std::process::Stdio::null())
-                        .stderr(std::process::Stdio::null())
-                        .status()
-                };
-
-                match install_result {
-                    Ok(s) if s.success() => {
-                        println!("\r  \x1b[32m✓\x1b[0m Dependencies installed ({})    ", pm);
-                    }
-                    _ => {
-                        eprintln!(
-                            "\r  \x1b[33m⚠\x1b[0m Auto-install failed — run `{}` manually    ",
-                            install_cmd
-                        );
-                    }
-                }
-            }
-
-            if flash {
-                println!("\n  \x1b[32m✓\x1b[0m {} — {}\n", template, project_name);
-                println!("  \x1b[90mcd {} && npm run dev\x1b[0m\n", project_name);
-            } else {
-                println!(
-                    "\n  \x1b[32m✓\x1b[0m Created {} project: {}\n",
-                    template, project_name
-                );
-                if let Some(ref pm) = pm_choice {
-                    let install_cmd = match pm.as_str() {
-                        "yarn" => "yarn",
-                        "pnpm" => "pnpm install",
-                        "bun" => "bun install",
-                        _ => "npm install",
-                    };
-                    let dev_cmd = match pm.as_str() {
-                        "yarn" => "yarn dev",
-                        "pnpm" => "pnpm dev",
-                        "bun" => "bun dev",
-                        _ => "npm run dev",
-                    };
-                    println!(
-                        "  \x1b[90mcd {}\n  {}  # install dependencies\n  {}  # start the dev server\x1b[0m\n",
-                        project_name, install_cmd, dev_cmd
-                    );
-                } else {
-                    println!("  \x1b[90mcd {} && pnpm dev\x1b[0m\n", project_name);
-                }
-            }
         }
 
         Commands::Init {
@@ -4959,83 +4008,6 @@ export default defineConfig({
     Ok(())
 }
 
-/// Recursively copy a directory tree (for template caching)
-fn copy_dir_recursive(src: &std::path::Path, dst: &std::path::Path) -> Result<()> {
-    std::fs::create_dir_all(dst)?;
-    for entry in std::fs::read_dir(src)? {
-        let entry = entry?;
-        let path = entry.path();
-        let dest_path = dst.join(entry.file_name());
-        if path.is_dir() {
-            // Skip node_modules and .pledge dirs in cache
-            if let Some(name) = path.file_name().and_then(|n| n.to_str())
-                && (name == "node_modules" || name == ".pledge" || name == ".git")
-            {
-                continue;
-            }
-            copy_dir_recursive(&path, &dest_path)?;
-        } else if path.is_file() {
-            std::fs::copy(&path, &dest_path)?;
-        }
-    }
-    Ok(())
-}
-
-/// #8: Pre-warmed module graph — scan source files on create so dev server starts faster
-fn prewarm_module_graph(project_dir: &std::path::Path, pledge_dir: &std::path::Path) {
-    let mut modules: Vec<serde_json::Value> = Vec::new();
-
-    fn scan_dir(
-        dir: &std::path::Path,
-        root: &std::path::Path,
-        modules: &mut Vec<serde_json::Value>,
-    ) {
-        if let Ok(entries) = std::fs::read_dir(dir) {
-            for entry in entries.flatten() {
-                let path = entry.path();
-                if path.is_dir() {
-                    if let Some(name) = path.file_name().and_then(|n| n.to_str())
-                        && (name == "node_modules" || name.starts_with('.'))
-                    {
-                        continue;
-                    }
-                    scan_dir(&path, root, modules);
-                } else if path.is_file() {
-                    let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("");
-                    if matches!(
-                        ext,
-                        "ts" | "tsx" | "js" | "jsx" | "css" | "json" | "scss" | "sass"
-                    ) {
-                        let rel = pledgepack_core::normalize_path(
-                            path.strip_prefix(root).unwrap_or(&path),
-                        );
-                        let kind = pledgepack_core::module::ModuleKind::from_extension(&format!(
-                            ".{}",
-                            ext
-                        ));
-                        modules.push(serde_json::json!({
-                            "path": rel,
-                            "kind": format!("{:?}", kind),
-                        }));
-                    }
-                }
-            }
-        }
-    }
-
-    scan_dir(project_dir, project_dir, &mut modules);
-
-    let graph = serde_json::json!({
-        "version": 1,
-        "modules": modules,
-    });
-
-    let _ = std::fs::write(
-        pledge_dir.join("module-graph.json"),
-        serde_json::to_string_pretty(&graph).unwrap_or_default(),
-    );
-}
-
 /// Point `config` at `root_path` (canonicalised) and anchor its relative
 /// output / cache directories to it.
 ///
@@ -5104,8 +4076,13 @@ fn static_site_service(out_dir: &std::path::Path) -> axum::Router {
 /// be an open file server. This gate (a) requires an access token via
 /// `?token=`, the `X-Pledge-Token` header, or the `__Host-pledge_token`/
 /// `pledge_token` cookie, and (b) rejects requests whose `Host` header is
-/// not the bound host or a loopback name (DNS-rebinding defense). Returns
-/// the token actually in force so the caller can print the gated URL.
+/// not the bound host or a loopback name (DNS-rebinding defense). On a
+/// wildcard bind (`0.0.0.0` / `::`) any IP-literal Host is also accepted, so
+/// the site can be opened via the machine's LAN IP: a rebinding attack needs
+/// an attacker-controlled *name*, and an IP literal can't be one. A valid
+/// `?token=` sets the `pledge_token` cookie (HttpOnly, SameSite=Strict,
+/// Path=/) so the page's own JS/CSS requests pass the gate too. Returns the
+/// token actually in force so the caller can print the gated URL.
 fn apply_serve_gate(
     app: axum::Router,
     host: &str,
@@ -5122,6 +4099,10 @@ fn apply_serve_gate(
         .unwrap_or_else(|| pledgepack_core::security::generate_random_token(16));
     let expected = std::sync::Arc::new(token);
     let bound_host = host.to_string();
+    let wildcard_bind = host
+        .trim_matches(|c| c == '[' || c == ']')
+        .parse::<std::net::IpAddr>()
+        .is_ok_and(|ip| ip.is_unspecified());
 
     let expected_gate = expected.clone();
     let gated = app.layer(axum::middleware::from_fn(
@@ -5147,6 +4128,7 @@ fn apply_serve_gate(
                             || bare
                                 .parse::<std::net::Ipv4Addr>()
                                 .is_ok_and(|ip| ip.is_loopback())
+                            || (wildcard_bind && bare.parse::<std::net::IpAddr>().is_ok())
                     })
                     .unwrap_or(false);
                 if !host_ok {
@@ -5184,10 +4166,16 @@ fn apply_serve_gate(
                                 .then(|| v.to_string())
                         })
                     });
-                let ok = [from_query, from_header, from_cookie]
-                    .into_iter()
-                    .flatten()
-                    .any(|c| ct_eq(c.as_str(), expected.as_str()));
+                // Only a valid *query* token issues the cookie (a wrong
+                // `?token=` next to a valid header must not).
+                let query_ok = from_query
+                    .as_deref()
+                    .is_some_and(|c| ct_eq(c, expected.as_str()));
+                let ok = query_ok
+                    || [from_header, from_cookie]
+                        .into_iter()
+                        .flatten()
+                        .any(|c| ct_eq(c.as_str(), expected.as_str()));
                 if !ok {
                     return (
                         StatusCode::UNAUTHORIZED,
@@ -5195,7 +4183,17 @@ fn apply_serve_gate(
                     )
                         .into_response();
                 }
-                next.run(req).await
+                let mut resp = next.run(req).await;
+                // Plain HTTP only (serve/preview have no TLS), so the
+                // non-`__Host-` name — the same cookie the dev gate issues.
+                if query_ok
+                    && let Ok(cookie) = axum::http::HeaderValue::from_str(&format!(
+                        "pledge_token={expected}; Path=/; HttpOnly; SameSite=Strict"
+                    ))
+                {
+                    resp.headers_mut().insert(header::SET_COOKIE, cookie);
+                }
+                resp
             }
         },
     ));
@@ -5240,6 +4238,35 @@ async fn spa_index_fallback(
     }
 }
 
+/// Whether a `preview`/`serve` request names a hidden file or directory
+/// (`.env`, `.git/config`). The check runs on the percent-decoded path, as
+/// `ServeDir` decodes it: on the raw path `/%2eenv` passed and served `.env`.
+/// Backslashes count as separators too (Windows reads `\.env` as a segment).
+fn preview_path_is_hidden(raw: &str) -> bool {
+    let bytes = raw.as_bytes();
+    let mut decoded = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && let (Some(h), Some(l)) = (
+                (bytes[i + 1] as char).to_digit(16),
+                (bytes[i + 2] as char).to_digit(16),
+            )
+        {
+            decoded.push((h * 16 + l) as u8);
+            i += 3;
+            continue;
+        }
+        decoded.push(bytes[i]);
+        i += 1;
+    }
+    let decoded = String::from_utf8_lossy(&decoded);
+    decoded
+        .split(['/', '\\'])
+        .any(|seg| seg.starts_with('.') && seg != ".well-known")
+}
+
 async fn static_response_headers(
     req: axum::extract::Request,
     next: axum::middleware::Next,
@@ -5249,9 +4276,7 @@ async fn static_response_headers(
 
     let path = req.uri().path().to_string();
     // Hidden files/directories (`.env`, `.git`) are never public.
-    let hidden = path
-        .split('/')
-        .any(|seg| seg.starts_with('.') && seg != ".well-known" && !seg.is_empty());
+    let hidden = preview_path_is_hidden(&path);
     let mut res = if hidden {
         StatusCode::NOT_FOUND.into_response()
     } else {
@@ -5346,6 +4371,31 @@ mod tests {
     // that's a fine, arguably more precise way to assert "this exact flag
     // combination produces this exact parsed value" anyway.
     use super::*;
+
+    #[test]
+    fn preview_hides_dotfiles_however_the_path_is_encoded() {
+        for p in [
+            "/.env",
+            "/%2eenv",
+            "/%2Eenv",
+            "/%2egit/config",
+            "/assets/%2e%67it/x",
+            "/a%5c.env",
+            "/%2e%2e/secret",
+        ] {
+            assert!(preview_path_is_hidden(p), "{p}");
+        }
+        for p in [
+            "/",
+            "/index.html",
+            "/assets/app.2e.js",
+            "/.well-known/security.txt",
+            "/a%20b.png",
+            "/100%",
+        ] {
+            assert!(!preview_path_is_hidden(p), "{p}");
+        }
+    }
     use clap::Parser;
 
     /// ROADMAP-2 goal 166: clap's own consistency checks (unique long
@@ -5581,40 +4631,17 @@ mod tests {
         }
     }
 
-    // ── create ────────────────────────────────────────────────────────
+    // ── removed commands ─────────────────────────────────────────────
 
     #[test]
-    fn create_with_no_args_leaves_template_and_name_unset() {
-        let cli = parse(&["create"]).unwrap();
-        match cli.command {
-            Commands::Create {
-                template,
-                name,
-                flash,
-            } => {
-                assert_eq!(template, None);
-                assert_eq!(name, None);
-                assert!(!flash);
-            }
-            _ => panic!("expected Commands::Create"),
-        }
-    }
-
-    #[test]
-    fn create_positional_args_map_to_template_then_name() {
-        let cli = parse(&["create", "react", "my-app", "--flash"]).unwrap();
-        match cli.command {
-            Commands::Create {
-                template,
-                name,
-                flash,
-            } => {
-                assert_eq!(template.as_deref(), Some("react"));
-                assert_eq!(name.as_deref(), Some("my-app"));
-                assert!(flash);
-            }
-            _ => panic!("expected Commands::Create"),
-        }
+    fn removed_commands_get_a_pointer_not_a_parse_error() {
+        let args = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        let msg = removed_command_error(&args(&["create", "react", "my-app"])).unwrap();
+        assert!(msg.contains("npm create pledge-app") && msg.contains("pledgepack init"));
+        assert!(removed_command_error(&args(&["--json", "dashboard"])).is_some());
+        // `plugin create` is still a command.
+        assert!(removed_command_error(&args(&["plugin", "create", "x"])).is_none());
+        assert!(parse(&["create"]).is_err());
     }
 
     // ── why (required positional arg) ────────────────────────────────
@@ -5643,19 +4670,6 @@ mod tests {
         match cli.command {
             Commands::Cache { action } => assert!(matches!(action, CacheAction::Stats)),
             _ => panic!("expected Commands::Cache"),
-        }
-    }
-
-    #[test]
-    fn create_rejects_path_like_project_names() {
-        for ok in ["my-app", "app_2", "x.y"] {
-            validate_project_name(ok).unwrap();
-        }
-        for bad in [
-            "", "..", "../x", "/abs", "C:\\x", "C:x", "a/b", "a\\b", ".hidden", "con", "nul.txt",
-            "x\n", "x.",
-        ] {
-            assert!(validate_project_name(bad).is_err(), "{bad:?}");
         }
     }
 
@@ -5773,18 +4787,16 @@ mod tests {
         ));
     }
 
-    // ── framework_deps / css_framework_dev_deps (pure helper functions) ─
+    // ── tsconfig helpers (used by `init`) ────────────────────────────
 
     #[test]
-    fn framework_deps_maps_known_templates_to_their_packages() {
-        assert_eq!(framework_deps("react")["react"], template_versions::REACT);
-        assert_eq!(framework_deps("pledge")["react"], template_versions::REACT);
-        // Removed frameworks (ROADMAP goals 21-24) get no dependencies.
+    fn removed_frameworks_are_reported_as_unsupported() {
+        // ROADMAP goals 21-24.
         for gone in ["vue", "svelte", "solid", "next", "tanstack"] {
-            assert_eq!(framework_deps(gone), serde_json::json!({}), "{gone}");
             assert!(
                 unsupported_framework(&serde_json::from_value(serde_json::json!(gone)).unwrap())
-                    .is_some()
+                    .is_some(),
+                "{gone}"
             );
         }
     }
@@ -5822,39 +4834,6 @@ mod tests {
             std::fs::read_to_string(dir.path().join("tsconfig.json")).unwrap(),
             "{\"mine\":true}"
         );
-    }
-
-    #[test]
-    fn framework_deps_unknown_template_returns_empty_object() {
-        let deps = framework_deps("some-unknown-template");
-        assert_eq!(deps, serde_json::json!({}));
-    }
-
-    #[test]
-    fn css_framework_dev_deps_maps_known_choices() {
-        let tailwind = css_framework_dev_deps("tailwind");
-        assert_eq!(tailwind["tailwindcss"], template_versions::TAILWINDCSS);
-        assert_eq!(tailwind["postcss"], template_versions::POSTCSS);
-        assert_eq!(tailwind["autoprefixer"], template_versions::AUTOPREFIXER);
-
-        assert_eq!(
-            css_framework_dev_deps("unocss")["unocss"],
-            template_versions::UNOCSS
-        );
-        assert_eq!(
-            css_framework_dev_deps("panda-css")["@pandacss/dev"],
-            template_versions::PANDA_CSS
-        );
-        assert_eq!(
-            css_framework_dev_deps("vanilla-extract")["@vanilla-extract/css"],
-            template_versions::VANILLA_EXTRACT
-        );
-    }
-
-    #[test]
-    fn css_framework_dev_deps_unknown_choice_returns_empty_object() {
-        assert_eq!(css_framework_dev_deps("none"), serde_json::json!({}));
-        assert_eq!(css_framework_dev_deps(""), serde_json::json!({}));
     }
 
     // ── --root handling ───────────────────────────────────────────────
@@ -6107,5 +5086,94 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(resp.status(), 200);
+    }
+
+    #[tokio::test]
+    async fn serve_gate_query_token_sets_cookie_that_unlocks_assets() {
+        use tower::ServiceExt;
+        let (app, token) = apply_serve_gate(gated_app(), "0.0.0.0", None);
+        let token = token.unwrap();
+
+        // `?token=` from the LAN IP (wildcard bind) → 200 + cookie.
+        let resp = app
+            .clone()
+            .oneshot(
+                axum::http::Request::get(format!("/?token={token}"))
+                    .header("host", "192.168.1.20:4000")
+                    .body(axum::body::Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 200);
+        let set_cookie = resp
+            .headers()
+            .get("set-cookie")
+            .expect("valid ?token= must set the gate cookie")
+            .to_str()
+            .unwrap()
+            .to_string();
+        assert!(set_cookie.starts_with(&format!("pledge_token={token};")));
+        assert!(set_cookie.contains("HttpOnly"));
+        assert!(set_cookie.contains("SameSite=Strict"));
+        assert!(set_cookie.contains("Path=/"));
+
+        // The follow-up asset request carries only the cookie → through.
+        let cookie_pair = set_cookie.split(';').next().unwrap().to_string();
+        let resp = app
+            .clone()
+            .oneshot(
+                axum::http::Request::get("/")
+                    .header("host", "192.168.1.20:4000")
+                    .header("cookie", cookie_pair)
+                    .body(axum::body::Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 200);
+
+        // A wrong query token next to a valid header issues no cookie.
+        let resp = app
+            .clone()
+            .oneshot(
+                axum::http::Request::get("/?token=wrong")
+                    .header("host", "localhost:4000")
+                    .header("x-pledge-token", token.as_str())
+                    .body(axum::body::Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 200);
+        assert!(resp.headers().get("set-cookie").is_none());
+
+        // Names are still refused (rebinding), even on a wildcard bind.
+        let resp = app
+            .oneshot(
+                axum::http::Request::get(format!("/?token={token}"))
+                    .header("host", "rebind.example:4000")
+                    .body(axum::body::Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 403);
+    }
+
+    #[tokio::test]
+    async fn serve_gate_specific_bind_refuses_other_ip_hosts() {
+        use tower::ServiceExt;
+        let (app, token) = apply_serve_gate(gated_app(), "192.168.1.20", None);
+        let resp = app
+            .oneshot(
+                axum::http::Request::get(format!("/?token={}", token.unwrap()))
+                    .header("host", "10.0.0.9:4000")
+                    .body(axum::body::Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 403);
     }
 }

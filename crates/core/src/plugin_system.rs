@@ -358,13 +358,15 @@ impl ResourceUsage {
         path: &Path,
         limits: &SandboxLimits,
     ) -> Result<(), SandboxError> {
-        let allowed = limits.allowed_paths.iter().any(|allowed| {
-            path.starts_with(allowed)
-                || path
-                    .to_string_lossy()
-                    .as_ref()
-                    .contains(&allowed.to_string_lossy().as_ref().to_string())
-        });
+        // Compare absolute, lexically normalized paths component-wise: a
+        // plain `starts_with` let `./src/../../etc/passwd` through, and the
+        // old substring test let any path that merely *contained* an allowed
+        // one (`/tmp/x/src/...`) through.
+        let target = sandbox_normalize(path);
+        let allowed = limits
+            .allowed_paths
+            .iter()
+            .any(|allowed| target.starts_with(sandbox_normalize(allowed)));
         if !allowed {
             Err(SandboxError::PathAccessDenied {
                 path: path.to_path_buf(),
@@ -400,6 +402,44 @@ pub enum SandboxError {
     StackDepthExceeded { depth: usize, limit: usize },
 }
 
+/// Absolute (against the cwd) path with `.`/`..` resolved lexically, plus
+/// symlinks resolved when the path (or an ancestor) exists — so neither `..`
+/// segments nor a symlink inside an allowed dir can escape it.
+fn sandbox_normalize(path: &Path) -> PathBuf {
+    let abs = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
+    let mut out = PathBuf::new();
+    for comp in abs.components() {
+        match comp {
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                out.pop();
+            }
+            other => out.push(other.as_os_str()),
+        }
+    }
+    // Canonicalize the longest existing prefix, then re-append the rest.
+    let mut existing = out.clone();
+    let mut rest: Vec<std::ffi::OsString> = Vec::new();
+    while !existing.exists() {
+        match existing.file_name() {
+            Some(name) => {
+                rest.push(name.to_os_string());
+                existing.pop();
+            }
+            None => return out,
+        }
+    }
+    match existing.canonicalize() {
+        Ok(mut real) => {
+            for name in rest.into_iter().rev() {
+                real.push(name);
+            }
+            real
+        }
+        Err(_) => out,
+    }
+}
+
 /// Sandboxed filesystem access wrapper
 pub struct SandboxedFs {
     usage: Arc<std::sync::Mutex<ResourceUsage>>,
@@ -415,12 +455,14 @@ impl SandboxedFs {
     }
 
     pub fn read(&self, path: &Path) -> Result<Vec<u8>, SandboxError> {
-        let usage = self
+        let mut usage = self
             .usage
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         usage.check_path_access(path, &self.limits)?;
         usage.check_fs_read(&self.limits)?;
+        // Count the access, or `max_fs_reads` never takes effect.
+        usage.fs_reads += 1;
         drop(usage);
 
         std::fs::read(path).map_err(|_e| SandboxError::PathAccessDenied {
@@ -429,12 +471,13 @@ impl SandboxedFs {
     }
 
     pub fn write(&self, path: &Path, data: &[u8]) -> Result<(), SandboxError> {
-        let usage = self
+        let mut usage = self
             .usage
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         usage.check_path_access(path, &self.limits)?;
         usage.check_fs_write(&self.limits)?;
+        usage.fs_writes += 1;
         drop(usage);
 
         std::fs::write(path, data).map_err(|_e| SandboxError::PathAccessDenied {
@@ -811,6 +854,60 @@ mod tests {
         );
     }
 
+    /// BUGS-2026-12-17 (left out): `..` must not escape an allowed dir, a
+    /// path merely containing an allowed one is not inside it, and the
+    /// read/write limits are enforced because accesses are counted.
+    #[test]
+    fn sandboxed_fs_blocks_dotdot_escape_and_counts_accesses() {
+        let tmp = std::env::temp_dir().join(format!("pp-sandbox-{}", std::process::id()));
+        let allowed = tmp.join("src");
+        std::fs::create_dir_all(&allowed).unwrap();
+        std::fs::write(tmp.join("secret.txt"), "s").unwrap();
+        std::fs::write(allowed.join("a.txt"), "a").unwrap();
+        let limits = SandboxLimits {
+            allowed_paths: vec![allowed.clone()],
+            max_fs_reads: 2,
+            max_fs_writes: 1,
+            ..Default::default()
+        };
+        let usage = ResourceUsage::new();
+        assert!(
+            usage
+                .check_path_access(&allowed.join("../secret.txt"), &limits)
+                .is_err()
+        );
+        // Old substring test: any path containing "src" passed for "src".
+        let relative = SandboxLimits {
+            allowed_paths: vec![PathBuf::from("src")],
+            ..Default::default()
+        };
+        assert!(
+            usage
+                .check_path_access(&allowed.join("a.txt"), &relative)
+                .is_err()
+        );
+        assert!(
+            usage
+                .check_path_access(&allowed.join("./a.txt"), &limits)
+                .is_ok()
+        );
+
+        let fs = SandboxedFs::new(limits);
+        assert!(fs.read(&allowed.join("../secret.txt")).is_err());
+        assert!(fs.read(&allowed.join("a.txt")).is_ok());
+        assert!(fs.read(&allowed.join("a.txt")).is_ok());
+        assert!(matches!(
+            fs.read(&allowed.join("a.txt")),
+            Err(SandboxError::FsReadLimitExceeded { .. })
+        ));
+        assert!(fs.write(&allowed.join("b.txt"), b"b").is_ok());
+        assert!(matches!(
+            fs.write(&allowed.join("c.txt"), b"c"),
+            Err(SandboxError::FsWriteLimitExceeded { .. })
+        ));
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
     #[test]
     fn test_dependency_resolver() {
         let resolver = PluginDependencyResolver::new();
@@ -1144,16 +1241,47 @@ impl PluginSigningVerifier {
         self.revoked_keys.len()
     }
 
-    /// Verify a plugin signature.
+    /// Verify a plugin signature over the bare blake3 hash (the legacy
+    /// format-1 message).
     ///
+    /// This covers only the plugin bytes, not the capabilities or WASI
+    /// policy a sidecar grants. Plugin hosts must use
+    /// [`Self::verify_sidecar`], which checks the signature over the whole
+    /// signed sidecar content.
+    pub fn verify(&self, sig: &PluginSignature) -> bool {
+        self.verify_message(sig, sig.wasm_hash.as_bytes())
+    }
+
+    /// Verify a sidecar's signature over everything the sidecar grants
+    /// (BUGS-2026-12-17 pledgepack #4): format 2 signs
+    /// [`PluginTrustSidecar::signed_message`] (hash, capabilities, WASM
+    /// policy, name, version, identity). A legacy format-1 signature covers
+    /// only the hash, so it is accepted only while the sidecar grants
+    /// nothing: no capabilities and the default WASM policy. Anything else
+    /// must be re-signed.
+    pub fn verify_sidecar(&self, sidecar: &PluginTrustSidecar) -> Result<(), String> {
+        if sidecar.format_version == SIDECAR_FORMAT_VERSION_LEGACY && sidecar.grants_anything() {
+            return Err(format!(
+                "sidecar format_version {SIDECAR_FORMAT_VERSION_LEGACY} signs only the plugin hash, \
+                 not the capabilities or WASI policy it declares; re-sign the plugin with \
+                 `pledgepack plugin sign` (format_version {SIDECAR_FORMAT_VERSION})"
+            ));
+        }
+        if self.verify_message(&sidecar.signature, &sidecar.signed_message()) {
+            Ok(())
+        } else {
+            Err("signature does not match the sidecar contents or the signer is not trusted".into())
+        }
+    }
+
     /// Checks that the signer is a trusted identity/key pair, then
-    /// cryptographically verifies the Ed25519 signature over the plugin's
-    /// blake3 WASM hash — mirroring the real (not stubbed) verification in
+    /// cryptographically verifies the Ed25519 signature over `message` —
+    /// mirroring the real (not stubbed) verification in
     /// `pledgepack_cache::advanced::verify_cache_entry`. Any failure to
     /// trust, decode, or verify returns `false`; nothing here panics on
     /// malformed input, since `sig` comes from a plugin manifest an attacker
     /// could control.
-    pub fn verify(&self, sig: &PluginSignature) -> bool {
+    fn verify_message(&self, sig: &PluginSignature, message: &[u8]) -> bool {
         // Decode the claimed key FIRST and compare raw bytes: comparing the
         // hex strings with `==` was both variable-time (early exit at the
         // first differing character) and case-sensitive (a trusted key
@@ -1198,9 +1326,7 @@ impl PluginSigningVerifier {
         // `verify_strict` (not `verify`): also rejects small-order public
         // keys and non-canonical signatures, closing the signature
         // malleability / "weak key verifies anything" cases of plain verify.
-        verifying_key
-            .verify_strict(sig.wasm_hash.as_bytes(), &signature)
-            .is_ok()
+        verifying_key.verify_strict(message, &signature).is_ok()
     }
 
     /// Verify and return a signed plugin signature.
@@ -1362,14 +1488,20 @@ pub struct WasmLimitOverrides {
     pub table_elements: Option<u64>,
 }
 
-/// The only sidecar format this build understands.
-pub const SIDECAR_FORMAT_VERSION: u32 = 1;
-/// The only signature algorithm this build accepts: Ed25519 over the
-/// plugin's lowercase-hex blake3 content hash.
+/// The sidecar format `plugin sign` writes: the Ed25519 signature covers
+/// [`PluginTrustSidecar::signed_message`] (hash + capabilities + WASM policy).
+pub const SIDECAR_FORMAT_VERSION: u32 = 2;
+/// Legacy format (also what a sidecar without `format_version` means): the
+/// signature covers only the hash. Still accepted for sidecars that grant
+/// no capabilities and no WASM policy; see
+/// [`PluginSigningVerifier::verify_sidecar`].
+pub const SIDECAR_FORMAT_VERSION_LEGACY: u32 = 1;
+/// The only signature algorithm this build accepts: Ed25519 with the
+/// plugin's lowercase-hex blake3 content hash as the content identity.
 pub const SIDECAR_ALGORITHM: &str = "ed25519-blake3";
 
 fn default_sidecar_format_version() -> u32 {
-    SIDECAR_FORMAT_VERSION
+    SIDECAR_FORMAT_VERSION_LEGACY
 }
 
 fn default_sidecar_algorithm() -> String {
@@ -1381,9 +1513,11 @@ impl PluginTrustSidecar {
     /// this verifier implements. Called by both plugin hosts immediately
     /// after parsing, before any signature field is trusted.
     pub fn check_format(&self) -> Result<(), String> {
-        if self.format_version != SIDECAR_FORMAT_VERSION {
+        if self.format_version != SIDECAR_FORMAT_VERSION
+            && self.format_version != SIDECAR_FORMAT_VERSION_LEGACY
+        {
             return Err(format!(
-                "unsupported signature sidecar format_version {} (this verifier only understands {SIDECAR_FORMAT_VERSION})",
+                "unsupported signature sidecar format_version {} (this verifier only understands {SIDECAR_FORMAT_VERSION_LEGACY} and {SIDECAR_FORMAT_VERSION})",
                 self.format_version
             ));
         }
@@ -1394,6 +1528,79 @@ impl PluginTrustSidecar {
             ));
         }
         Ok(())
+    }
+
+    /// Does this sidecar grant anything beyond "these bytes are signed"?
+    /// (Capabilities, WASI preopens or resource-limit overrides.)
+    pub fn grants_anything(&self) -> bool {
+        let l = &self.wasm.limits;
+        !self.capabilities.is_empty()
+            || !self.wasm.preopens.is_empty()
+            || l.fuel_per_call.is_some()
+            || l.lifetime_fuel.is_some()
+            || l.memory_bytes.is_some()
+            || l.table_elements.is_some()
+    }
+
+    /// The bytes the Ed25519 signature covers.
+    ///
+    /// Format 1 (legacy): the lowercase-hex blake3 hash only. Format 2: a
+    /// deterministic, length-prefixed encoding of a domain tag, the format,
+    /// algorithm, hash, plugin name, version, signer identity, the sorted
+    /// and de-duplicated capability strings, the WASI preopens in declared
+    /// order and the four resource-limit overrides. JSON key order,
+    /// whitespace and capability order do not change it; any change to a
+    /// granted permission does.
+    pub fn signed_message(&self) -> Vec<u8> {
+        if self.format_version == SIDECAR_FORMAT_VERSION_LEGACY {
+            return self.signature.wasm_hash.as_bytes().to_vec();
+        }
+        fn field(out: &mut Vec<u8>, b: &[u8]) {
+            out.extend_from_slice(&(b.len() as u64).to_be_bytes());
+            out.extend_from_slice(b);
+        }
+        fn limit(out: &mut Vec<u8>, v: Option<u64>) {
+            match v {
+                None => out.push(0),
+                Some(n) => {
+                    out.push(1);
+                    out.extend_from_slice(&n.to_be_bytes());
+                }
+            }
+        }
+        let sig = &self.signature;
+        let mut out = Vec::new();
+        field(&mut out, b"pledgepack-plugin-sidecar");
+        out.extend_from_slice(&self.format_version.to_be_bytes());
+        field(&mut out, self.algorithm.as_bytes());
+        field(&mut out, sig.wasm_hash.as_bytes());
+        field(&mut out, sig.plugin_name.as_bytes());
+        field(&mut out, sig.version.as_bytes());
+        field(&mut out, sig.signer_identity.as_bytes());
+        // `Custom("fs:read")` and `FileSystemRead` share `as_str` but are
+        // different grants, so custom ones are tagged (builtins have no `=`).
+        let caps: std::collections::BTreeSet<String> = self
+            .capabilities
+            .iter()
+            .map(|c| match c {
+                PluginCapability::Custom(s) => format!("custom={s}"),
+                other => other.as_str().to_string(),
+            })
+            .collect();
+        out.extend_from_slice(&(caps.len() as u64).to_be_bytes());
+        for c in caps {
+            field(&mut out, c.as_bytes());
+        }
+        out.extend_from_slice(&(self.wasm.preopens.len() as u64).to_be_bytes());
+        for p in &self.wasm.preopens {
+            field(&mut out, p.as_bytes());
+        }
+        let l = &self.wasm.limits;
+        limit(&mut out, l.fuel_per_call);
+        limit(&mut out, l.lifetime_fuel);
+        limit(&mut out, l.memory_bytes);
+        limit(&mut out, l.table_elements);
+        out
     }
 }
 

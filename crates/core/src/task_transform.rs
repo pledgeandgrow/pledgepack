@@ -1425,6 +1425,16 @@ fn config_hash(config: &PledgeConfig) -> u64 {
         key.hash(&mut hasher);
         config.define[key].hash(&mut hasher);
     }
+    // BUGS-2026-12-17 pledgepack #24: `.env` values, `env_prefix`, target,
+    // `keep_names` and `strip_legal_comments` all change the output. Reuse
+    // the build cache's fingerprint and, like the dev cache key, the whole
+    // resolved config (minus the dev server's own settings).
+    crate::engine::transform_env_fingerprint(config).hash(&mut hasher);
+    let mut v = serde_json::to_value(config).unwrap_or_default();
+    if let Some(o) = v.as_object_mut() {
+        o.remove("devServer");
+    }
+    v.to_string().hash(&mut hasher);
     hasher.finish()
 }
 
@@ -1487,6 +1497,31 @@ mod tests {
         assert_eq!(id1, id2, "Same inputs → same TaskId");
         assert_ne!(id1, id3, "Different source → different TaskId");
         assert_ne!(id1, id4, "Different kind → different TaskId");
+    }
+
+    #[test]
+    fn config_hash_tracks_env_values_and_transform_options() {
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::write(tmp.path().join(".env"), "PLEDGE_PUBLIC_API=one\n").unwrap();
+        let config = PledgeConfig {
+            root: tmp.path().to_path_buf(),
+            ..Default::default()
+        };
+        let before = config_hash(&config);
+        assert_eq!(before, config_hash(&config));
+        std::fs::write(tmp.path().join(".env"), "PLEDGE_PUBLIC_API=two\n").unwrap();
+        assert_ne!(
+            before,
+            config_hash(&config),
+            ".env change must change the hash"
+        );
+
+        let mut c2 = config.clone();
+        c2.build.strip_legal_comments = !c2.build.strip_legal_comments;
+        assert_ne!(config_hash(&config), config_hash(&c2));
+        let mut c3 = config.clone();
+        c3.env_prefix.push("APP_".to_string());
+        assert_ne!(config_hash(&config), config_hash(&c3));
     }
 
     #[test]

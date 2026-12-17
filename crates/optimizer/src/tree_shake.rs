@@ -88,10 +88,12 @@ fn side_effect_flag(pkg: &serde_json::Value, module_path: &Path, pkg_dir: &Path)
             let set = builder.build().ok()?;
             Some(!set.is_match(&rel))
         }
-        // Field absent on this package.json → keep looking? No — bundler
-        // semantics consult the *nearest* package.json; an absent field
-        // means "unknown", and the caller falls back to AST analysis.
-        _ => Some(false),
+        // Field absent (or not a bool/array) on this package.json → keep
+        // looking? No — bundler semantics consult the *nearest*
+        // package.json; an absent field means "unknown" (`None`), and the
+        // caller falls back to AST analysis. `Some(false)` here used to
+        // force every such module to "has side effects".
+        _ => None,
     }
 }
 
@@ -459,6 +461,34 @@ mod tests {
 
     fn reachable_all(modules: &HashMap<ModuleId, ResolvedModule>) -> HashSet<ModuleId> {
         modules.keys().copied().collect()
+    }
+
+    /// BUGS-2026-12-17 #50: a package.json without `sideEffects` means
+    /// "unknown" (`None`) so the AST analysis decides; declared values still
+    /// win.
+    #[test]
+    fn absent_side_effects_field_is_unknown() {
+        let dir = std::path::Path::new("/pkg");
+        let m = std::path::Path::new("/pkg/index.js");
+        assert_eq!(
+            side_effect_flag(&serde_json::json!({"name": "p"}), m, dir),
+            None
+        );
+        assert_eq!(
+            side_effect_flag(&serde_json::json!({"sideEffects": false}), m, dir),
+            Some(true)
+        );
+        assert_eq!(
+            side_effect_flag(&serde_json::json!({"sideEffects": true}), m, dir),
+            Some(false)
+        );
+        let tmp = std::env::temp_dir().join(format!("pp-se-absent-{}", std::process::id()));
+        std::fs::create_dir_all(&tmp).unwrap();
+        std::fs::write(tmp.join("package.json"), r#"{"name":"p"}"#).unwrap();
+        let mut cache = HashMap::new();
+        let got = package_side_effect_free(&tmp.join("index.js"), &mut cache);
+        let _ = std::fs::remove_dir_all(&tmp);
+        assert_eq!(got, None);
     }
 
     #[test]

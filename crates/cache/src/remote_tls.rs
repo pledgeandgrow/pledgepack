@@ -6,8 +6,10 @@
 //! - `trustedCerts`: PEM files of the only CAs trusted for the endpoint. When
 //!   set, the built-in web PKI roots are not used.
 //! - `spkiPins`: `sha256/<base64>` hashes of SubjectPublicKeyInfo. After the
-//!   normal chain validation, some certificate in the presented chain (leaf
-//!   or intermediate) must match one pin, as in HPKP.
+//!   normal chain validation, some key on a *validated* path (leaf,
+//!   intermediate actually used, or trust anchor) must match one pin, as in
+//!   HPKP. Extra certificates the server sends but the path does not use
+//!   never satisfy a pin.
 
 use std::sync::Arc;
 
@@ -100,6 +102,63 @@ fn parse_pin(pin: &str) -> Result<[u8; 32]> {
 struct PinnedVerifier {
     inner: Arc<WebPkiServerVerifier>,
     pins: Vec<[u8; 32]>,
+    roots: Arc<RootCertStore>,
+    provider: Arc<rustls::crypto::CryptoProvider>,
+}
+
+impl PinnedVerifier {
+    fn pinned(&self, spki: &[u8]) -> bool {
+        let h: [u8; 32] = Sha256::digest(spki).into();
+        self.pins.contains(&h)
+    }
+
+    /// Is there a validated path from `end_entity` to a configured root on
+    /// which some key matches a pin?
+    ///
+    /// rustls' `WebPkiServerVerifier` does not expose the path it validated,
+    /// so the path is built again with `webpki::EndEntityCert::
+    /// verify_for_usage` (same roots, same signature algorithms, same time,
+    /// serverAuth EKU) and the pin is checked in its `verify_path` callback.
+    /// webpki calls that callback for every candidate path it validates and
+    /// keeps searching when it returns an error, so this accepts iff *some*
+    /// fully validated path carries a pinned key. Checking the presented
+    /// `intermediates` list instead would let a rogue-CA leaf pass by
+    /// appending the real (pinned) intermediate as an unused extra cert.
+    fn validated_path_is_pinned(
+        &self,
+        end_entity: &CertificateDer<'_>,
+        intermediates: &[CertificateDer<'_>],
+        now: UnixTime,
+    ) -> bool {
+        if spki_der(end_entity.as_ref()).is_some_and(|s| self.pinned(s)) {
+            // The leaf key itself is pinned; the chain was validated above.
+            return true;
+        }
+        let Ok(ee) = webpki::EndEntityCert::try_from(end_entity) else {
+            return false;
+        };
+        let check = |path: &webpki::VerifiedPath<'_>| -> Result<(), webpki::Error> {
+            let hit = path
+                .intermediate_certificates()
+                .any(|c| self.pinned(c.subject_public_key_info().as_ref()))
+                || self.pinned(webpki::spki_for_anchor(path.anchor()).as_ref());
+            if hit {
+                Ok(())
+            } else {
+                Err(webpki::Error::UnknownIssuer)
+            }
+        };
+        ee.verify_for_usage(
+            self.provider.signature_verification_algorithms.all,
+            &self.roots.roots,
+            intermediates,
+            now,
+            webpki::KeyUsage::server_auth(),
+            None,
+            Some(&check),
+        )
+        .is_ok()
+    }
 }
 
 impl ServerCertVerifier for PinnedVerifier {
@@ -121,14 +180,7 @@ impl ServerCertVerifier for PinnedVerifier {
         if self.pins.is_empty() {
             return Ok(verified);
         }
-        let matches = std::iter::once(end_entity)
-            .chain(intermediates)
-            .filter_map(|c| spki_der(c.as_ref()))
-            .any(|spki| {
-                let h: [u8; 32] = Sha256::digest(spki).into();
-                self.pins.contains(&h)
-            });
-        if matches {
+        if self.validated_path_is_pinned(end_entity, intermediates, now) {
             Ok(verified)
         } else {
             Err(rustls::Error::General(
@@ -196,16 +248,31 @@ pub fn pinned_client_config(
         }
     }
     let provider = Arc::new(rustls::crypto::ring::default_provider());
-    let inner = WebPkiServerVerifier::builder_with_provider(Arc::new(roots), provider.clone())
-        .build()
-        .context("building the remote cache certificate verifier")?;
+    let verifier = pinned_verifier(roots, pins, provider.clone())?;
     let config = rustls::ClientConfig::builder_with_provider(provider)
         .with_safe_default_protocol_versions()
         .context("TLS protocol versions")?
         .dangerous()
-        .with_custom_certificate_verifier(Arc::new(PinnedVerifier { inner, pins }))
+        .with_custom_certificate_verifier(Arc::new(verifier))
         .with_no_client_auth();
     Ok(Some(config))
+}
+
+fn pinned_verifier(
+    roots: RootCertStore,
+    pins: Vec<[u8; 32]>,
+    provider: Arc<rustls::crypto::CryptoProvider>,
+) -> Result<PinnedVerifier> {
+    let roots = Arc::new(roots);
+    let inner = WebPkiServerVerifier::builder_with_provider(roots.clone(), provider.clone())
+        .build()
+        .context("building the remote cache certificate verifier")?;
+    Ok(PinnedVerifier {
+        inner,
+        pins,
+        roots,
+        provider,
+    })
 }
 
 /// The client config for a remote cache with no `trustedCerts` or
@@ -252,6 +319,72 @@ mod tests {
         assert!(pinned_client_config(&[], &["sha256/!!!".into()]).is_err());
         assert!(pinned_client_config(&[], &["sha256/AAAA".into()]).is_err());
         assert!(pinned_client_config(&["/definitely/missing.pem".into()], &[]).is_err());
+    }
+
+    fn ca(cn: &str) -> (rcgen::CertificateParams, rcgen::KeyPair) {
+        let mut p = rcgen::CertificateParams::new(Vec::<String>::new()).unwrap();
+        p.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+        p.distinguished_name
+            .push(rcgen::DnType::CommonName, cn.to_string());
+        (p, rcgen::KeyPair::generate().unwrap())
+    }
+
+    fn pin_of(der: &CertificateDer<'_>) -> [u8; 32] {
+        Sha256::digest(spki_der(der.as_ref()).unwrap()).into()
+    }
+
+    /// BUGS-2026-12-17 pledgepack #3: a rogue-CA leaf plus the real (pinned)
+    /// intermediate sent as an unused extra certificate must not pass.
+    #[test]
+    fn pin_is_checked_against_the_validated_path_only() {
+        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let name = ServerName::try_from("localhost").unwrap();
+        let now = UnixTime::now();
+
+        // Rogue root (trusted) issues the leaf directly.
+        let (rp, rk) = ca("rogue root");
+        let rogue = rcgen::CertifiedIssuer::self_signed(rp, rk).unwrap();
+        let leaf_key = rcgen::KeyPair::generate().unwrap();
+        let leaf = rcgen::CertificateParams::new(vec!["localhost".into()])
+            .unwrap()
+            .signed_by(&leaf_key, &rogue)
+            .unwrap();
+        // The real intermediate, from a root that is not trusted here.
+        let (op, ok) = ca("real root");
+        let other = rcgen::CertifiedIssuer::self_signed(op, ok).unwrap();
+        let (ip, ik) = ca("real intermediate");
+        let inter = rcgen::CertifiedIssuer::signed_by(ip, ik, &other).unwrap();
+
+        let mut roots = RootCertStore::empty();
+        roots.add(rogue.der().clone()).unwrap();
+        let v =
+            pinned_verifier(roots.clone(), vec![pin_of(inter.der())], provider.clone()).unwrap();
+        let err = v.verify_server_cert(leaf.der(), &[inter.der().clone()], &name, &[], now);
+        assert!(
+            err.is_err(),
+            "unused pinned intermediate must not satisfy the pin"
+        );
+
+        // Pinning a key that is on the validated path (the anchor) passes.
+        let v = pinned_verifier(roots, vec![pin_of(rogue.der())], provider.clone()).unwrap();
+        assert!(
+            v.verify_server_cert(leaf.der(), &[inter.der().clone()], &name, &[], now)
+                .is_ok()
+        );
+
+        // A pinned intermediate that the path really uses passes.
+        let leaf2_key = rcgen::KeyPair::generate().unwrap();
+        let leaf2 = rcgen::CertificateParams::new(vec!["localhost".into()])
+            .unwrap()
+            .signed_by(&leaf2_key, &inter)
+            .unwrap();
+        let mut roots = RootCertStore::empty();
+        roots.add(other.der().clone()).unwrap();
+        let v = pinned_verifier(roots, vec![pin_of(inter.der())], provider).unwrap();
+        assert!(
+            v.verify_server_cert(leaf2.der(), &[inter.der().clone()], &name, &[], now)
+                .is_ok()
+        );
     }
 
     #[test]

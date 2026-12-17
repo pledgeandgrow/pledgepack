@@ -28,9 +28,30 @@ const SECRET_NAME_PARTS: &[&str] = &[
     "ACCESS_KEY",
 ];
 
+/// The environment as UTF-8 pairs without panicking: `std::env::vars()`
+/// panics on a non-UTF-8 name or value (common on Unix, possible on
+/// Windows), which inside the crash hook meant an abort. Lossy conversion
+/// keeps every variable; a secret's UTF-8 bytes still match log output.
+pub(crate) fn env_pairs_lossy() -> Vec<(String, String)> {
+    lossy_pairs(std::env::vars_os())
+}
+
+fn lossy_pairs(
+    vars: impl Iterator<Item = (std::ffi::OsString, std::ffi::OsString)>,
+) -> Vec<(String, String)> {
+    vars.map(|(k, v)| {
+        (
+            k.to_string_lossy().into_owned(),
+            v.to_string_lossy().into_owned(),
+        )
+    })
+    .collect()
+}
+
 /// Values of credential-named env vars, ≥ MIN_SECRET_LEN, collected once.
 static SECRET_VALUES: LazyLock<Arc<Vec<String>>> = LazyLock::new(|| {
-    let mut v: Vec<String> = std::env::vars()
+    let mut v: Vec<String> = env_pairs_lossy()
+        .into_iter()
         .filter(|(name, value)| {
             value.len() >= MIN_SECRET_LEN
                 && SECRET_NAME_PARTS
@@ -118,6 +139,35 @@ pub fn redact_known_secrets(text: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// BUGS-2026-12-17 #20: a non-UTF-8 env value must not panic the
+    /// collector (`std::env::vars()` does), it is converted lossily.
+    #[test]
+    fn non_utf8_env_value_is_converted_not_panicked_on() {
+        #[cfg(unix)]
+        let bad = {
+            use std::os::unix::ffi::OsStringExt;
+            std::ffi::OsString::from_vec(vec![b'a', 0xff, b'b'])
+        };
+        #[cfg(windows)]
+        let bad = {
+            use std::os::windows::ffi::OsStringExt;
+            std::ffi::OsString::from_wide(&[0x61, 0xD800, 0x62])
+        };
+        assert!(bad.to_str().is_none());
+        let pairs = lossy_pairs(
+            vec![
+                ("API_TOKEN".into(), bad),
+                ("OK".into(), std::ffi::OsString::from("fine")),
+            ]
+            .into_iter(),
+        );
+        assert_eq!(pairs.len(), 2);
+        assert_eq!(pairs[0].1, "a\u{FFFD}b");
+        assert_eq!(pairs[1], ("OK".to_string(), "fine".to_string()));
+        // The real environment collector never panics either.
+        let _ = env_pairs_lossy();
+    }
 
     /// Goal 15: a credential value embedded in log output is masked —
     /// every occurrence, on the same line — while unrelated text passes

@@ -172,11 +172,12 @@ pub fn env_example(config: &PledgeConfig) -> Result<()> {
     Ok(())
 }
 
-/// `pledgepack hooks install` — write `.git/hooks/pre-commit` that runs
-/// `pledgepack hooks run` over the staged diff (goal 12).
+/// `pledgepack hooks install` — write a `pre-commit` hook that runs
+/// `pledgepack hooks run` over the staged diff (goal 12). The hook goes in
+/// the directory git actually runs hooks from (`core.hooksPath`, e.g.
+/// husky's `.husky`, and the common dir for linked worktrees).
 pub fn hooks_install(root: &Path) -> Result<()> {
-    let git_dir = find_git_dir(root)?;
-    let hooks_dir = git_dir.join("hooks");
+    let hooks_dir = find_hooks_dir(root)?;
     std::fs::create_dir_all(&hooks_dir)?;
     let hook = hooks_dir.join("pre-commit");
     let script = "#!/bin/sh\n# Installed by `pledgepack hooks install` — scans the staged diff\n# for credential patterns and non-public env values.\npledgepack hooks run || exit 1\n";
@@ -285,9 +286,12 @@ pub fn hooks_run(root: &Path, config: &PledgeConfig) -> Result<()> {
     anyhow::bail!("commit blocked by secret scan — fix or use git commit --no-verify to bypass");
 }
 
-fn find_git_dir(root: &Path) -> Result<PathBuf> {
+/// `git rev-parse --git-path hooks` — honours `core.hooksPath` and linked
+/// worktrees, unlike `<git-dir>/hooks`. A relative answer is relative to
+/// `root` (the command's cwd).
+fn find_hooks_dir(root: &Path) -> Result<PathBuf> {
     let out = std::process::Command::new("git")
-        .args(["rev-parse", "--git-dir"])
+        .args(["rev-parse", "--git-path", "hooks"])
         .current_dir(root)
         .output()?;
     if !out.status.success() {
@@ -385,5 +389,24 @@ mod tests {
         git(root, &["add", "leak.js"]);
         let err = hooks_run(root, &test_config(root)).unwrap_err().to_string();
         assert!(err.contains("secret"), "{err}");
+    }
+
+    /// BUGS-2026-12-17 #19: with `core.hooksPath` set (husky), the hook must
+    /// land where git runs hooks, not in the ignored `.git/hooks`.
+    #[test]
+    fn hooks_install_honours_core_hooks_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        git(root, &["init", "-q"]);
+        git(root, &["config", "core.hooksPath", ".husky"]);
+        std::fs::create_dir_all(root.join("pkg")).unwrap();
+        hooks_install(&root.join("pkg")).unwrap();
+        let hook = root.join(".husky").join("pre-commit");
+        assert!(
+            std::fs::read_to_string(&hook)
+                .unwrap()
+                .contains("pledgepack hooks run")
+        );
+        assert!(!root.join(".git/hooks/pre-commit").exists());
     }
 }

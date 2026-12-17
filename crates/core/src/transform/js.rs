@@ -228,6 +228,14 @@ pub(super) fn transform_js(
         }
     })?;
     let source = rewritten.as_deref().unwrap_or(source);
+    // CSS-in-JS extraction rewrites the *source* before the real parse so
+    // TS stripping, env inlining and Fast Refresh still run on its result.
+    let css_in_js = crate::css_in_js::extract_css_in_js(source, file_path);
+    let source = css_in_js.as_ref().map_or(source, |e| e.code.as_str());
+    let extracted_css = css_in_js
+        .as_ref()
+        .filter(|e| !e.css.is_empty())
+        .map(|e| e.css.clone());
     let allocator = Allocator::default();
     let path = Path::new(file_path);
 
@@ -475,18 +483,6 @@ pub(super) fn transform_js(
     {
         code = utils::transform_worker_imports(&code, file_path, &config.root);
     }
-
-    let extracted_css =
-        if let Some(extraction) = crate::css_in_js::extract_css_in_js(source, file_path) {
-            code = extraction.code;
-            if extraction.css.is_empty() {
-                None
-            } else {
-                Some(extraction.css)
-            }
-        } else {
-            None
-        };
 
     let source_map = if config.source_maps {
         let mode = &config.build.source_map_mode;
@@ -799,4 +795,32 @@ fn detect_dynamic_imports_ast(source: &str) -> Option<Vec<String>> {
     };
     collector.visit_program(&program);
     Some(collector.imports)
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::config::PledgeConfig;
+    use crate::module::ModuleKind;
+
+    #[test]
+    fn css_in_js_extraction_keeps_ts_stripping() {
+        // BUGS-2026-12-17 pledgepack #21: extraction used to replace the
+        // Oxc output with the rewritten raw source, keeping TS types.
+        let src = "import styled from 'styled-components';\n\
+                   const n: number = 1;\n\
+                   export const Box = styled.div`color: red;`;\n\
+                   export function f(x: string): string { return x + n; }\n";
+        let out = super::transform_js(
+            src,
+            ModuleKind::Tsx,
+            "/app/src/Box.tsx",
+            true,
+            &PledgeConfig::default(),
+        )
+        .unwrap();
+        assert!(!out.code.contains(": number"), "{}", out.code);
+        assert!(!out.code.contains(": string"), "{}", out.code);
+        let css = out.extracted_css.expect("extracted css");
+        assert!(css.contains("color: red"), "{css}");
+    }
 }

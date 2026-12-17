@@ -120,7 +120,7 @@ pub const RUNTIME_PRELUDE: &str = concat!(
     "  if(!f){if(typeof require===\"function\")return require(id);\n",
     "    throw new Error(\"[pledgepack] cannot find module: \"+id)}\n",
     "  var m={id:id,exports:{}};P.c[id]=m;\n",
-    "  var r=f.call(m.exports,m,m.exports,P.req);if(r&&r.then)m.p=r;\n",
+    "  try{var r=f.call(m.exports,m,m.exports,P.req)}catch(e){delete P.c[id];throw e}if(r&&r.then)m.p=r;\n",
     "  return m.exports\n",
     "};\n",
     "P.reqa=function(i){var e=P.req(i),c=P.c[i];return c&&c.p?c.p.then(function(){return e}):e};\n",
@@ -176,7 +176,7 @@ pub const RUNTIME_PRELUDE_V3: &str = concat!(
     "  if(!f){if(typeof require===\"function\")return require(id);\n",
     "    throw new Error(\"[pledgepack] cannot find module: \"+id)}\n",
     "  var m={id:id,exports:{}};P.c[id]=m;\n",
-    "  var r=f.call(m.exports,m,m.exports,P.req);if(r&&r.then)m.p=r;\n",
+    "  try{var r=f.call(m.exports,m,m.exports,P.req)}catch(e){delete P.c[id];throw e}if(r&&r.then)m.p=r;\n",
     "  return m.exports\n",
     "};\n",
     "P.reqa=function(i){var e=P.req(i),c=P.c[i];return c&&c.p?c.p.then(function(){return e}):e};\n",
@@ -912,6 +912,28 @@ pub struct LowerOptions<'o> {
     /// Module keys whose evaluation is asynchronous (top-level `await`, or
     /// a static import of such a module). Importing one awaits it.
     pub async_keys: Option<&'o std::collections::HashSet<String>>,
+    /// The `import.meta.env` object literal of this build (see
+    /// [`meta_env_object`]); `None` means production with `BASE_URL` `/`.
+    pub meta_env: Option<&'o str>,
+}
+
+/// The `import.meta.env` object a lowered module sees (BUGS-2026-12-17
+/// pledgepack #28): `MODE`/`DEV`/`PROD` follow the build mode and
+/// `BASE_URL` the `base` option. `SSR` comes first and is `false`; server
+/// chunks flip it to `true` (see `SERVER_META_PREFIX` in the engine).
+pub fn meta_env_object(production: bool, base: &str) -> String {
+    let mode = if production {
+        "production"
+    } else {
+        "development"
+    };
+    format!(
+        "{{SSR:!1,MODE:{},DEV:{},PROD:{},BASE_URL:{}}}",
+        js_str(mode),
+        if production { "!1" } else { "!0" },
+        if production { "!0" } else { "!1" },
+        js_str(base)
+    )
 }
 
 /// [`lower_module`] with [`LowerOptions`].
@@ -1439,11 +1461,19 @@ where
     // `import.meta.url`: the page (or worker) URL in a browser, so
     // `new URL("/src/x.js", import.meta.url)` has a valid same-origin base
     // (goal 162); server chunks replace it with their own module URL.
-    // Written only when the module reads `import.meta`: most never do, and
-    // the object cost every record ~115 bytes.
     prologue.push('\n');
     if uses_meta {
-        prologue.push_str("var __pp_meta={url:typeof location<\"u\"?location.href:\"\",env:{MODE:\"production\",DEV:!1,PROD:!0,SSR:!1,BASE_URL:\"/\"}};\n");
+        let default_env;
+        let env = match opts.meta_env {
+            Some(e) => e,
+            None => {
+                default_env = meta_env_object(true, "/");
+                &default_env
+            }
+        };
+        prologue.push_str("var __pp_meta={url:typeof location<\"u\"?location.href:\"\",env:");
+        prologue.push_str(env);
+        prologue.push_str("};\n");
     }
     if is_esm {
         // `__pp.E` marks the exports as ES module (`__esModule`, for CommonJS
@@ -2132,6 +2162,72 @@ mod tests {
         ] {
             let body = wrap_module("m", &lower(src).body, false);
             assert!(chunk_syntax_errors(&body, "m.js").is_empty(), "{body}");
+        }
+    }
+
+    /// BUGS-2026-12-17 pledgepack #28: `import.meta.env` follows the build
+    /// mode and `base` instead of hard-coded production values.
+    #[test]
+    fn import_meta_env_follows_mode_and_base() {
+        let env = meta_env_object(false, "/app/");
+        let l = lower_module_with(
+            "export const b = import.meta.env.BASE_URL;",
+            |spec| SpecResolution::Module(spec.to_string()),
+            |_, _| true,
+            None,
+            &LowerOptions {
+                meta_env: Some(&env),
+                ..Default::default()
+            },
+        );
+        assert!(l.body.contains(r#"BASE_URL:"/app/""#), "{}", l.body);
+        assert!(
+            l.body.contains(r#"MODE:"development",DEV:!0,PROD:!1"#),
+            "{}",
+            l.body
+        );
+        // Default stays production at `/`, with SSR first so server chunks
+        // can flip it.
+        let d = lower("export const m = import.meta.env;");
+        assert!(
+            d.body
+                .contains(r#"env:{SSR:!1,MODE:"production",DEV:!1,PROD:!0,BASE_URL:"/"}"#),
+            "{}",
+            d.body
+        );
+    }
+
+    /// BUGS-2026-12-17 pledgepack #29: a module whose factory throws is not
+    /// left half-initialised in the cache; the next require re-runs it.
+    #[test]
+    fn module_factory_throw_is_not_cached() {
+        for runtime in [
+            RUNTIME_PRELUDE.to_string(),
+            runtime_prelude_v3(false, false),
+        ] {
+            assert!(
+                runtime.contains("catch(e){delete P.c[id];throw e}"),
+                "{runtime}"
+            );
+            let dir = tempfile::tempdir().unwrap();
+            let script = format!(
+                "{runtime}var n=0;__pp.def(\"m\",function(module,exports){{exports.early=1;if(++n===1)throw new Error(\"boom\");exports.late=2}});\n\
+                 try{{__pp.req(\"m\")}}catch(e){{}}\nconsole.log(JSON.stringify(__pp.req(\"m\")));\n"
+            );
+            std::fs::write(dir.path().join("t.js"), script).unwrap();
+            let Ok(o) = std::process::Command::new("node")
+                .arg("t.js")
+                .current_dir(dir.path())
+                .output()
+            else {
+                eprintln!("node not installed; skipping the run");
+                return;
+            };
+            assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+            assert_eq!(
+                String::from_utf8_lossy(&o.stdout).trim(),
+                r#"{"early":1,"late":2}"#
+            );
         }
     }
 

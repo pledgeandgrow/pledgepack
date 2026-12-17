@@ -532,7 +532,12 @@ pub fn process_css(
     // handles full source map generation separately).
     if config.source_map {
         let source_map = generate_postcss_source_map(file_path);
-        let encoded = base64_url_safe_encode(&source_map);
+        // Standard base64: a `;base64,` data URI is not URL-safe base64, and
+        // browsers ignored the map (BUGS-2026-12-17 pledgepack #37).
+        let encoded = {
+            use base64::Engine;
+            base64::engine::general_purpose::STANDARD.encode(source_map.as_bytes())
+        };
         result.push_str(&format!(
             "\n/*# sourceMappingURL=data:application/json;charset=utf-8;base64,{} */\n",
             encoded
@@ -553,31 +558,6 @@ fn generate_postcss_source_map(file_path: &str) -> String {
         "names": [],
     });
     source_map.to_string()
-}
-
-/// Base64-encode a string using the URL-safe alphabet (no padding) for
-/// embedding in a data URI.
-fn base64_url_safe_encode(input: &str) -> String {
-    const ALPHABET: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
-    let bytes = input.as_bytes();
-    let mut result = String::new();
-    let mut i = 0;
-    while i < bytes.len() {
-        let b0 = bytes[i];
-        let b1 = if i + 1 < bytes.len() { bytes[i + 1] } else { 0 };
-        let b2 = if i + 2 < bytes.len() { bytes[i + 2] } else { 0 };
-
-        result.push(ALPHABET[(b0 >> 2) as usize] as char);
-        result.push(ALPHABET[((b0 & 0x03) << 4 | b1 >> 4) as usize] as char);
-        if i + 1 < bytes.len() {
-            result.push(ALPHABET[((b1 & 0x0f) << 2 | b2 >> 6) as usize] as char);
-        }
-        if i + 2 < bytes.len() {
-            result.push(ALPHABET[(b2 & 0x3f) as usize] as char);
-        }
-        i += 3;
-    }
-    result
 }
 
 /// Run Tailwind: scan content files, expand @tailwind directives, process @apply
@@ -609,23 +589,104 @@ fn scan_tailwind_content_with_config(
     config: &TailwindConfig,
 ) -> std::collections::HashSet<String> {
     let mut classes = std::collections::HashSet::new();
-    for content_path in config.content_paths(root) {
-        if content_path.is_dir() {
-            scan_dir_for_classes(&content_path, &mut classes);
-        } else if content_path.is_file() {
-            if let Ok(content) = std::fs::read_to_string(&content_path) {
-                extract_class_names(&content, &mut classes);
+    let patterns: Vec<String> = if config.content.is_empty() {
+        vec!["src/**/*.{html,js,ts,jsx,tsx,vue,svelte}".to_string()]
+    } else {
+        config.content.clone()
+    };
+    // `!pattern` entries exclude, matched against the root-relative path.
+    let mut excludes = globset::GlobSetBuilder::new();
+    for p in patterns.iter().filter_map(|p| p.strip_prefix('!')) {
+        if let Ok(g) = content_glob(p) {
+            excludes.add(g);
+        }
+    }
+    let excludes = excludes
+        .build()
+        .unwrap_or_else(|_| globset::GlobSet::empty());
+    for pattern in patterns.iter().filter(|p| !p.starts_with('!')) {
+        for file in expand_content_glob(root, pattern) {
+            let rel = file.strip_prefix(root).unwrap_or(&file);
+            if excludes.is_match(crate::normalize_path(rel)) {
+                continue;
             }
-        } else {
-            // Handle glob patterns — try scanning parent directory
-            if let Some(parent) = content_path.parent()
-                && parent.is_dir()
-            {
-                scan_dir_for_classes(parent, &mut classes);
+            if let Ok(content) = std::fs::read_to_string(&file) {
+                extract_class_names(&content, &mut classes);
             }
         }
     }
     classes
+}
+
+fn content_glob(pattern: &str) -> Result<globset::Glob, globset::Error> {
+    globset::GlobBuilder::new(pattern.trim_start_matches("./"))
+        .literal_separator(true)
+        .build()
+}
+
+/// Expand one Tailwind `content` entry (relative to the config's directory,
+/// the project root) into files. BUGS-2026-12-17 pledgepack #26: globs were
+/// joined onto the root as literal paths and never matched anything, so no
+/// utilities were generated. Plain files and directories still work.
+fn expand_content_glob(root: &Path, pattern: &str) -> Vec<PathBuf> {
+    let pattern = pattern.trim_start_matches("./");
+    let parts: Vec<&str> = pattern.split('/').collect();
+    let Some(wildcard) = parts.iter().position(|p| p.contains(['*', '?', '{', '['])) else {
+        let p = root.join(pattern);
+        if p.is_file() {
+            return vec![p];
+        }
+        let mut out = Vec::new();
+        if p.is_dir() {
+            collect_files(&p, &mut out);
+            out.retain(|f| {
+                matches!(
+                    f.extension().and_then(|e| e.to_str()).unwrap_or(""),
+                    "html" | "js" | "ts" | "jsx" | "tsx" | "vue" | "svelte" | "astro"
+                )
+            });
+        }
+        return out;
+    };
+    let base = parts[..wildcard]
+        .iter()
+        .fold(root.to_path_buf(), |b, seg| b.join(seg));
+    let Ok(glob) = content_glob(&parts[wildcard..].join("/")) else {
+        return Vec::new();
+    };
+    let matcher = glob.compile_matcher();
+    let mut files = Vec::new();
+    if base.is_dir() {
+        collect_files(&base, &mut files);
+    }
+    files.retain(|f| {
+        f.strip_prefix(&base)
+            .is_ok_and(|rel| matcher.is_match(crate::normalize_path(rel)))
+    });
+    files
+}
+
+/// All files under `dir`, skipping `node_modules`, dot-directories and links.
+fn collect_files(dir: &Path, out: &mut Vec<PathBuf>) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let Ok(ft) = entry.file_type() else {
+            continue;
+        };
+        let path = entry.path();
+        if ft.is_dir() {
+            let name = entry.file_name();
+            let name = name.to_string_lossy();
+            if name == "node_modules" || name.starts_with('.') {
+                continue;
+            }
+            collect_files(&path, out);
+        } else if ft.is_file() {
+            out.push(path);
+        }
+    }
 }
 
 /// Scan project source files for Tailwind class names
@@ -806,6 +867,7 @@ fn run_cssnano(css: &str) -> String {
 /// External URLs (http/https) and imports with media queries that cannot be
 /// resolved locally are kept as-is so the browser handles them.
 fn inline_imports(css: &str, file_path: &str, root: &Path) -> String {
+    let css = &split_import_statements(css);
     let mut result = String::new();
     let file_dir = Path::new(file_path).parent().unwrap_or(root);
     let canonical_root = std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
@@ -904,6 +966,7 @@ fn bundle_rec(
     if !css.contains("@import") || stack.len() > 32 {
         return css.to_string();
     }
+    let css = &split_import_statements(css);
     let dir = file.parent().unwrap_or(root);
     let mut out = String::with_capacity(css.len());
     for line in css.split_inclusive('\n') {
@@ -959,6 +1022,63 @@ fn bundle_rec(
             out.push_str(&format!("@media {media} {{\n{inner}\n}}"));
         }
         out.push('\n');
+    }
+    out
+}
+
+/// Put every `@import …;` statement on a line of its own (BUGS-2026-12-17
+/// pledgepack #36): in `@import "a.css";body{…}` the rule after the `;`
+/// used to be read as the import's media query and lost. The `;` that ends
+/// the statement is found outside quotes and parentheses.
+fn split_import_statements(css: &str) -> String {
+    if !css.contains("@import") {
+        return css.to_string();
+    }
+    let mut out = String::with_capacity(css.len() + 8);
+    for line in css.split_inclusive('\n') {
+        let mut rest = line;
+        loop {
+            let t = rest.trim_start();
+            if !t.starts_with("@import") {
+                out.push_str(rest);
+                break;
+            }
+            let lead = rest.len() - t.len();
+            let bytes = t.as_bytes();
+            let (mut i, mut depth, mut quote) = (0, 0usize, None::<u8>);
+            let mut end = None;
+            while i < bytes.len() {
+                let c = bytes[i];
+                match quote {
+                    Some(_) if c == b'\\' => i += 1,
+                    Some(q) if c == q => quote = None,
+                    Some(_) => {}
+                    None => match c {
+                        b'"' | b'\'' => quote = Some(c),
+                        b'(' => depth += 1,
+                        b')' => depth = depth.saturating_sub(1),
+                        b';' if depth == 0 => {
+                            end = Some(i);
+                            break;
+                        }
+                        _ => {}
+                    },
+                }
+                i += 1;
+            }
+            let Some(end) = end else {
+                out.push_str(rest);
+                break;
+            };
+            let after = &t[end + 1..];
+            if after.trim().is_empty() {
+                out.push_str(rest);
+                break;
+            }
+            out.push_str(&rest[..lead + end + 1]);
+            out.push('\n');
+            rest = after;
+        }
     }
     out
 }
@@ -1500,6 +1620,103 @@ fn extract_plugin_name(line: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// BUGS-2026-12-17 pledgepack #36: a rule on the same line as an
+    /// `@import` is kept, not read as a media query.
+    #[test]
+    fn import_followed_by_rule_on_one_line_keeps_the_rule() {
+        let dir = tempfile::tempdir().unwrap();
+        let r = dir.path();
+        std::fs::write(r.join("a.css"), ".a{x:1}\n").unwrap();
+        std::fs::write(r.join("m.css"), ".m{x:3}\n").unwrap();
+        let main = r.join("main.css");
+        let src = "@import \"a.css\";body{color:red}\n@import url(m.css) print;@import 'https://x/y.css';.z{x:2}\n";
+        let (out, _) = bundle_css_imports(src, &main.to_string_lossy(), r);
+        assert!(out.contains(".a{x:1}"), "{out}");
+        assert!(out.contains("body{color:red}"), "{out}");
+        assert!(!out.contains("@media ;"), "{out}");
+        assert!(out.contains("@media print {"), "{out}");
+        assert!(out.contains("@import 'https://x/y.css';"), "{out}");
+        assert!(out.contains(".z{x:2}"), "{out}");
+        let inlined = inline_imports(
+            "@import \"a.css\";body{color:red}\n",
+            &main.to_string_lossy(),
+            r,
+        );
+        assert!(
+            inlined.contains(".a{x:1}") && inlined.contains("body{color:red}"),
+            "{inlined}"
+        );
+    }
+
+    /// BUGS-2026-12-17 pledgepack #37: the inline map is standard base64.
+    #[test]
+    fn inline_source_map_is_standard_base64() {
+        use base64::Engine;
+        let cfg = PostCssConfig {
+            source_map: true,
+            ..Default::default()
+        };
+        // A path whose JSON encodes to bytes giving `+`/`/` in base64.
+        let out = process_css(".a{}", "src/~~~>>>???.css", &cfg, Path::new("."), false);
+        let b64 = out
+            .split(";base64,")
+            .nth(1)
+            .and_then(|s| s.split(" */").next())
+            .unwrap();
+        let json = base64::engine::general_purpose::STANDARD
+            .decode(b64)
+            .unwrap();
+        let v: serde_json::Value = serde_json::from_slice(&json).unwrap();
+        assert_eq!(v["sources"][0], "src/~~~>>>???.css");
+    }
+
+    /// BUGS-2026-12-17 pledgepack #26: content globs were never expanded.
+    #[test]
+    fn tailwind_content_globs_are_expanded() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        std::fs::create_dir_all(root.join("src/components")).unwrap();
+        std::fs::create_dir_all(root.join("src/legacy")).unwrap();
+        std::fs::write(
+            root.join("src/components/Button.tsx"),
+            r#"export const B = () => <b className="flex p-4" />;"#,
+        )
+        .unwrap();
+        std::fs::write(root.join("src/top.tsx"), r#"<i className="grid" />"#).unwrap();
+        std::fs::write(
+            root.join("src/legacy/old.tsx"),
+            r#"<i className="hidden" />"#,
+        )
+        .unwrap();
+        std::fs::write(root.join("index.html"), r#"<div class="block"></div>"#).unwrap();
+        std::fs::write(root.join("src/notes.md"), r#"className="italic""#).unwrap();
+        let config = TailwindConfig {
+            content: vec![
+                "./src/**/*.{ts,tsx}".to_string(),
+                "./index.html".to_string(),
+                "!src/legacy/**".to_string(),
+            ],
+            ..Default::default()
+        };
+        let classes = scan_tailwind_content_with_config(root, &config);
+        for c in ["flex", "p-4", "grid", "block"] {
+            assert!(classes.contains(c), "{c} missing: {classes:?}");
+        }
+        assert!(!classes.contains("hidden"), "excluded: {classes:?}");
+        assert!(!classes.contains("italic"), "wrong extension: {classes:?}");
+
+        // `*` does not cross directories.
+        let shallow = TailwindConfig {
+            content: vec!["src/*.tsx".to_string()],
+            ..Default::default()
+        };
+        let classes = scan_tailwind_content_with_config(root, &shallow);
+        assert!(
+            classes.contains("grid") && !classes.contains("flex"),
+            "{classes:?}"
+        );
+    }
 
     #[test]
     fn test_parse_json_config() {

@@ -100,22 +100,22 @@ const WARN_MODULES: usize = 10_000;
 /// file lives NEXT TO the output directory — not inside it — because emit()
 /// deletes and recreates `out_dir`, which would remove a lock placed within.
 ///
-/// Acquisition is atomic via `create_new`, a lock older than
-/// [`OutputLock::STALE_AFTER`] is treated as abandoned (crashed build) and
-/// reclaimed, and the file is removed when the guard drops.
+/// The lock is an OS file lock (`File::try_lock`) on that file
+/// (BUGS-2026-12-17 pledgepack #31): the kernel releases it when the holder
+/// exits or crashes, so there is no age-based stale reclaim for two builds
+/// to race on, and a build of any length keeps its lock. The file itself is
+/// left in place after the build: deleting it would let a waiter lock the
+/// unlinked file while a third build locks a new one at the same path.
 struct OutputLock {
-    path: PathBuf,
+    /// Held for the guard's lifetime; dropping it releases the lock.
+    _file: Option<std::fs::File>,
 }
 
 impl OutputLock {
-    /// How old a lock must be before it is considered stale. A live build
-    /// finishes well within this window; a lock older than it was left
-    /// behind by a crashed or killed process.
-    const STALE_AFTER: std::time::Duration = std::time::Duration::from_secs(300);
-
     /// Acquire the output lock for `out_dir`, or bail if another build
-    /// holds a fresh lock.
+    /// holds it.
     fn acquire(out_dir: &Path) -> Result<Self> {
+        use std::io::Write;
         let dir_name = out_dir
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
@@ -129,49 +129,34 @@ impl OutputLock {
             std::fs::create_dir_all(parent)?;
         }
 
-        for attempt in 0..2 {
-            match std::fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(&lock_path)
-            {
-                Ok(mut file) => {
-                    use std::io::Write;
-                    let _ = writeln!(file, "pid {}", std::process::id());
-                    return Ok(Self { path: lock_path });
-                }
-                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
-                    // A lock whose mtime is in the future (clock skew) is
-                    // treated as fresh — safer to bail than to corrupt a
-                    // concurrent build's output.
-                    let is_stale = std::fs::metadata(&lock_path)
-                        .and_then(|m| m.modified())
-                        .ok()
-                        .and_then(|t| t.elapsed().ok())
-                        .is_some_and(|age| age >= Self::STALE_AFTER);
-                    if is_stale && attempt == 0 {
-                        let _ = std::fs::remove_file(&lock_path);
-                        continue;
-                    }
-                    bail!(
-                        "Another build process appears to be running (lock file {}). \
-                         Delete it to force.",
-                        crate::display_path(&lock_path)
-                    );
-                }
-                Err(e) => return Err(e.into()),
+        let mut file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(&lock_path)?;
+        match file.try_lock() {
+            Ok(()) => {}
+            Err(std::fs::TryLockError::WouldBlock) => bail!(
+                "Another build process is writing {} (it holds the lock on {}).",
+                crate::display_path(out_dir),
+                crate::display_path(&lock_path)
+            ),
+            Err(std::fs::TryLockError::Error(e)) if e.kind() == std::io::ErrorKind::Unsupported => {
+                // A filesystem without locks: build unlocked rather than
+                // refuse every build.
+                tracing::warn!(
+                    "{}: file locks are not supported here; concurrent builds are not detected",
+                    crate::display_path(&lock_path)
+                );
+                return Ok(Self { _file: None });
             }
+            Err(std::fs::TryLockError::Error(e)) => return Err(e.into()),
         }
-        bail!(
-            "Could not acquire the output lock {} after retrying",
-            crate::display_path(&lock_path)
-        )
-    }
-}
-
-impl Drop for OutputLock {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.path);
+        // Diagnostics only: which process holds it.
+        let _ = file.set_len(0);
+        let _ = writeln!(file, "pid {}", std::process::id());
+        Ok(Self { _file: Some(file) })
     }
 }
 
@@ -908,36 +893,7 @@ impl BuildEngine {
                     std::fs::write(&router_path, &router_code)?;
 
                     // Generate entry module (same as dev server's generate_entry_module)
-                    let entry_code = r#"// Auto-generated by Pledge build — do not edit
-// Entry module with route rendering and SPA navigation.
-
-import React from "react";
-import { createRoot } from "react-dom/client";
-import { render } from "./__pledge_router";
-
-var root = createRoot(document.getElementById("root"));
-
-function renderApp() {
-  var pathname = window.location.pathname;
-  var element = render(pathname);
-  root.render(element);
-}
-
-renderApp();
-
-window.addEventListener("popstate", renderApp);
-
-document.addEventListener("click", function(e) {
-  var target = e.target;
-  var anchor = target.closest && target.closest("a");
-  if (anchor && anchor.href.startsWith(window.location.origin) && !anchor.target) {
-    e.preventDefault();
-    var url = new URL(anchor.href);
-    window.history.pushState({}, "", url.pathname);
-    renderApp();
-  }
-});
-"#;
+                    let entry_code = spa_entry_module(&self.config.base_path());
                     let entry_path = gen_dir.join("__pledge_entry.tsx");
                     std::fs::write(&entry_path, entry_code)?;
 
@@ -3459,20 +3415,34 @@ document.addEventListener("click", function(e) {
                 continue;
             }
             if cached.is_css {
+                // CSS Modules (BUGS-2026-12-17 pledgepack #23): emit the
+                // scoped CSS and a module exporting the class map, like the
+                // dev server does; plain CSS stays a no-op module.
+                let (css, body) = match cached.css_modules.as_deref() {
+                    Some(map) => (
+                        std::borrow::Cow::Owned(crate::transform::scope_css_module_classes(
+                            &cached.code,
+                            map,
+                        )),
+                        crate::transform::css_module_js_body(map),
+                    ),
+                    None => (
+                        std::borrow::Cow::Borrowed(cached.code.as_str()),
+                        String::new(),
+                    ),
+                };
                 match asset_dir {
-                    Some(dir) => chunk_css.push_str(&rewrite_css_urls(
-                        &cached.code,
-                        &module.path,
-                        dir,
-                        &mut assets,
-                    )?),
-                    None => chunk_css.push_str(&cached.code),
+                    Some(dir) => {
+                        chunk_css.push_str(&rewrite_css_urls(&css, &module.path, dir, &mut assets)?)
+                    }
+                    None => chunk_css.push_str(&css),
                 }
                 chunk_css.push('\n');
-                // Register a no-op module so a lowered `import "./x.css"`
+                // Register a module so a lowered `import "./x.css"`
                 // (now `__pp.req("key")`) resolves instead of throwing.
-                chunk_content.push_str(&crate::bundle::wrap_module(&module_key, "", false));
-                line += 3;
+                let wrapped = crate::bundle::wrap_module(&module_key, &body, false);
+                line += wrapped.matches('\n').count();
+                chunk_content.push_str(&wrapped);
             } else {
                 // An external per-module map is replaced by one merged
                 // chunk map, so the module's own trailing
@@ -3537,9 +3507,14 @@ document.addEventListener("click", function(e) {
                     .export_demand
                     .as_ref()
                     .and_then(|d| d.keep_set(module_id));
+                let meta_env = crate::bundle::meta_env_object(
+                    self.config.mode == crate::config::BuildMode::Production,
+                    &self.config.base_path(),
+                );
                 let lower_opts = crate::bundle::LowerOptions {
                     node_interop: self.node_esm(&module.path),
                     async_keys: Some(&async_keys),
+                    meta_env: Some(&meta_env),
                 };
                 if !folded {
                     let lowered = crate::bundle::lower_module_with(
@@ -3682,7 +3657,7 @@ document.addEventListener("click", function(e) {
         }
         // Acquire the output lock BEFORE wiping out_dir — two concurrent
         // builds writing to the same directory would corrupt each other.
-        ensure_safe_out_dir(out_dir, &self.config.root, &self.config.entry)?;
+        ensure_safe_out_dir(out_dir, &self.config)?;
         let _output_lock = OutputLock::acquire(out_dir)?;
         if out_dir.exists() {
             let canonical = out_dir.canonicalize().unwrap_or(out_dir.to_path_buf());
@@ -4046,6 +4021,34 @@ document.addEventListener("click", function(e) {
             );
         }
 
+        // Fonts in `fonts/`: copy them under `assets/` and link their
+        // `@font-face` rules (BUGS-2026-12-17 pledgepack #39 — the only
+        // font code sat in the unreachable per-module emitter and named
+        // files that were never written).
+        let mut font_preloads: Vec<String> = Vec::new();
+        if self.config.build.font_subsetting {
+            let font_config = crate::fonts::FontSubsetConfig::default();
+            let fonts =
+                crate::fonts::emit_fonts(&self.config.root.join("fonts"), out_dir, &font_config)?;
+            if !fonts.is_empty() {
+                let font_css = crate::fonts::generate_subset_css(&fonts);
+                let name = format!(
+                    "fonts.{}.css",
+                    &blake3::hash(font_css.as_bytes()).to_hex()[..8]
+                );
+                std::fs::write(out_dir.join(&name), &font_css)?;
+                css_files.push(name);
+                for f in fonts.iter().filter(|f| f.preload_tag.is_some()) {
+                    let format = crate::fonts::get_font_format(Path::new(&f.path))
+                        .unwrap_or(crate::fonts::FontFormat::WOFF2);
+                    font_preloads.push(format!(
+                        "    {}",
+                        crate::fonts::generate_preload_tag(&self.config.asset_url(&f.path), format)
+                    ));
+                }
+            }
+        }
+
         // Generate index.html with CSS links and module script tags for entry chunks
         let css_links: String = css_files
             .iter()
@@ -4055,6 +4058,7 @@ document.addEventListener("click", function(e) {
                     self.config.asset_url(css)
                 )
             })
+            .chain(font_preloads)
             .collect::<Vec<_>>()
             .join("\n");
 
@@ -4268,7 +4272,7 @@ document.addEventListener("click", function(e) {
         }
         let sub = if server { "server" } else { "client" };
         let client_dir = out_dir.join(sub);
-        ensure_safe_out_dir(&client_dir, &self.config.root, &self.config.entry)?;
+        ensure_safe_out_dir(&client_dir, &self.config)?;
         std::fs::create_dir_all(out_dir)?;
         let _output_lock = OutputLock::acquire(&client_dir)?;
         if client_dir.exists() {
@@ -4412,8 +4416,8 @@ document.addEventListener("click", function(e) {
                 // Server modules see the chunk's own URL as `import.meta.url`
                 // (like other bundlers' ESM output) and `import.meta.env.SSR`.
                 content.push_str(&rendered.content.replace(
-                    "var __pp_meta={url:typeof location<\"u\"?location.href:\"\",env:{MODE:\"production\",DEV:!1,PROD:!0,SSR:!1,",
-                    "var __pp_meta={url:import.meta.url,env:{MODE:\"production\",DEV:!1,PROD:!0,SSR:!0,",
+                    "var __pp_meta={url:typeof location<\"u\"?location.href:\"\",env:{SSR:!1,",
+                    "var __pp_meta={url:import.meta.url,env:{SSR:!0,",
                 ));
             } else {
                 content.push_str(&rendered.content);
@@ -4588,7 +4592,7 @@ document.addEventListener("click", function(e) {
             anyhow::bail!("Output directory cannot be the same as project root");
         }
         // Acquire the output lock BEFORE wiping out_dir (see emit_with_chunks).
-        ensure_safe_out_dir(out_dir, &self.config.root, &self.config.entry)?;
+        ensure_safe_out_dir(out_dir, &self.config)?;
         let _output_lock = OutputLock::acquire(out_dir)?;
         // Safety: refuse to delete root or filesystem root
         if out_dir.exists() {
@@ -4632,7 +4636,17 @@ document.addEventListener("click", function(e) {
                     _ => None,
                 };
                 let code_rendered = rendered_owned.is_some();
-                let code: &str = rendered_owned.as_deref().unwrap_or(&cached.code);
+                // CSS Modules: the emitted stylesheet carries the scoped
+                // class names (#23 follow-up).
+                let scoped_css = cached
+                    .css_modules
+                    .as_deref()
+                    .filter(|_| cached.is_css)
+                    .map(|map| crate::transform::scope_css_module_classes(&cached.code, map));
+                let code: &str = rendered_owned
+                    .as_deref()
+                    .or(scoped_css.as_deref())
+                    .unwrap_or(&cached.code);
 
                 // Compute content hash for filename
                 let hash = blake3::hash(code.as_bytes());
@@ -5567,7 +5581,7 @@ document.addEventListener("click", function(e) {
             anyhow::bail!("Output directory cannot be the same as project root");
         }
         // Acquire the output lock BEFORE wiping out_dir (see emit_with_chunks).
-        ensure_safe_out_dir(out_dir, &self.config.root, &self.config.entry)?;
+        ensure_safe_out_dir(out_dir, &self.config)?;
         let _output_lock = OutputLock::acquire(out_dir)?;
         if out_dir.exists() {
             // Safety: refuse to delete root, home, or empty paths
@@ -5706,7 +5720,16 @@ document.addEventListener("click", function(e) {
             // Add this module's code
             if let Some(cached) = self.cached_for(module) {
                 if cached.is_css {
-                    css_bundle.push_str(&cached.code);
+                    // CSS Modules are scoped here too, as in the chunk emitter
+                    // (BUGS-2026-12-17 pledgepack #23 follow-up). The class
+                    // map needs the module runtime, which a plain
+                    // concatenation has no place for.
+                    match cached.css_modules.as_deref() {
+                        Some(map) => css_bundle.push_str(
+                            &crate::transform::scope_css_module_classes(&cached.code, map),
+                        ),
+                        None => css_bundle.push_str(&cached.code),
+                    }
                     css_bundle.push('\n');
                 } else {
                     let rel = module
@@ -6130,7 +6153,8 @@ fn write_output_file(path: &std::path::Path, content: &str) -> Result<()> {
 /// literal comparison yet get recursively deleted by `emit*`. Only checked
 /// when `out_dir` exists (nothing is deleted otherwise), so both sides can be
 /// canonicalized consistently.
-fn ensure_safe_out_dir(out_dir: &Path, root: &Path, entries: &[String]) -> Result<()> {
+fn ensure_safe_out_dir(out_dir: &Path, config: &PledgeConfig) -> Result<()> {
+    let root = &config.root;
     if !out_dir.exists() {
         return Ok(());
     }
@@ -6144,7 +6168,7 @@ fn ensure_safe_out_dir(out_dir: &Path, root: &Path, entries: &[String]) -> Resul
             crate::display_path(&out)
         );
     }
-    for entry in entries {
+    for entry in &config.entry {
         if let Ok(e) = root.join(entry).canonicalize()
             && e.starts_with(&out)
         {
@@ -6155,7 +6179,80 @@ fn ensure_safe_out_dir(out_dir: &Path, root: &Path, entries: &[String]) -> Resul
             );
         }
     }
+    // BUGS-2026-12-17 pledgepack #32: app-router projects have no `entry`,
+    // so `outDir: "app"` used to wipe the page sources. Source and static
+    // directories are never an output directory (or inside one).
+    let mut protected: Vec<String> = ["app", "pages", "src", "src/app", "src/pages", "public"]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+    protected.extend(config.resolve_app_dir());
+    protected.push(config.dev_server.public_dir.clone());
+    for dir in protected.iter().filter(|d| !d.is_empty()) {
+        if let Ok(p) = root.join(dir).canonicalize()
+            && p.starts_with(&out)
+        {
+            bail!(
+                "Refusing to delete output directory {}: it contains the source directory {}",
+                crate::display_path(&out),
+                dir
+            );
+        }
+    }
     Ok(())
+}
+
+/// The generated app-router entry module of a build (BUGS-2026-12-17
+/// pledgepack #33). Its link handler only takes over plain left clicks on
+/// same-origin links inside `base` (no modifier keys, `target`, `download`
+/// or prior `preventDefault`), keeps `?query` and `#hash`, leaves
+/// same-page hash links to the browser, and routes on the path with `base`
+/// removed.
+fn spa_entry_module(base: &str) -> String {
+    let base = base.trim_end_matches('/');
+    format!(
+        r#"// Auto-generated by Pledge build — do not edit
+// Entry module with route rendering and SPA navigation.
+
+import React from "react";
+import {{ createRoot }} from "react-dom/client";
+import {{ render }} from "./__pledge_router";
+
+var BASE = {base_js};
+var root = createRoot(document.getElementById("root"));
+
+function routePath(pathname) {{
+  if (!BASE) return pathname;
+  if (pathname === BASE) return "/";
+  return pathname.indexOf(BASE + "/") === 0 ? pathname.slice(BASE.length) : null;
+}}
+
+function renderApp() {{
+  var path = routePath(window.location.pathname);
+  root.render(render(path === null ? window.location.pathname : path));
+}}
+
+renderApp();
+
+window.addEventListener("popstate", renderApp);
+
+document.addEventListener("click", function(e) {{
+  if (e.defaultPrevented || e.button !== 0 || e.metaKey || e.ctrlKey || e.shiftKey || e.altKey) return;
+  var target = e.target;
+  var anchor = target && target.closest && target.closest("a[href]");
+  if (!anchor || anchor.hasAttribute("download")) return;
+  var t = anchor.getAttribute("target");
+  if (t && t !== "_self") return;
+  var url = new URL(anchor.href, window.location.href);
+  if (url.origin !== window.location.origin || routePath(url.pathname) === null) return;
+  if (url.pathname === window.location.pathname && url.search === window.location.search && url.hash) return;
+  e.preventDefault();
+  window.history.pushState({{}}, "", url.pathname + url.search + url.hash);
+  renderApp();
+}});
+"#,
+        base_js = crate::bundle::js_str_pub(base)
+    )
 }
 
 /// One error for all failed modules (ROADMAP-2 goal 165): a single failure
@@ -6322,6 +6419,71 @@ fn extract_module_specifier(source: &str, offset: usize) -> Option<String> {
 #[allow(clippy::field_reassign_with_default)]
 mod tests {
     use super::*;
+
+    /// BUGS-2026-12-17 pledgepack #31: the output lock is an OS lock — a
+    /// second build is refused while the first holds it, an abandoned lock
+    /// file (crashed build, any age) is taken over, and the lock is held
+    /// for as long as the guard lives.
+    #[test]
+    fn output_lock_is_an_os_lock() {
+        let dir = tempfile::tempdir().unwrap();
+        let out = dir.path().join("dist");
+        let lock_file = dir.path().join(".dist.pledge.lock");
+        std::fs::write(&lock_file, "pid 1\n").unwrap();
+        let first = OutputLock::acquire(&out).expect("leftover unlocked file is reusable");
+        let err = OutputLock::acquire(&out)
+            .err()
+            .expect("second build refused");
+        assert!(err.to_string().contains("Another build"), "{err}");
+        drop(first);
+        let again = OutputLock::acquire(&out).expect("released on drop");
+        drop(again);
+    }
+
+    /// BUGS-2026-12-17 pledgepack #32: an app-router project (no `entry`)
+    /// never gets its source directories wiped by `outDir`.
+    #[test]
+    fn out_dir_may_not_be_a_source_dir() {
+        let dir = tempfile::tempdir().unwrap();
+        for d in ["app", "pages", "src", "public", "dist"] {
+            std::fs::create_dir_all(dir.path().join(d)).unwrap();
+        }
+        let mut cfg = PledgeConfig::default();
+        cfg.root = dir.path().to_path_buf();
+        cfg.entry.clear();
+        for d in ["app", "pages", "src", "public"] {
+            let err = ensure_safe_out_dir(&dir.path().join(d), &cfg).unwrap_err();
+            assert!(err.to_string().contains("source directory"), "{d}: {err}");
+        }
+        ensure_safe_out_dir(&dir.path().join("dist"), &cfg).unwrap();
+        // A custom appDir is protected too.
+        std::fs::create_dir_all(dir.path().join("routes")).unwrap();
+        cfg.app_dir = Some("routes".into());
+        assert!(ensure_safe_out_dir(&dir.path().join("routes"), &cfg).is_err());
+    }
+
+    /// BUGS-2026-12-17 pledgepack #33: the SPA link handler keeps query and
+    /// hash, leaves modified / middle clicks, `download` and `target` links
+    /// alone, and honours `base`.
+    #[test]
+    fn spa_link_handler_is_conservative_and_base_aware() {
+        let code = spa_entry_module("/my-app/");
+        assert!(code.contains(r#"var BASE = "/my-app";"#), "{code}");
+        for needle in [
+            "e.button !== 0",
+            "e.metaKey || e.ctrlKey || e.shiftKey || e.altKey",
+            "hasAttribute(\"download\")",
+            "t !== \"_self\"",
+            "url.pathname + url.search + url.hash",
+            "routePath(url.pathname) === null",
+        ] {
+            assert!(code.contains(needle), "missing {needle}");
+        }
+        assert!(spa_entry_module("/").contains(r#"var BASE = "";"#));
+        let alloc = oxc::allocator::Allocator::default();
+        let ret = oxc::parser::Parser::new(&alloc, &code, oxc::span::SourceType::tsx()).parse();
+        assert!(!ret.diagnostics.has_errors(), "{code}");
+    }
 
     #[test]
     fn test_extract_module_specifier() {
@@ -6666,6 +6828,38 @@ mod tests {
             js.find("C_CODE").expect("transitive dependency c missing"),
         );
         assert!(pc < pb && pb < pa, "dependencies must precede dependents");
+    }
+
+    /// The concatenating emitter scopes CSS Modules like the chunk emitter
+    /// (#23 follow-up): `.btn` is renamed, `.btn-primary` is not touched.
+    #[test]
+    fn concat_path_scopes_css_modules() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        let css = root.join("b.module.css");
+        let eng = engine_with_modules(
+            &root,
+            &root.join("dist"),
+            "b.module.css",
+            &[(css.clone(), ".btn{a:1}.btn-primary{b:2}")],
+        );
+        let id = eng.path_to_id[&css];
+        let m = eng.modules[&id].clone();
+        if let Some(mut c) = eng.function_cache.get_mut(&module_cache_key(
+            m.content_hash,
+            &m.path,
+            eng.env_fingerprint,
+        )) {
+            c.is_css = true;
+            c.css_modules = Some(vec![("btn".into(), "btn_x1".into())]);
+        }
+        let mut visited = HashSet::new();
+        let (mut js, mut out_css) = (String::new(), String::new());
+        eng.collect_module_code(id, &mut visited, &mut js, &mut out_css);
+        assert!(
+            out_css.contains(".btn_x1{a:1}.btn-primary{b:2}"),
+            "{out_css}"
+        );
     }
 
     #[test]

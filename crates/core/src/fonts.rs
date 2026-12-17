@@ -42,6 +42,18 @@ impl FontFormat {
         }
     }
 
+    /// The `format()` keyword of an `@font-face` `src` (BUGS-2026-12-17
+    /// pledgepack #39: the MIME type was used, which browsers reject).
+    pub fn css_format(&self) -> &'static str {
+        match self {
+            Self::WOFF2 => "woff2",
+            Self::WOFF => "woff",
+            Self::TTF => "truetype",
+            Self::OTF => "opentype",
+            Self::EOT => "embedded-opentype",
+        }
+    }
+
     pub fn mime_type(&self) -> &'static str {
         match self {
             Self::WOFF2 => "font/woff2",
@@ -141,7 +153,7 @@ pub fn generate_font_face(face: &FontFace) -> String {
     let src_entries: Vec<String> = face
         .src
         .iter()
-        .map(|s| format!("url('{}') format('{}')", s.url, s.format.mime_type()))
+        .map(|s| format!("url('{}') format('{}')", s.url, s.format.css_format()))
         .collect();
     css.push_str(&format!("  src: {};\n", src_entries.join(", ")));
 
@@ -223,7 +235,7 @@ pub fn get_font_format(path: &Path) -> Option<FontFormat> {
 pub struct FontSubsetConfig {
     /// Which subsets to generate
     pub subsets: Vec<FontSubset>,
-    /// Font family name
+    /// Font family name; empty = derived from each font file's name
     pub family: String,
     /// Font weight
     pub weight: Option<u32>,
@@ -239,13 +251,48 @@ impl Default for FontSubsetConfig {
     fn default() -> Self {
         Self {
             subsets: vec![FontSubset::Latin, FontSubset::LatinExtended],
-            family: "Inter".to_string(),
+            family: String::new(),
             weight: Some(400),
             style: Some("normal".to_string()),
             preload: true,
             display: FontDisplay::Swap,
         }
     }
+}
+
+/// Family name for a font file when none is configured: the file stem
+/// without a trailing weight/style word (`Roboto-Bold.woff2` → `Roboto`,
+/// `open_sans.ttf` → `open sans`).
+pub fn family_from_path(path: &Path) -> String {
+    const SUFFIXES: &[&str] = &[
+        "thin",
+        "extralight",
+        "light",
+        "regular",
+        "normal",
+        "medium",
+        "semibold",
+        "bold",
+        "extrabold",
+        "black",
+        "italic",
+        "bolditalic",
+        "variable",
+        "vf",
+    ];
+    let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("font");
+    let mut parts: Vec<&str> = stem
+        .split(['-', '_', ' '])
+        .filter(|p| !p.is_empty())
+        .collect();
+    while parts.len() > 1
+        && parts
+            .last()
+            .is_some_and(|p| SUFFIXES.contains(&p.to_ascii_lowercase().as_str()))
+    {
+        parts.pop();
+    }
+    parts.join(" ")
 }
 
 /// Result of font subsetting
@@ -263,36 +310,43 @@ pub struct SubsettedFont {
 
 /// Generate subsetted font declarations for a font file
 /// Creates separate @font-face declarations with unicode-range for each subset
+///
+/// No glyph subsetting happens: every declaration points at the same file
+/// (`assets/<name>`), which the browser downloads once. Use
+/// [`emit_fonts`] to also write that file.
 pub fn generate_subsets(font_path: &str, config: &FontSubsetConfig) -> Vec<SubsettedFont> {
+    let name = Path::new(font_path)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("font.woff2");
+    subsets_for(font_path, &format!("assets/{name}"), config)
+}
+
+/// The declarations of one font file served at `served` (relative to the
+/// output root; the CSS refers to it relative to a stylesheet there).
+fn subsets_for(font_path: &str, served: &str, config: &FontSubsetConfig) -> Vec<SubsettedFont> {
     let format = get_font_format(Path::new(font_path)).unwrap_or(FontFormat::WOFF2);
+    let family = if config.family.is_empty() {
+        family_from_path(Path::new(font_path))
+    } else {
+        config.family.clone()
+    };
 
     let mut results = Vec::new();
 
     for subset in &config.subsets {
-        let subset_suffix = match subset {
-            FontSubset::Latin => "latin",
-            FontSubset::LatinExtended => "latin-ext",
-            FontSubset::Cyrillic => "cyrillic",
-            FontSubset::Greek => "greek",
-            FontSubset::Vietnamese => "vietnamese",
-            FontSubset::Full => "full",
-        };
+        // Every subset declaration points at the one emitted file; the
+        // unicode-range lets the browser skip it for text it doesn't need.
+        let subset_path = served.to_string();
 
-        // Generate subsetted font path
-        let stem = Path::new(font_path)
-            .file_stem()
-            .and_then(|s| s.to_str())
-            .unwrap_or("font");
-        let ext = format.extension();
-        let subset_path = format!("assets/{}.{}.{}", stem, subset_suffix, ext);
-
-        // Generate @font-face CSS
+        // Generate @font-face CSS. The URL is relative: the stylesheet sits
+        // at the output root, so `assets/…` resolves under any `base`.
         let face = FontFace {
-            family: config.family.clone(),
+            family: family.clone(),
             weight: config.weight,
             style: config.style.clone(),
             src: vec![FontSrc {
-                url: format!("/{}", subset_path),
+                url: subset_path.clone(),
                 format,
             }],
             display: config.display,
@@ -335,6 +389,42 @@ pub fn generate_subset_preload_tags(subsets: &[SubsettedFont]) -> Vec<String> {
         .collect()
 }
 
+/// Copy every font file in `font_dir` to `<out_dir>/assets/<stem>.<hash>.<ext>`
+/// and return the `@font-face` declarations that point at the copies
+/// (BUGS-2026-12-17 pledgepack #39: the CSS used to name files that were
+/// never written). Files are taken in name order.
+pub fn emit_fonts(
+    font_dir: &Path,
+    out_dir: &Path,
+    config: &FontSubsetConfig,
+) -> Result<Vec<SubsettedFont>> {
+    let mut all = Vec::new();
+    if !font_dir.is_dir() {
+        return Ok(all);
+    }
+    let mut files: Vec<std::path::PathBuf> = std::fs::read_dir(font_dir)?
+        .filter_map(|e| e.ok().map(|e| e.path()))
+        .filter(|p| p.is_file() && is_font(p))
+        .collect();
+    files.sort();
+    if files.is_empty() {
+        return Ok(all);
+    }
+    let assets = out_dir.join("assets");
+    std::fs::create_dir_all(&assets)?;
+    for path in files {
+        let bytes = std::fs::read(&path)?;
+        let hash = blake3::hash(&bytes).to_hex();
+        let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("font");
+        let ext = path.extension().and_then(|s| s.to_str()).unwrap_or("woff2");
+        let name = format!("{stem}.{}.{ext}", &hash[..8]);
+        std::fs::write(assets.join(&name), &bytes)?;
+        let path_str = crate::normalize_path(&path);
+        all.extend(subsets_for(&path_str, &format!("assets/{name}"), config));
+    }
+    Ok(all)
+}
+
 /// Optimize fonts in a project — scan for font files and generate subsetted CSS
 pub fn optimize_fonts(font_dir: &Path, config: &FontSubsetConfig) -> Result<Vec<SubsettedFont>> {
     let mut all_subsets = Vec::new();
@@ -361,6 +451,36 @@ pub fn optimize_fonts(font_dir: &Path, config: &FontSubsetConfig) -> Result<Vec<
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// BUGS-2026-12-17 pledgepack #39: `format()` keywords, files that are
+    /// really written, and a family taken from the file.
+    #[test]
+    fn emitted_font_faces_point_at_written_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let fonts = dir.path().join("fonts");
+        let out = dir.path().join("dist");
+        std::fs::create_dir_all(&fonts).unwrap();
+        std::fs::write(fonts.join("Roboto-Bold.woff2"), b"wOF2fake").unwrap();
+        std::fs::write(fonts.join("Mono.ttf"), b"ttf").unwrap();
+        std::fs::write(fonts.join("readme.txt"), b"x").unwrap();
+        let faces = emit_fonts(&fonts, &out, &FontSubsetConfig::default()).unwrap();
+        assert_eq!(faces.len(), 4, "two files x two default subsets");
+        for f in &faces {
+            assert!(out.join(&f.path).is_file(), "{} not written", f.path);
+            assert!(f.css.contains(&format!("url('{}')", f.path)), "{}", f.css);
+        }
+        let css = generate_subset_css(&faces);
+        assert!(
+            css.contains("format('woff2')") && css.contains("format('truetype')"),
+            "{css}"
+        );
+        assert!(!css.contains("font/woff2"), "{css}");
+        assert!(
+            css.contains("font-family: 'Roboto'") && css.contains("font-family: 'Mono'"),
+            "{css}"
+        );
+        assert!(!css.contains("Inter"), "{css}");
+    }
 
     #[test]
     fn test_font_format_from_extension() {

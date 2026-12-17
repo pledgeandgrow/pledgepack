@@ -286,6 +286,12 @@ pub(super) fn transform_wasm(file_path: &str, config: &PledgeConfig) -> Result<T
             )
         }
         "never" => crate::performance::generate_wasm_streaming_code(&url, true),
+        // BUGS-2026-12-17 pledgepack #25: nothing builds a SIMD variant, so
+        // `auto` only switches URLs when a `<name>.simd.wasm` sits next to
+        // the module; otherwise SIMD browsers fetched a 404.
+        _ if !simd_variant_path(file_path).is_file() => {
+            crate::performance::generate_wasm_streaming_code(&url, true)
+        }
         _ => {
             let simd_url = format!("{}.simd.wasm", url.trim_end_matches(".wasm"));
             format!(
@@ -323,6 +329,13 @@ export default async function() {{
         dynamic_imports: Vec::new(),
         content_hash: None,
     })
+}
+
+/// The on-disk SIMD variant `auto` mode may load: `x.wasm` → `x.simd.wasm`.
+fn simd_variant_path(file_path: &str) -> std::path::PathBuf {
+    let p = std::path::Path::new(file_path);
+    let stem = p.file_stem().and_then(|s| s.to_str()).unwrap_or("");
+    p.with_file_name(format!("{stem}.simd.wasm"))
 }
 
 /// Guess MIME type from file extension
@@ -390,6 +403,24 @@ export default shader;"#,
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn wasm_auto_simd_only_references_existing_variant() {
+        let tmp = tempfile::tempdir().unwrap();
+        let wasm = tmp.path().join("m.wasm");
+        std::fs::write(&wasm, b"\0asm").unwrap();
+        let path = wasm.to_str().unwrap();
+        let config = crate::config::PledgeConfig::default();
+        assert_eq!(config.build.wasm_simd, "auto");
+
+        let code = super::transform_wasm(path, &config).unwrap().code;
+        assert!(!code.contains(".simd.wasm"), "{code}");
+        assert!(code.contains("m.wasm"), "{code}");
+
+        std::fs::write(tmp.path().join("m.simd.wasm"), b"\0asm").unwrap();
+        let code = super::transform_wasm(path, &config).unwrap().code;
+        assert!(code.contains("m.simd.wasm"), "{code}");
+    }
+
     #[test]
     fn json_keys_that_are_reserved_words_are_not_named_exports() {
         // ROADMAP-2 goal 155: ajv's json-schema-draft-07.json has a

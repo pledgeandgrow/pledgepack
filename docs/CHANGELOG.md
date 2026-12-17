@@ -6,6 +6,189 @@ Development history of the Pledge build system enhancements.
 
 ## [Unreleased]
 
+### Removed
+
+- **`pledgepack create`.** Pledgepack is a bundler and no longer scaffolds
+  apps: the `pledge`, `react` and `vanilla` templates, the create wizard and
+  the template cache are gone. `pledgepack create` now exits with code 2 and
+  a message (like `dashboard`) that points to `npm create pledge-app@latest` for new PledgeStack apps and
+  `pledgepack init` for existing projects. `pledgepack init` and
+  `pledgepack plugin create` are unchanged. `pledgepack doctor` now suggests
+  `pledgepack init` for a missing `tsconfig.json`. `create` (and the stale
+  `dashboard`) are gone from the `--json` envelope's command list, and
+  `docs/cli-json/create.schema.json` is removed.
+
+### Security
+
+Fixes for the ten security findings in the 2026-12-17 bug audit.
+
+- **HMR leaked protected files.** The dev-server watcher sent the contents
+  of any changed file to every client, including deny-listed ones
+  (`secrets.json`, `pledge.config.ts`, `.pledge/build-policy.json`). The
+  changed file now goes through `fs_guard` like plugin-returned ids; a
+  refused file gets an update with no contents.
+- **Proxy forwarded `__Host-pledge_token`.** The `/api` proxy now strips
+  both the plain and the `__Host-` access-token cookie.
+- **Remote cache SPKI pins.** Pins are checked against the certificate path
+  webpki actually validated (leaf, the intermediates it used, or the trust
+  anchor), not against every certificate the server sends.
+- **Plugin signatures cover the grants.** `plugin sign` now writes
+  `format_version: 2` sidecars whose Ed25519 signature covers the hash,
+  name, version, identity, capabilities and `wasm` policy (preopens,
+  limits). Both plugin hosts verify that. Legacy hash-only sidecars still
+  load only when they grant nothing; otherwise they are refused with a
+  message to re-sign.
+- **CSP strict-dynamic and comments.** The HTML tag scanner skips
+  `<!-- comments -->` and the raw text of `<script>`/`<style>`, so a
+  commented-out script no longer swallows the bootstrap.
+- **`node_modules` traversal.** Goal-141 checks now decode and normalize the
+  path and refuse any `..` segment, so `.pledge-deps/%2e%2e/...` and
+  `src/../node_modules/...` no longer get past them.
+- **Backslash in URLs.** `net:` capability hosts treat `\` like `/`
+  (`https://evil.com\@allowed.com/` records `net:evil.com`); `/\host` and
+  `https:host` count as unknown hosts.
+- **Service-worker ReDoS guard.** A risky inner group now marks every
+  enclosing group, so `((a+))+$` is refused like `(a+)+$`.
+- **Cache pack MAC.** The pack MAC is computed over the mapping that is then
+  kept and served; packs written in-process are used only if their mapping
+  hashes to the written data. A swapped `.dat` is never read or re-MAC'd.
+- **Git cache invalidation.** Untracked files and gitignored files outside
+  `node_modules`/`.pledge`/`.pledgepack`/`dist` now mark the repo as
+  changed, and files with unstaged edits have no index-blob hash.
+
+### Fixed
+
+- **Multi-entry dev routes returned 500.** `/admin` (from `admin.html`) and
+  other extra entries now serve their HTML, in `serve()` and in the
+  embeddable `create_app` router.
+- **`preview`/`serve` on a LAN bind.** A valid `?token=` now sets the
+  `pledge_token` cookie (HttpOnly, SameSite=Strict, Path=/), so the page's
+  JS and CSS load. On a `0.0.0.0`/`::` bind, IP-literal `Host` headers (the
+  machine's LAN IP) are accepted; host names other than the bound one and
+  loopback are still refused, and the token is still required.
+- **Task graph aborted in long watch sessions.** The Zig graph re-added a
+  task's edges on every recompute until a node passed 16,383 dependents.
+  Re-adding an existing edge is now a no-op, as in the Rust backend.
+- **tsconfig trailing comma before a comment.** `true, // x` followed by `}`
+  no longer breaks the parse (which silently dropped every `paths` alias).
+- **tsconfig `extends` in monorepos.** `baseUrl` resolves from the config
+  that declares it, and `paths` targets from the effective `baseUrl` or,
+  without one, from the config that declares them. TS 5 array `extends`
+  works, later entries overriding earlier ones; `extends` without `.json`
+  and package configs found above the project are resolved too. A config's
+  own `paths` now replaces the inherited map as a whole, as `tsc` does
+  (before, inherited aliases the child didn't override were kept, so imports
+  `tsc` rejects resolved in the build).
+- **CSS-in-JS dropped the transform.** Static styled-components/emotion/
+  vanilla-extract extraction now rewrites the source before the Oxc parse,
+  so TS stripping, env inlining and Fast Refresh still apply to those files.
+- **`import.meta.glob` returned `{}`.** Absolute importer paths (the normal
+  case, and `C:\...` on Windows) lost their root when the base directory was
+  rebuilt. Globs now resolve from the importer's directory (or the root for
+  `/...`), match relative to their literal base (`*` stays in one
+  directory, `**` recurses), and emit Vite-style importer-relative keys and
+  specifiers (`./pages/x.tsx`); matches outside the root are dropped.
+- **CSS Modules in production.** Chunk emit now writes the scoped CSS and a
+  module that exports the class map (default and named), so `s.btn` works.
+- **Stale `.env` values from the task cache.** The transform task key now
+  includes the transform env fingerprint (`.env` values, `env_prefix`,
+  target, `keep_names`, legal comments) and the resolved config.
+- **`wasmSimd: "auto"` fetched a missing `.simd.wasm`.** The SIMD URL is used
+  only when a `<name>.simd.wasm` exists next to the module.
+- **Tailwind `content` globs.** Globs (`./src/**/*.{ts,tsx}`, `!excludes`)
+  are expanded relative to the project root, so utilities are generated.
+- **`offlineFallback` broke the service worker.** The navigate fallback no
+  longer uses `await` in the sync fetch listener (a syntax error), and the
+  fallback page is precached at install (a missing page does not fail it).
+
+- **`PLEDGE_DEV_MAX_CONNECTIONS=0` hung every request.** `0` now means
+  unlimited, as documented, for the request limit as well as the socket cap.
+- **Dev server document.** With a `src/` dir but only a root `index.html`,
+  `./src/main.tsx` is no longer rewritten to `/src/src/main.tsx`, and deep
+  links (`/about`) get the same document (and fallbacks) as `/`.
+- **HMR server-file check.** Server dirs match on a `/` boundary, so
+  `app/api-docs/page.tsx` hot-updates instead of being treated as `app/api`.
+- **`pledgepack hooks install`** writes to `git rev-parse --git-path hooks`,
+  so `core.hooksPath` (husky) and linked worktrees run the secret scan.
+- **Crash hook abort on a non-UTF-8 env value.** Env collection for
+  redaction and crash reports converts lossily instead of panicking.
+- **Workspace package imports.** Subpaths append the extension
+  (`button.styles` → `button.styles.ts`, not `button.ts`), and workspace
+  `exports` honour condition objects and `*` patterns like node_modules.
+- **`#[task]` IDs were the bare function name.** The ID now includes the
+  module path (and impl path), the concrete generic arguments and, for
+  methods, `Self`. Together with input framing below, every task ID
+  changes once: existing persisted task caches miss on the first build.
+- **Task input hashing collided.** Each input (and each `Vec` item / tuple
+  field) is length-prefixed, so `(12, 3)` and `(1, 23)` differ.
+- **`manualChunks` matched substrings of the absolute path.** Non-glob
+  patterns match whole path segments, so a project in `C:/work/react-app`
+  no longer puts every module in the `react` chunk.
+- **Tree shaking.** A `package.json` without `sideEffects` means unknown,
+  so the AST analysis decides; that analysis now treats decorators, static
+  field/accessor initializers, computed member keys and class expressions'
+  static parts as side effects.
+- **JS plugin loading.** `//` and quotes inside a regex literal no longer
+  start a comment or a string when the plugin's ESM syntax is stripped.
+- **Plugin `SandboxedFs`.** `..` and substring matches can no longer escape
+  the allowed paths (paths are normalized and compared by component), and
+  the read/write limits are enforced (accesses were never counted).
+- **Keyring key file** is created with mode 0600 (and `create_new`) instead
+  of being world-readable until a later `chmod`.
+- **`import.meta.env` in builds.** `MODE`, `DEV`, `PROD` follow the build
+  mode and `BASE_URL` the `base` option (they were always production and
+  `/`); server chunks still see `SSR: true`.
+- **A module whose factory threw stayed cached.** The module runtime drops
+  the cache entry when the factory throws, so the next `require` runs it
+  again instead of returning half-initialised exports.
+- **`define` rewrote property names and stringified JSON.** `pkg.VERSION`
+  and `o?.VERSION` keep their name (a spread `...VERSION` is still
+  replaced), and JSON values (`{"a":1}`, arrays, `null`) go in as written.
+- **Output lock.** The lock next to `outDir` is now an OS file lock: no
+  age-based reclaim for two builds to race on, builds longer than 5 minutes
+  keep it, and a crashed build's lock is released by the OS. The lock file
+  stays in place after the build.
+- **`outDir` could wipe sources.** In projects without `entry` (app router),
+  `outDir` may no longer be, or contain, `app/`, `pages/`, `src/`,
+  `public/`, the configured `appDir` or the dev public dir.
+- **Generated SPA link handler.** It keeps `?query` and `#hash`, leaves
+  modifier/middle clicks, `download`, `target` and other-origin links to the
+  browser, lets same-page hash links scroll natively, and honours `base`.
+- **Dev pre-bundling: ESM vs CJS and default exports** are read from the
+  syntax. A comment mentioning `import ` no longer turns a CJS package into
+  a broken ESM shim, and `export { Foo as default }` re-exports the default.
+- **`@import "a.css";body{...}` on one line** kept the import but read the
+  rule as its media query and dropped it.
+- **PostCSS inline source maps** use standard base64 (URL-safe base64 is
+  not valid in a `;base64,` data URI, so browsers ignored the map).
+- **MDX code fences** keep their newlines, and inline code is literal
+  (`` `**x**` `` no longer turns into `<strong>`).
+- **Fonts (`build.fontSubsetting`).** `@font-face` rules use `format('woff2')`
+  etc., point at font files that are now copied to `assets/`, take the
+  family from the file name instead of `Inter`, and are linked from the
+  page (the font step only existed in an unreachable emitter before).
+  Glyphs are still not subset.
+- **i18n locale imports** are rewritten to one static import per locale (or
+  a map of `import()` calls), so they resolve; the runtime pick prefers an
+  exact region match (`pt-BR`) before the base language.
+- **Service worker `glob:` rules** match the request's pathname; they were
+  tested against the absolute URL and never matched.
+- **Required catch-all routes.** `[...slug]` no longer matches the bare
+  prefix (`/blog`); only `[[...slug]]` does, in the client router and the
+  route table.
+- **CSP meta tag.** The `<meta http-equiv>` policy leaves out
+  `frame-ancestors`, `report-uri`, `report-to` and `sandbox`, which browsers
+  ignore there; `_headers` keeps the full policy.
+- **`export_cache`/`import_cache` never hit on another machine.** Packs are
+  MAC'd with a per-machine key. Export now checks each pack with the local
+  key (tampered packs are not exported) and writes it without its MAC;
+  import checks the archive digest and MACs everything again with the
+  importing cache's key. Importing remains a decision to trust the archive.
+- **CSS Modules outside the chunk emitter.** The legacy concatenating
+  emitter and the dev server scope class names with the same helper as
+  production, so `.btn` no longer rewrites the start of `.btn-primary` in
+  dev.
+
 ## [0.5.0] - 2026-12-16
 
 First release since 0.4.2, and the first with PledgeStack's contract v3.
@@ -73,6 +256,11 @@ PledgeStack 0.3.0 requires 0.5.0 or later.
   - The `create` wizard uses `inquire`, the CLI's other prompt library, so
     `dialoguer` and `console` 0.15 are gone. Its first choice no longer
     says "React + Rust full-stack".
+
+### Security (servers, 2026-12-14)
+
+- **`pledge preview` / `pledge serve` served dotfiles through percent-encoding.** The hidden-file check ran on the raw path, so `/%2eenv` returned `.env` and `/%2egit/config` the git config. It now runs on the decoded path, with `\` as a separator too.
+- **Dev server on Windows: no network-share lookups.** A request such as `/%5c%5chost%5cshare%5cx.js` replaced the project root in the path join, and the containment check canonicalized the result, so Windows connected to `host` and sent the user's NTLM hash. Any web page could trigger it with an `<img>`. Paths that replaced the root are now refused before any filesystem call.
 
 ### Security (dependencies, 2026-12-14)
 - RustSec advisories fixed by dependency updates: wasmtime and

@@ -244,6 +244,46 @@ fn task_macro_generates_task_id() {
     assert_ne!(t1.id(), t3.id(), "Different inputs → different TaskId");
 }
 
+// BUGS-2026-12-17 #47: two same-named tasks in different modules, and two
+// instantiations of one generic task, must get different task IDs.
+mod task_ids_a {
+    // `Task` in the signature is consumed by the macro (rewritten).
+    use pledgepack_task_system::task;
+    #[task]
+    pub fn same_name(input: String) -> Task<u32> {
+        let _ = input;
+        1
+    }
+}
+mod task_ids_b {
+    // `Task` in the signature is consumed by the macro (rewritten).
+    use pledgepack_task_system::task;
+    #[task]
+    pub fn same_name(input: String) -> Task<u32> {
+        let _ = input;
+        2
+    }
+}
+
+#[task]
+fn generic_task<T: 'static>(n: u32) -> Task<u32> {
+    let _ = std::marker::PhantomData::<T>;
+    n
+}
+
+#[test]
+fn task_ids_include_module_path_and_generic_arguments() {
+    let a = task_ids_a::same_name("x".to_string());
+    let b = task_ids_b::same_name("x".to_string());
+    assert_ne!(a.id(), b.id(), "same fn name in different modules");
+    assert_eq!(a.id(), task_ids_a::same_name("x".to_string()).id());
+
+    let g8 = generic_task::<u8>(1);
+    let g16 = generic_task::<u16>(1);
+    assert_ne!(g8.id(), g16.id(), "different instantiations");
+    assert_eq!(g8.id(), generic_task::<u8>(1).id());
+}
+
 /// Test that Task<T> is 16 bytes (Copy, no heap allocation).
 #[test]
 fn task_is_compact() {

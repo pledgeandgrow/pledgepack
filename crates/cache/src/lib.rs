@@ -337,28 +337,64 @@ struct IndexRow {
 /// A pack: many encoded entries in one `.dat` file plus a `.idx` listing them.
 /// Writing one file per build instead of one file per entry is what keeps the
 /// disk tier cheap on filesystems where file creation is slow (Windows).
+///
+/// The bytes served are always the bytes that were authenticated
+/// (BUGS-2026-12-17 #9): a pack loaded from disk keeps the very mapping its
+/// MAC was computed over, and a pack this process wrote is mapped lazily but
+/// only used if the mapping hashes to the data that was written. A `.dat`
+/// swapped after verification is never read (and so never re-MAC'd by
+/// `compact`).
 struct Pack {
     dat: PathBuf,
     idx: PathBuf,
     mmap: std::sync::OnceLock<Option<memmap2::Mmap>>,
+    /// blake3 of the expected `.dat` contents, checked when mapping lazily.
+    /// `None` for a pack built with its verified mapping already in place.
+    expected: Option<[u8; 32]>,
+}
+
+/// Map `path` read-only.
+fn map_file(path: &std::path::Path) -> Option<memmap2::Mmap> {
+    let f = std::fs::File::open(path).ok()?;
+    // SAFETY: packs are immutable once committed (the .idx is written last,
+    // files are replaced only by rename); a concurrent compaction only ever
+    // deletes whole files. The contents are authenticated after mapping.
+    unsafe { memmap2::Mmap::map(&f).ok() }
 }
 
 impl Pack {
-    fn new(dat: PathBuf, idx: PathBuf) -> Self {
+    /// A pack whose `.dat` must hash to `expected` when it is first mapped.
+    fn new(dat: PathBuf, idx: PathBuf, expected: [u8; 32]) -> Self {
         Self {
             dat,
             idx,
             mmap: std::sync::OnceLock::new(),
+            expected: Some(expected),
+        }
+    }
+
+    /// A pack whose mapping was already authenticated by the caller.
+    fn verified(dat: PathBuf, idx: PathBuf, map: memmap2::Mmap) -> Self {
+        Self {
+            dat,
+            idx,
+            mmap: std::sync::OnceLock::from(Some(map)),
+            expected: None,
         }
     }
 
     fn bytes(&self) -> Option<&[u8]> {
         self.mmap
             .get_or_init(|| {
-                let f = std::fs::File::open(&self.dat).ok()?;
-                // SAFETY: packs are immutable once committed (the .idx is written
-                // last); a concurrent compaction only ever deletes whole files.
-                unsafe { memmap2::Mmap::map(&f).ok() }
+                let map = map_file(&self.dat)?;
+                if self.expected.as_ref() != Some(blake3::hash(&map).as_bytes()) {
+                    tracing::warn!(
+                        "Cache pack {:?} changed after it was written — ignoring",
+                        self.dat
+                    );
+                    return None;
+                }
+                Some(map)
             })
             .as_deref()
     }
@@ -716,7 +752,7 @@ fn write_pack_files(
         let _ = std::fs::remove_file(&dat);
         return Err(e.into());
     }
-    Ok(Pack::new(dat, idx))
+    Ok(Pack::new(dat, idx, *blake3::hash(data).as_bytes()))
 }
 
 /// The format of a pack index file and, for format 3 and later, its MAC and
@@ -789,13 +825,14 @@ fn load_packs(
             continue;
         };
         // The MAC covers the format and the data file too — a tampered .dat
-        // or a rewritten version number never verifies.
-        let Ok(dat_bytes) = std::fs::read(&dat) else {
+        // or a rewritten version number never verifies. It is computed over
+        // the mapping that is then kept and served (#9), not over a copy.
+        let Some(dat_map) = map_file(&dat) else {
             continue;
         };
         if !ct_eq_32(
             mac,
-            &mac_bytes(key, &[&format.to_le_bytes(), &dat_bytes, rows_bytes]),
+            &mac_bytes(key, &[&format.to_le_bytes(), &dat_map, rows_bytes]),
         ) {
             tracing::warn!(
                 "Cache pack {:?} failed integrity verification — ignoring",
@@ -810,7 +847,7 @@ fn load_packs(
             continue;
         };
         let id = disk.packs.len();
-        disk.packs.push(Pack::new(dat, idx));
+        disk.packs.push(Pack::verified(dat, idx, dat_map));
         for r in rows {
             disk.map.insert(
                 r.key,
@@ -1165,6 +1202,51 @@ mod pack_tests {
         std::fs::write(&idx, &raw).unwrap();
         let c = FunctionCache::open(d.clone(), true, CACHE_FORMAT_FLOOR).unwrap();
         assert!(c.get(&make_key(1, "t", &"p")).is_none());
+        drop(c);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// BUGS-2026-12-17 pledgepack #9: the bytes served are the bytes that
+    /// were authenticated. A `.dat` swapped after it was written or loaded
+    /// is never read.
+    #[test]
+    fn swapped_pack_data_is_never_served() {
+        let d = dir("swapdat");
+        let k = make_key(1, "t", &"p");
+        let find_dat = |d: &std::path::Path| {
+            std::fs::read_dir(d)
+                .unwrap()
+                .filter_map(|e| e.ok().map(|e| e.path()))
+                .find(|p| p.extension().is_some_and(|x| x == "dat"))
+                .unwrap()
+        };
+
+        // Written by this process, mapped lazily: the swap is detected.
+        let c = FunctionCache::new(d.clone(), true);
+        c.set(k.clone(), entry("x"));
+        c.flush();
+        c.memory.clear();
+        let dat = find_dat(&d);
+        let mut evil = std::fs::read(&dat).unwrap();
+        for b in evil.iter_mut() {
+            *b ^= 0x5a;
+        }
+        std::fs::write(&dat, &evil).unwrap();
+        assert!(c.get(&k).is_none(), "swapped .dat was served");
+        drop(c);
+        let _ = std::fs::remove_dir_all(&d);
+
+        // Loaded from disk: the verified mapping is kept, so replacing the
+        // file afterwards (when the OS allows it) changes nothing.
+        let c = FunctionCache::new(d.clone(), true);
+        c.set(k.clone(), entry("x"));
+        drop(c);
+        let c = FunctionCache::open(d.clone(), true, CACHE_FORMAT_FLOOR).unwrap();
+        let dat = find_dat(&d);
+        let tmp = d.join("evil.tmp");
+        std::fs::write(&tmp, b"garbage").unwrap();
+        let _ = std::fs::rename(&tmp, &dat);
+        assert_eq!(c.get(&k).map(|e| e.code).as_deref(), Some("x"));
         drop(c);
         let _ = std::fs::remove_dir_all(&d);
     }

@@ -292,24 +292,65 @@ fn expand_task(
     // for parallel byte processing of input digests.
     let zig_hash_const_name = format_ident!("__{}_USE_ZIG_HASH", fn_name_str.to_uppercase());
 
-    // G2.15: Include generic params in the function ID string for content-addressing.
-    // Different instantiations of a generic task get different task IDs.
-    let fn_id_with_generics = if has_generics {
-        let generic_str: String = generic_params
-            .iter()
-            .map(type_to_string_generic)
-            .collect::<Vec<_>>()
-            .join(",");
-        format!("{}<{}>", fn_name_str, generic_str)
+    // The task's function ID is computed in the wrapper at run time so it is
+    // unique: the full path of the wrapper (`crate::module::fn`, or
+    // `crate::module::Type::method` inside an impl — taken from a nested
+    // anchor fn item, since a proc macro can't see its module or impl), plus
+    // G2.15 the *concrete* generic arguments via `type_name` (a different
+    // instantiation is a different task), plus G2.16 the concrete `Self` for
+    // methods. The bare fn name used to be the ID, so same-named tasks in
+    // different modules, and every instantiation of a generic task, shared a
+    // cache entry.
+    let generics = input_fn.sig.generics.clone();
+    let (wrapper_generics, _, wrapper_where) = generics.split_for_impl();
+    let mut generic_id_parts: Vec<TokenStream2> = Vec::new();
+    for (i, param) in generic_params.iter().enumerate() {
+        let sep = if i == 0 { "<" } else { "," };
+        match param {
+            syn::GenericParam::Type(t) => {
+                let ident = &t.ident;
+                generic_id_parts.push(quote! {
+                    __id.push_str(#sep);
+                    __id.push_str(::std::any::type_name::<#ident>());
+                });
+            }
+            syn::GenericParam::Const(c) => {
+                let ident = &c.ident;
+                generic_id_parts.push(quote! {
+                    __id.push_str(#sep);
+                    __id.push_str(&::std::format!("{}", #ident));
+                });
+            }
+            // Lifetimes are erased at run time and never change the output.
+            syn::GenericParam::Lifetime(_) => {
+                generic_id_parts.push(quote! { __id.push_str(#sep); __id.push('_'); });
+            }
+        }
+    }
+    if has_generics {
+        generic_id_parts.push(quote! { __id.push('>'); });
+    }
+    let self_id_part = if has_self {
+        quote! {
+            __id.push_str(" for ");
+            __id.push_str(::std::any::type_name::<Self>());
+        }
     } else {
-        fn_name_str.clone()
+        quote! {}
     };
-
-    // G2.16: Include trait/impl path in function ID for trait methods.
-    let fn_id_final = if has_self {
-        format!("{}::{}", "impl", fn_id_with_generics)
-    } else {
-        fn_id_with_generics
+    let fn_id_expr = quote! {
+        {
+            fn __pledge_task_anchor() {}
+            let __path = ::std::any::type_name_of_val(&__pledge_task_anchor);
+            let mut __id = ::std::string::String::from(
+                __path
+                    .strip_suffix("::__pledge_task_anchor")
+                    .unwrap_or(__path),
+            );
+            #(#generic_id_parts)*
+            #self_id_part
+            __id
+        }
     };
 
     // 4. Make the impl function async (the body may use .await)
@@ -345,15 +386,16 @@ fn expand_task(
 
     let wrapper = if return_type_normalized.starts_with("Task<") {
         quote! {
-            #fn_visibility #async_token fn #fn_name(
+            #fn_visibility #async_token fn #fn_name #wrapper_generics(
                 #(#wrapper_args),*
-            ) -> pledgepack_task_system::Task<#output_type_tokens> {
+            ) -> pledgepack_task_system::Task<#output_type_tokens> #wrapper_where {
                 #[cfg(feature = "task-trace")]
                 pledgepack_task_system::task_trace::trace_begin(#fn_name_str);
 
                 let mut inputs: Vec<&dyn pledgepack_task_system::TaskInput> = Vec::new();
                 #(#input_hash_calls)*
-                let task_id = pledgepack_task_system::compute_task_id(#fn_id_final, &inputs);
+                let __fn_id: ::std::string::String = #fn_id_expr;
+                let task_id = pledgepack_task_system::compute_task_id(&__fn_id, &inputs);
                 let __task = pledgepack_task_system::Task::from_id(task_id);
 
                 #[cfg(feature = "task-trace")]
@@ -365,15 +407,16 @@ fn expand_task(
     } else {
         // Non-Task return type — still wrap in Task<T>
         quote! {
-            #fn_visibility #async_token fn #fn_name(
+            #fn_visibility #async_token fn #fn_name #wrapper_generics(
                 #(#wrapper_args),*
-            ) -> pledgepack_task_system::Task<#output_type_tokens> {
+            ) -> pledgepack_task_system::Task<#output_type_tokens> #wrapper_where {
                 #[cfg(feature = "task-trace")]
                 pledgepack_task_system::task_trace::trace_begin(#fn_name_str);
 
                 let mut inputs: Vec<&dyn pledgepack_task_system::TaskInput> = Vec::new();
                 #(#input_hash_calls)*
-                let task_id = pledgepack_task_system::compute_task_id(#fn_id_final, &inputs);
+                let __fn_id: ::std::string::String = #fn_id_expr;
+                let task_id = pledgepack_task_system::compute_task_id(&__fn_id, &inputs);
                 let __task = pledgepack_task_system::Task::from_id(task_id);
 
                 #[cfg(feature = "task-trace")]
@@ -478,16 +521,6 @@ fn expand_task(
 fn type_to_string(ty: &Type) -> String {
     use quote::ToTokens;
     ty.to_token_stream().to_string()
-}
-
-/// G2.15: Convert a generic parameter to its string representation for function ID.
-fn type_to_string_generic(param: &syn::GenericParam) -> String {
-    use quote::ToTokens;
-    match param {
-        syn::GenericParam::Type(t) => t.ident.to_token_stream().to_string(),
-        syn::GenericParam::Lifetime(l) => l.lifetime.to_token_stream().to_string(),
-        syn::GenericParam::Const(c) => c.ident.to_token_stream().to_string(),
-    }
 }
 
 /// Extract the inner type from a generic type string like "Task<Foo>".

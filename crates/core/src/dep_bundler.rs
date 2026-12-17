@@ -259,11 +259,14 @@ impl DepBundler {
         // Read the source
         let source = std::fs::read_to_string(&dep_path)?;
 
-        // Check if it's CJS or ESM
-        let is_cjs = !source.contains("export ")
-            && !source.contains("export default")
-            && !source.contains("import ")
-            && (source.contains("module.exports") || source.contains("require("));
+        // Check if it's CJS or ESM: by syntax, not substrings — a comment
+        // mentioning `import ` used to turn a CJS package into a broken ESM
+        // shim (BUGS-2026-12-17 pledgepack #35).
+        let shape = esm_shape(&source);
+        let is_cjs = !shape.is_esm
+            && (source.contains("module.exports")
+                || source.contains("exports.")
+                || source.contains("require("));
 
         // CJS deps are bundled with every file they `require` into one ES
         // module over a shared registry (ROADMAP-2 goals 133/134: React,
@@ -278,7 +281,7 @@ impl DepBundler {
             )
         } else {
             (
-                Self::esm_shim(specifier, &dep_path, node_modules, &source),
+                Self::esm_shim(specifier, &dep_path, node_modules, shape.has_default),
                 false,
             )
         };
@@ -311,12 +314,17 @@ impl DepBundler {
 
     /// An ESM shim module: re-exports everything (and the default, when the
     /// source declares one) from the dep's canonical served URL.
-    fn esm_shim(specifier: &str, dep_path: &Path, node_modules: &Path, source: &str) -> String {
+    fn esm_shim(
+        specifier: &str,
+        dep_path: &Path,
+        node_modules: &Path,
+        has_default: bool,
+    ) -> String {
         let url = Self::dep_web_url(dep_path, node_modules);
         let url_js = serde_json::to_string(&url).unwrap_or_else(|_| "\"\"".to_string());
         let mut shim =
             format!("// Pledge pre-bundled: {specifier} (ESM)\nexport * from {url_js};\n");
-        if source.contains("export default") {
+        if has_default {
             shim.push_str(&format!("export {{ default }} from {url_js};\n"));
         }
         shim
@@ -553,6 +561,48 @@ fn is_node_builtin(spec: &str) -> bool {
     spec.starts_with("node:") || BUILTINS.contains(&spec.split('/').next().unwrap_or(spec))
 }
 
+/// Module syntax of a dependency's entry file.
+#[derive(Debug, Default, PartialEq)]
+struct EsmShape {
+    /// It has `import`/`export` declarations (or `import.meta`).
+    is_esm: bool,
+    /// It exports a default: `export default …`, `export { x as default }`,
+    /// `export { default } from …` (BUGS-2026-12-17 pledgepack #34).
+    has_default: bool,
+}
+
+/// Parse `source` as a module and report its [`EsmShape`]. A file that does
+/// not parse falls back to the old substring checks.
+fn esm_shape(source: &str) -> EsmShape {
+    use oxc::ast::ast::*;
+    let allocator = oxc::allocator::Allocator::default();
+    let ret = oxc::parser::Parser::new(&allocator, source, oxc::span::SourceType::mjs()).parse();
+    if ret.panicked {
+        return EsmShape {
+            is_esm: source.contains("export ") || source.contains("import "),
+            has_default: source.contains("export default"),
+        };
+    }
+    let mut shape = EsmShape {
+        is_esm: ret.module_record.has_module_syntax,
+        has_default: false,
+    };
+    for stmt in &ret.program.body {
+        match stmt {
+            Statement::ExportDefaultDeclaration(_) => shape.has_default = true,
+            Statement::ExportNamedDeclaration(d)
+                if d.specifiers
+                    .iter()
+                    .any(|s| s.exported.name().as_str() == "default") =>
+            {
+                shape.has_default = true;
+            }
+            _ => {}
+        }
+    }
+    shape
+}
+
 /// What a CommonJS lexer pass finds in one file.
 #[derive(Debug, Default)]
 struct CjsLex {
@@ -769,6 +819,40 @@ mod tests {
             String::from_utf8_lossy(&o.stdout).trim(),
             r#"["ui:1",2,3,"dev"]"#
         );
+    }
+
+    /// BUGS-2026-12-17 pledgepack #34/#35: module kind and default export
+    /// come from the syntax, not from substrings in comments or strings.
+    #[test]
+    fn esm_shape_reads_syntax_not_text() {
+        let cjs = "// import thing from 'x' -- see docs; export default is not used\n\
+                   module.exports = { a: 1 };\n";
+        assert_eq!(esm_shape(cjs), EsmShape::default());
+        let named_default = "function Foo() {}\nexport { Foo as default };\n";
+        assert_eq!(
+            esm_shape(named_default),
+            EsmShape {
+                is_esm: true,
+                has_default: true
+            }
+        );
+        let reexported = "export { default } from './impl.js';\n";
+        assert!(esm_shape(reexported).has_default);
+        let no_default = "export const x = 1; // export default later\n";
+        assert_eq!(
+            esm_shape(no_default),
+            EsmShape {
+                is_esm: true,
+                has_default: false
+            }
+        );
+        let shim = DepBundler::esm_shim(
+            "foo",
+            Path::new("/nm/foo/index.js"),
+            Path::new("/nm"),
+            esm_shape(named_default).has_default,
+        );
+        assert!(shim.contains("export { default } from"), "{shim}");
     }
 
     #[test]

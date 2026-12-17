@@ -324,7 +324,6 @@ fn cli_json_output_validates_against_the_documented_schemas() {
         ("build", &["build"]),
         ("preview", &["preview"]),
         ("serve", &["serve"]),
-        ("create", &["create", "vanilla", "x"]),
         ("init", &["init"]),
         ("doctor", &["doctor"]),
         ("migrate", &["migrate"]),

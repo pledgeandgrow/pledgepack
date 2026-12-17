@@ -47,6 +47,18 @@ pub struct Route {
     pub route_type: RouteType,
 }
 
+impl Route {
+    /// The route ends in an optional catch-all (`[[...rest]]`), which also
+    /// matches the bare prefix; a required `[...rest]` does not.
+    pub fn optional_catch_all(&self) -> bool {
+        self.segments
+            .iter()
+            .rev()
+            .find(|s| s.is_url_segment())
+            .is_some_and(|s| matches!(s, RouteSegment::OptionalCatchAll(_)))
+    }
+}
+
 /// Type of route discovered
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub enum RouteType {
@@ -474,9 +486,11 @@ const globalError = {global_error_var};
 const middleware = {middleware_var};
 
 // Segment-by-segment matcher: "/blog/:slug" matches one non-empty segment,
-// "*rest" (last segment only) the remainder. No regular expression is built
-// from route names, so matching is linear in the path (SECURITY-100 #63).
-function matchRoute(pattern, pathname) {{
+// "*rest" (last segment only) the remainder — at least one segment, unless
+// the route is an optional catch-all ([[...rest]]). No regular expression
+// is built from route names, so matching is linear in the path
+// (SECURITY-100 #63).
+function matchRoute(pattern, pathname, optional) {{
   if (pattern === "/") return pathname === "/" ? {{}} : null;
   const pp = pattern.split("/");
   const sp = pathname.split("/");
@@ -484,7 +498,9 @@ function matchRoute(pattern, pathname) {{
   for (let i = 1; i < pp.length; i++) {{
     const p = pp[i];
     if (p[0] === "*") {{
-      params[p.slice(1)] = sp.slice(i).join("/");
+      const rest = sp.slice(i).join("/");
+      if (rest === "" && !optional) return null;
+      params[p.slice(1)] = rest;
       return params;
     }}
     if (i >= sp.length) return null;
@@ -501,7 +517,7 @@ function matchRoute(pattern, pathname) {{
 export function render(pathname) {{
   for (const route of routes) {{
     if (route.type === "api") continue;
-    const params = matchRoute(route.pattern, pathname);
+    const params = matchRoute(route.pattern, pathname, route.optional);
     if (params) {{
       // Pages receive `{{ params }}` (the same props contract as SSR), and
       // loading.tsx is a Suspense fallback — not a wrapper component.
@@ -527,7 +543,7 @@ export {{ routes, middleware }};
 export function getApiHandler(pathname, method) {{
   for (const route of routes) {{
     if (route.type !== "api") continue;
-    const params = matchRoute(route.pattern, pathname);
+    const params = matchRoute(route.pattern, pathname, route.optional);
     if (params) {{
       const handler = route.handler && route.handler[method];
       if (handler) return {{ handler, params }};
@@ -641,8 +657,8 @@ export function getApiHandler(pathname, method) {{
                 // with named exports (GET, POST, PUT, DELETE, etc.)
                 let handler_name = format!("Api{}", i);
                 routes_js.push_str(&format!(
-                    "  {{ pattern: {}, handler: {}, layout: null, template: null, loading: null, error: null, head: null, type: {} }},\n",
-                    crate::bundle::js_str_pub(&route.pattern), handler_name, type_str
+                    "  {{ pattern: {}, optional: {}, handler: {}, layout: null, template: null, loading: null, error: null, head: null, type: {} }},\n",
+                    crate::bundle::js_str_pub(&route.pattern), route.optional_catch_all(), handler_name, type_str
                 ));
                 continue;
             }
@@ -680,8 +696,8 @@ export function getApiHandler(pathname, method) {{
                 .unwrap_or_else(|| "null".to_string());
 
             routes_js.push_str(&format!(
-                "  {{ pattern: {}, component: {}, layout: {}, template: {}, loading: {}, error: {}, head: {}, type: {} }},\n",
-                crate::bundle::js_str_pub(&route.pattern), import_name, layout_str, template_str, loading_str, error_str, head_str, type_str
+                "  {{ pattern: {}, optional: {}, component: {}, layout: {}, template: {}, loading: {}, error: {}, head: {}, type: {} }},\n",
+                crate::bundle::js_str_pub(&route.pattern), route.optional_catch_all(), import_name, layout_str, template_str, loading_str, error_str, head_str, type_str
             ));
         }
         routes_js
@@ -718,13 +734,17 @@ export function getApiHandler(pathname, method) {{
     pub fn match_path(&self, pathname: &str) -> Option<&Route> {
         self.routes
             .iter()
-            .find(|&route| path_matches_pattern(&route.pattern, pathname))
+            .find(|&route| {
+                path_matches_pattern(&route.pattern, pathname, route.optional_catch_all())
+            })
             .map(|v| v as _)
     }
 }
 
-/// Check if a pathname matches a pattern (simple version)
-fn path_matches_pattern(pattern: &str, pathname: &str) -> bool {
+/// Check if a pathname matches a pattern (simple version). A trailing
+/// `*rest` needs at least one non-empty segment unless `optional` (an
+/// `[[...rest]]` route; BUGS-2026-12-17 pledgepack #42).
+fn path_matches_pattern(pattern: &str, pathname: &str, optional: bool) -> bool {
     if pattern == "/" {
         return pathname == "/";
     }
@@ -732,16 +752,24 @@ fn path_matches_pattern(pattern: &str, pathname: &str) -> bool {
     let pattern_parts: Vec<&str> = pattern.trim_start_matches('/').split('/').collect();
     let path_parts: Vec<&str> = pathname.trim_start_matches('/').split('/').collect();
 
-    if pattern_parts.len() != path_parts.len() {
-        // Check for catch-all (required or optional)
-        if let Some(last) = pattern_parts.last()
-            && last.starts_with('*')
-        {
-            // Catch-all matches if path has at least pattern_parts - 1 segments
-            return path_parts.len() >= pattern_parts.len() - 1;
+    if let Some(last) = pattern_parts.last()
+        && last.starts_with('*')
+    {
+        let fixed = pattern_parts.len() - 1;
+        if path_parts.len() < fixed {
+            return false;
         }
-        // Check for optional catch-all at the end — matches with or without the segment
-        // Optional catch-all is represented as *param but should also match when the segment is absent
+        let rest_empty = path_parts[fixed..].iter().all(|s| s.is_empty());
+        if rest_empty && !optional {
+            return false;
+        }
+        return pattern_parts[..fixed]
+            .iter()
+            .zip(&path_parts[..fixed])
+            .all(|(pp, xp)| (pp.starts_with(':') && !xp.is_empty()) || pp == xp);
+    }
+
+    if pattern_parts.len() != path_parts.len() {
         return false;
     }
 
@@ -1025,25 +1053,34 @@ mod tests {
 
     #[test]
     fn test_path_matches_pattern_static() {
-        assert!(path_matches_pattern("/", "/"));
-        assert!(!path_matches_pattern("/", "/about"));
-        assert!(path_matches_pattern("/about", "/about"));
-        assert!(!path_matches_pattern("/about", "/blog"));
+        assert!(path_matches_pattern("/", "/", false));
+        assert!(!path_matches_pattern("/", "/about", false));
+        assert!(path_matches_pattern("/about", "/about", false));
+        assert!(!path_matches_pattern("/about", "/blog", false));
     }
 
     #[test]
     fn test_path_matches_pattern_dynamic() {
-        assert!(path_matches_pattern("/blog/:slug", "/blog/hello-world"));
-        assert!(path_matches_pattern("/blog/:slug", "/blog/123"));
-        assert!(!path_matches_pattern("/blog/:slug", "/blog"));
-        assert!(!path_matches_pattern("/blog/:slug", "/blog/a/b"));
+        assert!(path_matches_pattern(
+            "/blog/:slug",
+            "/blog/hello-world",
+            false
+        ));
+        assert!(path_matches_pattern("/blog/:slug", "/blog/123", false));
+        assert!(!path_matches_pattern("/blog/:slug", "/blog", false));
+        assert!(!path_matches_pattern("/blog/:slug", "/blog/a/b", false));
     }
 
     #[test]
     fn test_path_matches_pattern_catch_all() {
-        assert!(path_matches_pattern("/docs/*path", "/docs/a"));
-        assert!(path_matches_pattern("/docs/*path", "/docs/a/b/c"));
-        assert!(path_matches_pattern("/docs/*path", "/docs"));
+        assert!(path_matches_pattern("/docs/*path", "/docs/a", false));
+        assert!(path_matches_pattern("/docs/*path", "/docs/a/b/c", false));
+        // BUGS-2026-12-17 pledgepack #42: a required catch-all needs a
+        // segment; only the optional one matches the bare prefix.
+        assert!(!path_matches_pattern("/docs/*path", "/docs", false));
+        assert!(!path_matches_pattern("/docs/*path", "/docs/", false));
+        assert!(path_matches_pattern("/docs/*path", "/docs", true));
+        assert!(!path_matches_pattern("/docs/*path", "/blog/a", false));
     }
 
     #[test]
@@ -1061,6 +1098,49 @@ mod tests {
         assert!(table.match_path("/about").is_some());
         assert!(table.match_path("/blog/my-post").is_some());
         assert!(table.match_path("/nonexistent").is_none());
+    }
+
+    /// BUGS-2026-12-17 pledgepack #42: `[...slug]` needs a segment,
+    /// `[[...slug]]` does not — in the Rust matcher and the generated
+    /// client router alike.
+    #[test]
+    fn required_catch_all_does_not_match_zero_segments() {
+        let dir = tempfile::tempdir().unwrap();
+        let table = create_app_dir(
+            dir.path(),
+            &[
+                ("blog/[...slug]/page.tsx", "export default function P() {}"),
+                (
+                    "docs/[[...slug]]/page.tsx",
+                    "export default function D() {}",
+                ),
+            ],
+        );
+        assert!(table.match_path("/blog/a/b").is_some());
+        assert!(table.match_path("/blog").is_none());
+        assert!(table.match_path("/docs").is_some());
+        assert!(table.match_path("/docs/x").is_some());
+        let module = table.generate_router_module();
+        assert!(module.contains("optional: false"), "{module}");
+        assert!(module.contains("optional: true"), "{module}");
+        let start = module.find("function matchRoute").unwrap();
+        let end = module.find("export function render").unwrap();
+        let script = format!(
+            "{}\nconsole.log(JSON.stringify([matchRoute('/blog/*slug','/blog',false),matchRoute('/blog/*slug','/blog/',false),matchRoute('/blog/*slug','/blog/a/b',false),matchRoute('/docs/*slug','/docs',true)]));",
+            &module[start..end]
+        );
+        std::fs::write(dir.path().join("m.js"), script).unwrap();
+        if let Ok(o) = std::process::Command::new("node")
+            .arg("m.js")
+            .current_dir(dir.path())
+            .output()
+        {
+            assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+            assert_eq!(
+                String::from_utf8_lossy(&o.stdout).trim(),
+                r#"[null,null,{"slug":"a/b"},{"slug":""}]"#
+            );
+        }
     }
 
     #[test]
@@ -1148,7 +1228,8 @@ mod tests {
             // Params come from the segment matcher (no RegExp built from
             // route text): `:name` takes one segment, `*name` the rest.
             assert!(module.contains("params[p.slice(1)] = sp[i];"));
-            assert!(module.contains(r#"params[p.slice(1)] = sp.slice(i).join("/");"#));
+            assert!(module.contains(r#"const rest = sp.slice(i).join("/");"#));
+            assert!(module.contains("params[p.slice(1)] = rest;"));
             assert!(!module.contains("new RegExp"));
         }
     }

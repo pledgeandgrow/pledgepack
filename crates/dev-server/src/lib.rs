@@ -123,6 +123,30 @@ fn canonicalize_from_nearest_ancestor(path: &std::path::Path) -> std::path::Path
 /// Returns true if `path` is within `base` after canonicalization.
 /// Handles `..` traversal attempts safely.
 fn is_path_within(path: &std::path::Path, base: &std::path::Path) -> bool {
+    // Lexical check first, before any filesystem call. A request part that
+    // is absolute or carries a Windows prefix (`\\host\share`, `C:\`)
+    // replaced `base` in the caller's `base.join(..)`. Canonicalizing such a
+    // path is itself the attack on Windows: for `\\host\share` the OS
+    // connects to that host and sends the user's NTLM hash.
+    // The same pass refuses a `..` that climbs above `base`: the canonical
+    // fallback below cannot be trusted with it, because
+    // `canonicalize_from_nearest_ancestor` drops `..` components that sit
+    // under directories that do not exist.
+    let Ok(rest) = path.strip_prefix(base) else {
+        return false;
+    };
+    let mut depth = 0usize;
+    for c in rest.components() {
+        match c {
+            std::path::Component::Prefix(_) | std::path::Component::RootDir => return false,
+            std::path::Component::ParentDir => match depth.checked_sub(1) {
+                Some(d) => depth = d,
+                None => return false,
+            },
+            std::path::Component::CurDir => {}
+            std::path::Component::Normal(_) => depth += 1,
+        }
+    }
     // First, try canonicalization — this resolves symlinks, so a symlink inside
     // the project root pointing outside it cannot bypass the check.
     //
@@ -362,17 +386,7 @@ where
         server::{conn::auto, graceful::GracefulShutdown},
     };
 
-    let max_conns: usize = std::env::var("PLEDGE_DEV_MAX_CONNECTIONS")
-        .ok()
-        .and_then(|v| v.parse().ok())
-        .map(|n| {
-            if n == 0 {
-                tokio::sync::Semaphore::MAX_PERMITS
-            } else {
-                n
-            }
-        })
-        .unwrap_or(2048);
+    let max_conns = max_connections(std::env::var("PLEDGE_DEV_MAX_CONNECTIONS").ok().as_deref());
     let header_read_timeout = std::time::Duration::from_secs(
         std::env::var("PLEDGE_DEV_HEADER_READ_TIMEOUT_SECS")
             .ok()
@@ -509,11 +523,17 @@ impl DevServerState {
         if self.config.dev_server.contract.is_none() {
             return true;
         }
-        let lower = path.to_ascii_lowercase();
+        // Normalize before the prefix checks: `.pledge-deps/%2e%2e/pkg/x.js`
+        // or `src/../node_modules/x.js` must not pass as "outside node_modules"
+        // or "a pre-bundle". Any `..` (after decoding) is refused outright.
+        let Some(norm) = normalize_node_modules_request(path) else {
+            return false;
+        };
+        let lower = norm.to_ascii_lowercase();
         if !lower.starts_with("node_modules/") || lower.starts_with("node_modules/.pledge-deps/") {
             return true;
         }
-        let key = path.split(['?', '#']).next().unwrap_or(path);
+        let key = norm.as_str();
         if self
             .node_modules_imported
             .read()
@@ -785,6 +805,7 @@ pub fn try_create_app_with_plugin_hooks(
     let extra_headers = middleware::response_headers(&middleware_fns);
 
     let entries = detect_entries(&config);
+    let entry_routes = entries.clone();
     let prebundled_deps = prebundle_dependencies(&config);
 
     let state = Arc::new(DevServerState {
@@ -826,7 +847,8 @@ pub fn try_create_app_with_plugin_hooks(
         .route(
             "/__pledge_csp_report",
             post(csp_report_handler).route_layer(axum::extract::DefaultBodyLimit::max(64 * 1024)),
-        )
+        );
+    let app = add_entry_routes(app, &entry_routes)
         .route("/{*path}", get(app_route_handler))
         .with_state(state);
 
@@ -933,12 +955,9 @@ fn apply_dev_guard_stack(
                     .unwrap_or(30),
             ),
         ))
-        .layer(tower::limit::ConcurrencyLimitLayer::new(
-            std::env::var("PLEDGE_DEV_MAX_CONNECTIONS")
-                .ok()
-                .and_then(|v| v.parse().ok())
-                .unwrap_or(2048),
-        ))
+        .layer(tower::limit::ConcurrencyLimitLayer::new(max_connections(
+            std::env::var("PLEDGE_DEV_MAX_CONNECTIONS").ok().as_deref(),
+        )))
         .layer(
             tower_http::set_header::SetResponseHeaderLayer::if_not_present(
                 header::X_FRAME_OPTIONS,
@@ -1302,13 +1321,7 @@ pub async fn serve(engine: BuildEngine, config: &PledgeConfig) -> Result<()> {
     // Add multi-entry routes (e.g., /admin, /mobile) if configured
     {
         let entries = state.entries.read().await;
-        for entry in entries.iter() {
-            if entry.name != "index" {
-                let entry_path = format!("/{}", entry.name);
-                app = app.route(&entry_path, get(entry_index_handler));
-                info!("Multi-entry route: {} → {}", entry_path, entry.html_file);
-            }
-        }
+        app = add_entry_routes(app, &entries);
     }
 
     // Add catch-all route last
@@ -1936,74 +1949,74 @@ async fn refresh_runtime_handler(State(state): State<Arc<DevServerState>>) -> Re
         .into_response()
 }
 
-/// Serve the index.html shell
-async fn index_handler(State(state): State<Arc<DevServerState>>) -> impl IntoResponse {
-    // Convention: auto-detect project structure
-    // Priority: app/ → src/app/ → src/ → root
-    let (html_path, base_dir) = if let Some(entry) = &state.config.html_entry {
-        (state.config.root.join(entry), None)
+/// `PLEDGE_DEV_MAX_CONNECTIONS` → the connection / in-flight request cap.
+/// Default 2048; `0` means unlimited (documented), which must become the
+/// semaphore maximum — `ConcurrencyLimitLayer::new(0)` hangs every request.
+fn max_connections(raw: Option<&str>) -> usize {
+    match raw.and_then(|v| v.trim().parse::<usize>().ok()) {
+        Some(0) => tokio::sync::Semaphore::MAX_PERMITS,
+        Some(n) => n.min(tokio::sync::Semaphore::MAX_PERMITS),
+        None => 2048,
+    }
+}
+
+/// Auto-generate the HTML shell from `layout.tsx` (no static index.html).
+fn generated_shell(state: &DevServerState) -> String {
+    let (html_attrs, head_content) =
+        match shell_generator::try_extract_shell_from_project(&state.config.root) {
+            Some((attrs, head)) => (attrs, head),
+            None => (
+                "lang=\"en\"".to_string(),
+                "<title>PledgeStack</title>".to_string(),
+            ),
+        };
+    let import_map = generate_import_map(&state.config, &state.prebundled_deps);
+    shell_generator::generate_html_shell(&html_attrs, &head_content, "", &import_map)
+}
+
+/// The HTML document served for `/` and for every client-side route — deep
+/// links must get the same document as `/`.
+///
+/// Convention: `html_entry`, else `<base>/index.html` (base auto-detected:
+/// app/ → src/app/ → src/), then the root `index.html`, then `generate()`.
+/// `./x` URLs are rewritten to `/<base>/x` only when the document really was
+/// read from `<base>/` — a root `index.html`'s `./src/main.tsx` already names
+/// the right file, and prefixing it gave `/src/src/main.tsx`.
+fn shell_document(config: &PledgeConfig, generate: impl FnOnce() -> String) -> String {
+    let (html_path, base_dir) = if let Some(entry) = &config.html_entry {
+        (config.root.join(entry), None)
     } else {
-        let base = state.config.resolve_base_dir();
+        let base = config.resolve_base_dir();
         let html = match &base {
-            Some(b) => state.config.root.join(b).join("index.html"),
-            None => state.config.root.join("index.html"),
+            Some(b) => config.root.join(b).join("index.html"),
+            None => config.root.join("index.html"),
         };
         (html, base)
     };
 
-    let mut html = match std::fs::read_to_string(&html_path) {
-        Ok(content) => content,
-        Err(_) => {
-            // Fall back to root index.html if base_dir index.html doesn't exist
-            let root_html = state.config.root.join("index.html");
-            if root_html != html_path {
-                if let Ok(content) = std::fs::read_to_string(&root_html) {
-                    content
-                } else {
-                    // Auto-generate HTML shell from layout.tsx (no static index.html needed)
-                    let (html_attrs, head_content) =
-                        match shell_generator::try_extract_shell_from_project(&state.config.root) {
-                            Some((attrs, head)) => (attrs, head),
-                            None => (
-                                "lang=\"en\"".to_string(),
-                                "<title>PledgeStack</title>".to_string(),
-                            ),
-                        };
-                    let import_map = generate_import_map(&state.config, &state.prebundled_deps);
-                    shell_generator::generate_html_shell(
-                        &html_attrs,
-                        &head_content,
-                        "",
-                        &import_map,
-                    )
-                }
-            } else {
-                // Auto-generate HTML shell from layout.tsx (no static index.html needed)
-                let (html_attrs, head_content) =
-                    match shell_generator::try_extract_shell_from_project(&state.config.root) {
-                        Some((attrs, head)) => (attrs, head),
-                        None => (
-                            "lang=\"en\"".to_string(),
-                            "<title>PledgeStack</title>".to_string(),
-                        ),
-                    };
-                let import_map = generate_import_map(&state.config, &state.prebundled_deps);
-                shell_generator::generate_html_shell(&html_attrs, &head_content, "", &import_map)
-            }
+    if let Ok(mut html) = std::fs::read_to_string(&html_path) {
+        if let Some(base) = base_dir {
+            // e.g. ./index.tsx → /src/index.tsx, ./styles.css → /src/styles.css
+            let prefix = format!("/{}", base);
+            html = html.replace("src=\"./", &format!("src=\"{}/", prefix));
+            html = html.replace("src='./", &format!("src='{}/", prefix));
+            html = html.replace("href=\"./", &format!("href=\"{}/", prefix));
+            html = html.replace("href='./", &format!("href='{}/", prefix));
         }
-    };
-
-    // Inject HMR client script before </body>
-    // Rewrite relative paths to absolute paths based on base_dir
-    // e.g., ./index.tsx → /src/index.tsx, ./styles.css → /src/styles.css
-    if let Some(base) = base_dir {
-        let prefix = format!("/{}", base);
-        // Rewrite src="./..." and href="./..." to absolute paths
-        html = html.replace("src=\"./", &format!("src=\"{}/", prefix));
-        html = html.replace("src='./", &format!("src='{}/", prefix));
-        html = html.replace("href=\"./", &format!("href=\"{}/", prefix));
-        html = html.replace("href='./", &format!("href='{}/", prefix));
+        return html;
     }
+    let root_html = config.root.join("index.html");
+    if root_html != html_path
+        && let Ok(html) = std::fs::read_to_string(&root_html)
+    {
+        return html;
+    }
+    generate()
+}
+
+/// Serve the index.html shell
+async fn index_handler(State(state): State<Arc<DevServerState>>) -> impl IntoResponse {
+    let mut html = shell_document(&state.config, || generated_shell(&state));
 
     // Inject import map for bare specifiers (react, react-dom, etc.)
     // Skip if HTML already contains an import map (e.g., from shell generator)
@@ -2053,43 +2066,9 @@ async fn app_route_handler(
     }
 
     // Non-asset path — serve the index.html shell for client-side routing
-    // This enables both app-router and SPA-style routing
-    let (html_path, base_dir) = if let Some(entry) = &state.config.html_entry {
-        (state.config.root.join(entry), None)
-    } else {
-        let base = state.config.resolve_base_dir();
-        let html = match &base {
-            Some(b) => state.config.root.join(b).join("index.html"),
-            None => state.config.root.join("index.html"),
-        };
-        (html, base)
-    };
-
-    let mut html = match std::fs::read_to_string(&html_path) {
-        Ok(content) => content,
-        Err(_) => {
-            // Auto-generate HTML shell from layout.tsx (no static index.html needed)
-            let (html_attrs, head_content) =
-                match shell_generator::try_extract_shell_from_project(&state.config.root) {
-                    Some((attrs, head)) => (attrs, head),
-                    None => (
-                        "lang=\"en\"".to_string(),
-                        "<title>PledgeStack</title>".to_string(),
-                    ),
-                };
-            let import_map = generate_import_map(&state.config, &state.prebundled_deps);
-            shell_generator::generate_html_shell(&html_attrs, &head_content, "", &import_map)
-        }
-    };
-
-    // Rewrite relative paths to absolute paths based on base_dir
-    if let Some(base) = base_dir {
-        let prefix = format!("/{}", base);
-        html = html.replace("src=\"./", &format!("src=\"{}/", prefix));
-        html = html.replace("src='./", &format!("src='{}/", prefix));
-        html = html.replace("href=\"./", &format!("href=\"{}/", prefix));
-        html = html.replace("href='./", &format!("href='{}/", prefix));
-    }
+    // This enables both app-router and SPA-style routing. Same document as
+    // `/` (including its root-index fallback).
+    let mut html = shell_document(&state.config, || generated_shell(&state));
 
     // Inject import map for bare specifiers (react, react-dom, etc.)
     // Skip if HTML already contains an import map (e.g., from shell generator)
@@ -2545,6 +2524,46 @@ fn wants_module(query: Option<&str>, headers: &HeaderMap) -> bool {
             .is_some_and(|v| v.eq_ignore_ascii_case("script"))
 }
 
+/// The dev-server JS module for a CSS Module: injects the scoped CSS and
+/// default-exports the class map. Scoping goes through the same helper as
+/// the production emit, so `.btn` leaves `.btn-primary` alone.
+fn css_module_dev_js(css_code: &str, css_module_map: &[(String, String)], path: &str) -> String {
+    let mut exports = String::new();
+    for (original, scoped) in css_module_map {
+        // JSON-quote both sides: class names like `my-class` are not
+        // valid bare identifiers.
+        exports.push_str(&format!(
+            "  {}: {},\n",
+            serde_json::to_string(original).unwrap_or_else(|_| "\"\"".to_string()),
+            serde_json::to_string(scoped).unwrap_or_else(|_| "\"\"".to_string())
+        ));
+    }
+    // Rewrite class names in CSS to scoped versions: whole class names
+    // only, so `.btn` leaves `.btn-primary` alone.
+    let scoped_css = pledgepack_core::transform::scope_css_module_classes(css_code, css_module_map);
+    let js_module = format!(
+        r#"const __css = {};
+const __styleId = '__pledge_style_' + {};
+let __existing = document.getElementById(__styleId);
+if (!__existing) {{
+  __existing = document.createElement('style');
+  __existing.id = __styleId;
+  document.head.appendChild(__existing);
+}}
+__existing.textContent = __css;
+export default {{}};
+export {{}};
+"#,
+        serde_json::to_string(&scoped_css).unwrap_or_else(|_| "\"\"".to_string()),
+        serde_json::to_string(&path).unwrap_or_else(|_| "\"\"".to_string())
+    );
+    // Replace the empty export with actual CSS module exports
+    js_module.replace(
+        "export default {};\nexport {};\n",
+        &format!("export default {{\n{}}};\n", exports),
+    )
+}
+
 /// Serve a transformed module on-demand
 /// A project module transformed for Node (pledgejs ROADMAP-2 goal 109).
 ///
@@ -2974,44 +2993,7 @@ async fn module_handler(
 
         // CSS Modules: generate export object with scoped class names
         if let Some(ref css_module_map) = transform_output.css_modules {
-            let mut exports = String::new();
-            for (original, scoped) in css_module_map {
-                // JSON-quote both sides: class names like `my-class` are not
-                // valid bare identifiers.
-                exports.push_str(&format!(
-                    "  {}: {},\n",
-                    serde_json::to_string(original).unwrap_or_else(|_| "\"\"".to_string()),
-                    serde_json::to_string(scoped).unwrap_or_else(|_| "\"\"".to_string())
-                ));
-            }
-            // Rewrite class names in CSS to scoped versions
-            let mut scoped_css = css_code.clone();
-            for (original, scoped) in css_module_map {
-                let pattern = format!(".{}", original);
-                let replacement = format!(".{}", scoped);
-                scoped_css = scoped_css.replace(&pattern, &replacement);
-            }
-            let js_module = format!(
-                r#"const __css = {};
-const __styleId = '__pledge_style_' + {};
-let __existing = document.getElementById(__styleId);
-if (!__existing) {{
-  __existing = document.createElement('style');
-  __existing.id = __styleId;
-  document.head.appendChild(__existing);
-}}
-__existing.textContent = __css;
-export default {{}};
-export {{}};
-"#,
-                serde_json::to_string(&scoped_css).unwrap_or_else(|_| "\"\"".to_string()),
-                serde_json::to_string(&path).unwrap_or_else(|_| "\"\"".to_string())
-            );
-            // Replace the empty export with actual CSS module exports
-            let js_module = js_module.replace(
-                "export default {};\nexport {};\n",
-                &format!("export default {{\n{}}};\n", exports),
-            );
+            let js_module = css_module_dev_js(css_code, css_module_map, &path);
             if js_module.len() > MAX_RESPONSE_SIZE {
                 return (StatusCode::PAYLOAD_TOO_LARGE, "Response too large").into_response();
             }
@@ -3662,6 +3644,13 @@ async fn hmr_websocket_handler(
         .on_upgrade(move |socket| handle_hmr_connection(socket, state))
 }
 
+/// Wraps a serialized HMR update for the wire. Always a Text frame, whatever
+/// its size: the browser client does `JSON.parse(event.data)`, and for a
+/// Binary frame `event.data` is a Blob, so large updates were silently dropped.
+fn hmr_wire_message(json: String) -> Message {
+    Message::Text(json.into())
+}
+
 async fn handle_hmr_connection(socket: axum::extract::ws::WebSocket, state: Arc<DevServerState>) {
     info!("HMR client connected");
 
@@ -3709,6 +3698,9 @@ async fn handle_hmr_connection(socket: axum::extract::ws::WebSocket, state: Arc<
     drop(client_tx);
 
     // Spawn a task to forward HMR updates to this WebSocket client
+    // Spawn a task to forward HMR updates to this WebSocket client.
+    // Always Text frames: the browser client `JSON.parse`s `event.data`,
+    // which is a Blob for Binary frames (see `hmr_wire_message`).
     let send_task = tokio::spawn(async move {
         while let Some(update) = client_rx.recv().await {
             let json = match update.to_wire() {
@@ -3718,11 +3710,7 @@ async fn handle_hmr_connection(socket: axum::extract::ws::WebSocket, state: Arc<
                     continue; // Skip this update instead of sending garbage
                 }
             };
-            // Always a text frame: the client reads `JSON.parse(event.data)`,
-            // which fails on a binary frame's Blob, so large messages (a
-            // diagnostics document with import chains and code frames) used
-            // to be dropped. Binary saved nothing: there is no compression.
-            if socket_tx.send(Message::Text(json.into())).await.is_err() {
+            if socket_tx.send(hmr_wire_message(json)).await.is_err() {
                 break;
             }
         }
@@ -3979,30 +3967,12 @@ fn start_native_file_watcher(
                     continue;
                 }
             }
-            // Read the new file content for diff computation. Plugin-returned
-            // module ids must not be able to reach files outside the project
-            // root (or deny-listed secrets) — a plugin's `handleHotUpdate`
-            // return value is plugin-controlled input, not a trusted path.
-            let target_path = if target == rel_path {
-                Some(event.path.clone())
-            } else {
-                let cleaned = target
-                    .split(['?', '#'])
-                    .next()
-                    .unwrap_or(&target)
-                    .trim_start_matches('/');
-                let candidate = root.join(cleaned);
-                match fs_guard::resolve_servable(&root, &target, &candidate) {
-                    Ok(p) => Some(p),
-                    Err(_) => {
-                        // Still broadcast the update (the client re-fetches the
-                        // module through fs_guard anyway) but never attach
-                        // content read from an unverified path.
-                        info!("handleHotUpdate target outside allowed roots: {}", target);
-                        None
-                    }
-                }
-            };
+            // Read the new file content for diff computation. Both the changed
+            // file itself and plugin-returned module ids go through fs_guard:
+            // the watcher sees deny-listed files too (`secrets.json`,
+            // `pledge.config.ts`, `.pledge/build-policy.json`), and a plugin's
+            // `handleHotUpdate` return value is untrusted input.
+            let target_path = hmr_content_path(&root, &target, &rel_path, &event.path);
             let target_is_css = target_path
                 .as_deref()
                 .unwrap_or(std::path::Path::new(&target))
@@ -4038,6 +4008,50 @@ fn start_native_file_watcher(
         }
         if let Some(c) = contract {
             push_live_diagnostics(c, &tx);
+        }
+    }
+}
+
+/// Remove the dev-server access-token cookies (plain and `__Host-` TLS
+/// variant) from a `Cookie` header value. `None` when nothing is left.
+fn strip_access_token_cookies(raw: &str) -> Option<String> {
+    let kept: Vec<&str> = raw
+        .split(';')
+        .map(str::trim)
+        .filter(|pair| !pair.is_empty())
+        .filter(|pair| {
+            let name = pair.split('=').next().unwrap_or("").trim();
+            !(name.eq_ignore_ascii_case(ACCESS_TOKEN_COOKIE)
+                || name.eq_ignore_ascii_case(ACCESS_TOKEN_COOKIE_TLS))
+        })
+        .collect();
+    (!kept.is_empty()).then(|| kept.join("; "))
+}
+
+/// The file whose contents may be attached to an HMR update for `target`, or
+/// `None` when fs_guard refuses it. The update itself is still broadcast (the
+/// client re-fetches the module through fs_guard), it just carries no content.
+fn hmr_content_path(
+    root: &std::path::Path,
+    target: &str,
+    rel_path: &str,
+    changed: &std::path::Path,
+) -> Option<PathBuf> {
+    let cleaned = target
+        .split(['?', '#'])
+        .next()
+        .unwrap_or(target)
+        .trim_start_matches('/');
+    let candidate = if target == rel_path {
+        changed.to_path_buf()
+    } else {
+        root.join(cleaned)
+    };
+    match fs_guard::resolve_servable(root, cleaned, &candidate) {
+        Ok(p) => Some(p),
+        Err(_) => {
+            info!("HMR: not attaching contents of protected file {}", target);
+            None
         }
     }
 }
@@ -4120,13 +4134,14 @@ fn is_server_file(rel_path: &str, server_dirs: &[String], server_entry: &Option<
     {
         return true;
     }
-    // Check if it's in a server directory
-    for dir in server_dirs {
-        if rel_path.starts_with(dir) {
-            return true;
-        }
-    }
-    false
+    // Check if it's in a server directory — on a `/` boundary, so
+    // `app/api-docs/page.tsx` is not inside `app/api`.
+    server_dirs.iter().any(|dir| {
+        let dir = dir.trim_end_matches('/');
+        rel_path
+            .strip_prefix(dir)
+            .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+    })
 }
 
 /// Detect multi-entry HTML files in the project root
@@ -4225,12 +4240,34 @@ fn detect_entries(config: &PledgeConfig) -> Vec<EntryConfig> {
     entries
 }
 
+/// Registers `/{name}` for every non-index entry (feature 13). The route has
+/// no path capture, so the entry name is bound into the handler here rather
+/// than extracted with `Path<String>` (which made every such route a 500).
+fn add_entry_routes(
+    mut app: Router<Arc<DevServerState>>,
+    entries: &[EntryConfig],
+) -> Router<Arc<DevServerState>> {
+    for entry in entries.iter().filter(|e| e.name != "index") {
+        // Route syntax characters would make `Router::route` panic.
+        if entry.name.is_empty() || entry.name.contains(['{', '}', '*', '/']) {
+            continue;
+        }
+        let entry_path = format!("/{}", entry.name);
+        let name = entry.name.clone();
+        app = app.route(
+            &entry_path,
+            get(move |State(state): State<Arc<DevServerState>>| {
+                entry_index_handler(state, name.clone())
+            }),
+        );
+        info!("Multi-entry route: {} → {}", entry_path, entry.html_file);
+    }
+    app
+}
+
 /// Entry index handler for multi-entry dev server (feature 13)
 /// Serves the HTML file for a specific entry point (e.g., /admin → admin.html)
-async fn entry_index_handler(
-    State(state): State<Arc<DevServerState>>,
-    Path(entry_name): Path<String>,
-) -> Response {
+async fn entry_index_handler(state: Arc<DevServerState>, entry_name: String) -> Response {
     let entries = state.entries.read().await;
     let entry = entries.iter().find(|e| e.name == entry_name);
 
@@ -4518,6 +4555,23 @@ fn proxy_upstream_url(
     Some(url)
 }
 
+/// Goal 141: request path (no leading `/`) with the query dropped, percent
+/// escapes decoded and `.`/empty segments removed. `None` if any segment is
+/// `..`, so traversal cannot hop into or out of `node_modules/.pledge-deps/`.
+fn normalize_node_modules_request(path: &str) -> Option<String> {
+    let path = path.split(['?', '#']).next().unwrap_or(path);
+    let decoded = percent_decode(path);
+    let mut segs = Vec::new();
+    for seg in decoded.split(['/', '\\']) {
+        match seg {
+            "" | "." => {}
+            ".." => return None,
+            s => segs.push(s),
+        }
+    }
+    Some(segs.join("/"))
+}
+
 /// Minimal percent-decoder for the `..`-check above (query strings are left
 /// encoded; only the path remainder is inspected).
 fn percent_decode(s: &str) -> String {
@@ -4750,23 +4804,13 @@ async fn proxy_handler(
             continue;
         }
         if n == "cookie" {
-            // Strip the `pledge_token` cookie pair; forward the rest.
+            // Strip the `pledge_token` / `__Host-pledge_token` cookie pairs;
+            // forward the rest.
             if let Ok(raw) = value.to_str() {
-                let kept: Vec<&str> = raw
-                    .split(';')
-                    .map(str::trim)
-                    .filter(|pair| {
-                        !pair
-                            .split('=')
-                            .next()
-                            .unwrap_or("")
-                            .eq_ignore_ascii_case(ACCESS_TOKEN_COOKIE)
-                    })
-                    .collect();
-                if kept.is_empty() {
+                let Some(kept) = strip_access_token_cookies(raw) else {
                     continue;
-                }
-                request = request.header("cookie", kept.join("; "));
+                };
+                request = request.header("cookie", kept);
             }
             continue;
         }
@@ -5212,6 +5256,19 @@ fn generate_self_signed_cert(
 }
 
 #[cfg(test)]
+mod css_module_dev_tests {
+    /// `.btn` is scoped as a whole class name: `.btn-primary` keeps its
+    /// own name (the dev server used a plain `replace`).
+    #[test]
+    fn dev_css_module_scopes_whole_class_names() {
+        let map = vec![("btn".to_string(), "btn_h1".to_string())];
+        let js = super::css_module_dev_js(".btn{a:1}.btn-primary{b:2}", &map, "/a.module.css");
+        assert!(js.contains(r#".btn_h1{a:1}.btn-primary{b:2}"#), "{js}");
+        assert!(js.contains(r#""btn": "btn_h1""#), "{js}");
+    }
+}
+
+#[cfg(test)]
 mod hot_update_plan_tests {
     use super::*;
     use pledgepack_js_plugin_host::HotUpdateResult;
@@ -5243,6 +5300,109 @@ mod hot_update_plan_tests {
 mod review_regression_tests {
     use super::*;
     use tower::ServiceExt;
+
+    /// BUGS-2026-12-17 #15: `PLEDGE_DEV_MAX_CONNECTIONS=0` is documented as
+    /// unlimited; `ConcurrencyLimitLayer::new(0)` made every request hang.
+    #[tokio::test]
+    async fn max_connections_zero_means_unlimited_not_zero() {
+        assert_eq!(max_connections(None), 2048);
+        assert_eq!(max_connections(Some("16")), 16);
+        assert_eq!(max_connections(Some("junk")), 2048);
+        let cap = max_connections(Some("0"));
+        assert_eq!(cap, tokio::sync::Semaphore::MAX_PERMITS);
+        let svc = tower::ServiceBuilder::new()
+            .layer(tower::limit::ConcurrencyLimitLayer::new(cap))
+            .service(tower::service_fn(|_: ()| async {
+                Ok::<_, std::convert::Infallible>(7)
+            }));
+        let out = tokio::time::timeout(std::time::Duration::from_secs(5), svc.oneshot(()))
+            .await
+            .expect("request must not hang with an unlimited cap");
+        assert_eq!(out.unwrap(), 7);
+    }
+
+    /// BUGS-2026-12-17 #16/#17: with a `src/` dir but only a root
+    /// `index.html`, `./src/main.tsx` must not become `/src/src/main.tsx`,
+    /// and every route (`/`, deep links) gets that same document.
+    #[test]
+    fn root_index_fallback_is_not_rebased_and_is_shared_by_deep_links() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("src")).unwrap();
+        std::fs::write(
+            dir.path().join("index.html"),
+            r#"<script type="module" src="./src/main.tsx"></script>"#,
+        )
+        .unwrap();
+        let config = PledgeConfig {
+            root: dir.path().to_path_buf(),
+            ..Default::default()
+        };
+        let html = shell_document(&config, || "GENERATED".to_string());
+        assert!(html.contains(r#"src="./src/main.tsx""#), "{html}");
+        assert!(!html.contains("/src/src/"), "{html}");
+
+        // A `src/index.html` is the base-dir document and is rebased.
+        std::fs::write(
+            dir.path().join("src/index.html"),
+            r#"<script type="module" src="./main.tsx"></script>"#,
+        )
+        .unwrap();
+        let html = shell_document(&config, || "GENERATED".to_string());
+        assert!(html.contains(r#"src="/src/main.tsx""#), "{html}");
+
+        // No document anywhere → the generated shell.
+        let empty = tempfile::tempdir().unwrap();
+        let config = PledgeConfig {
+            root: empty.path().to_path_buf(),
+            ..Default::default()
+        };
+        assert_eq!(
+            shell_document(&config, || "GENERATED".to_string()),
+            "GENERATED"
+        );
+    }
+
+    /// BUGS-2026-12-17 #18: server dirs match on a `/` boundary.
+    #[test]
+    fn server_dir_match_respects_the_path_boundary() {
+        let dirs = vec!["app/api".to_string(), "server".to_string()];
+        assert!(is_server_file("app/api/route.ts", &dirs, &None));
+        assert!(is_server_file("server/index.ts", &dirs, &None));
+        assert!(!is_server_file("app/api-docs/page.tsx", &dirs, &None));
+        assert!(!is_server_file("server.config.ts", &dirs, &None));
+        assert!(is_server_file(
+            "entry.ts",
+            &dirs,
+            &Some("entry.ts".to_string())
+        ));
+    }
+
+    #[test]
+    fn is_path_within_refuses_a_request_that_replaced_the_root() {
+        let root = std::env::temp_dir().join("pledge-within-root");
+        std::fs::create_dir_all(&root).unwrap();
+        assert!(is_path_within(&root.join("src/app.ts"), &root));
+        assert!(is_path_within(&root.join("src/../app.ts"), &root));
+        assert!(!is_path_within(&root.join("../outside.ts"), &root));
+        // `..` under directories that do not exist: the canonical fallback
+        // dropped these and called the path contained.
+        assert!(!is_path_within(
+            &root.join("missing/../../outside.ts"),
+            &root
+        ));
+        // An absolute request part replaces the root in `join`.
+        #[cfg(unix)]
+        assert!(!is_path_within(&root.join("/etc/passwd"), &root));
+        // `GET /%5c%5chost%5cshare%5cx.js`: refused lexically, so the UNC
+        // path is never canonicalized (which would contact `host`).
+        // The absolute argument to `join` is the point of the test.
+        #[cfg(windows)]
+        #[allow(clippy::join_absolute_paths)]
+        {
+            assert!(!is_path_within(&root.join(r"\\host\share\x.js"), &root));
+            assert!(!is_path_within(&root.join(r"C:\Windows\win.ini"), &root));
+        }
+    }
 
     #[test]
     fn constant_time_eq_matches_only_identical_slices() {
@@ -5634,6 +5794,52 @@ mod hmr_client_tests {
     }
 
     #[tokio::test]
+    async fn multi_entry_route_serves_its_html() {
+        use tower::ServiceExt;
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("index.html"),
+            "<html><body>main</body></html>",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join("admin.html"),
+            "<html><body>ADMIN-ENTRY</body></html>",
+        )
+        .unwrap();
+        let config = PledgeConfig {
+            root: dir.path().to_path_buf(),
+            ..Default::default()
+        };
+        let resp = create_app(config)
+            .oneshot(
+                axum::http::Request::get("/admin")
+                    .body(axum::body::Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let body = String::from_utf8_lossy(&body);
+        assert!(body.contains("ADMIN-ENTRY"), "{body}");
+    }
+
+    #[test]
+    fn large_hmr_updates_go_out_as_text_frames() {
+        let json = format!(
+            "{{\"type\":\"update\",\"code\":\"{}\"}}",
+            "x".repeat(10_000)
+        );
+        match hmr_wire_message(json.clone()) {
+            Message::Text(t) => assert_eq!(t.as_str(), json),
+            other => panic!("expected a Text frame, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
     async fn create_app_csp_report_endpoint_accepts_and_caps() {
         use tower::ServiceExt;
         let root = std::env::temp_dir().join("pledge-devapp-csp");
@@ -5884,6 +6090,65 @@ mod cookie_hardening_tests {
                 .unwrap(),
         );
         assert_eq!(token_from_cookie(&h, true).as_deref(), Some("hosted"));
+    }
+}
+
+#[cfg(test)]
+mod bug_audit_security_tests {
+    use super::*;
+
+    /// BUGS-2026-12-17 pledgepack #1: the watcher must not attach the
+    /// contents of a deny-listed file to an HMR update.
+    #[test]
+    fn hmr_never_reads_deny_listed_changed_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        std::fs::write(root.join("secrets.json"), "{\"k\":\"v\"}").unwrap();
+        std::fs::write(root.join("app.js"), "export {}").unwrap();
+        let secret = root.join("secrets.json");
+        assert_eq!(
+            hmr_content_path(root, "secrets.json", "secrets.json", &secret),
+            None
+        );
+        let app = root.join("app.js");
+        assert!(hmr_content_path(root, "app.js", "app.js", &app).is_some());
+        // Plugin-returned ids are guarded the same way.
+        assert_eq!(
+            hmr_content_path(root, "/secrets.json", "app.js", &app),
+            None
+        );
+    }
+
+    /// #2: both token cookies are stripped before proxying.
+    #[test]
+    fn proxy_strips_host_prefixed_token_cookie() {
+        assert_eq!(
+            strip_access_token_cookies("a=1; __Host-pledge_token=t; pledge_token=u; b=2")
+                .as_deref(),
+            Some("a=1; b=2")
+        );
+        assert_eq!(strip_access_token_cookies("__Host-pledge_token=t"), None);
+    }
+
+    /// #6: `..` (encoded or not) cannot slip past the goal-141 prefix checks.
+    #[test]
+    fn node_modules_request_rejects_dot_dot() {
+        assert_eq!(
+            normalize_node_modules_request("node_modules/.pledge-deps/%2e%2e/pkg/x.js"),
+            None
+        );
+        assert_eq!(
+            normalize_node_modules_request("src/%2E%2E/node_modules/pkg/x.js"),
+            None
+        );
+        assert_eq!(
+            normalize_node_modules_request("src/../node_modules/pkg/x.js"),
+            None
+        );
+        assert_eq!(
+            normalize_node_modules_request("./node_modules//pkg/x.js?v=1").as_deref(),
+            Some("node_modules/pkg/x.js")
+        );
     }
 }
 

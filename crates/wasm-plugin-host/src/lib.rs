@@ -1370,9 +1370,11 @@ impl WasmPluginHost {
                     actual_hash
                 );
             }
-            if !verifier.verify(&sidecar.signature) {
+            // The signature must cover the capabilities, preopens and limits
+            // too, not just the hash (BUGS-2026-12-17 pledgepack #4).
+            if let Err(e) = verifier.verify_sidecar(&sidecar) {
                 anyhow::bail!(
-                    "Signature verification FAILED for plugin {} — refusing to load",
+                    "Signature verification FAILED for plugin {}: {e} — refusing to load",
                     path.display()
                 );
             }

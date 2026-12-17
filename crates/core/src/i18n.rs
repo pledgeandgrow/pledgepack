@@ -84,53 +84,110 @@ pub fn resolve_locale_file(pattern: &str, locale: &str, root: &Path) -> anyhow::
 }
 
 /// Transform import statements that use ${locale} pattern
-/// Replaces `import messages from './messages.${locale}.json'`
-/// with a dynamic import based on the detected locale at runtime
+///
+/// `import messages from './messages.${locale}.json'` becomes one static
+/// import per configured locale plus a runtime pick, and
+/// `import(`./messages.${locale}.json`)` a map of literal `import()` calls:
+/// every specifier is a plain string the resolver can follow
+/// (BUGS-2026-12-17 pledgepack #40 — the rewrite used to leave a quoted
+/// `${__pledge_currentLocale}` that never resolved). The locale is chosen
+/// from `navigator.languages`: an exact match (`pt-BR`) first, then the
+/// base language (`pt`), then any configured region of it.
 pub fn transform_i18n_imports(code: &str, config: &I18nConfig) -> String {
     if !config.enabled || config.locales.is_empty() {
         return code.to_string();
     }
 
-    let mut result = code.to_string();
     let pattern = &config.message_pattern;
+    if !code.contains(pattern.as_str()) {
+        return code.to_string();
+    }
+    let esc = regex::escape(pattern);
+    let spec = |locale: &str| crate::bundle::js_str_pub(&pattern.replace("${locale}", locale));
+    let mut result = code.to_string();
 
-    // Replace static imports of ${locale} pattern with runtime locale detection
-    let _import_pattern = pattern.replace("${locale}", "\\$\\{locale\\}");
+    // Static default import.
+    let static_re = regex::Regex::new(&format!(
+        r#"import\s+([A-Za-z_$][\w$]*)\s+from\s+(?:"{esc}"|'{esc}')\s*;?"#
+    ))
+    .expect("escaped pattern");
+    let mut n = 0usize;
+    result = static_re
+        .replace_all(&result, |c: &regex::Captures| {
+            let name = &c[1];
+            let mut out = String::new();
+            let mut pairs = Vec::new();
+            for locale in &config.locales {
+                let var = format!("__pledge_msgs_{n}");
+                n += 1;
+                out.push_str(&format!("import {var} from {};\n", spec(locale)));
+                pairs.push(format!("{}: {var}", crate::bundle::js_str_pub(locale)));
+            }
+            out.push_str(&format!(
+                "const {name} = {{ {} }}[__pledge_currentLocale];",
+                pairs.join(", ")
+            ));
+            out
+        })
+        .into_owned();
 
-    // Transform: import messages from './messages.${locale}.json'
-    // Into: const messages = await import(`./messages.${locale}.json`)
-    // with a runtime locale detection shim
-    if result.contains(pattern) {
-        // Generate locale detection shim + dynamic import
-        let locales_json = serde_json::to_string(&config.locales).unwrap_or_default();
-        let default_locale = &config.default_locale;
+    // Dynamic import with a template literal or a quoted pattern.
+    let dyn_re = regex::Regex::new(&format!(r#"import\(\s*(?:`{esc}`|"{esc}"|'{esc}')\s*\)"#))
+        .expect("escaped pattern");
+    result = dyn_re
+        .replace_all(&result, |_: &regex::Captures| {
+            let arms: Vec<String> = config
+                .locales
+                .iter()
+                .map(|l| {
+                    format!(
+                        "{}: function () {{ return import({}); }}",
+                        crate::bundle::js_str_pub(l),
+                        spec(l)
+                    )
+                })
+                .collect();
+            format!("({{ {} }})[__pledge_currentLocale]()", arms.join(", "))
+        })
+        .into_owned();
 
-        let shim = format!(
-            r#"// i18n locale detection (#106)
+    if result == code {
+        return result;
+    }
+    let locales_json = serde_json::to_string(&config.locales).unwrap_or_default();
+    let shim = format!(
+        r#"// i18n locale detection (#106)
 const __pledge_locales = {};
 const __pledge_defaultLocale = {};
-const __pledge_locale = (typeof navigator !== 'undefined' && navigator.language)
-  ? navigator.language.split('-')[0]
-  : __pledge_defaultLocale;
-const __pledge_currentLocale = __pledge_locales.includes(__pledge_locale) ? __pledge_locale : __pledge_defaultLocale;
+const __pledge_currentLocale = (function () {{
+  var wanted = typeof navigator !== "undefined"
+    ? (navigator.languages && navigator.languages.length ? navigator.languages : [navigator.language])
+    : [];
+  var lower = __pledge_locales.map(function (l) {{ return l.toLowerCase(); }});
+  for (var i = 0; i < wanted.length; i++) {{
+    var w = String(wanted[i] || "").toLowerCase();
+    if (!w) continue;
+    var at = lower.indexOf(w);
+    if (at < 0) at = lower.indexOf(w.split("-")[0]);
+    if (at < 0) {{
+      var base = w.split("-")[0];
+      at = lower.findIndex(function (l) {{ return l.split("-")[0] === base; }});
+    }}
+    if (at >= 0) return __pledge_locales[at];
+  }}
+  return __pledge_defaultLocale;
+}})();
 "#,
-            locales_json,
-            crate::bundle::js_str_pub(default_locale),
-        );
-
-        // Replace the pattern in import statements
-        let resolved_pattern = pattern.replace("${locale}", "${__pledge_currentLocale}");
-        result = result.replace(pattern, &resolved_pattern);
-
-        // Prepend the shim
-        result = format!("{}\n{}", shim, result);
-    }
+        locales_json,
+        crate::bundle::js_str_pub(&config.default_locale),
+    );
 
     info!(
         "i18n transform: {} locales configured",
         config.locales.len()
     );
-    result
+    // Static imports stay valid after the shim: imports are hoisted.
+    format!("{}\n{}", shim, result)
 }
 
 /// Generate locale-specific entry chunks
@@ -465,6 +522,55 @@ pub fn write_catalog(catalog: &TranslationCatalog, output_path: &Path) -> std::i
 #[cfg(test)]
 mod containment_tests {
     use super::*;
+
+    /// BUGS-2026-12-17 pledgepack #40: every rewritten import names a real
+    /// locale file, and region locales are chosen (not cut to `pt`).
+    #[test]
+    fn locale_imports_resolve_and_regions_are_kept() {
+        let cfg = I18nConfig {
+            enabled: true,
+            locales: vec!["en".into(), "pt-BR".into()],
+            default_locale: "en".into(),
+            message_pattern: "./messages.${locale}.json".into(),
+            extract: false,
+        };
+        let src = "import messages from './messages.${locale}.json';\n\
+                   const lazy = () => import(`./messages.${locale}.json`);\n";
+        let out = transform_i18n_imports(src, &cfg);
+        assert!(!out.contains("${"), "{out}");
+        assert!(
+            out.contains(r#"import __pledge_msgs_0 from "./messages.en.json";"#),
+            "{out}"
+        );
+        assert!(
+            out.contains(r#"import __pledge_msgs_1 from "./messages.pt-BR.json";"#),
+            "{out}"
+        );
+        assert!(out.contains(r#"const messages = { "en": __pledge_msgs_0, "pt-BR": __pledge_msgs_1 }[__pledge_currentLocale];"#), "{out}");
+        assert!(
+            out.contains(r#"return import("./messages.pt-BR.json");"#),
+            "{out}"
+        );
+        let alloc = oxc::allocator::Allocator::default();
+        let ret = oxc::parser::Parser::new(&alloc, &out, oxc::span::SourceType::mjs()).parse();
+        assert!(!ret.diagnostics.has_errors(), "{out}");
+        // Run the locale pick with a pt-BR browser.
+        let dir = tempfile::tempdir().unwrap();
+        let shim_end = out.find("\n\nimport").unwrap_or(out.len());
+        let pick = format!(
+            "Object.defineProperty(globalThis,'navigator',{{value:{{languages:['pt-BR','en']}},configurable:true}});\n{}\nconsole.log(__pledge_currentLocale);",
+            &out[..shim_end]
+        );
+        std::fs::write(dir.path().join("p.js"), pick).unwrap();
+        if let Ok(o) = std::process::Command::new("node")
+            .arg("p.js")
+            .current_dir(dir.path())
+            .output()
+        {
+            assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+            assert_eq!(String::from_utf8_lossy(&o.stdout).trim(), "pt-BR");
+        }
+    }
 
     /// ROADMAP goal 74 / SECURITY-100 #68: locale names and the message
     /// pattern cannot leave the project or break out of an import string.

@@ -36,7 +36,18 @@ impl GitCacheInvalidator {
         };
 
         match Self::read_git_state(repo_root) {
-            Ok((file_hashes, tree_hash)) => {
+            Ok((mut file_hashes, tree_hash)) => {
+                // Index blobs describe the worktree only for files without
+                // unstaged edits; drop the others so they read as changed
+                // (BUGS-2026-12-17 #10). If git cannot tell, trust none.
+                match Self::unstaged_paths(repo_root) {
+                    Some(paths) => {
+                        for p in paths {
+                            file_hashes.remove(&repo_root.join(p));
+                        }
+                    }
+                    None => file_hashes.clear(),
+                }
                 invalidator.file_hashes = file_hashes;
                 // `HEAD^{tree}` only describes the committed state. With
                 // uncommitted edits to tracked files it would claim "nothing
@@ -101,17 +112,51 @@ impl GitCacheInvalidator {
         self.root_tree_hash.clone()
     }
 
-    /// True when tracked files differ from the index/HEAD (or when git
-    /// cannot tell us — treated as dirty to stay on the safe side).
+    /// True when the worktree may differ from `HEAD^{tree}`: tracked files
+    /// differ from the index/HEAD, an untracked file exists, or a gitignored
+    /// file exists outside the known dependency/output directories
+    /// ([`IGNORED_NON_INPUT_DIRS`]). Generated sources and `.env` files are
+    /// often gitignored yet are build inputs that `HEAD^{tree}` cannot see
+    /// (BUGS-2026-12-17 #10). When git cannot tell us, the worktree is
+    /// treated as dirty to stay on the safe side.
     fn worktree_is_dirty(repo_root: &Path) -> bool {
+        // `normal` + `traditional` report an untracked or ignored directory
+        // as one entry (`?? gen/`, `!! node_modules/`), so the output stays
+        // small even with a large node_modules.
         match Command::new("git")
-            .args(["status", "--porcelain", "--untracked-files=no"])
+            .args([
+                "status",
+                "--porcelain=v1",
+                "-z",
+                "--untracked-files=normal",
+                "--ignored=traditional",
+            ])
             .current_dir(repo_root)
             .output()
         {
-            Ok(out) if out.status.success() => !out.stdout.is_empty(),
+            Ok(out) if out.status.success() => porcelain_is_dirty(&out.stdout),
             _ => true,
         }
+    }
+
+    /// Tracked paths whose worktree content differs from the index
+    /// (modified or deleted), relative to `repo_root`. `None` if git fails.
+    fn unstaged_paths(repo_root: &Path) -> Option<Vec<String>> {
+        let out = Command::new("git")
+            .args(["ls-files", "-m", "-z"])
+            .current_dir(repo_root)
+            .output()
+            .ok()?;
+        if !out.status.success() {
+            return None;
+        }
+        Some(
+            out.stdout
+                .split(|b| *b == 0)
+                .filter(|p| !p.is_empty())
+                .map(|p| String::from_utf8_lossy(p).into_owned())
+                .collect(),
+        )
     }
 
     /// Read git state: file blob hashes and root tree hash
@@ -218,6 +263,34 @@ impl GitCacheInvalidator {
     }
 }
 
+/// Gitignored directories that hold dependencies or build output, not
+/// sources: an ignored entry under one of these does not make the worktree
+/// dirty. Every other ignored file (generated code, `.env`) does.
+const IGNORED_NON_INPUT_DIRS: &[&str] = &["node_modules", ".pledge", ".pledgepack", "dist"];
+
+/// Does `git status --porcelain=v1 -z --ignored` output describe a worktree
+/// that may differ from `HEAD^{tree}`?
+fn porcelain_is_dirty(stdout: &[u8]) -> bool {
+    for entry in stdout.split(|b| *b == 0).filter(|e| !e.is_empty()) {
+        let Some(path) = entry.get(3..) else {
+            return true;
+        };
+        if !entry.starts_with(b"!! ") {
+            // Tracked change or untracked file. (A rename's second path is
+            // a separate NUL-terminated field; the first already decided.)
+            return true;
+        }
+        let path = String::from_utf8_lossy(path);
+        let non_input = path
+            .split('/')
+            .any(|seg| IGNORED_NON_INPUT_DIRS.contains(&seg));
+        if !non_input {
+            return true;
+        }
+    }
+    false
+}
+
 fn file_hashes_iter(repo_root: &Path) -> Result<Vec<(PathBuf, String)>> {
     let output = Command::new("git")
         .args(["ls-files", "-s"])
@@ -292,6 +365,63 @@ mod tests {
             "uncommitted edits must invalidate the tree-hash fast path"
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// BUGS-2026-12-17 pledgepack #10: untracked and gitignored inputs, and
+    /// unstaged edits, are not "unchanged".
+    #[test]
+    fn untracked_ignored_and_unstaged_files_count_as_changed() {
+        let dir =
+            std::env::temp_dir().join(format!("pledgepack_git_untracked_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        git(&dir, &["init", "-q"]);
+        std::fs::write(dir.join(".gitignore"), "gen/\nnode_modules/\n").unwrap();
+        std::fs::write(dir.join("a.ts"), "export const a = 1;").unwrap();
+        git(&dir, &["add", "."]);
+        git(&dir, &["commit", "-q", "-m", "init"]);
+
+        let clean = GitCacheInvalidator::new(&dir);
+        let clean_hash = clean.root_tree_hash().map(|s| s.to_string());
+        assert!(clean_hash.is_some());
+        let a = dir.join("a.ts");
+        let a_blob = clean.file_hash(&a).map(|s| s.to_string());
+        assert!(a_blob.is_some());
+
+        // Ignored dependency dirs do not count.
+        std::fs::create_dir_all(dir.join("node_modules/x")).unwrap();
+        std::fs::write(dir.join("node_modules/x/i.js"), "1").unwrap();
+        let deps = GitCacheInvalidator::new(&dir);
+        assert!(!deps.has_repo_changed(clean_hash.as_deref()));
+
+        // An untracked source file.
+        std::fs::write(dir.join("b.ts"), "export const b = 1;").unwrap();
+        let untracked = GitCacheInvalidator::new(&dir);
+        assert!(untracked.has_repo_changed(clean_hash.as_deref()));
+        std::fs::remove_file(dir.join("b.ts")).unwrap();
+
+        // A gitignored generated input.
+        std::fs::create_dir_all(dir.join("gen")).unwrap();
+        std::fs::write(dir.join("gen/routes.ts"), "export {}").unwrap();
+        let ignored = GitCacheInvalidator::new(&dir);
+        assert!(ignored.has_repo_changed(clean_hash.as_deref()));
+        std::fs::remove_dir_all(dir.join("gen")).unwrap();
+
+        // An unstaged edit: the index blob no longer describes the file.
+        std::fs::write(&a, "export const a = 2;").unwrap();
+        let edited = GitCacheInvalidator::new(&dir);
+        assert_eq!(edited.file_hash(&a), None);
+        assert!(edited.has_file_changed(&a, a_blob.as_deref()));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn porcelain_parsing() {
+        assert!(!porcelain_is_dirty(b""));
+        assert!(!porcelain_is_dirty(b"!! node_modules/\0!! pkg/a/dist/\0"));
+        assert!(porcelain_is_dirty(b"!! .env\0"));
+        assert!(porcelain_is_dirty(b"?? new.ts\0"));
+        assert!(porcelain_is_dirty(b" M a.ts\0"));
     }
 
     #[test]
