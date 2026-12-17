@@ -6,6 +6,16 @@ Development history of the Pledge build system enhancements.
 
 ## [Unreleased]
 
+### Fixed
+
+- **npm install on Windows from PowerShell 7.** The postinstall extracted
+  the release zip with Windows PowerShell's `Expand-Archive`, which under a
+  pwsh session loads pwsh's Archive module, fails ("Cannot find an overload
+  for ExtractToDirectory") and still exits 0: no binary was installed
+  (0.5.0, seen on GitHub's Windows runners). It now uses Windows' own
+  `System32\tar.exe` first, and PowerShell only as a fallback with errors
+  made fatal.
+
 ### Removed
 
 - **The `create` command.** Pledgepack is a bundler and no longer scaffolds

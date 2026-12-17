@@ -677,6 +677,25 @@ fn hex_digest(bytes: &[u8]) -> String {
 /// npm with provenance, and the SBOM sits in `artifacts/` before the signing
 /// loop runs, so it gets a checksum, a cosign signature, a certificate and a
 /// Sigstore bundle like the archives. The v0.5.0 release carries all of them.
+/// pledgepack 0.5.0's postinstall extracted the Windows zip with
+/// Windows PowerShell only; run from PowerShell 7 it loaded pwsh's Archive
+/// module, failed with exit 0 and left no binary. System32's bsdtar goes
+/// first now, and the PowerShell fallback makes errors fatal.
+#[test]
+fn postinstall_extracts_windows_zips_with_system_tar_first() {
+    let js = read("bin/postinstall.js");
+    let f = &js[js.find("function extractZip(").expect("extractZip")..];
+    let f = &f[..f.find("\n}\n").expect("end of extractZip")];
+    let tar = f.find("'System32', 'tar.exe'").expect("System32 tar.exe");
+    let ps = f
+        .find("spawnSync('powershell'")
+        .expect("PowerShell fallback");
+    assert!(tar < ps, "bsdtar must be tried before PowerShell");
+    assert!(f.contains("$ErrorActionPreference = 'Stop'"));
+    assert!(f.contains("delete env.PSModulePath"));
+    assert!(js.contains("if (!extractZip(archivePath, destDir))"));
+}
+
 #[test]
 fn release_publishes_with_provenance_and_signs_the_sbom() {
     let yml = read(".github/workflows/release.yml").replace("\r\n", "\n");

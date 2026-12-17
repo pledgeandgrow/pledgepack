@@ -366,19 +366,9 @@ async function downloadAndExtract() {
 
   // Extract the archive
   if (mapped.ext === '.zip') {
-    // Windows: use PowerShell to extract
-    const result = spawnSync('powershell', [
-      '-NoProfile', '-Command',
-      `Expand-Archive -LiteralPath '${archivePath.replace(/'/g, "''")}' -DestinationPath '${destDir.replace(/'/g, "''")}' -Force`
-    ], { stdio: 'inherit' });
-    if (result.status !== 0) {
-      // Windows 10+ ships bsdtar, which extracts zip archives too; use it if
-      // PowerShell is missing/restricted (e.g. Constrained Language Mode).
-      const viaTar = spawnSync('tar', ['-xf', archivePath, '-C', destDir], { stdio: 'inherit' });
-      if (viaTar.status !== 0) {
-        console.warn('  \x1b[31mpledge\x1b[0m: Failed to extract zip');
-        return tryBuildFromSource();
-      }
+    if (!extractZip(archivePath, destDir)) {
+      console.warn('  \x1b[31mpledge\x1b[0m: Failed to extract zip');
+      return tryBuildFromSource();
     }
   } else {
     // Unix: use tar
@@ -412,6 +402,30 @@ async function downloadAndExtract() {
 
   console.log('  \x1b[32m✓\x1b[0m Binary installed: ' + finalBinary);
   console.log('');
+}
+
+/**
+ * Extract a .zip on Windows. Windows 10+ ships bsdtar as System32\\tar.exe,
+ * which reads zip archives; it goes first, by full path (a `tar` on PATH may
+ * be GNU tar from Git, which cannot). PowerShell's Expand-Archive is the
+ * fallback, with errors made fatal and PSModulePath unset: run from a
+ * PowerShell 7 session, Windows PowerShell inherits pwsh's module path,
+ * loads its incompatible Archive module, prints "Cannot find an overload
+ * for ExtractToDirectory" and still exits 0, so nothing was extracted
+ * (pledgepack 0.5.0 on GitHub's Windows runners).
+ */
+function extractZip(archivePath, destDir) {
+  const sysTar = join(process.env.SystemRoot || 'C:\\Windows', 'System32', 'tar.exe');
+  if (existsSync(sysTar) && spawnSync(sysTar, ['-xf', archivePath, '-C', destDir], { stdio: 'inherit' }).status === 0) {
+    return true;
+  }
+  const env = { ...process.env };
+  delete env.PSModulePath;
+  const ps = spawnSync('powershell', [
+    '-NoProfile', '-NonInteractive', '-Command',
+    `$ErrorActionPreference = 'Stop'; Expand-Archive -LiteralPath '${archivePath.replace(/'/g, "''")}' -DestinationPath '${destDir.replace(/'/g, "''")}' -Force`
+  ], { stdio: 'inherit', env });
+  return ps.status === 0;
 }
 
 function tryBuildFromSource() {
