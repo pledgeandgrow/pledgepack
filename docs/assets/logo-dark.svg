@@ -1,13 +1,11 @@
 <svg xmlns="http://www.w3.org/2000/svg" role="img" aria-label="PledgePack: an eagle" width="96" height="96" viewBox="0 0 512 512">
   <defs><mask id="m"><rect width="512" height="512" fill="#fff"/>
-    <path d="M356 118 C372 170 366 226 318 262" fill="none" stroke="#000" stroke-width="14" stroke-linecap="round"/>
-    <path d="M214 176 L330 204 C318 236 276 244 246 222 Z" fill="#000"/>
-    <path d="M318 262 L404 268" fill="none" stroke="#000" stroke-width="10" stroke-linecap="round"/>
+    <path d="M366 100 C380 152 368 212 334 252" fill="none" stroke="#000" stroke-width="13" stroke-linecap="round"/>
+    <path d="M208 166 L338 196 L300 230 L250 216 Z" fill="#000" stroke="#000" stroke-width="6" stroke-linejoin="round"/>
+    <ellipse cx="426" cy="186" rx="12" ry="6" transform="rotate(30 426 186)" fill="#000"/>
   </mask></defs>
   <g fill="#fff">
-    <path mask="url(#m)" d="M120 486 C84 400 82 270 150 172 C206 92 312 60 392 100 C446 128 480 186 484 250 C486 296 470 334 440 356 C444 316 424 290 388 284 L330 282 C346 330 334 378 300 416 L322 478 L272 440 L268 496 L226 448 L206 500 L172 452 Z"/>
-    <circle cx="286" cy="214" r="13"/>
-    <path d="M150 172 C120 150 84 148 52 164 C86 170 110 190 126 216 Z"/>
-    <path d="M196 110 C170 82 134 72 98 80 C132 94 156 116 168 144 Z"/>
+    <path mask="url(#m)" d="M132 492 C92 410 86 290 140 200 L70 182 L150 152 L96 100 L188 112 L168 50 L250 84 C306 64 360 80 394 116 C436 124 474 160 486 212 C494 252 482 292 452 322 C454 288 438 264 410 258 L350 256 L386 278 C372 296 352 300 334 290 C342 340 324 392 296 430 L320 494 L270 454 L262 508 L222 460 L198 510 L170 464 Z"/>
+    <circle cx="294" cy="208" r="10"/>
   </g>
 </svg>
