@@ -1543,6 +1543,11 @@ impl BuildEngine {
 
         drop(_phase);
         let _phase = crate::profile::phase("cache_save");
+        // Task outputs are buffered while the graph builds: one pack file
+        // here instead of one file per module.
+        if let Some(ref task_engine) = self.task_engine {
+            task_engine.flush_cache();
+        }
         // Phase 4: Save module graph to disk for next incremental build
         if self.config.cache.enabled {
             let graph_path = self.config.cache.dir.join("module_graph.bin");

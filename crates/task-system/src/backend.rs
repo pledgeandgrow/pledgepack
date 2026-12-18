@@ -409,33 +409,105 @@ impl DiskBackend {
 /// Layout under `<cache_dir>/cas/`:
 ///
 /// ```text
-/// objects/<xx>/<rest-of-hex>.zst   zstd-compressed bincode StoredOutput,
-///                                  named by blake3 of the compressed blob
-/// index.log                        append-only "<task_hex> <blob_hex>\n"
-///                                  (tombstone: "<task_hex> -")
+/// packs/<stem>.pack   zstd-compressed bincode StoredOutputs, concatenated;
+///                     one pack per flush
+/// index.log           append-only
+///                     "<task_hex> <blob_hex> <pack_stem> <offset> <len>\n"
+///                     (tombstone: "<task_hex> -")
+/// objects/<xx>/<rest-of-hex>.zst
+///                     one blob per file: the layout before packs, still
+///                     read (index line "<task_hex> <blob_hex>")
 /// ```
 ///
-/// The `TaskId` is the lookup key; the blob hash is the storage key — two
-/// different tasks with identical serialized outputs share one object
-/// (dedup for free), and a read is integrity-verified by construction: a
-/// corrupted or tampered blob can't match its own address. Blobs are read
-/// through `memmap2` so large outputs page in lazily.
+/// The `TaskId` is the lookup key and the blake3 of the compressed blob is
+/// its address: a read is verified against it, so a corrupted or tampered
+/// blob is a miss, never a wrong answer.
 ///
-/// The index log is append-only: stores append a line, removes append a
-/// tombstone, and `compact()` rewrites the log with live entries only.
-/// `gc()` deletes objects not referenced by the index.
+/// Stores are buffered in memory and written by [`CasBackend::flush`] (also
+/// run when the buffer passes [`CAS_FLUSH_BYTES`] and on drop) as ONE pack
+/// file plus ONE index append. A cold build of N modules used to create N
+/// files and open the index N times, which cost more than the work it saved;
+/// now it is two writes however large the build. An entry that was never
+/// flushed (a crash) is only a cache miss.
+///
+/// The index log is append-only: stores append lines, removes append a
+/// tombstone, and `compact_index()` rewrites the log with live entries only.
+/// `gc()` deletes packs and objects no live entry points into.
 pub struct CasBackend {
     /// `<cache_dir>/cas`
     dir: PathBuf,
-    /// `dir/objects`
+    /// `dir/objects` (blobs written before packs existed)
     objects: PathBuf,
-    /// task id → blob hash, replayed from index.log at open
-    index: RwLock<HashMap<TaskId, [u8; 32]>>,
+    /// `dir/packs`
+    packs: PathBuf,
+    /// task id → blob, replayed from index.log at open
+    index: RwLock<HashMap<TaskId, CasEntry>>,
+    /// Stores not yet written to a pack.
+    pending: Mutex<PendingBatch>,
+    /// Open pack mappings, by stem.
+    maps: Mutex<HashMap<Arc<str>, Arc<memmap2::Mmap>>>,
     /// Handle to `dir/index.lock`. The mutex serialises threads of this
     /// process; the OS advisory lock on the file (shared for appends,
     /// exclusive for compaction) serialises processes. Lock order is always
-    /// `index_lock` -> `index`, never the reverse.
+    /// `pending` -> `index_lock` -> `index`, never the reverse.
     index_lock: Mutex<std::fs::File>,
+}
+
+/// Buffered stores are flushed to a pack once they hold this many bytes.
+pub const CAS_FLUSH_BYTES: usize = 32 * 1024 * 1024;
+
+/// Where a blob lives.
+#[derive(Clone)]
+enum BlobLoc {
+    /// `objects/<xx>/<rest>.zst`
+    Object,
+    /// `packs/<pack>.pack`, `len` bytes from `off`.
+    Pack { pack: Arc<str>, off: u64, len: u64 },
+    /// Stored by this process and not flushed yet.
+    Pending(Arc<Vec<u8>>),
+}
+
+#[derive(Clone)]
+struct CasEntry {
+    hash: [u8; 32],
+    loc: BlobLoc,
+}
+
+#[derive(Default)]
+struct PendingBatch {
+    items: Vec<(TaskId, [u8; 32], Arc<Vec<u8>>)>,
+    bytes: usize,
+}
+
+/// A pack file name: unique per process, thread and call.
+fn pack_stem() -> String {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    format!(
+        "{:x}-{:x}-{:x}",
+        nanos,
+        std::process::id(),
+        SEQ.fetch_add(1, Ordering::Relaxed)
+    )
+}
+
+/// A pack stem read from the index is used in a path: accept only what
+/// `pack_stem` produces.
+fn valid_pack_stem(s: &str) -> bool {
+    !s.is_empty() && s.len() <= 80 && s.bytes().all(|b| b.is_ascii_hexdigit() || b == b'-')
+}
+
+fn decode_blob(compressed: &[u8]) -> std::io::Result<StoredOutput> {
+    let raw = zstd::stream::decode_all(compressed)
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+    let (output, _): (StoredOutput, usize) =
+        bincode::serde::decode_from_slice(&raw, bincode::config::standard())
+            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+    Ok(output)
 }
 
 impl CasBackend {
@@ -443,7 +515,8 @@ impl CasBackend {
     pub fn new(cache_dir: PathBuf) -> std::io::Result<Self> {
         let dir = cache_dir.join("cas");
         let objects = dir.join("objects");
-        std::fs::create_dir_all(&objects)?;
+        let packs = dir.join("packs");
+        std::fs::create_dir_all(&packs)?;
 
         let index = Self::replay_index(&dir.join("index.log"));
         // Make sure index.log exists so appenders can rely on it.
@@ -461,7 +534,10 @@ impl CasBackend {
         Ok(CasBackend {
             dir,
             objects,
+            packs,
             index: RwLock::new(index),
+            pending: Mutex::new(PendingBatch::default()),
+            maps: Mutex::new(HashMap::new()),
             index_lock: Mutex::new(index_lock),
         })
     }
@@ -470,8 +546,12 @@ impl CasBackend {
         self.dir.join("index.log")
     }
 
+    fn pack_path(&self, stem: &str) -> PathBuf {
+        self.packs.join(format!("{stem}.pack"))
+    }
+
     /// Replay the append-only index log; last entry wins, `-` is a tombstone.
-    fn replay_index(path: &PathBuf) -> HashMap<TaskId, [u8; 32]> {
+    fn replay_index(path: &PathBuf) -> HashMap<TaskId, CasEntry> {
         let mut index = HashMap::new();
         let Ok(data) = std::fs::read_to_string(path) else {
             return index;
@@ -488,11 +568,42 @@ impl CasBackend {
                 index.remove(&task_id);
                 continue;
             }
-            if let Some(hash) = parse_blob_hash(blob_hex) {
-                index.insert(task_id, hash);
-            }
+            let Some(hash) = parse_blob_hash(blob_hex) else {
+                continue;
+            };
+            let loc = match (parts.next(), parts.next(), parts.next()) {
+                (None, _, _) => BlobLoc::Object,
+                (Some(pack), Some(off), Some(len)) if valid_pack_stem(pack) => {
+                    let (Ok(off), Ok(len)) = (off.parse::<u64>(), len.parse::<u64>()) else {
+                        continue;
+                    };
+                    BlobLoc::Pack {
+                        pack: Arc::from(pack),
+                        off,
+                        len,
+                    }
+                }
+                _ => continue,
+            };
+            index.insert(task_id, CasEntry { hash, loc });
         }
         index
+    }
+
+    /// One index line for a flushed entry, or `None` for a pending one.
+    fn index_line(id: &TaskId, entry: &CasEntry) -> Option<String> {
+        match &entry.loc {
+            BlobLoc::Object => Some(format!("{} {}\n", id.to_hex(), to_hex64(&entry.hash))),
+            BlobLoc::Pack { pack, off, len } => Some(format!(
+                "{} {} {} {} {}\n",
+                id.to_hex(),
+                to_hex64(&entry.hash),
+                pack,
+                off,
+                len
+            )),
+            BlobLoc::Pending(_) => None,
+        }
     }
 
     /// Path for a blob: objects/<first-2-hex>/<remaining-62-hex>.zst
@@ -503,13 +614,13 @@ impl CasBackend {
             .join(format!("{}.zst", &hex[2..]))
     }
 
-    /// Append one line to index.log and apply `update` to the in-memory
+    /// Append text to index.log and apply `update` to the in-memory
     /// index, both while holding the index lock, so a concurrent
-    /// `compact_index` can neither miss the line nor drop it.
+    /// `compact_index` can neither miss the lines nor drop them.
     fn append_index(
         &self,
-        line: &str,
-        update: impl FnOnce(&mut HashMap<TaskId, [u8; 32]>),
+        lines: &str,
+        update: impl FnOnce(&mut HashMap<TaskId, CasEntry>),
     ) -> std::io::Result<()> {
         use std::io::Write;
 
@@ -522,7 +633,7 @@ impl CasBackend {
                 .create(true)
                 .append(true)
                 .open(self.log_path())?;
-            log.write_all(line.as_bytes())
+            log.write_all(lines.as_bytes())
         })();
         if result.is_ok() {
             update(&mut self.index.write().unwrap_or_else(|e| e.into_inner()));
@@ -531,84 +642,195 @@ impl CasBackend {
         result
     }
 
-    /// Store a task output. Content-identical outputs share one blob.
+    /// Store a task output. It is readable at once and reaches the disk at
+    /// the next [`CasBackend::flush`].
     pub fn store(&self, output: &StoredOutput) -> std::io::Result<()> {
         let raw = bincode::serde::encode_to_vec(output, bincode::config::standard())
             .map_err(std::io::Error::other)?;
-        let compressed = zstd::stream::encode_all(&raw[..], 3)?;
+        let compressed = Arc::new(zstd::stream::encode_all(&raw[..], 3)?);
         let hash: [u8; 32] = *blake3::hash(&compressed).as_bytes();
+        let task_id = output.task_id;
 
-        let path = self.object_path(&hash);
-        if !path.exists() {
-            // Dedup: only write new content. Atomic via a *uniquely named*
-            // temp file + rename, so concurrent stores never share or
-            // clobber a temp file.
-            if let Some(parent) = path.parent() {
-                std::fs::create_dir_all(parent)?;
-            }
-            pledgepack_cache::atomic_write(&path, &compressed)?;
+        let over = {
+            let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
+            pending.bytes += compressed.len();
+            pending.items.push((task_id, hash, compressed.clone()));
+            self.index
+                .write()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(
+                    task_id,
+                    CasEntry {
+                        hash,
+                        loc: BlobLoc::Pending(compressed),
+                    },
+                );
+            pending.bytes >= CAS_FLUSH_BYTES
+        };
+        debug!("Stored task output to CAS: {}", output.task_id);
+        if over {
+            self.flush()?;
+        }
+        Ok(())
+    }
+
+    /// Write every buffered store to disk: one pack file, then one index
+    /// append. Entries removed or replaced since they were stored are skipped.
+    pub fn flush(&self) -> std::io::Result<()> {
+        use std::fmt::Write as _;
+
+        // Held for the whole flush: stores wait, and two flushes never race.
+        let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
+        if pending.items.is_empty() {
+            return Ok(());
+        }
+        let items = std::mem::take(&mut pending.items);
+        pending.bytes = 0;
+
+        let live: Vec<(TaskId, [u8; 32], Arc<Vec<u8>>)> = {
+            let index = self.index.read().unwrap_or_else(|e| e.into_inner());
+            items
+                .into_iter()
+                .filter(|(id, _, data)| {
+                    matches!(index.get(id), Some(CasEntry { loc: BlobLoc::Pending(d), .. }) if Arc::ptr_eq(d, data))
+                })
+                .collect()
+        };
+        if live.is_empty() {
+            return Ok(());
         }
 
-        let task_id = output.task_id;
-        let line = format!("{} {}\n", task_id.to_hex(), to_hex64(&hash));
-        self.append_index(&line, |index| {
-            index.insert(task_id, hash);
-        })?;
-        debug!("Stored task output to CAS: {}", output.task_id);
-        Ok(())
+        let stem: Arc<str> = Arc::from(pack_stem());
+        let mut body: Vec<u8> = Vec::with_capacity(live.iter().map(|(_, _, d)| d.len()).sum());
+        let mut placed_blobs: HashMap<[u8; 32], (u64, u64)> = HashMap::new();
+        let mut lines = String::with_capacity(live.len() * 160);
+        let mut placed: Vec<(TaskId, [u8; 32], u64, u64)> = Vec::with_capacity(live.len());
+        for (id, hash, data) in &live {
+            // Identical outputs in one batch share one copy.
+            let (off, len) = *placed_blobs.entry(*hash).or_insert_with(|| {
+                let off = body.len() as u64;
+                body.extend_from_slice(data);
+                (off, data.len() as u64)
+            });
+            let _ = writeln!(
+                lines,
+                "{} {} {} {} {}",
+                id.to_hex(),
+                to_hex64(hash),
+                stem,
+                off,
+                len
+            );
+            placed.push((*id, *hash, off, len));
+        }
+
+        std::fs::create_dir_all(&self.packs)?;
+        // The pack is complete on disk before any index line names it.
+        pledgepack_cache::atomic_write(&self.pack_path(&stem), &body)?;
+        self.append_index(&lines, |index| {
+            for (id, hash, off, len) in placed {
+                if let Some(entry) = index.get_mut(&id)
+                    && entry.hash == hash
+                    && matches!(entry.loc, BlobLoc::Pending(_))
+                {
+                    entry.loc = BlobLoc::Pack {
+                        pack: stem.clone(),
+                        off,
+                        len,
+                    };
+                }
+            }
+        })
+    }
+
+    /// The mapping of a pack, opened once per process.
+    fn map_pack(&self, stem: &Arc<str>) -> Option<Arc<memmap2::Mmap>> {
+        let mut maps = self.maps.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(m) = maps.get(stem) {
+            return Some(m.clone());
+        }
+        let file = std::fs::File::open(self.pack_path(stem)).ok()?;
+        // SAFETY: packs are written once under a unique name (temp file plus
+        // rename) and never modified; a truncated or replaced file fails the
+        // blake3 check of every read.
+        let map = Arc::new(unsafe { memmap2::Mmap::map(&file).ok()? });
+        maps.insert(stem.clone(), map.clone());
+        Some(map)
+    }
+
+    fn forget(&self, id: &TaskId) {
+        self.index
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(id);
     }
 
     /// Load a task output. Verifies the blob's blake3 against its address
     /// before decompressing — a corrupted blob is a miss, not a crash.
     pub fn get(&self, id: &TaskId) -> std::io::Result<Option<StoredOutput>> {
-        let Some(hash) = self
+        let Some(entry) = self
             .index
             .read()
             .unwrap_or_else(|e| e.into_inner())
             .get(id)
-            .copied()
+            .cloned()
         else {
             return Ok(None);
         };
+        let hash = entry.hash;
 
-        let path = self.object_path(&hash);
-        if !path.exists() {
-            // Index references a missing object — drop the stale entry.
-            self.index
-                .write()
-                .unwrap_or_else(|e| e.into_inner())
-                .remove(id);
-            return Ok(None);
-        }
-
-        // mmap the blob — lazily paged, zero-copy into the decompressor's
-        // read path for large outputs.
-        let file = std::fs::File::open(&path)?;
-        let mmap = unsafe { memmap2::Mmap::map(&file)? };
-        let compressed: &[u8] = &mmap[..];
-
-        // Integrity: the address IS the hash.
-        if *blake3::hash(compressed).as_bytes() != hash {
-            tracing::warn!(
-                "CAS integrity check failed for task {} (blob {}): discarding",
-                id,
-                to_hex64(&hash),
-            );
-            drop(mmap);
-            let _ = std::fs::remove_file(&path);
-            self.index
-                .write()
-                .unwrap_or_else(|e| e.into_inner())
-                .remove(id);
-            return Ok(None);
-        }
-
-        let raw = zstd::stream::decode_all(compressed)
-            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
-        drop(mmap);
-        let (output, _): (StoredOutput, usize) =
-            bincode::serde::decode_from_slice(&raw, bincode::config::standard())
-                .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+        let output = match entry.loc {
+            // Still in memory: these are the bytes this process hashed.
+            BlobLoc::Pending(data) => decode_blob(&data)?,
+            BlobLoc::Pack { pack, off, len } => {
+                let Some(map) = self.map_pack(&pack) else {
+                    // Index references a missing pack — drop the stale entry.
+                    self.forget(id);
+                    return Ok(None);
+                };
+                let slice = usize::try_from(off)
+                    .ok()
+                    .zip(usize::try_from(len).ok())
+                    .and_then(|(o, l)| map.get(o..o.checked_add(l)?));
+                let Some(compressed) = slice else {
+                    self.forget(id);
+                    return Ok(None);
+                };
+                // Integrity: the address IS the hash.
+                if *blake3::hash(compressed).as_bytes() != hash {
+                    tracing::warn!(
+                        "CAS integrity check failed for task {} (blob {} in pack {}): discarding",
+                        id,
+                        to_hex64(&hash),
+                        pack,
+                    );
+                    self.forget(id);
+                    return Ok(None);
+                }
+                decode_blob(compressed)?
+            }
+            BlobLoc::Object => {
+                let path = self.object_path(&hash);
+                if !path.exists() {
+                    self.forget(id);
+                    return Ok(None);
+                }
+                let file = std::fs::File::open(&path)?;
+                let mmap = unsafe { memmap2::Mmap::map(&file)? };
+                if *blake3::hash(&mmap[..]).as_bytes() != hash {
+                    tracing::warn!(
+                        "CAS integrity check failed for task {} (blob {}): discarding",
+                        id,
+                        to_hex64(&hash),
+                    );
+                    drop(mmap);
+                    let _ = std::fs::remove_file(&path);
+                    self.forget(id);
+                    return Ok(None);
+                }
+                decode_blob(&mmap[..])?
+            }
+        };
 
         trace!("Loaded task output from CAS: {}", id);
         Ok(Some(output))
@@ -622,12 +844,14 @@ impl CasBackend {
             .contains_key(id)
     }
 
-    /// Tombstone a task output. The blob stays — it may be shared.
+    /// Tombstone a task output. The blob stays until `gc()`.
     pub fn remove(&self, id: &TaskId) -> std::io::Result<()> {
         if !self.contains(id) {
             return Ok(());
         }
         let task_id = *id;
+        // A buffered store of this id is skipped by `flush` once the index
+        // no longer points at it; the tombstone covers older lines on disk.
         self.append_index(&format!("{} -\n", id.to_hex()), |index| {
             index.remove(&task_id);
         })
@@ -642,62 +866,106 @@ impl CasBackend {
     /// appended by other processes are kept — and the new log is swapped in
     /// with an atomic rename of a uniquely named temp file.
     pub fn compact_index(&self) -> std::io::Result<()> {
-        use std::fmt::Write as _;
-
+        self.flush()?;
         let guard = self.index_lock.lock().unwrap_or_else(|e| e.into_inner());
         guard.lock()?;
         let result = (|| {
-            let live = Self::replay_index(&self.log_path());
-            let mut body = String::with_capacity(live.len() * 100);
-            for (id, hash) in live.iter() {
-                let _ = writeln!(body, "{} {}", id.to_hex(), to_hex64(hash));
+            let mut live = Self::replay_index(&self.log_path());
+            let mut body = String::with_capacity(live.len() * 160);
+            for (id, entry) in live.iter() {
+                if let Some(line) = Self::index_line(id, entry) {
+                    body.push_str(&line);
+                }
             }
             pledgepack_cache::atomic_write(&self.log_path(), body.as_bytes())?;
-            *self.index.write().unwrap_or_else(|e| e.into_inner()) = live;
+            let mut index = self.index.write().unwrap_or_else(|e| e.into_inner());
+            // Stores buffered since the flush above stay readable.
+            for (id, entry) in index.iter() {
+                if matches!(entry.loc, BlobLoc::Pending(_)) {
+                    live.insert(*id, entry.clone());
+                }
+            }
+            *index = live;
             Ok(())
         })();
         let _ = guard.unlock();
         result
     }
 
-    /// Delete object blobs not referenced by the index.
-    /// Returns (objects removed, bytes reclaimed).
+    /// Delete packs and objects no live entry points into.
+    /// Returns (files removed, bytes reclaimed).
     pub fn gc(&self) -> std::io::Result<(usize, u64)> {
-        let live: std::collections::HashSet<String> = self
-            .index
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
-            .values()
-            .map(to_hex64)
-            .collect();
+        self.flush()?;
+        let (live_objects, live_packs) = {
+            let index = self.index.read().unwrap_or_else(|e| e.into_inner());
+            let mut objects = std::collections::HashSet::new();
+            let mut packs = std::collections::HashSet::new();
+            for entry in index.values() {
+                match &entry.loc {
+                    BlobLoc::Object => {
+                        objects.insert(to_hex64(&entry.hash));
+                    }
+                    BlobLoc::Pack { pack, .. } => {
+                        packs.insert(pack.to_string());
+                    }
+                    BlobLoc::Pending(_) => {}
+                }
+            }
+            (objects, packs)
+        };
 
         let mut removed = 0usize;
         let mut bytes = 0u64;
-        for sub in std::fs::read_dir(&self.objects)? {
-            let sub = sub?;
-            if !sub.file_type()?.is_dir() {
-                continue;
-            }
-            for entry in std::fs::read_dir(sub.path())? {
+        if let Ok(rd) = std::fs::read_dir(&self.packs) {
+            for entry in rd {
                 let entry = entry?;
                 let name = entry.file_name();
                 let name = name.to_string_lossy();
-                let Some(rest) = name.strip_suffix(".zst") else {
+                let Some(stem) = name.strip_suffix(".pack") else {
                     continue;
                 };
-                let full = format!("{}{}", sub.file_name().to_string_lossy(), rest);
-                if !live.contains(&full) {
+                if !live_packs.contains(stem) {
+                    // A mapped file cannot be deleted on Windows.
+                    self.maps
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .remove(stem);
                     bytes += entry.metadata()?.len();
                     std::fs::remove_file(entry.path())?;
                     removed += 1;
                 }
             }
         }
+        if let Ok(rd) = std::fs::read_dir(&self.objects) {
+            for sub in rd {
+                let sub = sub?;
+                if !sub.file_type()?.is_dir() {
+                    continue;
+                }
+                for entry in std::fs::read_dir(sub.path())? {
+                    let entry = entry?;
+                    let name = entry.file_name();
+                    let name = name.to_string_lossy();
+                    let Some(rest) = name.strip_suffix(".zst") else {
+                        continue;
+                    };
+                    let full = format!("{}{}", sub.file_name().to_string_lossy(), rest);
+                    if !live_objects.contains(&full) {
+                        bytes += entry.metadata()?.len();
+                        std::fs::remove_file(entry.path())?;
+                        removed += 1;
+                    }
+                }
+            }
+        }
         Ok((removed, bytes))
     }
 
-    /// Clear all entries and objects.
+    /// Clear all entries, packs and objects.
     pub fn clear(&self) -> std::io::Result<()> {
+        let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
+        pending.items.clear();
+        pending.bytes = 0;
         let guard = self.index_lock.lock().unwrap_or_else(|e| e.into_inner());
         guard.lock()?;
         let result = (|| {
@@ -705,9 +973,13 @@ impl CasBackend {
                 .write()
                 .unwrap_or_else(|e| e.into_inner())
                 .clear();
+            self.maps.lock().unwrap_or_else(|e| e.into_inner()).clear();
+            if self.packs.exists() {
+                std::fs::remove_dir_all(&self.packs)?;
+            }
+            std::fs::create_dir_all(&self.packs)?;
             if self.objects.exists() {
                 std::fs::remove_dir_all(&self.objects)?;
-                std::fs::create_dir_all(&self.objects)?;
             }
             std::fs::File::create(self.log_path())?;
             Ok(())
@@ -724,6 +996,14 @@ impl CasBackend {
             .keys()
             .copied()
             .collect()
+    }
+}
+
+impl Drop for CasBackend {
+    fn drop(&mut self) {
+        if let Err(e) = self.flush() {
+            tracing::warn!("could not write the task cache: {e}");
+        }
     }
 }
 
@@ -795,6 +1075,14 @@ impl DiskTier {
             DiskTier::Cas(d) => d.clear(),
         }
     }
+
+    /// Write buffered entries to disk (the JSON tier writes as it stores).
+    pub fn flush(&self) -> std::io::Result<()> {
+        match self {
+            DiskTier::Json(_) => Ok(()),
+            DiskTier::Cas(d) => d.flush(),
+        }
+    }
 }
 
 /// Three-tier task output storage: memory → disk → remote.
@@ -821,6 +1109,16 @@ impl TaskBackend {
             memory,
             disk: None,
             remote: None,
+        }
+    }
+
+    /// Write the disk tier's buffered entries. Call at the end of a build:
+    /// a process that exits without dropping the backend loses them (they
+    /// are then only cache misses).
+    pub fn flush_disk(&self) -> std::io::Result<()> {
+        match &self.disk {
+            Some(tier) => tier.flush(),
+            None => Ok(()),
         }
     }
 
@@ -1102,23 +1400,27 @@ mod tests {
         let out_a = StoredOutput::new(a, &42u32, vec![]).unwrap();
         let out_b = StoredOutput::new(b, &42u32, vec![]).unwrap();
 
-        let count_objects = |dir: &std::path::Path| -> usize {
-            std::fs::read_dir(dir.join("cas/objects"))
+        let pack_bytes = |dir: &std::path::Path| -> u64 {
+            std::fs::read_dir(dir.join("cas/packs"))
                 .unwrap()
-                .map(|sub| std::fs::read_dir(sub.unwrap().path()).unwrap().count())
+                .map(|e| e.unwrap().metadata().unwrap().len())
                 .sum()
         };
 
-        // Storing the same content twice still yields one blob — the
-        // content-address makes re-stores no-ops.
+        // Storing the same content twice writes one blob: only the latest
+        // store of a task is flushed.
         cas.store(&out_a).unwrap();
         cas.store(&out_a).unwrap();
-        assert_eq!(count_objects(tmp.path()), 1);
+        cas.flush().unwrap();
+        let one = pack_bytes(tmp.path());
+        assert!(one > 0);
 
         // A different StoredOutput (task_id is embedded in the blob) is a
-        // second object.
+        // second blob of about the same size.
         cas.store(&out_b).unwrap();
-        assert_eq!(count_objects(tmp.path()), 2);
+        cas.flush().unwrap();
+        let two = pack_bytes(tmp.path());
+        assert!(two > one && two < one * 3, "{one} then {two}");
         assert_eq!(cas.get(&a).unwrap().unwrap().task_id, a);
         assert_eq!(cas.get(&b).unwrap().unwrap().task_id, b);
     }
@@ -1168,12 +1470,16 @@ mod tests {
         let cas = CasBackend::new(tmp.path().to_path_buf()).unwrap();
         cas.store(&StoredOutput::new(keep, &1u32, vec![]).unwrap())
             .unwrap();
+        cas.flush().unwrap();
         cas.store(&StoredOutput::new(drop_id, &2u32, vec![]).unwrap())
             .unwrap();
+        cas.flush().unwrap();
         cas.remove(&drop_id).unwrap();
 
-        let (removed, _bytes) = cas.gc().unwrap();
+        // The pack that held only the removed entry goes; the other stays.
+        let (removed, bytes) = cas.gc().unwrap();
         assert_eq!(removed, 1);
+        assert!(bytes > 0);
         assert!(cas.contains(&keep));
         assert!(cas.get(&keep).unwrap().is_some());
     }
@@ -1186,15 +1492,118 @@ mod tests {
         cas.store(&StoredOutput::new(id, &"data".to_string(), vec![]).unwrap())
             .unwrap();
 
-        // Corrupt every stored blob.
-        for sub in std::fs::read_dir(tmp.path().join("cas/objects")).unwrap() {
-            for entry in std::fs::read_dir(sub.unwrap().path()).unwrap() {
-                let entry = entry.unwrap();
-                std::fs::write(entry.path(), b"garbage").unwrap();
-            }
+        cas.flush().unwrap();
+
+        // Corrupt every pack, keeping its length.
+        for entry in std::fs::read_dir(tmp.path().join("cas/packs")).unwrap() {
+            let entry = entry.unwrap();
+            let len = entry.metadata().unwrap().len() as usize;
+            std::fs::write(entry.path(), vec![b'x'; len]).unwrap();
         }
 
         assert!(cas.get(&id).unwrap().is_none());
+        assert!(!cas.contains(&id));
+    }
+
+    #[test]
+    fn cas_backend_writes_one_pack_per_flush_however_many_entries() {
+        let tmp = tmpdir();
+        let cas = CasBackend::new(tmp.path().to_path_buf()).unwrap();
+        let ids: Vec<TaskId> = (0..500u32)
+            .map(|i| TaskId::compute("test", format!("many_{i}").as_bytes()))
+            .collect();
+        for (i, id) in ids.iter().enumerate() {
+            cas.store(&StoredOutput::new(*id, &format!("value {i}"), vec![]).unwrap())
+                .unwrap();
+        }
+        // Readable before anything is on disk.
+        assert_eq!(
+            std::fs::read_dir(tmp.path().join("cas/packs"))
+                .unwrap()
+                .count(),
+            0
+        );
+        assert!(cas.get(&ids[7]).unwrap().is_some());
+
+        cas.flush().unwrap();
+        assert_eq!(
+            std::fs::read_dir(tmp.path().join("cas/packs"))
+                .unwrap()
+                .count(),
+            1
+        );
+        assert!(!tmp.path().join("cas/objects").exists());
+        cas.flush().unwrap(); // nothing buffered: no second pack
+        assert_eq!(
+            std::fs::read_dir(tmp.path().join("cas/packs"))
+                .unwrap()
+                .count(),
+            1
+        );
+
+        drop(cas);
+        let cas = CasBackend::new(tmp.path().to_path_buf()).unwrap();
+        for (i, id) in ids.iter().enumerate() {
+            let got = cas.get(id).unwrap().unwrap();
+            assert_eq!(got.deserialize::<String>().unwrap(), format!("value {i}"));
+        }
+    }
+
+    #[test]
+    fn cas_backend_drop_flushes_and_a_removed_pending_entry_is_not_written() {
+        let tmp = tmpdir();
+        let kept = TaskId::compute("test", b"kept_pending");
+        let gone = TaskId::compute("test", b"gone_pending");
+        {
+            let cas = CasBackend::new(tmp.path().to_path_buf()).unwrap();
+            cas.store(&StoredOutput::new(kept, &1u32, vec![]).unwrap())
+                .unwrap();
+            cas.store(&StoredOutput::new(gone, &2u32, vec![]).unwrap())
+                .unwrap();
+            cas.remove(&gone).unwrap();
+        }
+        let cas = CasBackend::new(tmp.path().to_path_buf()).unwrap();
+        assert!(cas.get(&kept).unwrap().is_some());
+        assert!(!cas.contains(&gone));
+    }
+
+    #[test]
+    fn cas_backend_still_reads_per_file_objects() {
+        // The layout before packs: objects/<xx>/<rest>.zst and a two-field line.
+        let tmp = tmpdir();
+        let id = TaskId::compute("test", b"legacy_object");
+        let output = StoredOutput::new(id, &"old layout".to_string(), vec![]).unwrap();
+        let raw = bincode::serde::encode_to_vec(&output, bincode::config::standard()).unwrap();
+        let compressed = zstd::stream::encode_all(&raw[..], 3).unwrap();
+        let hex = to_hex64(blake3::hash(&compressed).as_bytes());
+        let dir = tmp.path().join("cas/objects").join(&hex[..2]);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join(format!("{}.zst", &hex[2..])), &compressed).unwrap();
+        std::fs::write(
+            tmp.path().join("cas/index.log"),
+            format!("{} {}\n", id.to_hex(), hex),
+        )
+        .unwrap();
+
+        let cas = CasBackend::new(tmp.path().to_path_buf()).unwrap();
+        let got = cas.get(&id).unwrap().unwrap();
+        assert_eq!(got.deserialize::<String>().unwrap(), "old layout");
+        // compact keeps the entry readable.
+        cas.compact_index().unwrap();
+        assert!(cas.get(&id).unwrap().is_some());
+    }
+
+    #[test]
+    fn cas_index_refuses_a_pack_name_that_is_a_path() {
+        let tmp = tmpdir();
+        let id = TaskId::compute("test", b"evil_pack");
+        std::fs::create_dir_all(tmp.path().join("cas")).unwrap();
+        std::fs::write(
+            tmp.path().join("cas/index.log"),
+            format!("{} {} ../../secret 0 4\n", id.to_hex(), "ab".repeat(32)),
+        )
+        .unwrap();
+        let cas = CasBackend::new(tmp.path().to_path_buf()).unwrap();
         assert!(!cas.contains(&id));
     }
 

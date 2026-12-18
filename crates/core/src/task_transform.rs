@@ -330,6 +330,14 @@ impl TaskTransformEngine {
         Ok(Self { engine })
     }
 
+    /// Write the disk cache's buffered entries (one pack file). The build
+    /// calls this once, after its last transform.
+    pub fn flush_cache(&self) {
+        if let Err(e) = self.engine.backend().flush_disk() {
+            tracing::warn!("could not write the task cache: {e}");
+        }
+    }
+
     /// Wrap an externally-built `TaskEngine` — e.g. one constructed via
     /// `TaskEngineBuilder` with disk + remote tiers configured by the
     /// caller (as `BuildEngine` does from `config.cache`).

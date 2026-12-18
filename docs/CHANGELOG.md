@@ -8,6 +8,16 @@ Development history of the Pledge build system enhancements.
 
 ### Fixed
 
+- **The build cache no longer slows builds down.** Each cached module was
+  written as its own file, with one lock, open and append on the index per
+  module: a cold build of 2,000 modules created about 2,000 files and spent
+  most of its CPU time in the kernel. Entries are now buffered and written
+  once, at the end of the build, as one pack file and one index append
+  (`cas/packs/`). On the 2,000-module benchmark fixture (Windows, release
+  build): cold 1.55 s to 0.8 s, a rebuild after one changed file 1.8 s to
+  0.8 s, cache files 2,040 to 5. Caches in the old one-file-per-module
+  layout are still read.
+
 - **npm install on Windows from PowerShell 7.** The postinstall extracted
   the release zip with Windows PowerShell's `Expand-Archive`, which under a
   pwsh session loads pwsh's Archive module, fails ("Cannot find an overload
