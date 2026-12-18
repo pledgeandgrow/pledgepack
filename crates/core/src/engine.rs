@@ -3878,17 +3878,18 @@ impl BuildEngine {
                 std::fs::create_dir_all(parent)?;
             }
 
-            let chunk_map = if code_rendered {
-                plugin_map
-            } else {
-                merge_chunk_source_maps(&chunk_filename, &map_sections)
-            };
             // Relative `sources`: no local paths in shipped maps, and the
-            // same map in every checkout (goal 118 for the classic path).
-            let chunk_map = chunk_map.map(|m| {
-                relative_map_sources(&m, chunk_path.parent().unwrap_or(&self.config.out_dir))
-            });
-            let write_map = chunk_map.is_some() && self.config.build.source_map_mode != "hidden";
+            // same map in every checkout (goal 118 for the classic path). A
+            // map that is not written is not built (`sourceMaps: 'hidden'`).
+            let map_dir = chunk_path.parent().unwrap_or(&self.config.out_dir);
+            let chunk_map = if self.config.build.source_map_mode == "hidden" {
+                None
+            } else if code_rendered {
+                plugin_map.map(|m| relative_map_sources(&m, map_dir))
+            } else {
+                merge_chunk_source_maps(&chunk_filename, &map_sections, Some(map_dir))
+            };
+            let write_map = chunk_map.is_some();
 
             // Write the chunk file (the trailing comment is not part of the hash)
             if write_map {
@@ -4486,15 +4487,17 @@ impl BuildEngine {
                 .into_iter()
                 .map(|(l, m)| (l + header_lines, m))
                 .collect();
-            let chunk_map = if code_rendered {
-                plugin_map
-            } else {
-                merge_chunk_source_maps(&filename, &sections)
-            };
             // Goal 118: `sources` relative to the map, so maps are the same
-            // in every checkout and leak no absolute paths.
-            let chunk_map = chunk_map.map(|m| relative_map_sources(&m, &map_dir));
-            let write_map = chunk_map.is_some() && self.config.build.source_map_mode != "hidden";
+            // in every checkout and leak no absolute paths. A map that is not
+            // written is not built (`sourceMaps: 'hidden'`).
+            let chunk_map = if self.config.build.source_map_mode == "hidden" {
+                None
+            } else if code_rendered {
+                plugin_map.map(|m| relative_map_sources(&m, &map_dir))
+            } else {
+                merge_chunk_source_maps(&filename, &sections, Some(&map_dir))
+            };
+            let write_map = chunk_map.is_some();
             if write_map {
                 write_output_file(
                     &client_dir.join(&filename),
@@ -6083,29 +6086,29 @@ fn relative_map_sources(map: &str, map_dir: &Path) -> String {
         return map.to_string();
     };
     let base = crate::normalize_path(map_dir);
-    let fix = |v: &mut serde_json::Value| {
-        if let Some(list) = v.get_mut("sources").and_then(|s| s.as_array_mut()) {
-            for s in list.iter_mut() {
-                if let Some(src) = s.as_str()
-                    && (Path::new(src).is_absolute() || src.starts_with(r"\\?\"))
-                {
-                    *s = serde_json::Value::String(relative_to(
-                        &base,
-                        &crate::normalize_path_str(src),
-                    ));
-                }
-            }
-        }
-    };
-    fix(&mut v);
+    relative_sources_in(&mut v, &base);
     if let Some(sections) = v.get_mut("sections").and_then(|s| s.as_array_mut()) {
         for sec in sections {
             if let Some(m) = sec.get_mut("map") {
-                fix(m);
+                relative_sources_in(m, &base);
             }
         }
     }
     v.to_string()
+}
+
+/// Rewrite the absolute `sources` of one source map relative to `base` (a
+/// normalized directory path).
+fn relative_sources_in(v: &mut serde_json::Value, base: &str) {
+    if let Some(list) = v.get_mut("sources").and_then(|s| s.as_array_mut()) {
+        for s in list.iter_mut() {
+            if let Some(src) = s.as_str()
+                && (Path::new(src).is_absolute() || src.starts_with(r"\\?\"))
+            {
+                *s = serde_json::Value::String(relative_to(base, &crate::normalize_path_str(src)));
+            }
+        }
+    }
 }
 
 /// `/`-separated path of `target` relative to the directory `base` (both
@@ -6129,11 +6132,30 @@ fn relative_to(base: &str, target: &str) -> String {
     out.join("/")
 }
 
-fn merge_chunk_source_maps(file: &str, sections: &[(usize, String)]) -> Option<String> {
-    let mut parsed: Vec<(usize, serde_json::Value)> = sections
-        .iter()
-        .filter_map(|(line, json)| Some((*line, serde_json::from_str(json).ok()?)))
-        .collect();
+///
+/// With `map_dir`, each module map's `sources` are made relative to it as it
+/// is parsed (what [`relative_map_sources`] does to the merged map, without
+/// parsing and printing the merged map a second time). Module maps are parsed
+/// in parallel; their order is kept.
+fn merge_chunk_source_maps(
+    file: &str,
+    sections: &[(usize, String)],
+    map_dir: Option<&Path>,
+) -> Option<String> {
+    use rayon::prelude::*;
+    let base = map_dir.map(crate::normalize_path);
+    let parse = |(line, json): &(usize, String)| {
+        let mut v: serde_json::Value = serde_json::from_str(json).ok()?;
+        if let Some(base) = &base {
+            relative_sources_in(&mut v, base);
+        }
+        Some((*line, v))
+    };
+    let mut parsed: Vec<(usize, serde_json::Value)> = if sections.len() > 64 {
+        sections.par_iter().filter_map(parse).collect()
+    } else {
+        sections.iter().filter_map(parse).collect()
+    };
     match parsed.len() {
         0 => None,
         1 if parsed[0].0 == 0 => {
@@ -6170,6 +6192,7 @@ fn write_output_file(path: &std::path::Path, content: &str) -> Result<()> {
     let mut file = std::fs::File::create(path)?;
     file.write_all(content.as_bytes())?;
     file.flush()?;
+    let _p = crate::profile::phase("emit_fsync");
     file.sync_all()?;
     Ok(())
 }

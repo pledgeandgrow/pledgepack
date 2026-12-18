@@ -8,6 +8,18 @@ Development history of the Pledge build system enhancements.
 
 ### Fixed
 
+- **Faster tree shaking.** Export-demand analysis looked for the nearest
+  `package.json` by checking every directory above every module on disk, and
+  matched each relative import against about 30 path strings it built and
+  normalized per import. It now resolves each directory once and checks the
+  import's own path against each dependency. On the 2,000-module benchmark
+  fixture (Windows) the `optimize` phase went from about 180 ms to 15 ms;
+  output is byte-identical.
+- **`sideEffects` arrays are answered per module.** The package lookup cached
+  the first module's answer for the whole package, so with
+  `"sideEffects": ["lib/polyfill.js"]` every module of the package got the
+  polyfill's answer (or the other way round).
+
 - **The build cache no longer slows builds down.** Each cached module was
   written as its own file, with one lock, open and append on the index per
   module: a cold build of 2,000 modules created about 2,000 files and spent

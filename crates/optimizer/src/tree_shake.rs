@@ -42,28 +42,53 @@ fn eligible_kind(kind: ModuleKind) -> bool {
 /// * `None` — no `package.json` with a `sideEffects` field found; the caller
 ///   falls back to AST analysis.
 ///
-/// Results are cached per package directory.
-fn package_side_effect_free(
-    module_path: &Path,
-    cache: &mut HashMap<PathBuf, Option<bool>>,
-) -> Option<bool> {
-    let mut dir = module_path.parent();
-    while let Some(d) = dir {
-        let pkg_json = d.join("package.json");
-        if pkg_json.is_file() {
-            if let Some(v) = cache.get(d) {
-                return *v;
-            }
-            let value = std::fs::read_to_string(&pkg_json)
+/// The nearest `package.json` of each directory and the parsed files are
+/// cached in `cache`, so a build stats each directory once rather than every
+/// directory above every module. The answer itself is per module: with an
+/// array `sideEffects`, modules of one package differ.
+fn package_side_effect_free(module_path: &Path, cache: &mut PkgSideEffects) -> Option<bool> {
+    let pkg_dir = cache.nearest_package_dir(module_path.parent()?)?;
+    let pkg = cache
+        .packages
+        .entry(pkg_dir.clone())
+        .or_insert_with(|| {
+            std::fs::read_to_string(pkg_dir.join("package.json"))
                 .ok()
                 .and_then(|c| serde_json::from_str::<serde_json::Value>(&c).ok())
-                .and_then(|pkg| side_effect_flag(&pkg, module_path, d));
-            cache.insert(d.to_path_buf(), value);
-            return value;
+        })
+        .as_ref()?;
+    side_effect_flag(pkg, module_path, &pkg_dir)
+}
+
+/// Per-build cache for [`package_side_effect_free`].
+#[derive(Default)]
+struct PkgSideEffects {
+    /// Directory → nearest directory at or above it holding a package.json.
+    nearest: HashMap<PathBuf, Option<PathBuf>>,
+    /// Package directory → its parsed package.json (`None`: unreadable).
+    packages: HashMap<PathBuf, Option<serde_json::Value>>,
+}
+
+impl PkgSideEffects {
+    fn nearest_package_dir(&mut self, start: &Path) -> Option<PathBuf> {
+        let mut walked: Vec<PathBuf> = Vec::new();
+        let mut dir = Some(start);
+        let found = loop {
+            let Some(d) = dir else { break None };
+            if let Some(hit) = self.nearest.get(d) {
+                break hit.clone();
+            }
+            walked.push(d.to_path_buf());
+            if d.join("package.json").is_file() {
+                break Some(d.to_path_buf());
+            }
+            dir = d.parent();
+        };
+        for d in walked {
+            self.nearest.insert(d, found.clone());
         }
-        dir = d.parent();
+        found
     }
-    None
 }
 
 /// Interpret one package.json's `sideEffects` field for `module_path`.
@@ -119,10 +144,11 @@ fn normalize(path: &Path) -> String {
 
 /// Candidate on-disk paths for a relative specifier — the bare path, each
 /// extension appended, and `index.*` inside it as a directory.
+const EXTS: &[&str] = &[
+    "ts", "tsx", "js", "jsx", "mjs", "cjs", "mts", "cts", "json", "css", "vue", "svelte",
+];
+
 fn relative_candidates(base_dir: &Path, spec: &str) -> Vec<String> {
-    const EXTS: &[&str] = &[
-        "ts", "tsx", "js", "jsx", "mjs", "cjs", "mts", "cts", "json", "css", "vue", "svelte",
-    ];
     let joined = base_dir.join(spec);
     let mut out = vec![normalize(&joined)];
     for e in EXTS {
@@ -170,14 +196,38 @@ fn match_dep(
     dep_paths: &HashMap<ModuleId, String>,
 ) -> Option<ModuleId> {
     if spec.starts_with("./") || spec.starts_with("../") || spec == "." || spec == ".." {
-        let candidates = relative_candidates(importer_dir, spec);
+        let joined = importer_dir.join(spec);
+        if joined.file_name().is_none() {
+            // `..`-terminated: `with_extension` is a no-op there; keep the
+            // general candidate list.
+            let candidates = relative_candidates(importer_dir, spec);
+            return dep_ids
+                .iter()
+                .find(|id| {
+                    dep_paths
+                        .get(id)
+                        .is_some_and(|p| candidates.iter().any(|c| c == p))
+                })
+                .copied();
+        }
+        // The same set as `relative_candidates` (the path itself, any
+        // extension in EXTS in place of its own, `index.<ext>` inside it),
+        // tested against each dep instead of normalizing ~30 strings per
+        // import (most of `analyze_demand` on large graphs).
+        let base = normalize(&joined);
+        let stem = normalize(&joined.with_extension(""));
+        let is_candidate = |p: &str| {
+            p == base
+                || p.strip_prefix(stem.as_str())
+                    .and_then(|r| r.strip_prefix('.'))
+                    .is_some_and(|e| EXTS.contains(&e))
+                || p.strip_prefix(base.as_str())
+                    .and_then(|r| r.strip_prefix("/index."))
+                    .is_some_and(|e| EXTS.contains(&e))
+        };
         dep_ids
             .iter()
-            .find(|id| {
-                dep_paths
-                    .get(id)
-                    .is_some_and(|p| candidates.iter().any(|c| c == p))
-            })
+            .find(|id| dep_paths.get(id).is_some_and(|p| is_candidate(p)))
             .copied()
     } else if let Some(pkg) = bare_package_name(spec) {
         let needle = format!("/node_modules/{}/", pkg.to_lowercase());
@@ -248,7 +298,8 @@ pub fn analyze_demand(
         .collect();
 
     // Package-level sideEffects flag, cached per package dir.
-    let mut pkg_flag_cache: HashMap<PathBuf, Option<bool>> = HashMap::new();
+    let p = pledgepack_core::profile::phase("demand_free");
+    let mut pkg_flag_cache = PkgSideEffects::default();
     let free: HashMap<ModuleId, bool> = modules
         .iter()
         .map(|(id, m)| {
@@ -259,7 +310,10 @@ pub fn analyze_demand(
         })
         .collect();
 
+    drop(p);
+
     // Classify each module's edges against its graph dependencies.
+    let p = pledgepack_core::profile::phase("demand_edges");
     let mut edges_of: HashMap<ModuleId, Vec<Edge>> = HashMap::new();
     let mut unmatched: HashMap<ModuleId, Vec<ModuleId>> = HashMap::new();
     for (&id, module) in modules {
@@ -291,7 +345,10 @@ pub fn analyze_demand(
         unmatched.insert(id, rest);
     }
 
+    drop(p);
+
     // Demand fixpoint: `needed` modules and `used_exports` grow monotonically.
+    let _p = pledgepack_core::profile::phase("demand_fixpoint");
     let mut needed: HashSet<ModuleId> = entry_modules.iter().copied().collect();
     let mut used: HashMap<ModuleId, HashSet<String>> = HashMap::new();
     let mut all_used: HashSet<ModuleId> = HashSet::new();
@@ -485,10 +542,120 @@ mod tests {
         let tmp = std::env::temp_dir().join(format!("pp-se-absent-{}", std::process::id()));
         std::fs::create_dir_all(&tmp).unwrap();
         std::fs::write(tmp.join("package.json"), r#"{"name":"p"}"#).unwrap();
-        let mut cache = HashMap::new();
+        let mut cache = PkgSideEffects::default();
         let got = package_side_effect_free(&tmp.join("index.js"), &mut cache);
         let _ = std::fs::remove_dir_all(&tmp);
         assert_eq!(got, None);
+    }
+
+    /// An array `sideEffects` is answered per module: the cache used to keep
+    /// the first module's answer for the whole package.
+    /// `match_dep` answers exactly as matching against the full
+    /// `relative_candidates` list.
+    #[test]
+    fn match_dep_equals_the_candidate_list() {
+        let dirs = ["/app/src", "/app/src/gen", "C:/App/Src"];
+        let specs = [
+            "./a",
+            "./a.js",
+            "./a.ts",
+            "./A.TSX",
+            "./b/index",
+            "./b",
+            "../a",
+            "../lib/x.mjs",
+            "./x.y",
+            "./.hidden",
+            "./a.",
+            ".",
+            "..",
+            "../..",
+            "./deep/er/c.css",
+            "./v.vue",
+        ];
+        let files = [
+            "/app/src/a.ts",
+            "/app/src/a.tsx",
+            "/app/src/a.js",
+            "/app/src/b/index.ts",
+            "/app/src/b.ts",
+            "/app/a.ts",
+            "/app/lib/x.ts",
+            "/app/src/x.ts",
+            "/app/src/x.y",
+            "/app/src/.hidden.ts",
+            "/app/src/index.ts",
+            "/app/index.js",
+            "/index.ts",
+            "/app/src/deep/er/c.css",
+            "/app/src/v.vue",
+            "/app/src/gen/a.ts",
+            "/app/src/gen/index.ts",
+            "c:/app/src/a.ts",
+            "c:/app/a.ts",
+            "/app/src/a.d.ts",
+            "/app/src/b/index.json",
+            "/app/src/aa.ts",
+        ];
+        let dep_paths: HashMap<ModuleId, String> = files
+            .iter()
+            .enumerate()
+            .map(|(i, f)| (i as ModuleId, normalize(Path::new(f))))
+            .collect();
+        let ids: Vec<ModuleId> = (0..files.len() as ModuleId).collect();
+        for dir in dirs {
+            for spec in specs {
+                let candidates = relative_candidates(Path::new(dir), spec);
+                for id in &ids {
+                    let one = [*id];
+                    let want = candidates.contains(&dep_paths[id]).then_some(*id);
+                    let got = match_dep(spec, Path::new(dir), &one, &dep_paths);
+                    assert_eq!(got, want, "{dir} + {spec} vs {}", files[*id as usize]);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn array_side_effects_are_answered_per_module_of_one_package() {
+        let tmp = std::env::temp_dir().join(format!("pp-se-array-{}", std::process::id()));
+        std::fs::create_dir_all(tmp.join("lib")).unwrap();
+        std::fs::write(
+            tmp.join("package.json"),
+            r#"{"name":"p","sideEffects":["lib/polyfill.js"]}"#,
+        )
+        .unwrap();
+        let mut cache = PkgSideEffects::default();
+        let polyfill = package_side_effect_free(&tmp.join("lib/polyfill.js"), &mut cache);
+        let pure = package_side_effect_free(&tmp.join("lib/pure.js"), &mut cache);
+        let root = package_side_effect_free(&tmp.join("index.js"), &mut cache);
+        let _ = std::fs::remove_dir_all(&tmp);
+        assert_eq!(polyfill, Some(false), "listed: has side effects");
+        assert_eq!(pure, Some(true), "not listed: side-effect-free");
+        assert_eq!(root, Some(true));
+    }
+
+    #[test]
+    fn the_nearest_package_json_wins_and_directories_are_cached() {
+        let tmp = std::env::temp_dir().join(format!("pp-se-nearest-{}", std::process::id()));
+        std::fs::create_dir_all(tmp.join("node_modules/dep/src")).unwrap();
+        std::fs::write(tmp.join("package.json"), r#"{"name":"app"}"#).unwrap();
+        std::fs::write(
+            tmp.join("node_modules/dep/package.json"),
+            r#"{"name":"dep","sideEffects":false}"#,
+        )
+        .unwrap();
+        let mut cache = PkgSideEffects::default();
+        let dep = package_side_effect_free(&tmp.join("node_modules/dep/src/a.js"), &mut cache);
+        let app = package_side_effect_free(&tmp.join("src/main.js"), &mut cache);
+        assert_eq!(dep, Some(true));
+        assert_eq!(app, None, "the app's package.json has no sideEffects field");
+        assert!(
+            cache
+                .nearest
+                .contains_key(&tmp.join("node_modules/dep/src"))
+        );
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 
     #[test]

@@ -173,13 +173,20 @@ impl Optimizer {
         self.export_opaque.clear();
 
         // Phase 1: Parse each JS module once — side effects + import edges.
+        let p = pledgepack_core::profile::phase("opt_analyze");
         let analyses = tree_shake::analyze_all(all_modules);
+        drop(p);
+        let p = pledgepack_core::profile::phase("opt_side_effects");
         self.mark_side_effects(all_modules, &analyses);
+        drop(p);
 
         // Phase 2: Tree shake — remove unreachable modules
+        let p = pledgepack_core::profile::phase("opt_reachable");
         let reachable = self.tree_shake(entry_modules, graph);
+        drop(p);
 
         // Phase 2b: Export-demand shake — see `optimize`.
+        let p = pledgepack_core::profile::phase("opt_demand");
         let demand =
             tree_shake::analyze_demand(entry_modules, &reachable, all_modules, &analyses, graph);
         self.stubbed = reachable.difference(&demand.needed).copied().collect();
@@ -187,9 +194,12 @@ impl Optimizer {
         self.used_exports = demand.used_exports;
         self.export_opaque = demand.opaque;
         let needed = demand.needed;
+        drop(p);
 
         // Phase 3: Code splitting — group modules into chunks
+        let p = pledgepack_core::profile::phase("opt_split");
         self.split_chunks(entry_modules, &needed, all_modules, graph);
+        drop(p);
 
         // Phase 3b: Apply manual chunks configuration
         if !build_config.manual_chunks.is_empty() {
