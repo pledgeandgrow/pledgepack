@@ -1496,7 +1496,7 @@ impl TaskEngineBuilder {
 
     /// Enable the content-addressed disk tier (default for new engines).
     pub fn with_cas(mut self, cas: crate::backend::CasBackend) -> Self {
-        self.disk = Some(crate::backend::DiskTier::Cas(cas));
+        self.disk = Some(crate::backend::DiskTier::Cas(Box::new(cas)));
         self
     }
 

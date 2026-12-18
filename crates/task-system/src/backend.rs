@@ -1031,8 +1031,9 @@ fn parse_blob_hash(hex: &str) -> Option<[u8; 32]> {
 pub enum DiskTier {
     /// Legacy per-task JSON files (`tasks/<id>.json`).
     Json(DiskBackend),
-    /// Content-addressed store (`cas/`).
-    Cas(CasBackend),
+    /// Content-addressed store (`cas/`). Boxed: it is much larger than the
+    /// JSON tier (clippy::large_enum_variant).
+    Cas(Box<CasBackend>),
 }
 
 impl DiskTier {
@@ -1130,7 +1131,7 @@ impl TaskBackend {
 
     /// Enable the content-addressed disk tier (the default for new engines).
     pub fn with_cas(mut self, cas: CasBackend) -> Self {
-        self.disk = Some(DiskTier::Cas(cas));
+        self.disk = Some(DiskTier::Cas(Box::new(cas)));
         self
     }
 
