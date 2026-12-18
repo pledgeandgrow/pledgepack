@@ -15,6 +15,11 @@ Development history of the Pledge build system enhancements.
   import's own path against each dependency. On the 2,000-module benchmark
   fixture (Windows) the `optimize` phase went from about 180 ms to 15 ms;
   output is byte-identical.
+- **Fewer file-system calls when resolving.** Each resolved file was
+  canonicalized (on Windows, opened) once per import of it; a file imported
+  from 2,000 modules was opened 2,000 times. The resolver now remembers each
+  file's canonical path. Resolving on the 2,000-module fixture: about 156 ms
+  to 100 ms; output byte-identical.
 - **`sideEffects` arrays are answered per module.** The package lookup cached
   the first module's answer for the whole package, so with
   `"sideEffects": ["lib/polyfill.js"]` every module of the package got the

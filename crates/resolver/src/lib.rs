@@ -55,6 +55,11 @@ pub struct Resolver {
     /// Cache: directory → its enclosing package (directory and `browser`
     /// object map, if any). See [`Resolver::enclosing_browser_map`].
     browser_scopes: Arc<DashMap<PathBuf, Option<BrowserScope>>>,
+    /// Cache: resolved file → its canonical path. `canonicalize` opens the
+    /// file on Windows; a module imported from N files was canonicalized N
+    /// times. Lives as long as [`Self::cache`], which already keeps the
+    /// canonical results.
+    canonical: Arc<DashMap<PathBuf, PathBuf>>,
 }
 
 /// The package a file belongs to and that package's `browser` object map.
@@ -299,7 +304,7 @@ struct CompilerOptions {
 /// error, or a symlink cycle. Previously this fell back silently, which for
 /// a stale/dangling entry could resolve to something misleading with no
 /// indication anything was wrong. See PR-100 goal 53.
-fn canonicalize_or_warn(path: PathBuf) -> PathBuf {
+fn canonicalize_or_warn_uncached(path: PathBuf) -> PathBuf {
     match path.canonicalize() {
         Ok(canonical) => {
             warn_on_case_mismatch(&path, &canonical);
@@ -335,7 +340,7 @@ fn is_bare_specifier(specifier: &str) -> bool {
 /// it's built on case-sensitive Linux (most CI and production hosts). On a
 /// case-sensitive filesystem this is unreachable: a mis-cased path simply
 /// wouldn't have passed the `is_file()`/`is_dir()` check every call site of
-/// [`canonicalize_or_warn`] already did before reaching here. See
+/// [`canonicalize_or_warn_uncached`] already did before reaching here. See
 /// PR-100 goal 51.
 fn warn_on_case_mismatch(requested: &Path, canonical: &Path) {
     let (Some(requested_name), Some(actual_name)) = (
@@ -372,6 +377,7 @@ impl Resolver {
             module_type: ResolveModuleType::default(),
             cache: Arc::new(DashMap::new()),
             browser_scopes: Arc::new(DashMap::new()),
+            canonical: Arc::new(DashMap::new()),
         }
     }
 
@@ -392,6 +398,7 @@ impl Resolver {
             module_type: ResolveModuleType::default(),
             cache: Arc::new(DashMap::new()),
             browser_scopes: Arc::new(DashMap::new()),
+            canonical: Arc::new(DashMap::new()),
         }
     }
 
@@ -415,6 +422,7 @@ impl Resolver {
             module_type: ResolveModuleType::default(),
             cache: Arc::new(DashMap::new()),
             browser_scopes: Arc::new(DashMap::new()),
+            canonical: Arc::new(DashMap::new()),
         }
     }
 
@@ -437,6 +445,7 @@ impl Resolver {
             module_type: context.module_type,
             cache: Arc::new(DashMap::new()),
             browser_scopes: Arc::new(DashMap::new()),
+            canonical: Arc::new(DashMap::new()),
         }
     }
 
@@ -659,10 +668,20 @@ impl Resolver {
         anyhow::bail!("Cannot resolve '{}' from {:?}", specifier, importer)
     }
 
+    /// [`canonicalize_or_warn_uncached`], memoized per path.
+    fn canonicalize_or_warn(&self, path: PathBuf) -> PathBuf {
+        if let Some(hit) = self.canonical.get(&path) {
+            return hit.clone();
+        }
+        let canonical = canonicalize_or_warn_uncached(path.clone());
+        self.canonical.insert(path, canonical.clone());
+        canonical
+    }
+
     fn try_resolve_path(&self, path: &Path) -> Result<Option<PathBuf>> {
         // Try exact path
         if path.is_file() {
-            return Ok(Some(canonicalize_or_warn(path.to_path_buf())));
+            return Ok(Some(self.canonicalize_or_warn(path.to_path_buf())));
         }
 
         // Try appending each extension: `./foo.config` -> `foo.config.ts`.
@@ -677,7 +696,7 @@ impl Resolver {
             });
             let with_ext = PathBuf::from(s);
             if with_ext.is_file() {
-                return Ok(Some(canonicalize_or_warn(with_ext)));
+                return Ok(Some(self.canonicalize_or_warn(with_ext)));
             }
         }
 
@@ -690,7 +709,7 @@ impl Resolver {
             for ext in &self.extensions {
                 let with_ext = path.with_extension(ext.trim_start_matches('.'));
                 if with_ext.is_file() {
-                    return Ok(Some(canonicalize_or_warn(with_ext)));
+                    return Ok(Some(self.canonicalize_or_warn(with_ext)));
                 }
             }
         }
@@ -700,7 +719,7 @@ impl Resolver {
             for ext in &self.extensions {
                 let index = path.join(format!("index{}", ext));
                 if index.is_file() {
-                    return Ok(Some(canonicalize_or_warn(index)));
+                    return Ok(Some(self.canonicalize_or_warn(index)));
                 }
             }
         }
@@ -820,7 +839,7 @@ impl Resolver {
         // If the standard location is a symlink (pnpm layout), resolve it
         // to the real path inside the virtual store (.pnpm).
         let module_path = if module_path.exists() {
-            canonicalize_or_warn(module_path)
+            self.canonicalize_or_warn(module_path)
         } else {
             module_path
         };
@@ -837,8 +856,11 @@ impl Resolver {
         if store_fallback && pnpm_dir.is_dir() {
             let hoisted = pnpm_dir.join("node_modules").join(pkg_name);
             if hoisted.exists()
-                && let Some(resolved) =
-                    self.resolve_package_dir(&canonicalize_or_warn(hoisted), subpath, specifier)?
+                && let Some(resolved) = self.resolve_package_dir(
+                    &self.canonicalize_or_warn(hoisted),
+                    subpath,
+                    specifier,
+                )?
             {
                 return Ok(Some(resolved));
             }
@@ -917,7 +939,7 @@ impl Resolver {
                 if subpath.is_none() {
                     let entry_path = module_path.join(browser_str);
                     if entry_path.is_file() {
-                        return Ok(Some(canonicalize_or_warn(entry_path)));
+                        return Ok(Some(self.canonicalize_or_warn(entry_path)));
                     }
                 }
             } else if let Some(browser_obj) = browser.as_object() {
@@ -1300,7 +1322,7 @@ impl Resolver {
                         return self.try_resolve_path(&resolved);
                     }
                     if resolved.is_file() {
-                        return Ok(Some(canonicalize_or_warn(resolved)));
+                        return Ok(Some(self.canonicalize_or_warn(resolved)));
                     }
                     return Ok(None);
                 }
