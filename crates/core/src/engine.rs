@@ -1069,6 +1069,7 @@ impl BuildEngine {
             // in `dep_specs`, so the merged order is the serial one.
             let mut to_scan: Vec<(ModuleId, ResolvedModule)> = Vec::new();
             let mut scan_at: Vec<usize> = Vec::new();
+            let _p_a = crate::profile::phase("graph_cache_lookup");
             for module_id in frontier.drain(..) {
                 if !processed.insert(module_id) {
                     continue;
@@ -1182,6 +1183,8 @@ impl BuildEngine {
                 scan_at.push(dep_specs.len());
                 to_scan.push((module_id, module));
             }
+            drop(_p_a);
+            let _p_scan = crate::profile::phase("graph_scan");
             let scanned: Vec<ScannedDeps> = walk_pool.install(|| {
                 to_scan
                     .par_iter()
@@ -1208,6 +1211,8 @@ impl BuildEngine {
                 dep_specs.extend(cached_specs);
             }
 
+            drop(_p_scan);
+            let _p_res = crate::profile::phase("graph_resolve");
             // Phase B: resolve every collected specifier to a path, dedupe
             // against already-registered modules, then batch-read all new
             // files in one FFI call (IOCP / io_uring / thread pool).
@@ -1290,6 +1295,7 @@ impl BuildEngine {
                     new_paths.push(path);
                 }
             }
+            drop(_p_res);
             if !new_paths.is_empty() {
                 // Plugin `load` hook first (first non-null wins); everything
                 // it declines is batch-read in one FFI call (IOCP / io_uring
@@ -1306,7 +1312,9 @@ impl BuildEngine {
                 }
                 let path_strs: Vec<&str> =
                     to_read.iter().map(|p| p.to_str().unwrap_or("")).collect();
+                let _p_read = crate::profile::phase("graph_read");
                 let read = pledgepack_native_sys::read_files_batch(&path_strs);
+                drop(_p_read);
                 for (path, src) in to_read.iter().zip(read) {
                     let source =
                         src.map_err(|e| anyhow::anyhow!("{}: {}", crate::display_path(path), e))?;
@@ -1321,6 +1329,7 @@ impl BuildEngine {
                     .collect();
                 // With plugins loaded, `transform` hooks may rewrite the
                 // source before it is hashed, so the hash is taken there.
+                let _p_hash = crate::profile::phase("graph_hash");
                 let hashes: Vec<Option<u64>> = if runner.is_none() {
                     let config = &self.config;
                     walk_pool.install(|| {
@@ -1332,6 +1341,8 @@ impl BuildEngine {
                 } else {
                     vec![None; batch.len()]
                 };
+                drop(_p_hash);
+                let _p_add = crate::profile::phase("graph_add");
                 for ((path, source), hash) in batch.into_iter().zip(hashes) {
                     let id = self.add_module_hashed(path, source, runner, hash)?;
                     next_ids.push(id);
@@ -3754,6 +3765,7 @@ impl BuildEngine {
         // pure function of the chunk; the resolution memo is only a cache,
         // so each worker keeps its own. Plugin hooks may not be thread-safe:
         // with hooks, chunks render one at a time below, as before.
+        let _p_render = crate::profile::phase("emit_render");
         let mut prerendered: Vec<Option<Result<RenderedChunk>>> =
             if runner.is_none() && chunks.len() > 1 {
                 use rayon::prelude::*;
@@ -3795,6 +3807,8 @@ impl BuildEngine {
                 )?,
             });
         }
+        drop(_p_render);
+        let _p_write = crate::profile::phase("emit_write");
         // Every chunk carries the runtime and whichever loads first installs
         // it, so it keeps the helpers any chunk of the build calls. Same line
         // count as the full runtime: source maps do not move.
