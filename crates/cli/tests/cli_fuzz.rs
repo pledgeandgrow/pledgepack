@@ -10,8 +10,8 @@
 //! are fine — returning an error is the point.
 //!
 //! Commands that reach the network (`update`, `plugin`, `create`), serve
-//! (`dev`, `preview`, `serve`, `playground`, `analyze`
-//! without `--json`, `--watch`), run other tools (`test`, `bench`) or
+//! (`dev`, `preview`, `serve`, `playground`, `analyze` without
+//! `--manifest` even with `--json`, `--watch`), run other tools (`test`, `bench`) or
 //! change global state (`hooks`, `cache rotate-key`, `cache clear`) are not
 //! fuzzed. Generated values never contain path separators or `..`, every
 //! run's working directory is a temp project, and `HOME`/`APPDATA`/temp
@@ -134,9 +134,11 @@ const COMMANDS: &[(&[&str], &[&str])] = &[
             "--env=",
         ],
     ),
+    // Without --manifest, analyze builds and then serves its treemap until
+    // stopped, --json or not; with it, it reports and exits.
     (
-        &["analyze", "--json"],
-        &["--manifest=", "--graph", "--out="],
+        &["analyze", "--json", "--manifest", "dist/manifest.json"],
+        &["--graph", "--out="],
     ),
     (&["doctor"], &[]),
     (&["why", "src/x.ts"], &[]),
