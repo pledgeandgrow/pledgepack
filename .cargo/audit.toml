@@ -36,6 +36,12 @@ ignore = [
     # decision: 2026-12-18 wait — update to 48.0.12 once it is 7 days old.
     # review-by: 2026-12-25
     "RUSTSEC-2026-0691",
+    # wasmtime 48.0.11: same reasoning as RUSTSEC-2026-0691 above.
+    # decision: 2026-12-18 wait — update to 48.0.12 once it is 7 days old.
+    # review-by: 2026-12-25
     "RUSTSEC-2026-0692",
+    # wasmtime 48.0.11: same reasoning as RUSTSEC-2026-0691 above.
+    # decision: 2026-12-18 wait — update to 48.0.12 once it is 7 days old.
+    # review-by: 2026-12-25
     "RUSTSEC-2026-0693",
 ]
