@@ -1,15 +1,15 @@
 <div align="center">
 
 <picture>
-  <source media="(prefers-color-scheme: dark)" srcset="docs/assets/logo-dark.svg">
-  <img src="docs/assets/logo-light.svg" alt="PledgePack" width="96" height="96">
+  <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/pledgeandgrow/pledgepack/main/docs/assets/logo-dark.svg">
+  <img src="https://raw.githubusercontent.com/pledgeandgrow/pledgepack/main/docs/assets/logo-light.svg" alt="PledgePack" width="96" height="96">
 </picture>
 
 # PledgePack
 
-**The Rust + Zig build engine of PledgeStack.**
+**The bundler that refuses to ship insecure code.**
 
-A bundler that checks its own output against a security policy:<br>
+The Rust + Zig build engine of PledgeStack. It checks its own output against a security policy:<br>
 capabilities, secrets, the server/client boundary, CSP, SRI and per-route JS budgets.
 
 [![CI](https://github.com/pledgeandgrow/pledgepack/actions/workflows/ci.yml/badge.svg)](https://github.com/pledgeandgrow/pledgepack/actions/workflows/ci.yml)
@@ -24,8 +24,34 @@ capabilities, secrets, the server/client boundary, CSP, SRI and per-route JS bud
 
 <br>
 
+<table>
+<tr>
+<td valign="top" width="33%">
+
+**No leaked secrets**
+
+A secret module, a private env var or a secret-looking token in client output stops the build.
+
+</td>
+<td valign="top" width="33%">
+
+**No rogue dependencies**
+
+A package that touches the network, the file system or the environment without a grant stops the build.
+
+</td>
+<td valign="top" width="33%">
+
+**No surprises in the browser**
+
+Server code in a client chunk, an inline script the CSP forbids or a page over its JS budget is reported with file and line.
+
+</td>
+</tr>
+</table>
+
 > [!NOTE]
-> This README describes the `main` branch, version **0.5.0**. The latest release on npm is **0.4.x**. See [Status](#status).
+> This README describes the `main` branch. **0.5.0** is on npm; `main` is slightly ahead of it. See [Status](#status).
 
 ## What it is
 
@@ -240,8 +266,9 @@ The Rust crates aren't published to crates.io (`publish = false`). npm is the on
 
 ## Status
 
-**0.5.0** in this repo implements contract v3 with PledgeStack (`CONTRACT-V3.md`, kept in the parent `pledgestack/` workspace; [docs/CONTRACT.md](docs/CONTRACT.md) is the v2 contract it extends), and isn't on npm yet; the latest npm release is 0.4.x. Contract v3 covers per-route and island entries, a manifest with sizes and preload order, server bundles, and the dev server with live diagnostics.
+**0.5.0**, the current npm release, implements contract v3 with PledgeStack (`CONTRACT-V3.md`, kept in the parent `pledgestack/` workspace; [docs/CONTRACT.md](docs/CONTRACT.md) is the v2 contract it extends). Contract v3 covers per-route and island entries, a manifest with sizes and preload order, server bundles, and the dev server with live diagnostics.
 
+- Windows: the 0.5.0 `postinstall` can fail to unpack the binary when it runs under PowerShell 7. The fix is on `main` and ships with the next release; until then, [build from source](#building-from-source).
 - [ROADMAP.md](ROADMAP.md) and [ROADMAP-2.md](ROADMAP-2.md) list the goals. A goal is ticked only when a named test proves it.
 - [docs/STATUS.md](docs/STATUS.md) has generated counts and the known limitations.
 - Output format: production builds are scope-hoisted by default (`build.scopeHoist`). The ES modules of a chunk are folded into as few records as evaluation order allows, exports nothing uses are dropped, and minified builds get short names. Chunks still link through the small `__pp` runtime, which keeps only the helpers a build calls, and CommonJS modules stay as their own records. It is not runtime-free ESM.
