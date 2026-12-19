@@ -8,6 +8,11 @@ Development history of the Pledge build system enhancements.
 
 ### Fixed
 
+- **No false "Another build process" error.** On Linux and macOS a build
+  that took the output lock just after the same process spawned a child
+  could find it busy: the child holds a copy of the lock file's descriptor
+  until it execs. A busy lock is now retried for half a second before the
+  build is refused; a real concurrent build is still refused.
 - **Faster tree shaking.** Export-demand analysis looked for the nearest
   `package.json` by checking every directory above every module on disk, and
   matched each relative import against about 30 path strings it built and

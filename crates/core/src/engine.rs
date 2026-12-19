@@ -93,6 +93,10 @@ const WARN_MODULES: usize = 10_000;
 // from here — zero call sites; `module_graph.rs` and `asset_pipeline.rs`
 // each have their own mmap-based readers already wired into real call paths.
 
+/// How often, and how far apart, a busy output lock is retried.
+const LOCK_RETRIES: u32 = 10;
+const LOCK_RETRY_DELAY: std::time::Duration = std::time::Duration::from_millis(50);
+
 /// File-based lock guarding the output directory against concurrent builds.
 ///
 /// Two `pledge build` processes writing to the same `out_dir` can corrupt
@@ -144,7 +148,22 @@ impl OutputLock {
             .create(true)
             .truncate(false)
             .open(&lock_path)?;
-        match file.try_lock() {
+        // A lock that is busy for a moment is not always another build: a
+        // child process this one (or a thread of it) is spawning holds a
+        // copy of every descriptor between fork and exec, and an flock is
+        // held while any copy is open. Retry for half a second before
+        // reporting a concurrent build, which holds it far longer.
+        let mut attempt = 0;
+        let locked = loop {
+            match file.try_lock() {
+                Err(std::fs::TryLockError::WouldBlock) if attempt < LOCK_RETRIES => {
+                    attempt += 1;
+                    std::thread::sleep(LOCK_RETRY_DELAY);
+                }
+                other => break other,
+            }
+        };
+        match locked {
             Ok(()) => {}
             Err(std::fs::TryLockError::WouldBlock) => bail!(
                 "Another build process is writing {} (it holds the lock on {}).",
