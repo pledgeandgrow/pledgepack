@@ -3892,7 +3892,7 @@ checksum = "19f132c84eca552bf34cab8ec81f1c1dcc229b811638f9d283dceabe58c5569e"
 
 [[package]]
 name = "pledgepack-adapter-pledgestack"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "anyhow",
  "pledgepack-core",
@@ -3903,7 +3903,7 @@ dependencies = [
 
 [[package]]
 name = "pledgepack-cache"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -3930,7 +3930,7 @@ dependencies = [
 
 [[package]]
 name = "pledgepack-cli"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "anyhow",
  "axum",
@@ -3977,7 +3977,7 @@ dependencies = [
 
 [[package]]
 name = "pledgepack-core"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -4027,7 +4027,7 @@ dependencies = [
 
 [[package]]
 name = "pledgepack-dev-server"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "anyhow",
  "axum",
@@ -4065,7 +4065,7 @@ dependencies = [
 
 [[package]]
 name = "pledgepack-extras"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "anyhow",
  "image",
@@ -4076,7 +4076,7 @@ dependencies = [
 
 [[package]]
 name = "pledgepack-js-plugin-host"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "anyhow",
  "blake3",
@@ -4093,7 +4093,7 @@ dependencies = [
 
 [[package]]
 name = "pledgepack-native-sys"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "anyhow",
  "rayon",
@@ -4101,7 +4101,7 @@ dependencies = [
 
 [[package]]
 name = "pledgepack-optimizer"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "anyhow",
  "criterion",
@@ -4115,7 +4115,7 @@ dependencies = [
 
 [[package]]
 name = "pledgepack-resolver"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "anyhow",
  "dashmap",
@@ -4127,7 +4127,7 @@ dependencies = [
 
 [[package]]
 name = "pledgepack-task-system"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "anyhow",
  "bincode",
@@ -4149,7 +4149,7 @@ dependencies = [
 
 [[package]]
 name = "pledgepack-task-system-macros"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -4158,7 +4158,7 @@ dependencies = [
 
 [[package]]
 name = "pledgepack-wasm-plugin-host"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "anyhow",
  "blake3",

@@ -6,6 +6,8 @@ Development history of the Pledge build system enhancements.
 
 ## [Unreleased]
 
+## [0.5.1] - 2026-12-22
+
 ### Fixed
 
 - **No false "Another build process" error.** On Linux and macOS a build

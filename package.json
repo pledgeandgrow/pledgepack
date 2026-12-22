@@ -1,6 +1,6 @@
 {
   "name": "pledgepack",
-  "version": "0.5.0",
+  "version": "0.5.1",
   "description": "The bundler that refuses to ship insecure code: the Rust+Zig build engine of PledgeStack, with policy-checked output (capabilities, secrets, CSP, SRI, JS budgets).",
   "type": "module",
   "main": "./index.js",
