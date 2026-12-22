@@ -49,7 +49,7 @@ User source files (src/*.tsx, *.ts)
 
 ```
 pledgepack-cli (binary `pledge`)
-├── pledgepack-core (a11y, advanced, analyzer, api, asset_pipeline, ast_pool, bench, budgets, bundle, client_v3, compression, config, config_validate, css_advanced, css_features, css_frameworks, css_in_js, dep_bundler, detect, determinism, diagnostics, doctor, drizzle, ecosystem, edge, encrypt, engine, env, estree, examples_gallery, export_check, favicons, fonts, hoist, html, html_doc, i18n, image_pipeline, integrity, js_config, lsp_server, migrate, module, module_graph, output_distribution, performance, pipeline, plugin_docs, plugin_hooks, plugin_lock, plugin_registry, plugin_system, plugin_template, plugin_types, policy, policy_graph, polyfills, postcss, prisma, profile, refresh, router, rtl, runtime_helpers/*, security, service_worker, sourcemap_compose, svg, syntax_level, tailwind_v4, task_transform, transform/*, transform_optimizations, transparency, type_check, webhooks; `favicons` and `image_pipeline` only with the core feature `images`, and `i18n` is the stub `i18n_off.rs` without the feature `i18n`)
+├── pledgepack-core (a11y, advanced, analyzer, asset_pipeline, ast_pool, bench, budgets, bundle, client_v3, compression, config, config_validate, css_advanced, css_features, css_in_js, dep_bundler, detect, diagnostics, doctor, ecosystem, edge, encrypt, engine, env, estree, export_check, fonts, hoist, html, html_doc, i18n, image_pipeline, integrity, js_config, migrate, module, module_graph, performance, pipeline, plugin_docs, plugin_hooks, plugin_lock, plugin_registry, plugin_system, plugin_template, policy, policy_graph, polyfills, postcss, profile, refresh, router, rtl, runtime_helpers/*, security, service_worker, sourcemap_compose, svg, syntax_level, tailwind_v4, task_transform, transform/*, transparency, type_check, webhooks; `image_pipeline` only with the core feature `images`, and `i18n` is the stub `i18n_off.rs` without the feature `i18n`)
 │   ├── pledgepack-cache (function-level cache, memory + disk)
 │   ├── pledgepack-native-sys (FFI to Zig)
 │   ├── pledgepack-resolver (tsconfig, exports, node_modules; single resolution implementation — engine delegates to it)
@@ -491,18 +491,6 @@ Built only with the `test-runner` feature (CLI feature `extras`).
 - **Duplicates**: Same module name in different paths flagged
 - **HTML report**: `pledgepack analyze` serves interactive HTML at `localhost:4200`
 
-### Transform Optimizations (`crates/core/src/transform_optimizations.rs`)
-Library functions only: nothing in the build or dev server calls this module
-(see "Transform Optimizations Pipeline" below).
-- **WASM target compilation**: `?wasm` import suffix detects WASM modules and generates JS glue code
-- **Tree shaking with side-effects**: `analyze_side_effects()` checks for global writes, DOM access, console calls
-- **Cross-chunk variable hoisting**: `analyze_cross_chunk_hoisting()` tracks variables imported across chunks
-- **CSS tree shaking**: `extract_used_class_names()` finds className/class/:class attributes including template literals; `shake_css()` filters unused CSS rules
-- **Dead code elimination**: `eliminate_dead_code()` handles `if (false)`, `if (true)`, strict comparisons, typeof checks
-- **Constant folding**: `fold_constants()` handles numeric, string, boolean, and typeof expression folding
-- **Optional chaining optimization**: `optimize_optional_chaining()` simplifies redundant null checks
-- **Module-level memoization**: `ModuleTransformCache` with blake3 content + config hash keys and LRU eviction
-
 ### CSS Features (`crates/core/src/css_features.rs`)
 - **CSS `@layer` management**: `parse_layers()` detects and orders cascade layers
 - **Container queries polyfill**: `polyfill_container_queries()` for older browser support
@@ -545,12 +533,6 @@ Library functions only: nothing in the build or dev server calls this module
 - **Cross-package HMR** (#99): `HmrDependencyMap` maps files↔packages; `build_hmr_map()` scans workspace source files; `compute_hmr_set()` computes HMR propagation set including reverse dependencies
 - **Shared build cache** (#100): `resolve_shared_cache_dir()` returns workspace root `.pledge/cache/` for cross-package cache sharing
 
-### Output Distribution (`crates/core/src/output_distribution.rs`)
-- **Performance budgets**: `check_budget()` enforces per-entry and per-chunk size limits
-- **Bundle size diff**: `diff_snapshots()` + `format_diff_report()` with regression detection
-- **Source map explorer**: `build_source_map_tree()` + `generate_explorer_html()` with interactive treemap
-- **Multi-format output**: `generate_multi_format()` — ESM, CJS, IIFE, UMD for library mode
-
 ### Service Worker (`crates/core/src/service_worker.rs`)
 - **Service worker generation**: Precaching strategies (cache-first, network-first, stale-while-revalidate)
 - **Per-route caching** (#113): `sw: { caching: [{ pattern: '/api/*', strategy: 'network-first' }] }` config generates `sw.js`
@@ -561,13 +543,6 @@ Library functions only: nothing in the build or dev server calls this module
 - **Post-Build Hooks** (#118): Sitemap generation, HTML meta tag injection (viewport, description, charset)
 - **Conditional Exports** (#119): Custom `package.json` exports conditions via `exports: { conditions: [...] }` config
 - **Build Concurrency** (#120): `build: { parallel: N }` config, auto-detects CPU cores, capped at 16
-
-### LSP Server (`crates/core/src/lsp_server.rs`)
-- **Import resolution**: `extract_import_path()` parses import/require statements
-- **Go-to-definition**: Resolves module specifiers to file paths
-- **Diagnostics**: Real-time error reporting with `DiagnosticSeverity`
-- **Hover info**: Type and documentation on hover
-- **Document symbols**: `SymbolKind` enumeration for outline view
 
 ### Migration Tooling (`crates/core/src/migrate.rs`)
 - **Config migration**: `migrate_config()` from Vite/webpack/CRA/Next.js to `pledge.config.ts`
@@ -613,11 +588,6 @@ Library functions only: nothing in the build or dev server calls this module
 - **Performance** (`crates/core/src/performance.rs`): Route-based chunk splitting — `detect_routes()` scans app/pages, `split_by_routes()` in optimizer creates per-route chunks with shared extraction (#71). Module prefetch directives — `generate_prefetch_tags()` for `<link rel="modulepreload">` and `<link rel="prefetch">` (#72). CSS-in-JS runtime tree shaking — `strip_css_in_js_runtime()` removes styled-components/emotion/vanilla-extract runtime imports after static extraction (#73). WASM streaming compilation — `generate_wasm_streaming_code()` outputs `WebAssembly.instantiateStreaming()` with fallback (#74). Precompute module hash at transform time — `TransformOutput.content_hash` field (#75).
 - **Security** (`crates/core/src/security.rs`): Subresource Integrity (SRI) — `inject_sri_into_html()` generates SHA-384 `integrity` attributes for script/link tags (#81). Content Security Policy — `CspGenerator` analyzes HTML and generates `_headers` file with CSP (#82). Dependency vulnerability scanning — `scan_vulnerabilities()` (`crates/core/src/doctor.rs`) checks dependencies against OSV.dev (results cached), integrated in `pledgepack doctor` (#83). License compliance — `scan_licenses()` reads node_modules package.json license fields, `check_license_compliance()` validates against whitelist/blacklist, integrated in `pledgepack doctor` (#84).
 
-### Determinism & Verification (`crates/core/src/determinism.rs`)
-- **Provenance tracking** (G11.6): `ProvenanceRecord` tracks input sources, environment, and tool versions for each build artifact. Enables reproducible builds by recording exact inputs.
-- **Determinism lockfile** (G11.7): `DeterminismLockfile` serializes provenance records to a lockfile for build reproducibility verification across machines.
-- **Formal verification** (G11.8): `CreusotVerificationConfig` for cargo-creusot integration — formal verification of task determinism properties.
-
 ### Task System Advanced Features (`crates/task-system/`, `crates/task-system-macros/`)
 - **Zig hashing flag** (G2.14): `#[task]` macro emits a `__<NAME>_USE_ZIG_HASH` const; nothing reads it yet. `TaskId` is a 128-bit blake3 hash.
 - **Generic task support** (G2.15): `#[task]` macro supports generic functions — type parameters included in TaskId computation via `type_to_string_generic()`.
@@ -641,7 +611,7 @@ Library functions only: nothing in the build or dev server calls this module
 - **Transparency log** (`transparency.rs`, goal 175): inclusion checks for release artifacts' Sigstore bundles.
 - **ESTree** (`estree.rs`): Oxc AST → ESTree JSON for plugins.
 - **AST pool** (`ast_pool.rs`): parse-once cache of pre-transform programs.
-- Smaller helpers: `api.rs` (programmatic build/dev-server options), `config_validate.rs`, `detect.rs` (`detect_project`), `router.rs` (app-directory routes), `type_check.rs` (`--type-check`), `svg.rs`, `postcss.rs` (Tailwind config parsing), `css_frameworks.rs`, `prisma.rs`, `drizzle.rs` (schema parsing), `plugin_docs.rs`, `plugin_registry.rs`, `plugin_template.rs`, `plugin_types.rs`, `examples_gallery.rs`.
+- Smaller helpers: `config_validate.rs`, `detect.rs` (`detect_project`), `router.rs` (app-directory routes), `type_check.rs` (`--type-check`), `svg.rs`, `postcss.rs` (Tailwind config parsing), `plugin_docs.rs`, `plugin_registry.rs`, `plugin_template.rs`.
 - `paths.rs` and `plugin_schema.rs` exist in the directory but are not declared in `lib.rs`, so they are not compiled.
 
 ---
@@ -719,12 +689,8 @@ During step 3 (transform), after the Oxc transform, `BuildEngine` applies:
 2. String obfuscation (#109) — crate::encrypt::encrypt_strings(): configured string values XOR + base64, runtime decrypt shim injected
 ```
 
-`.wasm` modules go through `transform/assets.rs:transform_wasm()`. The
-functions in `crates/core/src/transform_optimizations.rs`
-(`shake_css`, `eliminate_dead_code`, `fold_constants`,
-`optimize_optional_chaining`, `analyze_cross_chunk_hoisting`,
-`ModuleTransformCache`) are not called from the build or the dev server;
-dead-code elimination and constant folding in production come from the Oxc
+`.wasm` modules go through `transform/assets.rs:transform_wasm()`.
+Dead-code elimination and constant folding in production come from the Oxc
 minifier, and cross-module hoisting is `hoist.rs` (see Scope Hoisting).
 
 ## CSS Processing Pipeline

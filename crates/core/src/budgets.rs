@@ -83,7 +83,13 @@ pub fn check_budgets(
     for (entry_name, max_size) in &config.entry_budgets {
         let entry_size: usize = chunk_sizes
             .iter()
-            .filter(|(name, _)| name.starts_with(entry_name.as_str()))
+            // `app` covers `app.<hash>.js`, not `app-admin.*` or `application.*`.
+            .filter(|(name, _)| {
+                name == entry_name
+                    || name
+                        .strip_prefix(entry_name.as_str())
+                        .is_some_and(|rest| rest.starts_with('.'))
+            })
             .map(|(_, s)| s)
             .sum();
         if *max_size > 0 && entry_size > *max_size {
@@ -114,15 +120,34 @@ pub fn check_budgets(
     Ok(violations)
 }
 
+/// A violation's value as text: the chunk count is a count, not bytes.
+fn format_value(v: &BudgetViolation, n: usize) -> String {
+    if v.field == "chunk count" {
+        n.to_string()
+    } else {
+        format_bytes(n)
+    }
+}
+
+/// Escape a GitHub Actions workflow-command message (`%`, CR, LF).
+fn escape_annotation(s: &str) -> String {
+    s.replace('%', "%25")
+        .replace('\r', "%0D")
+        .replace('\n', "%0A")
+}
+
 /// Format violations as GitHub Actions annotations
 pub fn format_github_annotations(violations: &[BudgetViolation]) -> String {
     let mut output = String::new();
     for v in violations {
         output.push_str(&format!(
-            "::error file=pledge.config.ts::Budget violation: {} (actual: {}, limit: {})\n",
-            v.message,
-            format_bytes(v.actual),
-            format_bytes(v.limit),
+            "::error file=pledge.config.ts::{}\n",
+            escape_annotation(&format!(
+                "Budget violation: {} (actual: {}, limit: {})",
+                v.message,
+                format_value(v, v.actual),
+                format_value(v, v.limit),
+            )),
         ));
     }
     output
@@ -143,8 +168,8 @@ pub fn format_pr_comment(
             md.push_str(&format!(
                 "- **{}**: {} (limit: {})\n",
                 v.field,
-                format_bytes(v.actual),
-                format_bytes(v.limit),
+                format_value(v, v.actual),
+                format_value(v, v.limit),
             ));
         }
         md.push('\n');
@@ -180,8 +205,8 @@ pub fn format_budget_table(
             .add_rows(violations.iter().map(|v| {
                 vec![
                     v.field.clone(),
-                    format_bytes(v.actual),
-                    format_bytes(v.limit),
+                    format_value(v, v.actual),
+                    format_value(v, v.limit),
                     v.message.clone(),
                 ]
             }));

@@ -6,6 +6,67 @@ Development history of the Pledge build system enhancements.
 
 ## [Unreleased]
 
+### Security
+
+- **npm install only downloads over HTTPS.** The postinstall refuses any
+  non-HTTPS URL, also after a redirect; a failed checksum is never retried,
+  and the cosign identity is pinned to `release.yml` on a `v*` tag or `main`.
+- **Dev server.** The control socket is only reused when it is a socket; the
+  token file is written 0600 through a temp file; a token set by hand must be
+  16â€“128 URL-safe characters (400 otherwise) and the rotate response is
+  `no-store`. Static files are only served from inside `public/`, with
+  `Cache-Control: no-cache`. The proxy has a read timeout, refuses bodies
+  over 100 MiB and streams responses with a size cap, and rejects `..` with
+  either slash. Credential-like query parameters are masked in logs. A slow
+  HMR client is dropped instead of stalling the others. SIGTERM and SIGHUP
+  shut the server down cleanly.
+- **Plugins.** A WASM plugin can emit at most 10,000 files and 256 MiB. JS
+  plugin hooks and fields are matched as whole keys, and plugins load in a
+  stable order.
+- **Resolver.** A package `exports`/`imports` star cannot expand to `..`,
+  `.`, `node_modules` or an encoded slash or dot.
+- **Cache.** The local integrity key is created atomically and never
+  replaced by a racing process. `pledge cache clean` refuses to delete the
+  project, the home directory or a filesystem root.
+- **Build output.** A signed-manifest check fails when a signature is
+  required but missing, unknown or malformed. The secret scan covers every
+  non-binary output file and never treats internal variables as public.
+  `fetch`, `XMLHttpRequest`, `EventSource`, `WebSocket` and `sendBeacon`
+  reached through `globalThis`/`window`/`self` count as network access in the
+  capability policy, and `require(expr)` counts as dynamic. A stylesheet's
+  `url()` no longer copies dotfiles or files outside the project (a
+  dependency's `url(../../.env)`). `outDir` can no longer be `.git` or
+  `node_modules` or contain them.
+- **SRI and CSP.** Assets under `base`, including a CDN base, and URLs with a
+  query get integrity hashes; a CDN base's origin is added to the generated
+  CSP. The `'strict-dynamic'` bootstrap keeps `crossorigin`, skips `nomodule`
+  scripts in modern browsers, decodes `&amp;` in URLs, and its Trusted Types
+  policy only admits the page's own scripts.
+
+### Fixed
+
+- `sourcemap: "hidden"` writes the `.map` files without a
+  `sourceMappingURL` comment (the maps were missing before).
+- `.env` files accept `export KEY=â€¦`, inline `# comments`, and single-quoted
+  values, which are not expanded. Parsed `.env` files are reused across
+  modules instead of being read for every file.
+- Per-entry budgets match `app` and `app.<hash>.js`, not `app-admin.js`; the
+  chunk count is shown as a number, and annotations are escaped.
+- The entry `<script>` tag is removed whether its `src` is written `./x`,
+  `/x` or unquoted.
+- `define` replaces longer keys first (`process.env.API_URL` before
+  `process.env.API`).
+- Code frames in diagnostics follow the column into long minified lines.
+- `pledge preview` and `pledge serve` share one server, fail when the output
+  is missing, and bind IPv6 hosts. `pledge update` reports why npm failed.
+- Output files are written without a per-file `fsync`.
+
+### Removed
+
+- Eleven unused core modules (about 5,000 lines, none called from the build
+  or the CLI) and the unreachable legacy per-module emitter (about 700
+  lines). The unused `dirs` dependency of the CLI.
+
 ## [0.5.1] - 2026-12-22
 
 ### Fixed

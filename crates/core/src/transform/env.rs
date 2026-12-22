@@ -21,7 +21,7 @@ pub(super) fn replace_env_vars(code: &str, config: &PledgeConfig) -> String {
         crate::config::BuildMode::Development
     };
 
-    let env = EnvVars::load(&config.root, mode, &config.env_prefix);
+    let env = EnvVars::load_shared(&config.root, mode, &config.env_prefix);
     // A Node (server) build is SSR; the built-in default is `false`.
     let server = matches!(
         config.target,
@@ -342,7 +342,11 @@ pub(super) fn apply_define(
     define: &std::collections::HashMap<String, String>,
 ) -> String {
     let mut result = code.to_string();
-    for (key, value) in define {
+    // Longest key first, then by name: `process.env.API` must be replaced
+    // before `process.env`, and the output must not depend on HashMap order.
+    let mut entries: Vec<(&String, &String)> = define.iter().collect();
+    entries.sort_by(|(a, _), (b, _)| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
+    for (key, value) in entries {
         // A JSON value (number, boolean, null, string, object, array) is
         // already an expression and goes in as written (BUGS-2026-12-17
         // pledgepack #30: `{"a":1}` became the string "{\"a\":1}").

@@ -162,36 +162,15 @@ impl GitCacheInvalidator {
     /// Read git state: file blob hashes and root tree hash
     fn read_git_state(repo_root: &Path) -> Result<(HashMap<PathBuf, String>, String)> {
         // Get all tracked files with their blob hashes
-        // `git ls-files -s` output: "<mode> <hash> <stage>\t<path>"
-        let output = Command::new("git")
-            .args(["ls-files", "-s"])
-            .current_dir(repo_root)
-            .output()?;
-
+        let output = ls_files_staged(repo_root)?;
         if !output.status.success() {
             anyhow::bail!(
                 "git ls-files failed: {}",
                 String::from_utf8_lossy(&output.stderr)
             );
         }
-
-        let stdout = String::from_utf8_lossy(&output.stdout);
-        let mut file_hashes = HashMap::new();
-
-        for line in stdout.lines() {
-            // Parse: "100644 <hash> 0\t<path>"
-            let parts: Vec<&str> = line.splitn(2, '\t').collect();
-            if parts.len() != 2 {
-                continue;
-            }
-            let meta: Vec<&str> = parts[0].split_whitespace().collect();
-            if meta.len() < 2 {
-                continue;
-            }
-            let blob_hash = meta[1].to_string();
-            let file_path = repo_root.join(parts[1]);
-            file_hashes.insert(file_path, blob_hash);
-        }
+        let file_hashes: HashMap<PathBuf, String> =
+            parse_ls_files_staged(repo_root, &output.stdout).collect();
 
         // Get the root tree hash via `git write-tree`
         // This requires the index to be up-to-date. We use `git rev-parse HEAD^{tree}`
@@ -291,34 +270,38 @@ fn porcelain_is_dirty(stdout: &[u8]) -> bool {
     false
 }
 
-fn file_hashes_iter(repo_root: &Path) -> Result<Vec<(PathBuf, String)>> {
-    let output = Command::new("git")
-        .args(["ls-files", "-s"])
+/// `git ls-files -s -z`: NUL-separated, so paths come out verbatim. Without
+/// `-z`, git C-quotes non-ASCII paths (`"src/caf\303\251.ts"`) and those
+/// files never matched the cache.
+fn ls_files_staged(repo_root: &Path) -> std::io::Result<std::process::Output> {
+    Command::new("git")
+        .args(["ls-files", "-s", "-z"])
         .current_dir(repo_root)
-        .output()?;
+        .output()
+}
 
+/// Parse `ls-files -s -z` records: `<mode> <hash> <stage>\t<path>\0`.
+fn parse_ls_files_staged<'a>(
+    repo_root: &'a Path,
+    stdout: &'a [u8],
+) -> impl Iterator<Item = (PathBuf, String)> + 'a {
+    stdout
+        .split(|b| *b == 0)
+        .filter(|r| !r.is_empty())
+        .filter_map(move |record| {
+            let record = String::from_utf8_lossy(record);
+            let (meta, path) = record.split_once('\t')?;
+            let blob_hash = meta.split_whitespace().nth(1)?.to_string();
+            Some((repo_root.join(path), blob_hash))
+        })
+}
+
+fn file_hashes_iter(repo_root: &Path) -> Result<Vec<(PathBuf, String)>> {
+    let output = ls_files_staged(repo_root)?;
     if !output.status.success() {
         return Ok(Vec::new());
     }
-
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    let mut result = Vec::new();
-
-    for line in stdout.lines() {
-        let parts: Vec<&str> = line.splitn(2, '\t').collect();
-        if parts.len() != 2 {
-            continue;
-        }
-        let meta: Vec<&str> = parts[0].split_whitespace().collect();
-        if meta.len() < 2 {
-            continue;
-        }
-        let blob_hash = meta[1].to_string();
-        let file_path = repo_root.join(parts[1]);
-        result.push((file_path, blob_hash));
-    }
-
-    Ok(result)
+    Ok(parse_ls_files_staged(repo_root, &output.stdout).collect())
 }
 
 #[cfg(test)]

@@ -354,7 +354,7 @@ pub(super) fn transform_js(
         } else {
             crate::config::BuildMode::Development
         };
-        let vars = crate::env::EnvVars::load(&config.root, mode, &config.env_prefix);
+        let vars = crate::env::EnvVars::load_shared(&config.root, mode, &config.env_prefix);
         let public = vars.get_with_prefixes(&config.env_prefix);
         let builtins = env::meta_env_builtins(&vars);
         env::fold_private_env_reads(

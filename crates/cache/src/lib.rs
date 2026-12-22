@@ -159,7 +159,7 @@ pub fn local_integrity_key(cache_dir: &Path) -> [u8; 32] {
             let b = zeroize::Zeroizing::new(b);
             return b.as_slice().try_into().unwrap();
         }
-        if let Ok(k) = write_new_key(&path) {
+        if let Ok(k) = write_new_key(&path, false) {
             return k;
         }
     }
@@ -172,7 +172,13 @@ pub fn local_integrity_key(cache_dir: &Path) -> [u8; 32] {
 
 /// Generate a random key and write it to `path` (atomically, `0600` on unix),
 /// creating `~/.pledge/keys` with `0700`.
-fn write_new_key(path: &Path) -> std::io::Result<[u8; 32]> {
+///
+/// The key is written to a temporary file created `0600`, so it is never
+/// readable by others even briefly. With `replace` false (first use) it is
+/// published only if no key exists yet: when two builds race to create it,
+/// the loser adopts the winner's key instead of overwriting it (which made
+/// the winner's packs fail verification).
+fn write_new_key(path: &Path, replace: bool) -> std::io::Result<[u8; 32]> {
     use rand::RngCore;
     let dir = path.parent().unwrap_or_else(|| Path::new("."));
     std::fs::create_dir_all(dir)?;
@@ -182,12 +188,47 @@ fn write_new_key(path: &Path) -> std::io::Result<[u8; 32]> {
     harden_dir_permissions(dir);
     let mut k = [0u8; 32];
     rand::rngs::OsRng.fill_bytes(&mut k);
-    atomic_write(path, &k)?;
-    #[cfg(unix)]
+    let tmp = path.with_extension(format!(
+        "tmp.{}.{}",
+        std::process::id(),
+        rand::random::<u32>()
+    ));
     {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
+        use std::io::Write;
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let mut f = options.open(&tmp)?;
+        f.write_all(&k)?;
+        f.sync_all()?;
     }
+    let published = if replace {
+        std::fs::rename(&tmp, path)
+    } else {
+        match std::fs::hard_link(&tmp, path) {
+            Ok(()) => std::fs::remove_file(&tmp),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                let _ = std::fs::remove_file(&tmp);
+                let existing = std::fs::read(path)?;
+                return existing.as_slice().try_into().map_err(|_| {
+                    std::io::Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        "cache key file is not 32 bytes",
+                    )
+                });
+            }
+            // A filesystem without hard links: plain rename (no race guard).
+            Err(_) => std::fs::rename(&tmp, path),
+        }
+    };
+    if published.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    published?;
     Ok(k)
 }
 
@@ -279,7 +320,7 @@ pub fn rotate_local_integrity_key(cache_dir: &Path) -> Result<RotateReport> {
     }
     let path = local_key_path(cache_dir)
         .ok_or_else(|| anyhow::anyhow!("no home directory to store the cache key in"))?;
-    write_new_key(&path)?;
+    write_new_key(&path, true)?;
     report.key_file = Some(path);
     Ok(report)
 }

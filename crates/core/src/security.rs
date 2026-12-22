@@ -289,6 +289,39 @@ pub fn inject_sri_into_html(html: &str, out_dir: &Path) -> String {
 
 /// [`inject_sri_into_html`] with an explicit hash algorithm.
 pub fn inject_sri_into_html_with(html: &str, out_dir: &Path, algorithm: &str) -> String {
+    inject_sri_into_html_based(html, out_dir, algorithm, "/")
+}
+
+/// The output-relative path of an asset URL emitted with `base`, or `None`
+/// for a URL that is not one of this build's files. `base` may be a path
+/// (`/app/`) or an absolute CDN URL (`https://cdn.example.com/app/`), and the
+/// query and fragment are dropped (`app.js?v=1` is `app.js`).
+fn local_asset_path<'u>(url: &'u str, base: &str) -> Option<&'u str> {
+    let url = &url[..url.find(['?', '#']).unwrap_or(url.len())];
+    let base = base.trim_end_matches('/');
+    let external =
+        |u: &str| u.starts_with("http://") || u.starts_with("https://") || u.starts_with("//");
+    if !base.is_empty()
+        && let Some(rest) = url.strip_prefix(base)
+        && (rest.is_empty() || rest.starts_with('/'))
+    {
+        return Some(rest);
+    }
+    if external(url) || url.starts_with("data:") {
+        return None;
+    }
+    Some(url)
+}
+
+/// [`inject_sri_into_html_with`] for a build whose asset URLs carry the
+/// configured `base`: those are hashed too, including CDN URLs (where SRI
+/// matters most). A local-looking asset that cannot be read is reported.
+pub fn inject_sri_into_html_based(
+    html: &str,
+    out_dir: &Path,
+    algorithm: &str,
+    base: &str,
+) -> String {
     let spans = tag_spans(html, &["script", "link"]);
     if spans.is_empty() {
         return html.to_string();
@@ -298,7 +331,9 @@ pub fn inject_sri_into_html_with(html: &str, out_dir: &Path, algorithm: &str) ->
     let mut cursor = 0;
     for (start, end) in spans {
         let tag = &html[start..end];
-        let is_script = tag.len() >= 7 && tag[1..7].eq_ignore_ascii_case("script");
+        // Bytes, not `str` slicing: byte 7 can fall inside a multi-byte
+        // character (`<link é ...>`), which panicked.
+        let is_script = tag.len() >= 7 && tag.as_bytes()[1..7].eq_ignore_ascii_case(b"script");
 
         let url = if is_script {
             tag_attr(tag, "src")
@@ -318,15 +353,10 @@ pub fn inject_sri_into_html_with(html: &str, out_dir: &Path, algorithm: &str) ->
             }
         };
 
-        let rewritten = match url {
-            Some(u)
-                if !u.starts_with("http://")
-                    && !u.starts_with("https://")
-                    && !u.starts_with("//")
-                    && !u.starts_with("data:")
-                    && tag_attr(tag, "integrity").is_none() =>
-            {
-                match safe_path_within(out_dir, u) {
+        let local = url.and_then(|u| local_asset_path(u, base).map(|p| (u, p)));
+        let rewritten = match local {
+            Some((u, path)) if tag_attr(tag, "integrity").is_none() => {
+                match safe_path_within(out_dir, path) {
                     Some(file_path) => match std::fs::read(&file_path) {
                         Ok(content) => {
                             let integrity = generate_sri_hash_with(&content, algorithm);
@@ -343,7 +373,10 @@ pub fn inject_sri_into_html_with(html: &str, out_dir: &Path, algorithm: &str) ->
                                 &tag[insert_at..]
                             )
                         }
-                        Err(_) => tag.to_string(),
+                        Err(e) => {
+                            warn!("No SRI for '{}': cannot read {}: {}", u, path, e);
+                            tag.to_string()
+                        }
                     },
                     None => {
                         warn!("Skipping SRI for '{}': path traversal detected", u);
@@ -481,6 +514,35 @@ impl CspGenerator {
         }
     }
 
+    /// Allow the origin of an absolute (CDN) `base`, from which every script,
+    /// stylesheet, font and image of the build is loaded. A path base, or
+    /// anything that is not an http(s) URL, adds nothing.
+    pub fn allow_base_origin(&mut self, base: &str) {
+        let Some(rest) = base
+            .strip_prefix("https://")
+            .map(|r| ("https", r))
+            .or_else(|| base.strip_prefix("http://").map(|r| ("http", r)))
+        else {
+            return;
+        };
+        let host = rest.1.split('/').next().unwrap_or("");
+        let valid = !host.is_empty()
+            && host.bytes().all(|b| {
+                b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b':' | b'[' | b']')
+            });
+        if !valid {
+            return;
+        }
+        let origin = format!("{}://{}", rest.0, host);
+        self.add_script_src(&origin);
+        self.add_style_src(&origin);
+        for list in [&mut self.img_src, &mut self.font_src, &mut self.connect_src] {
+            if !list.contains(&origin) {
+                list.push(origin.clone());
+            }
+        }
+    }
+
     pub fn add_script_src(&mut self, src: &str) {
         self.script_src.push(src.to_string());
     }
@@ -574,6 +636,51 @@ impl Default for CspGenerator {
 /// returns this fixed list. `<link rel=modulepreload>` hints are dropped:
 /// they are not scripts and would be blocked. Pages without external
 /// scripts are returned unchanged.
+/// Decode the HTML character references an attribute value can carry
+/// (`&amp;` in a `?a=1&amp;b=2` URL, numeric references): the bootstrap
+/// sets the URL from script, where no HTML decoding happens.
+fn decode_attr_entities(v: &str) -> String {
+    if !v.contains('&') {
+        return v.to_string();
+    }
+    let mut out = String::with_capacity(v.len());
+    let mut rest = v;
+    while let Some(i) = rest.find('&') {
+        out.push_str(&rest[..i]);
+        rest = &rest[i..];
+        let end = rest[1..].find(';').map(|j| j + 1).filter(|j| *j <= 10);
+        let decoded = end.and_then(|j| {
+            let name = &rest[1..j];
+            let c = match name {
+                "amp" => Some('&'),
+                "lt" => Some('<'),
+                "gt" => Some('>'),
+                "quot" => Some('"'),
+                "apos" | "#39" => Some('\''),
+                _ => name
+                    .strip_prefix("#x")
+                    .or_else(|| name.strip_prefix("#X"))
+                    .and_then(|h| u32::from_str_radix(h, 16).ok())
+                    .or_else(|| name.strip_prefix('#').and_then(|d| d.parse().ok()))
+                    .and_then(char::from_u32),
+            };
+            c.map(|c| (c, j))
+        });
+        match decoded {
+            Some((c, j)) => {
+                out.push(c);
+                rest = &rest[j + 1..];
+            }
+            None => {
+                out.push('&');
+                rest = &rest[1..];
+            }
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
 pub fn strict_dynamic_bootstrap(html: &str) -> String {
     let lower = html.to_ascii_lowercase();
     let mut cuts: Vec<(usize, usize)> = Vec::new();
@@ -596,10 +703,21 @@ pub fn strict_dynamic_bootstrap(html: &str) -> String {
             .unwrap_or(e);
         cuts.push((s, close));
         first_script.get_or_insert(s);
+        // `crossorigin` keeps its value (`use-credentials` must not become
+        // `anonymous`); a bare attribute or a hashed script means anonymous.
+        let crossorigin = match tag_attr(tag, "crossorigin") {
+            Some(v) if v.eq_ignore_ascii_case("use-credentials") => "use-credentials",
+            Some(_) => "anonymous",
+            None if tag_attr(tag, "integrity").is_some() => "anonymous",
+            None => "",
+        };
+        let nomodule = tag_attr(tag, "nomodule").is_some();
         scripts.push(serde_json::json!([
-            src,
-            tag_attr(tag, "integrity").unwrap_or(""),
+            decode_attr_entities(src),
+            decode_attr_entities(tag_attr(tag, "integrity").unwrap_or("")),
             tag_attr(tag, "type").unwrap_or(""),
+            crossorigin,
+            if nomodule { 1 } else { 0 },
         ]));
     }
     let Some(at) = first_script else {
@@ -609,7 +727,7 @@ pub fn strict_dynamic_bootstrap(html: &str) -> String {
         .unwrap_or_else(|_| "[]".into())
         .replace("</", "<\\/");
     let boot = format!(
-        "<script>(function(){{var d=document,t=window.trustedTypes&&trustedTypes.createPolicy(\"pledge#boot\",{{createScriptURL:function(u){{return u}}}});{list}.forEach(function(s){{var e=d.createElement(\"script\");if(s[2])e.type=s[2];e.async=false;if(s[1]){{e.integrity=s[1];e.crossOrigin=\"anonymous\"}}e.src=t?t.createScriptURL(s[0]):s[0];d.head.appendChild(e)}})}})()</script>"
+        "<script>(function(){{var d=document,L={list},m=\"noModule\"in HTMLScriptElement.prototype,t=window.trustedTypes&&trustedTypes.createPolicy(\"pledge#boot\",{{createScriptURL:function(u){{for(var i=0;i<L.length;i++)if(L[i][0]===u)return u;throw new TypeError(\"pledge#boot: \"+u)}}}});L.forEach(function(s){{if(s[4]&&m)return;var e=d.createElement(\"script\");if(s[2])e.type=s[2];e.async=false;if(s[1])e.integrity=s[1];if(s[3])e.crossOrigin=s[3];e.src=t?t.createScriptURL(s[0]):s[0];d.head.appendChild(e)}})}})()</script>"
     );
     cuts.sort();
     let mut out = String::with_capacity(html.len() + boot.len());
@@ -729,7 +847,7 @@ pub fn detect_inline_handlers(html: &str) -> Vec<String> {
                     }
                 }
             }
-            if name.len() > 2 && name[..2].eq_ignore_ascii_case("on") {
+            if name.len() > 2 && name.as_bytes()[..2].eq_ignore_ascii_case(b"on") {
                 found.push(name.to_ascii_lowercase());
             }
         }
@@ -742,8 +860,20 @@ pub fn generate_csp_from_build(
     out_dir: &Path,
     sec: &crate::config::SecurityConfig,
 ) -> String {
+    generate_csp_from_build_based(html, out_dir, sec, "/")
+}
+
+/// [`generate_csp_from_build`] for a build served from `base`: with an
+/// absolute CDN base, its origin is allowed, or every asset is blocked.
+pub fn generate_csp_from_build_based(
+    html: &str,
+    out_dir: &Path,
+    sec: &crate::config::SecurityConfig,
+    base: &str,
+) -> String {
     let mut csp_gen = CspGenerator::new();
     csp_gen.analyze_html(html);
+    csp_gen.allow_base_origin(base);
     csp_gen.set_coep(sec.coep);
     csp_gen.set_trusted_types(sec.trusted_types);
     csp_gen.set_report_uri(sec.report_uri.as_deref());
@@ -1515,11 +1645,28 @@ pub fn scan_code_for_secrets_full(
     leaked_env: &[(String, String)],
     extra_patterns: &[regex::Regex],
 ) -> Vec<SecretFinding> {
+    use std::sync::LazyLock;
+    static PATTERNS: LazyLock<Vec<(&'static str, regex::Regex)>> = LazyLock::new(|| {
+        SECRET_PATTERNS
+            .iter()
+            .map(|(kind, p)| (*kind, regex::Regex::new(p).expect("static secret pattern")))
+            .collect()
+    });
+    static LITERAL: LazyLock<regex::Regex> = LazyLock::new(|| {
+        regex::Regex::new(r#"["'`]([A-Za-z0-9+/=_\-]{24,})["'`]"#).expect("static literal pattern")
+    });
+    // Line starts computed once: counting newlines from the top for every
+    // finding was quadratic on a large bundle.
+    let line_starts: Vec<usize> = std::iter::once(0)
+        .chain(code.match_indices('\n').map(|(i, _)| i + 1))
+        .collect();
+    let line_of = |pos: usize| line_starts.partition_point(|&s| s <= pos);
+
     let mut findings = Vec::new();
 
     for re in extra_patterns {
         for m in re.find_iter(code) {
-            let line = code[..m.start()].bytes().filter(|&b| b == b'\n').count() + 1;
+            let line = line_of(m.start());
             let column = column_at(code, m.start());
             findings.push(SecretFinding {
                 file: file.to_string(),
@@ -1532,10 +1679,9 @@ pub fn scan_code_for_secrets_full(
         }
     }
 
-    for (kind, pattern) in SECRET_PATTERNS {
-        let re = regex::Regex::new(pattern).expect("static secret pattern");
+    for (kind, re) in PATTERNS.iter() {
         for m in re.find_iter(code) {
-            let line = code[..m.start()].bytes().filter(|&b| b == b'\n').count() + 1;
+            let line = line_of(m.start());
             let column = column_at(code, m.start());
             findings.push(SecretFinding {
                 file: file.to_string(),
@@ -1570,7 +1716,7 @@ pub fn scan_code_for_secrets_full(
             .filter_map(|c| code.find(c).map(|p| (p, *c)))
             .min_by_key(|(p, _)| *p)
         {
-            let line = code[..pos].bytes().filter(|&b| b == b'\n').count() + 1;
+            let line = line_of(pos);
             let column = column_at(code, pos);
             findings.push(SecretFinding {
                 file: file.to_string(),
@@ -1586,22 +1732,16 @@ pub fn scan_code_for_secrets_full(
     // Entropy tier: quoted literals that look random. Skip strings inside
     // sourcemap data URLs and integrity attributes — both are legitimately
     // high-entropy.
-    let lit_re =
-        regex::Regex::new(r#"["'`]([A-Za-z0-9+/=_\-]{24,})["'`]"#).expect("static literal pattern");
-    for cap in lit_re.captures_iter(code) {
+    for cap in LITERAL.captures_iter(code) {
         let s = cap.get(1).unwrap().as_str();
         // SRI / CSP digests (`sha256-`/`sha384-`/`sha512-` + base64) are
         // public integrity metadata, not secrets.
-        if s.starts_with("sha256-")
-            || s.starts_with("sha384-")
-            || s.starts_with("sha512-")
-            || s.starts_with("data:")
-        {
+        if s.starts_with("sha256-") || s.starts_with("sha384-") || s.starts_with("sha512-") {
             continue;
         }
         if shannon_entropy(s) > 4.5 {
             let pos = cap.get(0).unwrap().start();
-            let line = code[..pos].bytes().filter(|&b| b == b'\n').count() + 1;
+            let line = line_of(pos);
             let column = column_at(code, pos);
             findings.push(SecretFinding {
                 file: file.to_string(),
@@ -1997,7 +2137,8 @@ pub fn write_dist_manifest_with_seed(
     collect_files(out_dir, &mut std::collections::HashSet::new(), &mut paths);
     for path in paths {
         let rel = path.strip_prefix(out_dir).unwrap_or(&path);
-        if rel.file_name().is_some_and(|n| n == DIST_MANIFEST_NAME) {
+        // Only the manifest itself is left out of its own hash list.
+        if rel == Path::new(DIST_MANIFEST_NAME) {
             continue;
         }
         let content = std::fs::read(&path)?;
@@ -2133,6 +2274,8 @@ pub fn verify_dist_manifest_with(
         report
             .errors
             .push(format!("unknown manifest version {}", manifest.version));
+        // Not "unknown, so a warning": an unverifiable manifest fails.
+        report.signature_valid = Some(false);
         return Ok(report);
     }
 
@@ -2142,7 +2285,9 @@ pub fn verify_dist_manifest_with(
     collect_files(dir, &mut std::collections::HashSet::new(), &mut paths);
     for path in paths {
         let rel = path.strip_prefix(dir).unwrap_or(&path);
-        if rel.file_name().is_some_and(|n| n == DIST_MANIFEST_NAME) {
+        // Only the manifest itself: a `.pledge-manifest.json` in a
+        // subdirectory is an ordinary (and unexpected) file.
+        if rel == Path::new(DIST_MANIFEST_NAME) {
             continue;
         }
         let rel_str = rel.to_string_lossy().replace('\\', "/");
@@ -2177,6 +2322,7 @@ pub fn verify_dist_manifest_with(
                 Ok(b) => b,
                 Err(_) => {
                     report.errors.push("manifest signature is not hex".into());
+                    report.signature_valid = Some(false);
                     return Ok(report);
                 }
             };
@@ -2184,6 +2330,7 @@ pub fn verify_dist_manifest_with(
                 Ok(a) => a,
                 Err(_) => {
                     report.errors.push("manifest signature is malformed".into());
+                    report.signature_valid = Some(false);
                     return Ok(report);
                 }
             };
@@ -2232,7 +2379,17 @@ pub fn verify_dist_manifest_with(
                 ));
             }
         }
-        _ => report.unsigned = true,
+        _ => {
+            report.unsigned = true;
+            // With trusted keys configured, a signature is required: deleting
+            // it must not turn a forged manifest into a mere warning.
+            if !trust.trusted.is_empty() {
+                report.signature_valid = Some(false);
+                report.errors.push(format!(
+                    "manifest is unsigned but {DIST_TRUSTED_KEYS_ENV} requires a signature"
+                ));
+            }
+        }
     }
     Ok(report)
 }
@@ -2789,6 +2946,21 @@ mod tag_scan_tests {
 
     /// BUGS-2026-12-17 pledgepack #5: a commented-out `<script>` is not a
     /// tag, so the strict-dynamic bootstrap lands at the real first script.
+    #[test]
+    fn strict_dynamic_keeps_crossorigin_nomodule_and_decodes_entities() {
+        let html = r#"<head><script type="module" src="/a.js?x=1&amp;y=2" crossorigin="use-credentials"></script><script nomodule src="/legacy.js"></script></head>"#;
+        let out = strict_dynamic_bootstrap(html);
+        assert!(
+            out.contains(r#"["/a.js?x=1&y=2","","module","use-credentials",0]"#),
+            "{out}"
+        );
+        assert!(out.contains(r#"["/legacy.js","","","",1]"#), "{out}");
+        // Modern browsers skip `nomodule` entries; the TT policy only admits listed URLs.
+        assert!(out.contains("if(s[4]&&m)return"));
+        assert!(out.contains("if(L[i][0]===u)return u;throw"));
+        assert_eq!(decode_attr_entities("a&#38;b&#x26;c&bogus"), "a&b&c&bogus");
+    }
+
     #[test]
     fn strict_dynamic_ignores_commented_out_scripts() {
         let html = "<html><head><!-- <script src=\"/old.js\"></script> -->\

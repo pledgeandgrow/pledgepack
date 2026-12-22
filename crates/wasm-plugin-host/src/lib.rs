@@ -140,6 +140,9 @@ pub struct PluginState {
     /// Files emitted by the plugin via emit-file
     /// Item 6: Host imports — emit-file
     emitted_files: Vec<(String, String)>,
+    /// Running byte total of `emitted_files`: each emit copies guest memory
+    /// into the host, so it is capped like a hook's own output.
+    emitted_bytes: usize,
     /// G7.3: memory-growth limiter, enforced via `Store::limiter`. Owned
     /// here (rather than built fresh per call) because `Store::limiter`'s
     /// closure must return a `&mut dyn ResourceLimiter` — a reference into
@@ -157,6 +160,7 @@ impl PluginState {
             table: wasmtime::component::ResourceTable::new(),
             host_config: String::from("{}"),
             emitted_files: Vec::new(),
+            emitted_bytes: 0,
             limits: limits.store_limits(),
         }
     }
@@ -218,6 +222,19 @@ impl PledgepackPluginImports for PluginState {
             );
             return false;
         }
+        let bytes = self
+            .emitted_bytes
+            .saturating_add(name.len() + content.len());
+        if self.emitted_files.len() >= MAX_EMITTED_FILES || bytes > MAX_EMITTED_BYTES {
+            tracing::warn!(
+                "[plugin:{}] emit-file refused: over the limit of {} files / {} MiB",
+                self.name,
+                MAX_EMITTED_FILES,
+                MAX_EMITTED_BYTES / (1024 * 1024)
+            );
+            return false;
+        }
+        self.emitted_bytes = bytes;
         self.emitted_files.push((name, content));
         true
     }
@@ -1695,6 +1712,12 @@ pub struct WasmLimits {
     /// (ROADMAP-2 goal 173; the JS host's equivalent is 64 MiB too).
     pub output_bytes: usize,
 }
+
+/// Caps on what one plugin instance may emit through `emit-file`: without
+/// them a plugin could emit the same guest buffer thousands of times within
+/// its fuel and grow host memory without bound.
+const MAX_EMITTED_FILES: usize = 10_000;
+const MAX_EMITTED_BYTES: usize = 256 * 1024 * 1024;
 
 /// Default cap on one hook call's output (64 MiB).
 const DEFAULT_OUTPUT_MAX_BYTES: usize = 64 * 1024 * 1024;

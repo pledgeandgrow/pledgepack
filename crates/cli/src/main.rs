@@ -577,6 +577,83 @@ const SELF_UPDATE_ENV: &[(&str, &str)] = &[("PLEDGE_REQUIRE_SIGNATURE", "1")];
 /// The error for a side command that is not built into this binary
 /// (ROADMAP goal 25).
 #[cfg(not(feature = "extras"))]
+/// `pledge cache clear` deletes the configured cache directory: refuse a
+/// value that would take the project (or more) with it, e.g. `cache.dir: "."`
+/// or `".."`, or the home directory.
+fn refuse_unsafe_cache_dir(cache_dir: &std::path::Path, root: &std::path::Path) -> Result<()> {
+    let canon = |p: &std::path::Path| std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+    let cache = canon(cache_dir);
+    let root = canon(root);
+    let home = std::env::var_os("HOME")
+        .or_else(|| std::env::var_os("USERPROFILE"))
+        .map(|h| canon(std::path::Path::new(&h)));
+    let is_filesystem_root = cache.parent().is_none();
+    if root.starts_with(&cache) || home.as_deref() == Some(cache.as_path()) || is_filesystem_root {
+        anyhow::bail!(
+            "refusing to clear cache.dir {}: it is the project, one of its parents or the home directory; \
+             set cache.dir to a dedicated folder such as node_modules/.pledge-cache",
+            pledgepack_core::display_path(cache_dir)
+        );
+    }
+    Ok(())
+}
+
+/// `pledgepack preview` / `pledgepack serve`: serve the build output.
+/// A missing output directory is an error (exit 1) for both, so a script
+/// that serves before building fails instead of "succeeding".
+async fn serve_static(
+    command: &str,
+    port: Option<u16>,
+    host: Option<String>,
+    out_dir: Option<std::path::PathBuf>,
+    config: &pledgepack_core::PledgeConfig,
+) -> Result<()> {
+    let port = port.unwrap_or(4000);
+    let host = host.unwrap_or_else(|| "127.0.0.1".to_string());
+    let out_dir = out_dir.unwrap_or_else(|| config.out_dir.clone());
+    let out_dir = if out_dir.is_absolute() {
+        out_dir
+    } else {
+        config.root.join(out_dir)
+    };
+    if !out_dir.exists() {
+        anyhow::bail!(
+            "Output directory '{}' not found. Run `pledgepack build` first.",
+            pledgepack_core::display_path(&out_dir)
+        );
+    }
+    let (app, serve_token) = apply_serve_gate(
+        static_site_service(&out_dir),
+        &host,
+        config.dev_server.access_token.clone(),
+    );
+    // `::1` and `[::1]` both work; URLs need the brackets.
+    let bare_host = host
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .to_string();
+    let url_host = if bare_host.contains(':') {
+        format!("[{bare_host}]")
+    } else {
+        bare_host.clone()
+    };
+    match &serve_token {
+        Some(tok) => println!(
+            "\n  \x1b[36mpledgepack {command}\x1b[0m — serving {} on http://{url_host}:{port}?token={tok}\n  \x1b[33m(preview server — for build verification, not production exposure)\x1b[0m\n",
+            pledgepack_core::display_path(&out_dir),
+        ),
+        None => println!(
+            "\n  \x1b[36mpledgepack {command}\x1b[0m — serving {} on http://{url_host}:{port}\n",
+            pledgepack_core::display_path(&out_dir),
+        ),
+    }
+    let listener = tokio::net::TcpListener::bind((bare_host.as_str(), port))
+        .await
+        .map_err(|e| anyhow::anyhow!("Failed to bind {url_host}:{port}: {e}"))?;
+    axum::serve(listener, app).await?;
+    Ok(())
+}
+
 fn extras_not_built(command: &str) -> anyhow::Error {
     anyhow::anyhow!(
         "`pledge {command}` is not built into this binary: the playground, \
@@ -1832,10 +1909,11 @@ async fn run(cli: Cli) -> Result<()> {
 
                 if sec_cfg.sri && html_path.exists() {
                     let html = std::fs::read_to_string(&html_path)?;
-                    let html_with_sri = pledgepack_core::security::inject_sri_into_html_with(
+                    let html_with_sri = pledgepack_core::security::inject_sri_into_html_based(
                         &html,
                         &out_dir_full,
                         &sec_cfg.sri_algorithm,
+                        &config.base,
                     );
                     std::fs::write(&html_path, &html_with_sri)?;
                     println!("  \x1b[32m✓ SRI\x1b[0m integrity hashes injected into HTML");
@@ -1868,10 +1946,11 @@ async fn run(cli: Cli) -> Result<()> {
                         }
                         eprintln!("  \x1b[33m⚠\x1b[0m {}", msg);
                     }
-                    let csp = pledgepack_core::security::generate_csp_from_build(
+                    let csp = pledgepack_core::security::generate_csp_from_build_based(
                         &html,
                         &out_dir_full,
                         sec_cfg,
+                        &config.base,
                     );
                     // `_headers` only applies on Netlify-style hosts — also
                     // embed the policy as a <meta> tag so it works anywhere.
@@ -2126,47 +2205,7 @@ async fn run(cli: Cli) -> Result<()> {
             host,
             out_dir,
         } => {
-            let port = port.unwrap_or(4000);
-            let host = host.unwrap_or_else(|| "127.0.0.1".to_string());
-            let out_dir = out_dir.unwrap_or_else(|| config.out_dir.clone());
-            let out_dir = if out_dir.is_absolute() {
-                out_dir
-            } else {
-                config.root.join(out_dir)
-            };
-
-            if !out_dir.exists() {
-                anyhow::bail!(
-                    "Output directory '{}' not found. Run `pledgepack build` first.",
-                    pledgepack_core::display_path(&out_dir)
-                );
-            }
-
-            let (app, serve_token) = apply_serve_gate(
-                static_site_service(&out_dir),
-                &host,
-                config.dev_server.access_token.clone(),
-            );
-            if let Some(tok) = &serve_token {
-                println!(
-                    "\n  \x1b[36mpledgepack preview\x1b[0m — serving {} on http://{}:{}?token={}\n  \x1b[33m(preview server — for build verification, not production exposure)\x1b[0m\n",
-                    pledgepack_core::display_path(&out_dir),
-                    host,
-                    port,
-                    tok
-                );
-            } else {
-                println!(
-                    "\n  \x1b[36mpledgepack preview\x1b[0m — serving {} on http://{}:{}\n",
-                    pledgepack_core::display_path(&out_dir),
-                    host,
-                    port
-                );
-            }
-
-            let addr = format!("{}:{}", host, port);
-            let listener = tokio::net::TcpListener::bind(&addr).await?;
-            axum::serve(listener, app).await?;
+            serve_static("preview", port, host, out_dir, &config).await?;
         }
 
         Commands::Init {
@@ -2690,48 +2729,7 @@ async fn run(cli: Cli) -> Result<()> {
             host,
             out_dir,
         } => {
-            let port = port.unwrap_or(4000);
-            let host = host.unwrap_or_else(|| "127.0.0.1".to_string());
-            let out_dir = out_dir.unwrap_or_else(|| config.out_dir.clone());
-            let out_dir = if out_dir.is_absolute() {
-                out_dir
-            } else {
-                config.root.join(out_dir)
-            };
-
-            if !out_dir.exists() {
-                println!(
-                    "\n  \x1b[33mpledgepack serve\x1b[0m — {} not found. Run `pledgepack build` first.\n",
-                    pledgepack_core::display_path(&out_dir)
-                );
-                return Ok(());
-            }
-
-            let (app, serve_token) = apply_serve_gate(
-                static_site_service(&out_dir),
-                &host,
-                config.dev_server.access_token.clone(),
-            );
-            if let Some(tok) = &serve_token {
-                println!(
-                    "\n  \x1b[36mpledgepack serve\x1b[0m — serving {} on http://{}:{}?token={}\n  \x1b[33m(preview server — for build verification, not production exposure)\x1b[0m\n",
-                    pledgepack_core::display_path(&out_dir),
-                    host,
-                    port,
-                    tok
-                );
-            } else {
-                println!(
-                    "\n  \x1b[36mpledgepack serve\x1b[0m — serving {} on http://{}:{}\n",
-                    pledgepack_core::display_path(&out_dir),
-                    host,
-                    port
-                );
-            }
-
-            let addr = format!("{}:{}", host, port);
-            let listener = tokio::net::TcpListener::bind(&addr).await?;
-            axum::serve(listener, app).await?;
+            serve_static("serve", port, host, out_dir, &config).await?;
         }
 
         Commands::Cache { action } => match action {
@@ -2742,6 +2740,7 @@ async fn run(cli: Cli) -> Result<()> {
                     "cleared": cache_dir.exists(),
                 }));
                 if cache_dir.exists() {
+                    refuse_unsafe_cache_dir(&cache_dir, &config.root)?;
                     std::fs::remove_dir_all(&cache_dir)?;
                     println!(
                         "\n  \x1b[32m✓\x1b[0m Cache cleared: {}\n",
@@ -3853,7 +3852,7 @@ async fn run(cli: Cli) -> Result<()> {
                     cmd.env(k, v);
                 }
                 let status = cmd.status();
-                if status.map(|s| s.success()).unwrap_or(false) {
+                if status.as_ref().is_ok_and(|s| s.success()) {
                     // ROADMAP-2 goal 175: the binary being replaced checks
                     // that the new archive is in a trusted transparency log.
                     let root = std::process::Command::new(npm_bin)
@@ -3874,9 +3873,13 @@ async fn run(cli: Cli) -> Result<()> {
                         target_version
                     );
                 } else {
-                    eprintln!(
-                        "\n  \x1b[31m✗\x1b[0m Failed to update. Try: npm install -g pledgepack@{}\n",
-                        target_version
+                    // A failed install must not exit 0: scripts and CI rely on it.
+                    let why = match &status {
+                        Ok(s) => s.to_string(),
+                        Err(e) => e.to_string(),
+                    };
+                    anyhow::bail!(
+                        "npm install -g pledgepack@{target_version} failed ({why}); try it manually"
                     );
                 }
                 return Ok(());

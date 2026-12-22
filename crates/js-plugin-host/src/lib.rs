@@ -574,6 +574,9 @@ impl JsPluginHost {
                 }
             }
         }
+        // read_dir order differs between filesystems; hook order (and so the
+        // output and its signed provenance) must not.
+        plugin_paths.sort();
         if !plugin_paths.is_empty() {
             self.load_plugins(&plugin_paths)?;
         }
@@ -633,31 +636,48 @@ impl JsPluginHost {
         })
     }
 
-    /// Check if a hook name appears as a key in the source
-    fn has_hook(source: &str, hook_name: &str) -> bool {
-        // Look for patterns like: resolveId: , resolveId(, resolveId:
-        source.contains(&format!("{}:", hook_name))
-            || source.contains(&format!("{}(", hook_name))
-            || source.contains(&format!("{} :", hook_name))
+    /// Positions just past each occurrence of `key` used as an object key or
+    /// method name: a whole identifier (so `payload:` is not `load`) followed
+    /// by optional whitespace and `:` or `(` (so `transform (code)` counts).
+    fn key_positions<'a>(
+        source: &'a str,
+        key: &'a str,
+    ) -> impl Iterator<Item = (usize, char)> + 'a {
+        let is_ident = |c: char| c.is_ascii_alphanumeric() || c == '_' || c == '$';
+        source.match_indices(key).filter_map(move |(pos, _)| {
+            let before = source[..pos].chars().next_back();
+            if before.is_some_and(|c| is_ident(c) || c == '.') {
+                return None;
+            }
+            let after = &source[pos + key.len()..];
+            if after.chars().next().is_some_and(is_ident) {
+                return None;
+            }
+            let trimmed = after.trim_start();
+            let next = trimmed.chars().next()?;
+            matches!(next, ':' | '(').then(|| (source.len() - trimmed.len() + 1, next))
+        })
     }
 
-    /// Extract a string field value from source (e.g., name: "my-plugin")
+    /// Check if a hook name appears as a key or method in the source
+    fn has_hook(source: &str, hook_name: &str) -> bool {
+        Self::key_positions(source, hook_name).next().is_some()
+    }
+
+    /// Extract a string field value from source (e.g., name: "my-plugin"):
+    /// the first `field:` key whose value is a string literal.
     fn extract_string_field(source: &str, field: &str) -> Option<String> {
-        // Look for field: "value" or field: 'value'
-        for quote in ['"', '\''] {
-            let pattern = format!("{}:", field);
-            if let Some(pos) = source.find(&pattern) {
-                let rest = &source[pos + pattern.len()..];
-                let trimmed = rest.trim_start();
-                if trimmed.starts_with(quote) {
-                    let start = 1;
-                    if let Some(end) = trimmed[start..].find(quote) {
-                        return Some(trimmed[start..start + end].to_string());
-                    }
-                }
-            }
-        }
-        None
+        Self::key_positions(source, field)
+            .filter(|(_, sep)| *sep == ':')
+            .find_map(|(after, _)| {
+                let value = source[after..].trim_start();
+                let quote = value
+                    .chars()
+                    .next()
+                    .filter(|q| matches!(q, '"' | '\'' | '`'))?;
+                let end = value[1..].find(quote)?;
+                Some(value[1..1 + end].to_string())
+            })
     }
 
     /// Get all loaded plugins
@@ -1799,6 +1819,20 @@ pub fn hook_support_matrix() -> Vec<(&'static str, bool)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Hooks and fields are matched as whole keys: `payload:` is not a
+    /// `load` hook, `transform (code)` is a transform hook, and an earlier
+    /// `filename:` does not become the plugin's name.
+    #[test]
+    fn hooks_and_fields_match_whole_keys() {
+        let src = "const meta = { filename: 'x.js', payload: 1 };\nexport default { name: 'real', async transform (code) { return code; }, download() {} };";
+        assert!(JsPluginHost::has_hook(src, "transform"));
+        assert!(!JsPluginHost::has_hook(src, "load"));
+        assert_eq!(
+            JsPluginHost::extract_string_field(src, "name").as_deref(),
+            Some("real")
+        );
+    }
 
     /// BUGS-2026-12-17 (left out): `//` inside a regex literal was treated
     /// as a line comment and cut the rest of the line; a quote inside a

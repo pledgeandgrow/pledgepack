@@ -409,7 +409,7 @@ jobs:
             cosign verify-blob \
               --signature pledge-<target>.tar.gz.sig \
               --certificate pledge-<target>.tar.gz.pem \
-              --certificate-identity-regexp '^https://github\.com/pledgeandgrow/pledgepack/\.github/workflows/release\.yml@refs/(tags|heads)/.+$' \
+              --certificate-identity-regexp '^https://github\.com/pledgeandgrow/pledgepack/\.github/workflows/release\.yml@refs/(tags/v[0-9][^/]*|heads/main)$' \
               --certificate-oidc-issuer https://token.actions.githubusercontent.com \
               pledge-<target>.tar.gz
             ```

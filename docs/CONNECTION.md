@@ -140,7 +140,6 @@ PledgeStack is a **framework layer** — it orchestrates React rendering and rou
 - **DO NOT** implement define/compile-time constants (PledgePack handles `define` config)
 - **DO NOT** implement binary distribution (PledgePack handles its own native binary via postinstall)
 - **DO NOT** implement migration tooling (`pledgepack migrate` converts Vite/webpack/CRA/Next.js configs)
-- **DO NOT** implement LSP server (`crates/core/src/lsp_server.rs` has an import-resolution LSP; no CLI command starts it yet)
 
 **What PledgeStack DOES provide on top of PledgePack:**
 - `pledge.config.ts` → user-facing framework config (SSR, i18n, images, experimental features)

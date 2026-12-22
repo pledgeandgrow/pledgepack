@@ -263,7 +263,13 @@ fn peer_uid(fd: std::os::unix::io::RawFd) -> Option<libc::uid_t> {
 /// drive the dev server and its filesystem exposure.
 #[cfg(unix)]
 fn bind_unix_listener(socket_path: &str) -> Result<tokio::net::UnixListener> {
-    if std::path::Path::new(socket_path).exists() {
+    // Only a leftover socket is removed: a regular file at this path (a
+    // mistyped `unix_socket`) must never be deleted.
+    if let Ok(meta) = std::fs::symlink_metadata(socket_path) {
+        use std::os::unix::fs::FileTypeExt;
+        if !meta.file_type().is_socket() {
+            anyhow::bail!("{socket_path} exists and is not a socket; refusing to replace it");
+        }
         std::fs::remove_file(socket_path)?;
     }
     let listener = tokio::net::UnixListener::bind(socket_path)?;
@@ -463,7 +469,9 @@ pub struct DevServerState {
     /// pushed here and forwarded to all connected browser clients.
     pub hmr_tx: mpsc::UnboundedSender<HmrUpdate>,
     /// Per-client senders for each connected HMR WebSocket.
-    pub hmr_clients: RwLock<Vec<mpsc::UnboundedSender<HmrUpdate>>>,
+    /// One bounded queue per browser (`HMR_CLIENT_QUEUE`): a stalled tab is
+    /// dropped rather than buffering module updates without limit.
+    pub hmr_clients: RwLock<Vec<mpsc::Sender<HmrUpdate>>>,
     /// Import graph: module path → set of modules that import it (dependents)
     pub import_graph: RwLock<std::collections::HashMap<String, Vec<String>>>,
     /// Lazy-initialized transform pipeline (cold boot optimization)
@@ -707,14 +715,22 @@ pub fn project_relative(root: &std::path::Path, text: &str) -> String {
             roots.push(v);
         }
     }
+    roots.retain(|r| !r.is_empty());
     roots.sort_by_key(|r| std::cmp::Reverse(r.len()));
     roots.dedup();
+    // Lowercased once: this runs on whole diagnostics documents.
+    let roots_lower: Vec<String> = roots.iter().map(|r| r.to_ascii_lowercase()).collect();
+    let first_bytes: Vec<u8> = roots_lower.iter().map(|r| r.as_bytes()[0]).collect();
     let lower = text.to_ascii_lowercase();
     let mut out = String::with_capacity(text.len());
     let mut i = 0;
     'outer: while i < text.len() {
-        for r in &roots {
-            if !r.is_empty() && lower[i..].starts_with(&r.to_ascii_lowercase()) {
+        let b = lower.as_bytes()[i];
+        for (r, r_lower) in roots.iter().zip(&roots_lower) {
+            if !first_bytes.contains(&b) {
+                break;
+            }
+            if lower[i..].starts_with(r_lower.as_str()) {
                 let mut j = i + r.len();
                 if text[j..].starts_with(['\\', '/']) {
                     j += 1;
@@ -1034,8 +1050,15 @@ fn apply_dev_guard_stack(
                         .await
                         .unwrap_or_default();
                     let new_token = match std::str::from_utf8(&body).map(str::trim) {
-                        Ok(s) if !s.is_empty() => s.to_string(),
-                        _ => pledgepack_core::security::generate_random_token(16),
+                        Ok("") => pledgepack_core::security::generate_random_token(16),
+                        Ok(s) if is_acceptable_dev_token(s) => s.to_string(),
+                        _ => {
+                            return (
+                                StatusCode::BAD_REQUEST,
+                                "token must be 16-128 characters of A-Z, a-z, 0-9, - or _",
+                            )
+                                .into_response();
+                        }
                     };
                     *lock.write().unwrap() = new_token.clone();
                     if let Ok(path) = std::env::var("PLEDGE_DEV_TOKEN_FILE")
@@ -1044,7 +1067,11 @@ fn apply_dev_guard_stack(
                         tracing::warn!("token rotated but token-file update failed: {e}");
                     }
                     info!("Dev-server access token rotated");
-                    axum::Json(serde_json::json!({ "token": new_token })).into_response()
+                    (
+                        [(header::CACHE_CONTROL, "no-store")],
+                        axum::Json(serde_json::json!({ "token": new_token })),
+                    )
+                        .into_response()
                 }
             }),
         );
@@ -1519,17 +1546,39 @@ async fn bind_listeners(host: &str, port: u16) -> Result<Vec<tokio::net::TcpList
     Ok(vec![listener])
 }
 
-/// A `watch` receiver that flips to `true` on Ctrl+C, so several servers (one
-/// per listener) shut down together.
+/// A `watch` receiver that flips to `true` on Ctrl+C, and on unix also on
+/// SIGTERM and SIGHUP (`docker stop`, the npm wrapper forwarding a signal),
+/// so several servers (one per listener) drain and clean up together.
 fn shutdown_signal() -> tokio::sync::watch::Receiver<bool> {
     let (tx, rx) = tokio::sync::watch::channel(false);
     tokio::spawn(async move {
-        if tokio::signal::ctrl_c().await.is_ok() {
+        if wait_for_shutdown().await {
             tracing::info!("Shutdown signal received, draining connections...");
             let _ = tx.send(true);
         }
     });
     rx
+}
+
+#[cfg(unix)]
+async fn wait_for_shutdown() -> bool {
+    use tokio::signal::unix::{SignalKind, signal};
+    let (Ok(mut term), Ok(mut hup)) = (
+        signal(SignalKind::terminate()),
+        signal(SignalKind::hangup()),
+    ) else {
+        return tokio::signal::ctrl_c().await.is_ok();
+    };
+    tokio::select! {
+        r = tokio::signal::ctrl_c() => r.is_ok(),
+        _ = term.recv() => true,
+        _ = hup.recv() => true,
+    }
+}
+
+#[cfg(not(unix))]
+async fn wait_for_shutdown() -> bool {
+    tokio::signal::ctrl_c().await.is_ok()
 }
 
 /// Format an address as a URL (`[::1]` brackets for IPv6).
@@ -1637,14 +1686,46 @@ fn token_from_cookie(headers: &HeaderMap, tls: bool) -> Option<String> {
 /// Write a dev-token handoff file with owner-only permissions (0600) so
 /// `?token=` never has to appear in shell history or bookmarks
 /// (SECURITY-100 goal 19).
+///
+/// The token goes to a temporary file created 0600 (never readable by other
+/// users, even briefly), which is then renamed over `path`. A symlink planted
+/// at `path` is replaced, not followed.
 pub fn write_token_file(path: &str, token: &str) -> std::io::Result<()> {
-    std::fs::write(path, format!("{token}\n"))?;
+    use std::io::Write;
+    let target = std::path::Path::new(path);
+    let tmp = target.with_file_name(format!(
+        ".{}.{}.tmp",
+        target
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "pledge-token".into()),
+        std::process::id()
+    ));
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
     }
-    Ok(())
+    let _ = std::fs::remove_file(&tmp);
+    let written = options
+        .open(&tmp)
+        .and_then(|mut f| f.write_all(format!("{token}\n").as_bytes()))
+        .and_then(|()| std::fs::rename(&tmp, target));
+    if written.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    written
+}
+
+/// A dev token set by hand must be long enough not to be guessed, and safe
+/// to put in a cookie and a URL.
+fn is_acceptable_dev_token(token: &str) -> bool {
+    (16..=128).contains(&token.len())
+        && token
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
 }
 
 /// URI for logs with any `token=`/`key=`/`signature=` query value stripped —
@@ -1658,10 +1739,7 @@ pub fn sanitize_uri_for_log(uri: &axum::http::Uri) -> String {
                 .split('&')
                 .map(|pair| {
                     let key = pair.split('=').next().unwrap_or("");
-                    if matches!(
-                        key.to_ascii_lowercase().as_str(),
-                        "token" | "key" | "signature" | "sig" | "secret" | "auth" | "password"
-                    ) {
+                    if is_credential_param(key) {
                         format!("{key}=<redacted>")
                     } else {
                         pair.to_string()
@@ -1671,6 +1749,25 @@ pub fn sanitize_uri_for_log(uri: &axum::http::Uri) -> String {
             format!("{path}?{}", scrubbed.join("&"))
         }
     }
+}
+
+/// A query parameter that likely carries a credential: `access_token`,
+/// `api_key`, `apikey`, `X-Amz-Signature`, `client_secret`, `password`,
+/// an OAuth `code`...
+fn is_credential_param(key: &str) -> bool {
+    let k = key.to_ascii_lowercase();
+    k == "code"
+        || [
+            "token",
+            "key",
+            "secret",
+            "pass",
+            "auth",
+            "sig",
+            "credential",
+        ]
+        .iter()
+        .any(|needle| k.contains(needle))
 }
 
 fn token_from_header(headers: &HeaderMap) -> Option<String> {
@@ -2667,14 +2764,17 @@ async fn module_handler(
 ) -> Response {
     // First, try serving from the configured public directory (static assets)
     let public_dir = &state.config.dev_server.public_dir;
-    let public_path = state.config.root.join(public_dir).join(&path);
+    let public_root = state.config.root.join(public_dir);
+    let public_path = public_root.join(&path);
 
     // Security: prevent path traversal via `../` in the request path
     if !is_path_within(&public_path, &state.config.root) {
         return (StatusCode::FORBIDDEN, "Path traversal denied").into_response();
     }
 
-    if public_path.is_file() {
+    // Served as a static asset only from inside the public directory: a
+    // `..` that stays in the project must not serve raw source as an asset.
+    if is_path_within(&public_path, &public_root) && public_path.is_file() {
         match fs_guard::resolve_servable(&state.config.root, &path, &public_path) {
             Ok(canonical) => {
                 if let Ok(content) = tokio::fs::read(&canonical).await {
@@ -3673,7 +3773,7 @@ async fn handle_hmr_connection(socket: axum::extract::ws::WebSocket, state: Arc<
     }
 
     // Register this client to receive HMR updates
-    let (client_tx, mut client_rx) = mpsc::unbounded_channel::<HmrUpdate>();
+    let (client_tx, mut client_rx) = mpsc::channel::<HmrUpdate>(HMR_CLIENT_QUEUE);
     {
         let mut clients = state.hmr_clients.write().await;
         clients.push(client_tx.clone());
@@ -3693,7 +3793,7 @@ async fn handle_hmr_connection(socket: axum::extract::ws::WebSocket, state: Arc<
         && c.live_diagnostics
         && let Some(doc) = c.last_diagnostics.lock().ok().and_then(|d| d.clone())
     {
-        let _ = client_tx.send(HmrUpdate::contract("pledge:diagnostics", doc));
+        let _ = client_tx.try_send(HmrUpdate::contract("pledge:diagnostics", doc));
     }
     drop(client_tx);
 
@@ -4411,13 +4511,23 @@ async fn hmr_broadcast_loop(
             }
         }
 
-        // Broadcast to all registered client channels
-        let clients = state.hmr_clients.read().await;
-        for client_tx in clients.iter() {
-            let _ = client_tx.send(update.clone());
-        }
+        // Broadcast to all registered client channels. A client whose queue
+        // is full (a backgrounded tab, a stalled socket) is dropped: its
+        // socket closes and the browser reconnects with a fresh page.
+        let mut clients = state.hmr_clients.write().await;
+        clients.retain(|client_tx| match client_tx.try_send(update.clone()) {
+            Ok(()) => true,
+            Err(mpsc::error::TrySendError::Full(_)) => {
+                tracing::warn!("HMR client is not keeping up; disconnecting it");
+                false
+            }
+            Err(mpsc::error::TrySendError::Closed(_)) => false,
+        });
     }
 }
+
+/// Updates queued per HMR client before it is considered stalled.
+const HMR_CLIENT_QUEUE: usize = 256;
 
 /// Extract import specifiers from JS/TS source code for on-demand optimization tracking
 fn extract_imports(code: &str) -> Vec<String> {
@@ -4529,8 +4639,10 @@ fn proxy_upstream_url(
     let rest = request_path.strip_prefix(prefix).unwrap_or(request_path);
     // A `..` (including percent-encoded) in the remainder can escape the
     // proxied path prefix at the upstream — refuse instead of forwarding.
+    // Backslash too: some upstreams (IIS, some Node static servers) treat it
+    // as a separator, so `..%5C..%5Cadmin` would climb out as well.
     let decoded = percent_decode(rest);
-    if decoded.split('/').any(|seg| seg == "..") {
+    if decoded.split(['/', '\\']).any(|seg| seg == "..") {
         return None;
     }
     let mut url = if rewrite {
@@ -4731,6 +4843,9 @@ async fn proxy_handler(
             reqwest::Client::builder()
                 .redirect(reqwest::redirect::Policy::none())
                 .connect_timeout(std::time::Duration::from_secs(10))
+                // Between reads, not overall: a long-lived stream (SSE) stays
+                // open while it sends, a hung upstream is cut off.
+                .read_timeout(std::time::Duration::from_secs(60))
                 .build()
                 .ok()
         })
@@ -4767,7 +4882,7 @@ async fn proxy_handler(
         .nth(1)
         .map(|h| h.split('/').next().unwrap_or("").to_string())
         .unwrap_or_default();
-    let _permit = {
+    let permit = {
         static PERMITS: OnceLock<
             std::sync::Mutex<std::collections::HashMap<String, Arc<tokio::sync::Semaphore>>>,
         > = OnceLock::new();
@@ -4828,32 +4943,31 @@ async fn proxy_handler(
             // Bound the upstream response: a misbehaving/hijacked backend
             // must not exhaust dev-server memory.
             const MAX_UPSTREAM_BODY: usize = 100 * 1024 * 1024;
-            use futures_util::StreamExt;
-            let mut body: Vec<u8> = Vec::new();
-            let mut stream = resp.bytes_stream();
-            let mut too_large = false;
-            while let Some(chunk) = stream.next().await {
-                match chunk {
-                    Ok(c) => {
-                        if body.len() + c.len() > MAX_UPSTREAM_BODY {
-                            too_large = true;
-                            break;
-                        }
-                        body.extend_from_slice(&c);
-                    }
-                    Err(e) => {
-                        tracing::warn!("Proxy body read error: {}", e);
-                        return (StatusCode::BAD_GATEWAY, format!("Proxy error: {}", e))
-                            .into_response();
-                    }
-                }
-            }
-            if too_large {
+            if resp
+                .content_length()
+                .is_some_and(|n| n > MAX_UPSTREAM_BODY as u64)
+            {
                 return (StatusCode::PAYLOAD_TOO_LARGE, "Upstream body too large").into_response();
             }
-            let body = body;
+            // Relayed as it arrives (SSE and streaming endpoints work), and
+            // cut off past the cap. The per-host permit is held until the
+            // stream ends, not just until the headers arrive.
+            use futures_util::StreamExt;
+            let mut relayed = 0usize;
+            let stream = resp.bytes_stream().map(move |chunk| {
+                let _held = &permit;
+                let c = chunk.map_err(|e| {
+                    tracing::warn!("Proxy body read error: {}", e);
+                    std::io::Error::other(e)
+                })?;
+                relayed += c.len();
+                if relayed > MAX_UPSTREAM_BODY {
+                    return Err(std::io::Error::other("upstream body too large"));
+                }
+                Ok(c)
+            });
 
-            let mut response = axum::response::Response::new(axum::body::Body::from(body));
+            let mut response = axum::response::Response::new(axum::body::Body::from_stream(stream));
             *response.status_mut() =
                 StatusCode::from_u16(status.as_u16()).unwrap_or(StatusCode::BAD_GATEWAY);
             for (key, value) in headers.iter() {
@@ -5141,10 +5255,12 @@ async fn public_dir_handler(
     request_headers: HeaderMap,
 ) -> Response {
     let public_dir = &state.config.dev_server.public_dir;
-    let public_path = state.config.root.join(public_dir).join(&path);
+    let public_root = state.config.root.join(public_dir);
+    let public_path = public_root.join(&path);
 
-    // Security: prevent path traversal via `../` in the request path
-    if !is_path_within(&public_path, &state.config.root) {
+    // Security: the request must stay inside the public directory, not just
+    // the project (`..%2Fsrc%2Fapi%2Fadmin.ts` would serve raw source).
+    if !is_path_within(&public_path, &public_root) {
         return (StatusCode::FORBIDDEN, "Path traversal denied").into_response();
     }
 
@@ -5179,7 +5295,9 @@ async fn public_dir_handler(
         return (
             [
                 (header::CONTENT_TYPE, content_type),
-                (header::CACHE_CONTROL, "public, max-age=3600"),
+                // Revalidate every time: an edited public file must show up
+                // on reload; the ETag keeps that a cheap 304.
+                (header::CACHE_CONTROL, "no-cache"),
                 (header::ETAG, etag.as_str()),
             ],
             content,
@@ -5978,6 +6096,15 @@ mod security_100_c_tests {
     }
 
     // ── Goal 19: token rotation invalidates the old credential ────────
+    #[test]
+    fn dev_tokens_set_by_hand_must_be_long_and_url_safe() {
+        assert!(is_acceptable_dev_token("rotated-token-0123456789"));
+        assert!(!is_acceptable_dev_token("short"));
+        assert!(!is_acceptable_dev_token("has spaces in the token ok"));
+        assert!(!is_acceptable_dev_token("semi;colon-token-0123456789"));
+        assert!(!is_acceptable_dev_token(&"a".repeat(129)));
+    }
+
     #[tokio::test]
     async fn token_rotation_replaces_the_accepted_credential() {
         use tower::ServiceExt;
@@ -6013,7 +6140,7 @@ mod security_100_c_tests {
             .oneshot(
                 axum::http::Request::post("/__pledge_token_rotate")
                     .header("x-pledge-token", "old-token")
-                    .body(axum::body::Body::from("rotated-token"))
+                    .body(axum::body::Body::from("rotated-token-0123456789"))
                     .unwrap(),
             )
             .await
@@ -6037,7 +6164,7 @@ mod security_100_c_tests {
         let resp = app
             .oneshot(
                 axum::http::Request::get("/")
-                    .header("x-pledge-token", "rotated-token")
+                    .header("x-pledge-token", "rotated-token-0123456789")
                     .body(axum::body::Body::empty())
                     .unwrap(),
             )

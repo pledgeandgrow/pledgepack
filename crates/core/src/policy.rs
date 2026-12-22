@@ -766,16 +766,32 @@ pub fn code_frame(source: &str, line: u32, column: u32) -> String {
     if line == 0 || line as usize > lines.len() {
         return String::new();
     }
+    const SHOWN: usize = 160;
     let first = line.saturating_sub(2).max(1);
     let width = line.to_string().len();
+    // The column, clamped to the line (a bogus column must not allocate
+    // gigabytes of spaces), and a window of the line around it, so a caret
+    // deep in a minified line still points at shown text.
+    let target_len = lines[line as usize - 1].chars().count();
+    let col = (column.max(1) as usize).min(target_len + 1);
+    let start = if col > SHOWN { col - SHOWN / 2 } else { 0 };
     let mut out = Vec::new();
     for n in first..=line {
-        let text: String = lines[n as usize - 1].chars().take(160).collect();
+        let shown: String = lines[n as usize - 1]
+            .chars()
+            .skip(start)
+            .take(SHOWN)
+            .collect();
+        let text = if start > 0 {
+            format!("…{shown}")
+        } else {
+            shown
+        };
         let mark = if n == line { '>' } else { ' ' };
         out.push(format!("{mark} {n:>width$} | {text}"));
     }
-    let col = column.max(1) as usize;
-    out.push(format!("  {:>width$} | {}^", "", " ".repeat(col - 1)));
+    let pad = col - 1 - start + usize::from(start > 0);
+    out.push(format!("  {:>width$} | {}^", "", " ".repeat(pad)));
     out.join("\n")
 }
 

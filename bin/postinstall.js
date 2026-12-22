@@ -145,19 +145,35 @@ function curlGet(url) {
   return r.status === 0 && r.stdout ? r.stdout : null;
 }
 
+// HTTPS only, for the mirror too and after redirects: over plain http a
+// network attacker could swap both the archive and its .sha256 sidecar.
+function assertHttps(url, what) {
+  let protocol = '';
+  try {
+    protocol = new URL(url).protocol;
+  } catch {
+    throw new IntegrityError(`${what} is not a valid URL: ${url}`);
+  }
+  if (protocol !== 'https:') {
+    throw new IntegrityError(`${what} must use https (got ${url}) — refusing to download.`);
+  }
+}
+
 async function httpGet(url) {
+  assertHttps(url, 'Download URL');
   try {
     const res = await fetch(url, {
       redirect: 'follow',
       signal: AbortSignal.timeout(DOWNLOAD_TIMEOUT_MS),
     });
+    if (res.url) assertHttps(res.url, 'Redirected download URL');
     if (!res.ok) {
       throw new HttpError(`HTTP ${res.status} — ${res.statusText}`);
     }
     return Buffer.from(await res.arrayBuffer());
   } catch (err) {
     // A real HTTP answer (404, 403...) is final; only transport failures retry.
-    if (err instanceof HttpError) throw err;
+    if (err instanceof HttpError || err instanceof IntegrityError) throw err;
     const viaCurl = curlGet(url);
     if (viaCurl) return viaCurl;
     throw err;
@@ -284,7 +300,9 @@ async function verifyCosignSignature(archivePath, downloadUrl) {
       // attacker could sign a forged binary with their own identity and
       // still pass verification.
       '--certificate-identity-regexp',
-      `^https://github\\.com/${escapeRegex(GITHUB_REPO)}/\\.github/workflows/release\\.yml@refs/(tags|heads)/.+$`,
+      // Only a release tag or main: a run dispatched from any other branch
+      // must not produce a signature every user accepts.
+      `^https://github\\.com/${escapeRegex(GITHUB_REPO)}/\\.github/workflows/release\\.yml@refs/(tags/v[0-9][^/]*|heads/main)$`,
       '--certificate-oidc-issuer', 'https://token.actions.githubusercontent.com',
       archivePath,
     ],
@@ -359,7 +377,6 @@ async function downloadAndExtract() {
     }
     console.warn('');
     console.warn('  \x1b[33mpledge\x1b[0m: Failed to download binary: ' + err.message);
-    console.warn('  Falling back to source build...');
     console.warn('');
     return tryBuildFromSource();
   }
@@ -429,6 +446,19 @@ function extractZip(archivePath, destDir) {
 }
 
 function tryBuildFromSource() {
+  // An npm install has no source tree: say so first, rather than asking for
+  // Rust and Zig that could not help.
+  const sourceDir = join(__dirname, '..');
+  if (!existsSync(join(sourceDir, 'Cargo.toml'))) {
+    console.warn('  \x1b[31mpledge\x1b[0m: No prebuilt binary was installed, and this package has no source to build.');
+    console.warn('  Retry with network access, point PLEDGE_DOWNLOAD_BASE at an https mirror,');
+    console.warn('  or build from a git checkout:');
+    console.warn('    git clone https://github.com/pledgeandgrow/pledgepack');
+    console.warn('    cd pledgepack && cargo build --release');
+    console.warn('');
+    return;
+  }
+
   console.warn('  \x1b[33mpledge\x1b[0m: Attempting to build from source...');
   console.warn('  Make sure Rust is installed: https://rustup.rs');
   console.warn('');
@@ -452,17 +482,6 @@ function tryBuildFromSource() {
     console.warn('  \x1b[31mpledge\x1b[0m: Zig is not installed (required to build the native library).');
     console.warn('  Install Zig: https://ziglang.org/download/');
     console.warn('  Or set ZIG_EXECUTABLE to point at an existing Zig binary.');
-    console.warn('');
-    return;
-  }
-
-  // Check if Cargo.toml exists in the parent directory (source checkout)
-  const sourceDir = join(__dirname, '..');
-  if (!existsSync(join(sourceDir, 'Cargo.toml'))) {
-    console.warn('  \x1b[31mpledge\x1b[0m: Source not available in this installation.');
-    console.warn('  To build from source:');
-    console.warn('    git clone https://github.com/pledgeandgrow/pledgepack');
-    console.warn('    cd pledgepack && cargo build --release');
     console.warn('');
     return;
   }

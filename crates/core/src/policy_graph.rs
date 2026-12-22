@@ -315,7 +315,14 @@ pub fn scan_source(source: &str, path: &Path) -> FileFacts {
         /// pattern relies on, description)`; counted only when that name is
         /// not shadowed by a local binding.
         hidden_eval: Vec<(&'static str, &'static str)>,
+        /// Network access the call-site analysis cannot see: a network API
+        /// reached through a global object (`globalThis.fetch`,
+        /// `window.XMLHttpRequest`) or `navigator.sendBeacon`. `(global
+        /// name it relies on)`; counted only when that name is not shadowed.
+        hidden_net: Vec<&'static str>,
     }
+    /// Network APIs: any use needs the `net` capability.
+    const NET_GLOBALS: [&str; 4] = ["fetch", "WebSocket", "XMLHttpRequest", "EventSource"];
     /// Global objects through which `eval`/`Function` can be reached.
     const GLOBAL_OBJECTS: [&str; 4] = ["globalThis", "window", "self", "global"];
     fn global_object(e: &Expression<'_>) -> Option<&'static str> {
@@ -452,9 +459,13 @@ pub fn scan_source(source: &str, path: &Path) -> FileFacts {
                 && c.name == "require"
                 && let Some(arg) = it.arguments.first()
                 && let Some(e) = arg.as_expression()
-                && let Some(s) = lit(e)
             {
-                self.facts.imports.push((s, false));
+                match lit(e) {
+                    Some(s) => self.facts.imports.push((s, false)),
+                    // `require("child_" + "process")`, `require(name)`: the
+                    // target is unknown, exactly like a non-literal import().
+                    None => self.facts.dynamic_non_literal = true,
+                }
             }
             oxc::ast_visit::walk::walk_call_expression(self, it);
         }
@@ -465,6 +476,19 @@ pub fn scan_source(source: &str, path: &Path) -> FileFacts {
             {
                 self.hidden_eval
                     .push((g, "eval/Function through the global object"));
+            }
+            // globalThis.fetch / window.XMLHttpRequest: network access the
+            // bare-identifier analysis would miss.
+            if let Some(g) = global_object(&it.object)
+                && NET_GLOBALS.contains(&it.property.name.as_str())
+            {
+                self.hidden_net.push(g);
+            }
+            if let Expression::Identifier(o) = &it.object
+                && o.name == "navigator"
+                && it.property.name == "sendBeacon"
+            {
+                self.hidden_net.push("navigator");
             }
             // x.constructor.constructor("code") — Function via the prototype chain
             if it.property.name == "constructor"
@@ -522,10 +546,20 @@ pub fn scan_source(source: &str, path: &Path) -> FileFacts {
         process_env: Vec::new(),
         meta_env: Vec::new(),
         hidden_eval: Vec::new(),
+        hidden_net: Vec::new(),
     };
     v.visit_program(&ret.program);
     let mut facts = v.facts;
-    facts.uses_net_global = unresolved.contains("fetch") || unresolved.contains("WebSocket");
+    let hidden_net = v.hidden_net.iter().any(|g| unresolved.contains(*g));
+    let other_net = ["XMLHttpRequest", "EventSource"]
+        .iter()
+        .any(|g| unresolved.contains(*g));
+    facts.uses_net_global =
+        unresolved.contains("fetch") || unresolved.contains("WebSocket") || other_net || hidden_net;
+    // No call-site target is known for these: the destination is unknown.
+    if other_net || hidden_net {
+        facts.net_unknown = true;
+    }
     if facts.uses_net_global {
         // Every reference to the global must be a call site with a known
         // target; any other use (`fetch(url)`, `const f = fetch`) is unknown.

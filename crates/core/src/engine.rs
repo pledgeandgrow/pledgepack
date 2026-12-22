@@ -33,13 +33,14 @@ use tracing::{debug, info, warn};
 fn remove_entry_script_tags(html: &str, entries: &[String]) -> String {
     let mut html = html.to_string();
     for entry in entries {
-        let trimmed = entry.trim_start_matches("./").trim_start_matches('/');
+        let normalized = entry.replace('\\', "/");
+        let trimmed = normalized.trim_start_matches("./").trim_start_matches('/');
         // Matches a self-closed-content `<script ...src="{entry}"...></script>`
-        // tag regardless of attribute order or whether the leading `/` is
-        // present in the markup.
+        // tag regardless of attribute order, with `/`, `./` or no prefix in
+        // the markup, quoted or unquoted.
+        let e = regex::escape(trimmed);
         let pattern = format!(
-            r#"(?s)<script\b[^>]*\bsrc\s*=\s*["']/?{}["'][^>]*>\s*</script>\s*\n?"#,
-            regex::escape(trimmed)
+            r#"(?s)<script\b[^>]*\bsrc\s*=\s*(?:["'](?:\./|/)?{e}["'][^>]*|(?:\./|/)?{e}(?:[\s/][^>]*)?)>\s*</script>\s*\n?"#
         );
         if let Ok(re) = Regex::new(&pattern) {
             html = re.replace_all(&html, "").into_owned();
@@ -3485,9 +3486,13 @@ impl BuildEngine {
                     ),
                 };
                 match asset_dir {
-                    Some(dir) => {
-                        chunk_css.push_str(&rewrite_css_urls(&css, &module.path, dir, &mut assets)?)
-                    }
+                    Some(dir) => chunk_css.push_str(&rewrite_css_urls(
+                        &css,
+                        &module.path,
+                        dir,
+                        &self.config.root,
+                        &mut assets,
+                    )?),
                     None => chunk_css.push_str(&css),
                 }
                 chunk_css.push('\n');
@@ -3620,6 +3625,7 @@ impl BuildEngine {
                             extracted_css,
                             &module.path,
                             dir,
+                            &self.config.root,
                             &mut assets,
                         )?),
                         None => chunk_css.push_str(extracted_css),
@@ -3905,12 +3911,12 @@ impl BuildEngine {
             }
 
             // Relative `sources`: no local paths in shipped maps, and the
-            // same map in every checkout (goal 118 for the classic path). A
-            // map that is not written is not built (`sourceMaps: 'hidden'`).
+            // same map in every checkout (goal 118 for the classic path).
+            // `hidden` writes the map (for an error tracker) but leaves out the
+            // `sourceMappingURL` comment, so browsers never fetch it.
             let map_dir = chunk_path.parent().unwrap_or(&self.config.out_dir);
-            let chunk_map = if self.config.build.source_map_mode == "hidden" {
-                None
-            } else if code_rendered {
+            let hidden_map = self.config.build.source_map_mode == "hidden";
+            let chunk_map = if code_rendered {
                 plugin_map.map(|m| relative_map_sources(&m, map_dir))
             } else {
                 merge_chunk_source_maps(&chunk_filename, &map_sections, Some(map_dir))
@@ -3918,7 +3924,7 @@ impl BuildEngine {
             let write_map = chunk_map.is_some();
 
             // Write the chunk file (the trailing comment is not part of the hash)
-            if write_map {
+            if write_map && !hidden_map {
                 let with_url =
                     format!("{chunk_content}//# sourceMappingURL={chunk_filename}.map\n");
                 write_output_file(&chunk_path, &with_url)?;
@@ -4514,21 +4520,24 @@ impl BuildEngine {
                 .map(|(l, m)| (l + header_lines, m))
                 .collect();
             // Goal 118: `sources` relative to the map, so maps are the same
-            // in every checkout and leak no absolute paths. A map that is not
-            // written is not built (`sourceMaps: 'hidden'`).
-            let chunk_map = if self.config.build.source_map_mode == "hidden" {
-                None
-            } else if code_rendered {
+            // in every checkout and leak no absolute paths. `hidden` writes
+            // the map but no `sourceMappingURL` comment.
+            let hidden_map = self.config.build.source_map_mode == "hidden";
+            let chunk_map = if code_rendered {
                 plugin_map.map(|m| relative_map_sources(&m, &map_dir))
             } else {
                 merge_chunk_source_maps(&filename, &sections, Some(&map_dir))
             };
             let write_map = chunk_map.is_some();
             if write_map {
-                write_output_file(
-                    &client_dir.join(&filename),
-                    &format!("{content}//# sourceMappingURL={filename}.map\n"),
-                )?;
+                if hidden_map {
+                    write_output_file(&client_dir.join(&filename), &content)?;
+                } else {
+                    write_output_file(
+                        &client_dir.join(&filename),
+                        &format!("{content}//# sourceMappingURL={filename}.map\n"),
+                    )?;
+                }
                 if let Some(map) = &chunk_map {
                     std::fs::write(client_dir.join(format!("{filename}.map")), map)?;
                 }
@@ -4621,17 +4630,14 @@ impl BuildEngine {
     /// runs on every emitted module file and `transformIndexHtml` on the page,
     /// both before hashing / writing. A module whose code a `renderChunk`
     /// plugin changed gets no source map (the module map no longer applies).
-    #[allow(unreachable_code)]
     pub fn emit_with_hooks(&self, hooks: Option<&dyn PluginHooks>) -> Result<()> {
         let _phase = crate::profile::phase("emit");
         // All emit paths funnel through the wrapped-chunk emitter: module
         // bodies are lowered to `__pp.def`/`__pp.req` calls so no raw
-        // `import`/`export` specifiers survive into output. The legacy
-        // per-module emit below is retained for reference only — it left
-        // unresolved specifiers in emitted files and produced unrunnable
-        // bundles.
+        // `import`/`export` specifiers survive into output. (The legacy
+        // per-module emit left unresolved specifiers and was removed.)
         let modules: Vec<ModuleId> = self.modules_sorted().iter().map(|m| m.id).collect();
-        return self.emit_with_chunks_hooks(
+        self.emit_with_chunks_hooks(
             &[EmitChunk {
                 id: "entry-0".to_string(),
                 modules,
@@ -4641,623 +4647,7 @@ impl BuildEngine {
                 export_demand: None,
             }],
             hooks,
-        );
-
-        let runner = hooks.map(HookRunner::new);
-        let runner = runner.as_ref();
-        let out_dir = &self.config.out_dir;
-        // Safety check: never delete the project root or source directories
-        if out_dir == &self.config.root {
-            anyhow::bail!("Output directory cannot be the same as project root");
-        }
-        // Acquire the output lock BEFORE wiping out_dir (see emit_with_chunks).
-        ensure_safe_out_dir(out_dir, &self.config)?;
-        let _output_lock = OutputLock::acquire(out_dir, &self.config.cache.dir)?;
-        // Safety: refuse to delete root or filesystem root
-        if out_dir.exists() {
-            let canonical = out_dir.canonicalize().unwrap_or(out_dir.to_path_buf());
-            if canonical.parent().is_none() {
-                anyhow::bail!(
-                    "Refusing to delete unsafe output directory: {}",
-                    crate::display_path(&canonical)
-                );
-            }
-            std::fs::remove_dir_all(out_dir)?;
-        }
-        std::fs::create_dir_all(out_dir)?;
-
-        let mut css_files: Vec<String> = Vec::new();
-        let mut js_files: Vec<String> = Vec::new();
-        let mut async_chunks: Vec<String> = Vec::new();
-        let mut manifest_entries: std::collections::BTreeMap<String, ManifestEntry> =
-            std::collections::BTreeMap::new();
-        let mut entry_chunks: Vec<(String, String)> = Vec::new(); // (entry name, hashed filename)
-
-        // Determine entry modules from config or auto-discovered entries
-        let entries: Vec<String> = if !self.auto_entries.is_empty() {
-            self.auto_entries.clone()
-        } else {
-            self.config.entry.clone()
-        };
-
-        // Write each transformed module to .pledge/
-        for module in self.modules_sorted() {
-            if let Some(cached) = self.cached_for(module) {
-                // Determine output path relative to project root
-                let rel = self.output_rel_path(&module.path);
-                let out_path = out_dir.join(&rel);
-
-                // renderChunk runs BEFORE hashing so the hash reflects final code.
-                let rendered_owned: Option<String> = match runner {
-                    Some(r) if !cached.is_css => r
-                        .render_chunk(&cached.code, &crate::normalize_path(&rel), "module")?
-                        .map(|res| res.code),
-                    _ => None,
-                };
-                let code_rendered = rendered_owned.is_some();
-                // CSS Modules: the emitted stylesheet carries the scoped
-                // class names (#23 follow-up).
-                let scoped_css = cached
-                    .css_modules
-                    .as_deref()
-                    .filter(|_| cached.is_css)
-                    .map(|map| crate::transform::scope_css_module_classes(&cached.code, map));
-                let code: &str = rendered_owned
-                    .as_deref()
-                    .or(scoped_css.as_deref())
-                    .unwrap_or(&cached.code);
-
-                // Compute content hash for filename
-                let hash = blake3::hash(code.as_bytes());
-                let hash_hex = &hash.to_hex()[..8];
-
-                // CSS files keep .css extension, JS files get .js
-                let (out_path, hashed_rel, is_css) = if cached.is_css {
-                    let stem = out_path
-                        .file_stem()
-                        .and_then(|s| s.to_str())
-                        .unwrap_or("index");
-                    let hashed_name = format!("{}.{}.css", stem, hash_hex);
-                    let p = out_path.with_file_name(hashed_name);
-                    let rel = crate::normalize_path(p.strip_prefix(out_dir).unwrap_or(&p));
-                    (p, rel, true)
-                } else {
-                    let stem = out_path
-                        .file_stem()
-                        .and_then(|s| s.to_str())
-                        .unwrap_or("index");
-                    let hashed_name = format!("{}.{}.js", stem, hash_hex);
-                    let p = out_path.with_file_name(hashed_name);
-                    let rel = crate::normalize_path(p.strip_prefix(out_dir).unwrap_or(&p));
-                    (p, rel, false)
-                };
-
-                // Create parent directories
-                if let Some(parent) = out_path.parent() {
-                    std::fs::create_dir_all(parent)?;
-                }
-
-                // Compute entry/async status early (needed for incremental output check)
-                let original_rel = crate::normalize_path(&rel);
-                let is_entry = entries.iter().any(|e| {
-                    let entry_normalized = crate::normalize_path_str(e);
-                    let entry_normalized = entry_normalized
-                        .trim_start_matches("./")
-                        .trim_start_matches('/');
-                    // Match on a path-segment boundary: entry `index.tsx` must
-                    // not claim `my-index.tsx` or `lib/other-index.tsx`.
-                    original_rel == entry_normalized
-                        || original_rel.ends_with(&format!("/{entry_normalized}"))
-                });
-                let is_async = !cached.is_css
-                    && !cached.dynamic_imports.is_empty()
-                    && !self.config.build.inline_dynamic_imports
-                    && !is_entry;
-
-                // Incremental output (#54): skip writing if file exists with identical content
-                if self.config.build.incremental_output
-                    && out_path.exists()
-                    && let Ok(existing) = std::fs::read_to_string(&out_path)
-                    && existing == code
-                {
-                    tracing::debug!("Skipped unchanged: {}", crate::display_path(&out_path));
-                    // Still track for manifest/HTML
-                    if is_css {
-                        css_files.push(hashed_rel.clone());
-                    } else {
-                        if is_async {
-                            async_chunks.push(hashed_rel.clone());
-                        } else {
-                            js_files.push(hashed_rel.clone());
-                        }
-                    }
-                    if is_entry {
-                        entry_chunks.push((original_rel.clone(), hashed_rel.clone()));
-                    }
-                    manifest_entries.insert(
-                        original_rel.clone(),
-                        ManifestEntry {
-                            file: hashed_rel.clone(),
-                            is_entry,
-                            is_css,
-                            is_async,
-                            imports: if !is_css {
-                                cached.dynamic_imports.clone()
-                            } else {
-                                Vec::new()
-                            },
-                            css: if is_css {
-                                Some(hashed_rel.clone())
-                            } else {
-                                None
-                            },
-                        },
-                    );
-                    continue;
-                }
-
-                // Write the transformed code using mmap for large files
-                write_output_file(&out_path, code)?;
-                tracing::info!("Emitted: {}", crate::display_path(&out_path));
-
-                // Write source map if present (respecting source_map_mode)
-                if !code_rendered
-                    && let Some(source_map) = self.effective_source_map(module, &cached)
-                {
-                    let mode = &self.config.build.source_map_mode;
-                    if mode != "hidden" {
-                        let map_path = out_path.with_extension(format!(
-                            "{}.map",
-                            out_path
-                                .extension()
-                                .and_then(|e| e.to_str())
-                                .unwrap_or("js")
-                        ));
-                        std::fs::write(&map_path, source_map)?;
-                    }
-                }
-
-                // Track CSS files for HTML injection
-                if is_css {
-                    css_files.push(hashed_rel.clone());
-
-                    // RTL CSS auto-generation for standalone CSS files (#107)
-                    if crate::rtl::should_generate_rtl(&self.config.css) {
-                        let css_content = std::fs::read_to_string(&out_path).unwrap_or_default();
-                        if let Some(rtl_css) =
-                            crate::rtl::generate_rtl_css(&css_content, &self.config.css)
-                        {
-                            let rtl_path = out_path.with_extension({
-                                let ext = out_path
-                                    .extension()
-                                    .and_then(|e| e.to_str())
-                                    .unwrap_or("css");
-                                format!("{}.rtl", ext)
-                            });
-                            std::fs::write(&rtl_path, &rtl_css)?;
-                            tracing::info!("RTL CSS: {}", crate::display_path(&rtl_path));
-                        }
-                    }
-                } else {
-                    // CSS extraction from JS: if this JS module has extracted CSS, write it as a separate .css file
-                    if let Some(ref extracted_css) = cached.extracted_css {
-                        let css_hash = blake3::hash(extracted_css.as_bytes());
-                        let css_hash_hex = &css_hash.to_hex()[..8];
-                        let css_stem = out_path
-                            .file_stem()
-                            .and_then(|s| s.to_str())
-                            .unwrap_or("index");
-                        let css_name = format!("{}.{}.css", css_stem, css_hash_hex);
-                        let css_out_path = out_path.with_file_name(css_name);
-                        let css_rel = crate::normalize_path(
-                            css_out_path.strip_prefix(out_dir).unwrap_or(&css_out_path),
-                        );
-                        std::fs::write(&css_out_path, extracted_css)?;
-                        css_files.push(css_rel.clone());
-                        tracing::info!("Extracted CSS: {}", crate::display_path(&css_out_path));
-
-                        // RTL CSS auto-generation (#107)
-                        if crate::rtl::should_generate_rtl(&self.config.css)
-                            && let Some(rtl_css) =
-                                crate::rtl::generate_rtl_css(extracted_css, &self.config.css)
-                        {
-                            let rtl_name = format!("{}.{}.rtl.css", css_stem, css_hash_hex);
-                            let rtl_out_path = out_path.with_file_name(rtl_name);
-                            std::fs::write(&rtl_out_path, &rtl_css)?;
-                            tracing::info!("RTL CSS: {}", crate::display_path(&rtl_out_path));
-                        }
-                    }
-
-                    // Track async vs sync chunks (using pre-computed is_async)
-                    if is_async {
-                        async_chunks.push(hashed_rel.clone());
-                    } else {
-                        js_files.push(hashed_rel.clone());
-                    }
-                }
-
-                // Track manifest entry (using pre-computed original_rel, is_entry, is_async)
-                manifest_entries.insert(
-                    original_rel.clone(),
-                    ManifestEntry {
-                        file: hashed_rel.clone(),
-                        is_entry,
-                        is_css,
-                        is_async,
-                        imports: if !is_css {
-                            cached.dynamic_imports.clone()
-                        } else {
-                            Vec::new()
-                        },
-                        css: if is_css {
-                            Some(hashed_rel.clone())
-                        } else {
-                            None
-                        },
-                    },
-                );
-
-                // Track entry chunks for multi-script HTML
-                if is_entry {
-                    entry_chunks.push((original_rel, hashed_rel));
-                }
-            }
-        }
-
-        // Apply manual chunks configuration
-        if !self.config.build.manual_chunks.is_empty() {
-            for (chunk_name, module_patterns) in &self.config.build.manual_chunks {
-                let mut chunk_modules: Vec<String> = Vec::new();
-                // Build a GlobSet from the patterns for this chunk
-                let mut glob_builder = globset::GlobSetBuilder::new();
-                for pattern in module_patterns {
-                    if let Ok(glob) = globset::Glob::new(pattern) {
-                        glob_builder.add(glob);
-                    }
-                }
-                let glob_set = glob_builder.build().unwrap_or_default();
-                for module in self.modules_sorted() {
-                    if let Some(cached) = self.cached_for(module) {
-                        let path_str = crate::normalize_path(&module.path);
-                        if glob_set.is_match(&path_str)
-                            || module_patterns
-                                .iter()
-                                .any(|pattern| path_str.contains(pattern) || path_str == *pattern)
-                        {
-                            let rel = self.output_rel_path(&module.path);
-                            let out_path = out_dir.join(rel);
-                            let hash = blake3::hash(cached.code.as_bytes());
-                            let hash_hex = &hash.to_hex()[..8];
-                            let stem = out_path
-                                .file_stem()
-                                .and_then(|s| s.to_str())
-                                .unwrap_or("index");
-                            let hashed_name = format!("{}.{}.js", stem, hash_hex);
-                            let p = out_path.with_file_name(hashed_name);
-                            let hashed_rel =
-                                crate::normalize_path(p.strip_prefix(out_dir).unwrap_or(&p));
-                            chunk_modules.push(hashed_rel);
-                        }
-                    }
-                }
-                if !chunk_modules.is_empty() {
-                    tracing::info!(
-                        "Manual chunk '{}': {} modules",
-                        chunk_name,
-                        chunk_modules.len()
-                    );
-                }
-            }
-        }
-
-        // Generate manifest.json with entry-to-chunk mapping
-        let manifest_json = serde_json::to_string_pretty(&manifest_entries)?;
-        std::fs::write(out_dir.join("manifest.json"), manifest_json)?;
-
-        // Write i18n translation catalog (#13) if i18n extraction is enabled and keys were extracted
-        if self.config.i18n.enabled && self.config.i18n.extract && !self.i18n_catalog.is_empty() {
-            let catalog_path = out_dir.join("i18n-catalog.json");
-            std::fs::write(&catalog_path, self.i18n_catalog.to_json())?;
-            info!(
-                "i18n: extracted {} translation keys → {}",
-                self.i18n_catalog.len(),
-                crate::display_path(&catalog_path)
-            );
-        }
-
-        // Generate index.html with CSS links, module preloads, and multi-script entry
-        let css_links: String = css_files
-            .iter()
-            .map(|css| {
-                format!(
-                    r#"    <link rel="stylesheet" href="{}" />"#,
-                    self.config.asset_url(css)
-                )
-            })
-            .collect::<Vec<_>>()
-            .join("\n");
-
-        // Font subsetting — generate @font-face CSS and preload tags
-        let mut font_preload_tags: Vec<String> = Vec::new();
-        if self.config.build.font_subsetting {
-            let fonts_dir = self.config.root.join("fonts");
-            if fonts_dir.exists() {
-                let font_config = crate::fonts::FontSubsetConfig::default();
-                match crate::fonts::optimize_fonts(&fonts_dir, &font_config) {
-                    Ok(subsets) => {
-                        if !subsets.is_empty() {
-                            let font_css = crate::fonts::generate_subset_css(&subsets);
-                            font_preload_tags =
-                                crate::fonts::generate_subset_preload_tags(&subsets);
-                            // Write font CSS to a file
-                            let font_css_hash = blake3::hash(font_css.as_bytes());
-                            let font_css_hash_hex = &font_css_hash.to_hex()[..8];
-                            let font_css_name = format!("fonts.{}.css", font_css_hash_hex);
-                            let font_css_path = out_dir.join(&font_css_name);
-                            std::fs::write(&font_css_path, &font_css)?;
-                            css_files.push(font_css_name.clone());
-                            tracing::info!("Font subsetting: generated {} subsets", subsets.len());
-                        }
-                    }
-                    Err(e) => {
-                        tracing::warn!("Font subsetting failed: {}", e);
-                    }
-                }
-            }
-        }
-
-        // SVG sprite generation — collect all SVG files and generate a sprite sheet
-        if self.config.build.svg_sprite {
-            let mut svg_entries: Vec<crate::svg::SvgSpriteEntry> = Vec::new();
-            for module in self.modules_sorted() {
-                if crate::svg::is_svg(&module.path)
-                    && let Some(cached) = self.cached_for(module)
-                {
-                    let stem = module
-                        .path
-                        .file_stem()
-                        .and_then(|s| s.to_str())
-                        .unwrap_or("icon");
-                    svg_entries.push(crate::svg::SvgSpriteEntry {
-                        id: stem.to_string(),
-                        svg: cached.code.clone(),
-                    });
-                }
-            }
-            if !svg_entries.is_empty() {
-                let sprite = crate::svg::generate_sprite(&svg_entries);
-                let sprite_hash = blake3::hash(sprite.as_bytes());
-                let sprite_hash_hex = &sprite_hash.to_hex()[..8];
-                let sprite_name = format!("sprite.{}.svg", sprite_hash_hex);
-                let sprite_path = out_dir.join(&sprite_name);
-                std::fs::write(&sprite_path, &sprite)?;
-                tracing::info!("SVG sprite: generated with {} icons", svg_entries.len());
-            }
-        }
-
-        // Module preload directives — strategy-based (#52)
-        // "eager": preload all entry + async chunks
-        // "lazy":  only preload entry chunks (default), async chunks loaded on demand
-        // "manual": skip auto-generation, user controls via HTML
-        let module_preloads: String = match self.config.build.preload_strategy.as_str() {
-            "manual" => String::new(),
-            "eager" => {
-                let mut chunks_to_preload: Vec<&String> = Vec::new();
-                // Preload entry chunks first
-                for (_, hashed) in &entry_chunks {
-                    chunks_to_preload.push(hashed);
-                }
-                // Then async chunks
-                for chunk in &async_chunks {
-                    if !chunks_to_preload.contains(&chunk) {
-                        chunks_to_preload.push(chunk);
-                    }
-                }
-                if self.config.build.module_preload {
-                    chunks_to_preload
-                        .iter()
-                        .map(|chunk| {
-                            format!(
-                                r#"    <link rel="modulepreload" href="{}" />"#,
-                                self.config.asset_url(chunk)
-                            )
-                        })
-                        .collect::<Vec<_>>()
-                        .join("\n")
-                } else {
-                    String::new()
-                }
-            }
-            _ => {
-                // "lazy" (default) — only preload entry chunks
-                if self.config.build.module_preload {
-                    entry_chunks
-                        .iter()
-                        .map(|(_, hashed)| {
-                            format!(
-                                r#"    <link rel="modulepreload" href="{}" />"#,
-                                self.config.asset_url(hashed)
-                            )
-                        })
-                        .collect::<Vec<_>>()
-                        .join("\n")
-                } else {
-                    String::new()
-                }
-            }
-        };
-
-        // Preload directives for critical assets (fonts, images)
-        let preload_links: String = if self.config.build.preload {
-            let mut links: Vec<String> = Vec::new();
-            // Preload first CSS file
-            if let Some(first_css) = css_files.iter().find(|css| css.ends_with(".css")) {
-                links.push(format!(
-                    r#"    <link rel="preload" href="{}" as="style" />"#,
-                    self.config.asset_url(first_css)
-                ));
-            }
-            // Font preload tags from subsetting
-            for tag in &font_preload_tags {
-                links.push(format!(r#"    {}"#, tag));
-            }
-            links.join("\n")
-        } else {
-            // Even if preload is off, include font preloads if subsetting is on
-            if !font_preload_tags.is_empty() {
-                font_preload_tags
-                    .iter()
-                    .map(|t| format!(r#"    {}"#, t))
-                    .collect::<Vec<_>>()
-                    .join("\n")
-            } else {
-                String::new()
-            }
-        };
-
-        // Prefetch directives for non-critical assets
-        let prefetch_links: String = if self.config.build.prefetch {
-            async_chunks
-                .iter()
-                .map(|chunk| {
-                    format!(
-                        r#"    <link rel="prefetch" href="{}" />"#,
-                        self.config.asset_url(chunk)
-                    )
-                })
-                .collect::<Vec<_>>()
-                .join("\n")
-        } else {
-            String::new()
-        };
-
-        // Build script tags — support multiple entry points
-        let script_tags: String = if entry_chunks.is_empty() {
-            // Fallback: use first entry from config (guard against empty entries)
-            if entries.is_empty() {
-                tracing::warn!("No entry points configured — skipping script tag generation");
-                String::new()
-            } else {
-                let entry = &entries[0];
-                let entry_js = entry
-                    .replace(".tsx", ".js")
-                    .replace(".ts", ".js")
-                    .replace(".jsx", ".js");
-                let entry_hashed = manifest_entries
-                    .values()
-                    .find(|m| m.is_entry)
-                    .map(|m| m.file.clone())
-                    .unwrap_or(entry_js);
-                format!(
-                    r#"    <script type="module" src="{}"></script>"#,
-                    self.config.asset_url(&entry_hashed)
-                )
-            }
-        } else {
-            entry_chunks
-                .iter()
-                .map(|(_, hashed)| {
-                    format!(
-                        r#"    <script type="module" src="{}"></script>"#,
-                        self.config.asset_url(hashed)
-                    )
-                })
-                .collect::<Vec<_>>()
-                .join("\n")
-        };
-
-        // Use project's index.html as template if it exists, otherwise generate default
-        let project_html_path = self.config.root.join("index.html");
-        let html = if project_html_path.exists() {
-            if let Ok(template) = std::fs::read_to_string(&project_html_path) {
-                // Strip the dev-mode entry `<script src="...">` tag(s) before
-                // injecting the built, hashed chunk's — see the identical
-                // fix's doc comment on `remove_entry_script_tags` above for
-                // why this is necessary (PR-100: found
-                // via an actual end-to-end `pledge build` smoke test).
-                let template = remove_entry_script_tags(&template, &entries);
-                // Inject CSS links and script tags into the custom template
-                // ROADMAP goal 1: a template without <head>/<body> gets them.
-                let mut html = crate::html_doc::normalize_document(&template);
-
-                // Inject CSS links before </head>
-                if !css_links.is_empty() {
-                    html = crate::html_doc::inject_head_end(&html, &css_links);
-                }
-
-                // Inject module preloads before </head>
-                if !module_preloads.is_empty() {
-                    html = crate::html_doc::inject_head_end(&html, &module_preloads);
-                }
-
-                // Inject preload links before </head>
-                if !preload_links.is_empty() {
-                    html = crate::html_doc::inject_head_end(&html, &preload_links);
-                }
-
-                // Inject prefetch links before </head>
-                if !prefetch_links.is_empty() {
-                    html = crate::html_doc::inject_head_end(&html, &prefetch_links);
-                }
-
-                // Inject script tags before </body>
-                if !script_tags.is_empty() {
-                    html = crate::html_doc::inject_body_end(&html, &script_tags);
-                }
-
-                html
-            } else {
-                // Fallback to generated HTML
-                format!(
-                    r#"<!DOCTYPE html>
-<html lang="en">
-<head>
-    <meta charset="UTF-8" />
-    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <title>.pledge</title>
-{}
-{}
-{}
-{}
-</head>
-<body>
-    <div id="root"></div>
-{}
-</body>
-</html>"#,
-                    css_links, module_preloads, preload_links, prefetch_links, script_tags
-                )
-            }
-        } else {
-            // No custom index.html — generate default
-            format!(
-                r#"<!DOCTYPE html>
-<html lang="en">
-<head>
-    <meta charset="UTF-8" />
-    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <title>.pledge</title>
-    <style>* {{ margin: 0; padding: 0; box-sizing: border-box; }} body {{ background: #0a0a0a; }}</style>
-{}
-{}
-{}
-{}
-</head>
-<body>
-    <div id="root"></div>
-{}
-</body>
-</html>"#,
-                css_links, module_preloads, preload_links, prefetch_links, script_tags
-            )
-        };
-        let html = match runner {
-            Some(r) => r.transform_index_html(&html, "index.html")?,
-            None => html,
-        };
-        std::fs::write(out_dir.join("index.html"), html)?;
-
-        Ok(())
+        )
     }
 
     /// Scan emitted client output for embedded secrets.
@@ -5288,11 +4678,15 @@ impl BuildEngine {
         // `inject_into_code`'s prefix filter.
         let env =
             crate::env::EnvVars::load(&self.config.root, self.config.mode, &self.config.env_prefix);
+        // Internal build secrets (signing seeds, the dev token) start with
+        // the default `PLEDGE_` prefix but are never public.
         let is_public = |k: &str| {
-            self.config
-                .env_prefix
-                .iter()
-                .any(|p| k.starts_with(p.as_str()))
+            !crate::env::is_internal_env(k)
+                && self
+                    .config
+                    .env_prefix
+                    .iter()
+                    .any(|p| k.starts_with(p.as_str()))
         };
         let mut leaked_env: Vec<(String, String)> = env
             .all()
@@ -5328,29 +4722,47 @@ impl BuildEngine {
                     }
                     if ft.is_dir() {
                         walk(&p, out);
-                    } else if ft.is_file()
-                        && p.extension().is_some_and(|x| {
-                            matches!(
-                                x.to_str(),
-                                Some(
-                                    "js" | "mjs"
-                                        | "cjs"
-                                        | "css"
-                                        | "html"
-                                        | "htm"
-                                        | "json"
-                                        | "map"
-                                        | "svg"
-                                        | "txt"
-                                        | "xml"
-                                )
-                            )
-                        })
-                    {
+                    } else if ft.is_file() && !is_binary_asset(&p) {
+                        // Every file except known binary formats: a copied
+                        // `.env`, `config`, `.yml` or `.webmanifest` can leak
+                        // a secret as easily as a `.js` file.
                         out.push(p);
                     }
                 }
             }
+        }
+        /// Binary formats (case-insensitive extension) not worth scanning.
+        fn is_binary_asset(p: &std::path::Path) -> bool {
+            let Some(ext) = p.extension().and_then(|x| x.to_str()) else {
+                return false;
+            };
+            matches!(
+                ext.to_ascii_lowercase().as_str(),
+                "png"
+                    | "jpg"
+                    | "jpeg"
+                    | "gif"
+                    | "webp"
+                    | "avif"
+                    | "ico"
+                    | "bmp"
+                    | "woff"
+                    | "woff2"
+                    | "ttf"
+                    | "otf"
+                    | "eot"
+                    | "wasm"
+                    | "mp3"
+                    | "mp4"
+                    | "webm"
+                    | "ogg"
+                    | "wav"
+                    | "pdf"
+                    | "zip"
+                    | "gz"
+                    | "br"
+                    | "zst"
+            )
         }
         let mut files = Vec::new();
         walk(out_dir, &mut files);
@@ -5377,9 +4789,19 @@ impl BuildEngine {
         // One file per task (ROADMAP-2 goal 152: the serial scan was most
         // of the emit time of a many-entry build). Findings keep file order.
         let scan = |f: &std::path::PathBuf| {
-            let Ok(content) = std::fs::read_to_string(f) else {
+            // Lossy: one Latin-1 byte must not exempt a file from the scan.
+            // Files past 10 MiB are not text worth scanning.
+            const MAX_SCAN_BYTES: u64 = 10 * 1024 * 1024;
+            if std::fs::metadata(f)
+                .map(|m| m.len() > MAX_SCAN_BYTES)
+                .unwrap_or(true)
+            {
+                return Vec::new();
+            }
+            let Ok(bytes) = std::fs::read(f) else {
                 return Vec::new();
             };
+            let content = String::from_utf8_lossy(&bytes);
             let name = f
                 .strip_prefix(out_dir)
                 .map(crate::normalize_path)
@@ -5615,13 +5037,12 @@ impl BuildEngine {
 
     /// [`emit_single_file`](Self::emit_single_file) with plugin hooks
     /// (`renderChunk(code, "index.js", "entry")`, `transformIndexHtml`).
-    #[allow(unreachable_code)]
     pub fn emit_single_file_hooks(&self, hooks: Option<&dyn PluginHooks>) -> Result<()> {
         // Single-file output goes through the wrapped-chunk emitter too —
         // a single entry chunk inlines every module, and `import()` targets
         // resolve locally via `__pp.req` instead of loading a chunk file.
         let modules: Vec<ModuleId> = self.modules_sorted().iter().map(|m| m.id).collect();
-        return self.emit_with_chunks_hooks(
+        self.emit_with_chunks_hooks(
             &[EmitChunk {
                 id: "entry-0".to_string(),
                 modules,
@@ -5631,109 +5052,7 @@ impl BuildEngine {
                 export_demand: None,
             }],
             hooks,
-        );
-
-        let runner = hooks.map(HookRunner::new);
-        let runner = runner.as_ref();
-        let out_dir = &self.config.out_dir;
-        if out_dir == &self.config.root {
-            anyhow::bail!("Output directory cannot be the same as project root");
-        }
-        // Acquire the output lock BEFORE wiping out_dir (see emit_with_chunks).
-        ensure_safe_out_dir(out_dir, &self.config)?;
-        let _output_lock = OutputLock::acquire(out_dir, &self.config.cache.dir)?;
-        if out_dir.exists() {
-            // Safety: refuse to delete root, home, or empty paths
-            let canonical = out_dir.canonicalize().unwrap_or(out_dir.to_path_buf());
-            if canonical == std::path::Path::new("/") || canonical.parent().is_none() {
-                bail!(
-                    "Refusing to delete unsafe output directory: {}",
-                    crate::display_path(&canonical)
-                );
-            }
-            std::fs::remove_dir_all(out_dir)?;
-        }
-        std::fs::create_dir_all(out_dir)?;
-
-        let mut bundle = String::new();
-        let mut css_bundle = String::new();
-
-        // Collect all module codes in dependency order
-        let mut visited = std::collections::HashSet::new();
-        let mut entry_ids = self.entry_ids();
-        if entry_ids.is_empty() {
-            // No recorded entries: fall back to the lowest module id (ids are
-            // assigned in deterministic discovery order) rather than an
-            // arbitrary HashMap element.
-            entry_ids.extend(self.modules.keys().min().copied());
-        }
-        for entry in entry_ids {
-            self.collect_module_code(entry, &mut visited, &mut bundle, &mut css_bundle);
-        }
-
-        if let Some(r) = runner
-            && let Some(res) = r.render_chunk(&bundle, "index.js", "entry")?
-        {
-            bundle = res.code;
-        }
-
-        // Write the single JS bundle
-        let js_hash = blake3::hash(bundle.as_bytes());
-        let js_hash_hex = &js_hash.to_hex()[..8];
-        let js_filename = format!("index.{}.js", js_hash_hex);
-        std::fs::write(out_dir.join(&js_filename), &bundle)?;
-
-        // Write CSS bundle if any
-        let css_filename = if !css_bundle.is_empty() {
-            let css_hash = blake3::hash(css_bundle.as_bytes());
-            let css_hash_hex = &css_hash.to_hex()[..8];
-            let css_fn = format!("index.{}.css", css_hash_hex);
-            std::fs::write(out_dir.join(&css_fn), &css_bundle)?;
-            Some(css_fn)
-        } else {
-            None
-        };
-
-        // Generate HTML
-        let css_link = css_filename
-            .map(|f| format!(r#"    <link rel="stylesheet" href="/{}" />"#, f))
-            .unwrap_or_default();
-
-        let html = format!(
-            r#"<!DOCTYPE html>
-<html lang="en">
-<head>
-    <meta charset="UTF-8" />
-    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <title>.pledge</title>
-    <style>* {{ margin: 0; padding: 0; box-sizing: border-box; }} body {{ background: #0a0a0a; }}</style>
-{}
-</head>
-<body>
-    <div id="root"></div>
-    <script type="module" src="/{}"></script>
-</body>
-</html>"#,
-            css_link, js_filename
-        );
-        let html = match runner {
-            Some(r) => r.transform_index_html(&html, "index.html")?,
-            None => html,
-        };
-        std::fs::write(out_dir.join("index.html"), html)?;
-
-        // Write i18n translation catalog (#13) if i18n extraction is enabled and keys were extracted
-        if self.config.i18n.enabled && self.config.i18n.extract && !self.i18n_catalog.is_empty() {
-            let catalog_path = out_dir.join("i18n-catalog.json");
-            std::fs::write(&catalog_path, self.i18n_catalog.to_json())?;
-            info!(
-                "i18n: extracted {} translation keys → {}",
-                self.i18n_catalog.len(),
-                crate::display_path(&catalog_path)
-            );
-        }
-
-        Ok(())
+        )
     }
 
     /// Collect module code for a single-file bundle: `module_id` and all of
@@ -6067,10 +5386,44 @@ fn emit_asset_file(dir: &Path, path: &Path, out: &mut Vec<String>) -> Result<Opt
 /// `url(./font.1a2b3c4d.woff2)`. Data, absolute, protocol-relative and
 /// fragment-only URLs, and files that do not exist, are left alone. A
 /// `?query`/`#hash` suffix is kept.
+/// A file a stylesheet's `url()` may copy into the public output. From a
+/// `node_modules` tree (pnpm's `.pnpm` store included), any file whose name
+/// does not start with `.`; otherwise only a file inside the project that is
+/// not a dotfile or in a dot-directory. So a dependency's
+/// `url(../../../.env)` or `url(../../../../.ssh/id_rsa)` is never shipped.
+fn css_asset_is_shippable(target: &Path, root: &Path) -> bool {
+    let Ok(real) = target.canonicalize() else {
+        return false;
+    };
+    let dot = |s: &std::ffi::OsStr| {
+        s.to_str()
+            .is_some_and(|s| s.starts_with('.') && s != "." && s != "..")
+    };
+    let ok = if real.file_name().is_some_and(dot) {
+        false
+    } else if real.components().any(|c| c.as_os_str() == "node_modules") {
+        true
+    } else {
+        let root = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
+        real.strip_prefix(&root).is_ok_and(|rel| {
+            !rel.components()
+                .any(|c| matches!(c, std::path::Component::Normal(n) if dot(n)))
+        })
+    };
+    if !ok {
+        tracing::warn!(
+            "not copying {} referenced from CSS: outside the project or a hidden file",
+            crate::display_path(target)
+        );
+    }
+    ok
+}
+
 fn rewrite_css_urls(
     css: &str,
     css_path: &Path,
     dir: &Path,
+    root: &Path,
     out: &mut Vec<String>,
 ) -> Result<String> {
     let base = css_path.parent().unwrap_or(Path::new("."));
@@ -6098,6 +5451,7 @@ fn rewrite_css_urls(
         let target = base.join(file_part);
         if !skip
             && target.is_file()
+            && css_asset_is_shippable(&target, root)
             && let Some(name) = emit_asset_file(dir, &target, out)?
         {
             let q = quote.map(String::from).unwrap_or_default();
@@ -6156,7 +5510,11 @@ fn relative_to(base: &str, target: &str) -> String {
         }
     };
     let common = b.iter().zip(&t).take_while(|(x, y)| same(x, y)).count();
-    if common == 0 {
+    // Nothing in common is only unbridgeable across Windows drives (or when
+    // one path is not absolute). Two absolute unix paths always share `/`:
+    // keeping the target absolute leaked `/opt/...` into shipped maps.
+    let both_unix_absolute = base.starts_with('/') && target.starts_with('/');
+    if common == 0 && !both_unix_absolute {
         return target.to_string(); // different drive: keep as is
     }
     let mut out: Vec<&str> = vec![".."; b.len() - common];
@@ -6214,18 +5572,12 @@ fn merge_chunk_source_maps(
 /// This previously used `MAP_SHARED` mmap for large files, but that path did
 /// not verify that dirty pages were flushed before the mapping was torn down
 /// (`munmap` does flush, but a `msync(MS_SYNC)` check was missing and error
-/// handling was incomplete). The simpler, safer approach — buffered
-/// `write_all` followed by `sync_all` — is used for all sizes. For typical
-/// bundle output sizes the kernel write-back cache makes this plenty fast,
-/// and it guarantees durability via `sync_all`.
+/// handling was incomplete). A plain write is used for all sizes, with no
+/// per-file `fsync`: build output can always be rebuilt, every other output
+/// file (maps, CSS, manifests) was written without one anyway, and on NTFS
+/// and CI disks syncing each chunk dominated emit time.
 fn write_output_file(path: &std::path::Path, content: &str) -> Result<()> {
-    use std::io::Write;
-
-    let mut file = std::fs::File::create(path)?;
-    file.write_all(content.as_bytes())?;
-    file.flush()?;
-    let _p = crate::profile::phase("emit_fsync");
-    file.sync_all()?;
+    std::fs::write(path, content)?;
     Ok(())
 }
 
@@ -6273,6 +5625,8 @@ fn ensure_safe_out_dir(out_dir: &Path, config: &PledgeConfig) -> Result<()> {
         .collect();
     protected.extend(config.resolve_app_dir());
     protected.push(config.dev_server.public_dir.clone());
+    // Never the repository or the installed dependencies.
+    protected.extend([".git".to_string(), "node_modules".to_string()]);
     for dir in protected.iter().filter(|d| !d.is_empty()) {
         if let Ok(p) = root.join(dir).canonicalize()
             && p.starts_with(&out)
@@ -6726,6 +6080,21 @@ mod tests {
         let entries = vec!["/src/index.tsx".to_string()];
         let result = remove_entry_script_tags(template, &entries);
         assert!(!result.contains("script"));
+    }
+
+    #[test]
+    fn remove_entry_script_tags_matches_dot_slash_and_unquoted() {
+        let entries = vec!["src/main.ts".to_string()];
+        for template in [
+            r#"<body><script type="module" src="./src/main.ts"></script></body>"#,
+            r#"<body><script type=module src=/src/main.ts></script></body>"#,
+        ] {
+            let result = remove_entry_script_tags(template, &entries);
+            assert!(!result.contains("script"), "{template} -> {result}");
+        }
+        // A longer unquoted name is a different file.
+        let other = r#"<script src=/src/main.ts.bak></script>"#;
+        assert!(remove_entry_script_tags(other, &entries).contains("main.ts.bak"));
     }
 
     #[test]

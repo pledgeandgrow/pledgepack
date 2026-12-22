@@ -226,7 +226,34 @@ fn lexically_suspicious(raw: &str) -> bool {
 }
 
 /// The allowed roots: canonical project root plus `PLEDGE_DEV_FS_ALLOW` entries.
+///
+/// Every served file asks for these, so they are canonicalized once per
+/// (root, `PLEDGE_DEV_FS_ALLOW` value) rather than on every request.
 fn allowed_roots(root: &Path) -> Vec<PathBuf> {
+    use std::collections::HashMap;
+    use std::ffi::OsString;
+    use std::sync::{Mutex, OnceLock};
+    type Key = (PathBuf, Option<OsString>);
+    static CACHE: OnceLock<Mutex<HashMap<Key, Vec<PathBuf>>>> = OnceLock::new();
+    let key = (root.to_path_buf(), std::env::var_os(FS_ALLOW_ENV));
+    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Some(hit) = cache.lock().ok().and_then(|c| c.get(&key).cloned()) {
+        return hit;
+    }
+    let roots = compute_allowed_roots(root);
+    // A root that does not exist yet is not cached, so it is retried.
+    if !roots.is_empty()
+        && let Ok(mut c) = cache.lock()
+    {
+        if c.len() >= 64 {
+            c.clear();
+        }
+        c.insert(key, roots.clone());
+    }
+    roots
+}
+
+fn compute_allowed_roots(root: &Path) -> Vec<PathBuf> {
     let mut roots = Vec::new();
     if let Ok(r) = std::fs::canonicalize(root) {
         roots.push(r);

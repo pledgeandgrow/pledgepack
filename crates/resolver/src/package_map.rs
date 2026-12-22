@@ -42,8 +42,17 @@ pub fn best_pattern_match<'a>(
             && target != prefix
         {
             let star = &target[prefix.len()..target.len() - suffix.len()];
-            // the matched text must not smuggle in `..` segments
-            if star.split('/').any(|s| s == "..") {
+            // The matched text must not smuggle in `..`, `.` or
+            // `node_modules` segments (either separator: on Windows `\\`
+            // climbs too), nor percent-encoded `.` or `/` — Node refuses all.
+            let lower = star.to_ascii_lowercase();
+            if star
+                .split(['/', '\\'])
+                .any(|s| s == ".." || s == "." || s.eq_ignore_ascii_case("node_modules"))
+                || lower.contains("%2e")
+                || lower.contains("%2f")
+                || lower.contains("%5c")
+            {
                 continue;
             }
             let better = match &best {

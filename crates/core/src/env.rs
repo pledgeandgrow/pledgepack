@@ -53,6 +53,69 @@ pub struct EnvVars {
 }
 
 impl EnvVars {
+    /// [`load`](Self::load), shared: transforms ask for the env once or twice
+    /// per module, and re-reading and re-parsing four `.env` files each time
+    /// was thousands of reads on a large app. The result is reused while the
+    /// `.env` files (size and mtime) and the prefixed process variables are
+    /// unchanged, so an edited `.env` is still picked up by the dev server.
+    pub fn load_shared(root: &Path, mode: BuildMode, prefixes: &[String]) -> std::sync::Arc<Self> {
+        use std::sync::{Arc, Mutex, OnceLock};
+        type Fingerprint = (
+            Vec<Option<(u64, Option<std::time::SystemTime>)>>,
+            Vec<(String, String)>,
+        );
+        type Key = (std::path::PathBuf, bool, Vec<String>);
+        type Cache = Mutex<HashMap<Key, (Fingerprint, Arc<EnvVars>)>>;
+        static CACHE: OnceLock<Cache> = OnceLock::new();
+        let files = Self::candidate_files(root, mode)
+            .iter()
+            .map(|p| {
+                std::fs::metadata(p)
+                    .ok()
+                    .map(|m| (m.len(), m.modified().ok()))
+            })
+            .collect();
+        let mut process: Vec<(String, String)> = std::env::vars()
+            .filter(|(k, _)| prefixes.iter().any(|p| k.starts_with(p.as_str())))
+            .collect();
+        process.sort();
+        let fingerprint = (files, process);
+        let key = (
+            root.to_path_buf(),
+            mode == BuildMode::Production,
+            prefixes.to_vec(),
+        );
+        let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+        if let Ok(c) = cache.lock()
+            && let Some((fp, env)) = c.get(&key)
+            && *fp == fingerprint
+        {
+            return Arc::clone(env);
+        }
+        let env = Arc::new(Self::load(root, mode, prefixes));
+        if let Ok(mut c) = cache.lock() {
+            if c.len() >= 32 {
+                c.clear();
+            }
+            c.insert(key, (fingerprint, Arc::clone(&env)));
+        }
+        env
+    }
+
+    /// The `.env` files [`load`](Self::load) reads, lowest precedence first.
+    fn candidate_files(root: &Path, mode: BuildMode) -> [std::path::PathBuf; 4] {
+        let mode_str = match mode {
+            BuildMode::Development => "development",
+            BuildMode::Production => "production",
+        };
+        [
+            root.join(".env"),
+            root.join(".env.local"),
+            root.join(format!(".env.{}", mode_str)),
+            root.join(format!(".env.{}.local", mode_str)),
+        ]
+    }
+
     /// Load environment variables from .env files in the project root.
     /// Mode determines which mode-specific files to load.
     pub fn load(root: &Path, mode: BuildMode, prefixes: &[String]) -> Self {
@@ -62,12 +125,7 @@ impl EnvVars {
         };
 
         // Load in order of precedence (later files override earlier)
-        let candidates = [
-            root.join(".env"),
-            root.join(".env.local"),
-            root.join(format!(".env.{}", mode_str)),
-            root.join(format!(".env.{}.local", mode_str)),
-        ];
+        let candidates = Self::candidate_files(root, mode);
 
         let mut vars = HashMap::new();
         let mut expanded_from = HashMap::new();
@@ -127,23 +185,41 @@ impl EnvVars {
                 continue;
             }
 
+            // `export KEY=VALUE` (shell-style .env files) is `KEY=VALUE`.
+            let line = line
+                .strip_prefix("export ")
+                .map(str::trim_start)
+                .unwrap_or(line);
+
             // Parse KEY=VALUE
             if let Some(eq_pos) = line.find('=') {
                 let key = line[..eq_pos].trim().to_string();
-                let mut value = line[eq_pos + 1..].trim().to_string();
+                let raw = line[eq_pos + 1..].trim();
 
-                // Remove surrounding quotes
-                // (A lone `"` both starts and ends with a quote: it used to be
-                // sliced as `[1..0]` and panicked the build.)
-                if value.len() >= 2
-                    && ((value.starts_with('"') && value.ends_with('"'))
-                        || (value.starts_with('\'') && value.ends_with('\'')))
+                // A quoted value runs to its closing quote (anything after it,
+                // such as `# comment`, is dropped). An unquoted value ends at
+                // ` #`. Single quotes are literal: no `${VAR}` expansion.
+                // (A lone `"` has no closing quote and is kept as written; it
+                // used to be sliced as `[1..0]` and panicked the build.)
+                let quote = raw.chars().next().filter(|c| *c == '"' || *c == '\'');
+                let (value, expand) = match quote.and_then(|q| raw[1..].find(q).map(|end| (q, end)))
                 {
-                    value = value[1..value.len() - 1].to_string();
-                }
+                    Some((q, end)) => (raw[1..1 + end].to_string(), q == '"'),
+                    None => {
+                        let unquoted = match raw.find(" #").or_else(|| raw.find("\t#")) {
+                            Some(i) => raw[..i].trim_end(),
+                            None => raw,
+                        };
+                        (unquoted.to_string(), true)
+                    }
+                };
 
                 // Expand ${VAR} references
-                value = Self::expand_vars(&value, vars, &key, expanded_from);
+                let value = if expand {
+                    Self::expand_vars(&value, vars, &key, expanded_from)
+                } else {
+                    value
+                };
 
                 vars.insert(key, value);
             }
@@ -354,6 +430,20 @@ mod tests {
                 .collect(),
             expanded_from: HashMap::new(),
         }
+    }
+
+    #[test]
+    fn env_file_handles_export_comments_and_literal_single_quotes() {
+        let vars = EnvVars::parse_env_content(
+            "export PLEDGE_API=x\nQ=\"abc\" # note\nU=plain # note\nH=a#b\nB=base\nS='${B}'\nD=\"${B}\"\nLONE=\"\n",
+        );
+        assert_eq!(vars.get("PLEDGE_API").map(String::as_str), Some("x"));
+        assert_eq!(vars.get("Q").map(String::as_str), Some("abc"));
+        assert_eq!(vars.get("U").map(String::as_str), Some("plain"));
+        assert_eq!(vars.get("H").map(String::as_str), Some("a#b"));
+        assert_eq!(vars.get("S").map(String::as_str), Some("${B}"));
+        assert_eq!(vars.get("D").map(String::as_str), Some("base"));
+        assert_eq!(vars.get("LONE").map(String::as_str), Some("\""));
     }
 
     #[test]
