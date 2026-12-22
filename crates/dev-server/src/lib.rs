@@ -2874,6 +2874,11 @@ async fn module_handler(
         return (StatusCode::PAYLOAD_TOO_LARGE, "Response too large").into_response();
     }
 
+    let source = state
+        .config
+        .css
+        .precompiled(&state.config.root, &full_path)
+        .unwrap_or(source);
     let source_str = String::from_utf8_lossy(&source).to_string();
 
     // Dependency pre-bundles are finished ES modules (CommonJS bundled into
@@ -4058,7 +4063,18 @@ fn start_native_file_watcher(
                     .unwrap_or(&target)
                     .trim_start_matches('/')
                     .to_string();
-                let kind = contract_update_kind(&root, &module, c.fast_refresh);
+                let mut kind = contract_update_kind(&root, &module, c.fast_refresh);
+                // The browser must not get this file's own text: what it
+                // shows is the finished stylesheet, which PledgeStack
+                // rebuilds when the page asks for it.
+                if kind == "css"
+                    && dev_config
+                        .css
+                        .precompiled(&root, &root.join(&module))
+                        .is_some()
+                {
+                    kind = "reload";
+                }
                 let _ = tx.send(HmrUpdate::contract(
                     "pledge:update",
                     serde_json::json!({ "modules": [module], "kind": kind }),

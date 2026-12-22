@@ -403,10 +403,10 @@ fn cache_rotate_key_invalidates_and_the_next_build_passes() {
     write(r, "src/index.ts", "export const a: number = 1;\n");
     let o = pledge(r, &["build"]);
     assert!(o.status.success(), "{}", text(&o));
-    assert!(
-        r.join("node_modules/.pledge-cache/module_graph.bin")
-            .exists()
-    );
+    // Only the legacy engine keeps a graph file: put one there.
+    let graph = r.join("node_modules/.pledge-cache/module_graph.bin");
+    assert!(!graph.exists(), "the default engine never reads it");
+    std::fs::write(&graph, b"signed with the old key").unwrap();
     let o = pledge(r, &["cache", "rotate-key"]);
     let out = text(&o);
     assert!(o.status.success(), "{out}");
@@ -1156,4 +1156,59 @@ fn dev_server_restart_reuses_persistent_transforms_with_identical_output() {
     );
     assert!(b.1.contains("22"), "{}", b.1);
     assert!(a.1.contains("bonjour"), "{}", a.1);
+}
+
+#[test]
+fn a_finished_stylesheet_is_what_builds_and_dev_use_and_a_new_one_is_noticed() {
+    // `css.precompiledDir`: a framework ran the real Tailwind compiler. The
+    // source never changes below, only the finished stylesheet does (a class
+    // was added in some component), so every cache must look at the latter.
+    let t = tempfile::tempdir().unwrap();
+    let r = t.path();
+    write(
+        r,
+        "pledge.json",
+        r#"{"entry":["src/index.ts"],"outDir":"dist","css":{"precompiledDir":".finished"},"cache":{"enabled":true,"dir":".cache"}}"#,
+    );
+    write(
+        r,
+        "index.html",
+        "<!doctype html><script type=\"module\" src=\"/src/index.ts\"></script>\n",
+    );
+    write(
+        r,
+        "src/index.ts",
+        "import './globals.css';\nimport './plain.css';\nconsole.log(1);\n",
+    );
+    write(r, "src/globals.css", "@import \"tailwindcss\";\n");
+    write(r, "src/plain.css", ".plain { color: green }\n");
+    let finished = |class: &str| {
+        write(
+            r,
+            ".finished/src/globals.css",
+            &format!(".{class} {{ display: flex }}\n"),
+        );
+    };
+    let build = || {
+        let o = pledge(r, &["build"]);
+        assert!(o.status.success(), "{}", text(&o));
+        all_css(&r.join("dist"))
+    };
+
+    finished("one");
+    let css = build();
+    assert!(css.contains(".one") && css.contains(".plain"), "{css}");
+    assert!(!css.contains("tailwindcss"), "{css}");
+    finished("two");
+    let css = build();
+    assert!(css.contains(".two") && !css.contains(".one"), "{css}");
+
+    let (port, _g) = start_dev(r);
+    for class in ["two", "three"] {
+        finished(class);
+        let (status, body) = dev_get(port, "/src/globals.css");
+        assert_eq!(status, 200, "{body}");
+        assert!(body.contains(class), "expected .{class}: {body}");
+        assert!(!body.contains("tailwindcss"), "{body}");
+    }
 }

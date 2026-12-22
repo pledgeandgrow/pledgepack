@@ -553,7 +553,7 @@ Built only with the `test-runner` feature (CLI feature `extras`).
 
 ### Incremental Build Graph (`crates/core/src/module_graph.rs`)
 - **Content-hash change detection**: Only rebuild changed modules and transitive dependents
-- **Persistent serialization**: `SerializableModuleGraph` saves/loads via bincode to `module_graph.bin`
+- **Persistent serialization**: `SerializableModuleGraph` saves/loads via bincode to `module_graph.bin` (legacy engine only, `PLEDGE_LEGACY_ENGINE`)
 
 ### Remote Cache (`crates/cache/src/remote.rs`)
 - **S3/GCS/HTTP backends**: `RemoteCache` with automatic fallback

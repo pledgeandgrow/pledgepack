@@ -20,6 +20,14 @@ pub(super) fn transform_css(
     let is_css_module = file_path.ends_with(".module.css");
 
     let tw_v4 = crate::tailwind_v4::TailwindV4Theme::from_css(source);
+    if source.contains("@import \"tailwindcss\"") || source.contains("@import 'tailwindcss'") {
+        tracing::warn!(
+            "{file_path}: PledgePack only generates Tailwind classes for the colors, spacing and \
+             breakpoints of your own @theme, not Tailwind's utilities (flex, p-4, ...). PledgeStack \
+             runs the real Tailwind compiler; elsewhere, compile the file with the Tailwind CLI and \
+             set css.precompiledDir."
+        );
+    }
     let processed_source = if tw_v4.is_v4 {
         crate::tailwind_v4::process_tailwind_v4(source, &config.root)
     } else {

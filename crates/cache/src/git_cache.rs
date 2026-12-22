@@ -14,7 +14,7 @@ use anyhow::Result;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use tracing::{info, warn};
+use tracing::{debug, info, warn};
 
 /// Git-based file state tracker
 pub struct GitCacheInvalidator {
@@ -64,6 +64,11 @@ impl GitCacheInvalidator {
                     invalidator.file_hashes.len(),
                     invalidator.root_tree_hash.as_deref().unwrap_or("?")
                 );
+            }
+            // A project without git is normal (a new app has no repository
+            // yet), and content hashes work as well: not worth a warning.
+            Err(e) if e.to_string().contains("not a git repository") => {
+                debug!("Not a git repository: using content hashes");
             }
             Err(e) => {
                 warn!(

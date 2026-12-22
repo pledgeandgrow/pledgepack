@@ -46,6 +46,21 @@ Development history of the Pledge build system enhancements.
   scripts in modern browsers, decodes `&amp;` in URLs, and its Trusted Types
   policy only admits the page's own scripts.
 
+### Added
+
+- **`css.precompiledDir`.** A directory of finished stylesheets that replace
+  project CSS files of the same path, in builds and in dev. PledgeStack uses
+  it for the real Tailwind compiler's output, so utilities such as `flex`,
+  `p-4` or `bg-[var(--accent)]` are in the page's CSS. A stylesheet that
+  imports Tailwind without it now logs what the built-in processing covers.
+
+### Changed
+
+- **`module_graph.bin` is only read and written by the legacy engine.** The
+  default engine never used it, yet every build loaded it, warned about it
+  ("saved by another pledgepack version or config") and rewrote it.
+- **No warning in a project without git.** Content hashes are used silently.
+
 ### Fixed
 
 - `sourcemap: "hidden"` writes the `.map` files without a

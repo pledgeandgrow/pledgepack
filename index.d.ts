@@ -271,6 +271,13 @@ export interface CssConfig {
    */
   "optimizeCustomProperties"?: boolean;
   /**
+   * Directory (relative to the project root) of finished stylesheets that
+replace project CSS files: when it holds `app/globals.css`, that text is
+used for the project's `app/globals.css`. PledgeStack writes the real
+Tailwind compiler's output there (default: none)
+   */
+  "precompiledDir"?: string | null;
+  /**
    * Remove selectors naming a class that appears nowhere in the build's
 JavaScript or HTML (default: false). Risky: class names assembled at
 runtime (`"btn-" + kind`) look unused and their rules are dropped.

@@ -736,33 +736,41 @@ impl BuildEngine {
         // Initialize git-based invalidator
         let git_invalidator = pledgepack_cache::git_cache::GitCacheInvalidator::new(&config.root);
 
+        // Task-graph engine: the default pipeline. `PLEDGE_LEGACY_ENGINE`
+        // opts back into the manual function_cache/persistent/remote path.
+        let legacy_engine = std::env::var_os("PLEDGE_LEGACY_ENGINE").is_some();
+
         // Try to load previous module graph from disk for incremental rebuilds.
+        // Legacy engine only: task ids are content-addressed, so the task
+        // engine finds unchanged modules without it. (It used to be read and
+        // rewritten by every build all the same, and warned whenever a client
+        // and a server build took turns with one file.)
         // The graph is bound to this pledgepack and this config (SECURITY-100
         // #57): a graph written by another version or for another config is
         // never loaded.
         let graph_path = config.cache.dir.join("module_graph.bin");
         let graph_binding = graph_freshness_binding(&config);
-        let previous_graph =
-            if config.cache.enabled && SerializableModuleGraph::exists_on_disk(&graph_path) {
-                match SerializableModuleGraph::load_from_disk_bound(&graph_path, &graph_binding) {
-                    Ok(g) => {
-                        info!("Loaded previous module graph: {} modules", g.modules.len());
-                        Some(g)
-                    }
-                    Err(e) => {
-                        warn!("Failed to load previous module graph: {}", e);
-                        None
-                    }
+        let previous_graph = if legacy_engine
+            && config.cache.enabled
+            && SerializableModuleGraph::exists_on_disk(&graph_path)
+        {
+            match SerializableModuleGraph::load_from_disk_bound(&graph_path, &graph_binding) {
+                Ok(g) => {
+                    info!("Loaded previous module graph: {} modules", g.modules.len());
+                    Some(g)
                 }
-            } else {
-                None
-            };
+                Err(e) => {
+                    warn!("Failed to load previous module graph: {}", e);
+                    None
+                }
+            }
+        } else {
+            None
+        };
 
         let is_incremental = previous_graph.is_some();
 
-        // Task-graph engine: the default pipeline. `PLEDGE_LEGACY_ENGINE`
-        // opts back into the manual function_cache/persistent/remote path.
-        let task_engine = if std::env::var_os("PLEDGE_LEGACY_ENGINE").is_some() {
+        let task_engine = if legacy_engine {
             None
         } else {
             let mut builder = pledgepack_task_system::TaskEngineBuilder::new(
@@ -1344,6 +1352,7 @@ impl BuildEngine {
                 for (path, src) in to_read.iter().zip(read) {
                     let source =
                         src.map_err(|e| anyhow::anyhow!("{}: {}", crate::display_path(path), e))?;
+                    let source = self.precompiled_css(path).unwrap_or(source);
                     loaded.insert(path.clone(), source);
                 }
                 let batch: Vec<(PathBuf, Vec<u8>)> = new_paths
@@ -1585,8 +1594,8 @@ impl BuildEngine {
         if let Some(ref task_engine) = self.task_engine {
             task_engine.flush_cache();
         }
-        // Phase 4: Save module graph to disk for next incremental build
-        if self.config.cache.enabled {
+        // Phase 4: Save module graph to disk for the legacy engine's next build
+        if self.config.cache.enabled && self.task_engine.is_none() {
             let graph_path = self.config.cache.dir.join("module_graph.bin");
             self.module_graph.built_at = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
@@ -1838,7 +1847,10 @@ impl BuildEngine {
         let source = match self.plugin_load(&path, hooks)? {
             Some(src) => src,
             // Read source via Zig I/O layer
-            None => pledgepack_native_sys::read_file(path.to_str().unwrap_or(""))?,
+            None => match self.precompiled_css(&path) {
+                Some(css) => css,
+                None => pledgepack_native_sys::read_file(path.to_str().unwrap_or(""))?,
+            },
         };
         self.add_module_with_source(path, source, hooks)
     }
@@ -1950,6 +1962,11 @@ impl BuildEngine {
             );
         }
         Ok(candidate)
+    }
+
+    /// The finished stylesheet that replaces `path` (`css.precompiledDir`).
+    fn precompiled_css(&self, path: &Path) -> Option<Vec<u8>> {
+        self.config.css.precompiled(&self.config.root, path)
     }
 
     /// Run the plugin `load` hook for `path`. `Ok(None)` means "read the

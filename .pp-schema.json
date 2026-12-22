@@ -289,6 +289,14 @@
           "description": "Optimize CSS custom properties: inline static vars, remove unused (default: true in production)\n#68 — detect and inline static custom properties, remove unused :root variables",
           "type": "boolean"
         },
+        "precompiledDir": {
+          "default": null,
+          "description": "Directory (relative to the project root) of finished stylesheets that\nreplace project CSS files: when it holds `app/globals.css`, that text is\nused for the project's `app/globals.css`. PledgeStack writes the real\nTailwind compiler's output there (default: none)",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "removeUnusedSelectors": {
           "default": false,
           "description": "Remove selectors naming a class that appears nowhere in the build's\nJavaScript or HTML (default: false). Risky: class names assembled at\nruntime (`\"btn-\" + kind`) look unused and their rules are dropped.\nTurn on only when every class name is written out in full.",
@@ -1389,6 +1397,7 @@
         "darkMode": "off",
         "minifyCustomPropertyNames": false,
         "optimizeCustomProperties": false,
+        "precompiledDir": null,
         "removeUnusedSelectors": false,
         "rtl": "off",
         "scoped": "off"

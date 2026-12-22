@@ -98,7 +98,7 @@ Behavior:
   mismatched signer ID, an expired or future-dated entry is discarded.
 - S3/GCS uploads go to `<namespace>/tmp/<key>.<nonce>` and are moved onto
   the final key; HTTP uploads carry an RFC 9530 `Content-Digest`.
-- Local integrity: packs, `module_graph.bin` (also bound to the pledgepack
+- Local integrity: packs, `module_graph.bin` (legacy engine only; also bound to the pledgepack
   version and config) and `osv-cache.json` are MAC'd with a per-cache key
   in `~/.pledge/keys/` (`0700`/`0600` on unix). `pledge cache rotate-key`
   writes a new key and removes everything signed with the old one. A cache

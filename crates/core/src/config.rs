@@ -1289,11 +1289,42 @@ pub struct CssConfig {
     /// Turn on only when every class name is written out in full.
     #[serde(default)]
     pub remove_unused_selectors: bool,
+    /// Directory (relative to the project root) of finished stylesheets that
+    /// replace project CSS files: when it holds `app/globals.css`, that text is
+    /// used for the project's `app/globals.css`. PledgeStack writes the real
+    /// Tailwind compiler's output there (default: none)
+    #[serde(default)]
+    pub precompiled_dir: Option<String>,
+}
+
+impl CssConfig {
+    /// The finished stylesheet for `path`, when `css.precompiledDir` holds one.
+    pub fn precompiled(&self, root: &std::path::Path, path: &std::path::Path) -> Option<Vec<u8>> {
+        let dir = self.precompiled_dir.as_deref().filter(|d| !d.is_empty())?;
+        if !path
+            .extension()
+            .is_some_and(|e| e.eq_ignore_ascii_case("css"))
+        {
+            return None;
+        }
+        let strip = |p: &std::path::Path| crate::normalize_path(p);
+        let canonical = |p: &std::path::Path| {
+            std::fs::canonicalize(p)
+                .map(|c| strip(&c))
+                .unwrap_or_else(|_| strip(p))
+        };
+        let (root_c, file) = (canonical(root), canonical(path));
+        let rel = file
+            .strip_prefix(root_c.trim_end_matches('/'))?
+            .strip_prefix('/')?;
+        std::fs::read(root.join(dir).join(rel)).ok()
+    }
 }
 
 impl Default for CssConfig {
     fn default() -> Self {
         Self {
+            precompiled_dir: None,
             remove_unused_selectors: false,
             rtl: default_rtl_mode(),
             dark_mode: default_dark_mode(),
@@ -2598,5 +2629,33 @@ export default defineConfig({
                 "{bad} accepted"
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod precompiled_css_tests {
+    use super::*;
+
+    #[test]
+    fn a_finished_stylesheet_replaces_only_its_own_project_file() {
+        let t = tempfile::tempdir().unwrap();
+        let root = t.path();
+        for d in ["app", ".cache/tw/app"] {
+            std::fs::create_dir_all(root.join(d)).unwrap();
+        }
+        std::fs::write(root.join("app/globals.css"), "raw").unwrap();
+        std::fs::write(root.join("app/other.css"), "raw").unwrap();
+        std::fs::write(root.join("app/page.ts"), "raw").unwrap();
+        std::fs::write(root.join(".cache/tw/app/globals.css"), "done").unwrap();
+        std::fs::write(root.join(".cache/tw/app/page.ts"), "done").unwrap();
+        let mut css = CssConfig::default();
+        let get = |css: &CssConfig, p: &str| css.precompiled(root, &root.join(p));
+        assert_eq!(get(&css, "app/globals.css"), None);
+        css.precompiled_dir = Some(".cache/tw".into());
+        assert_eq!(get(&css, "app/globals.css"), Some(b"done".to_vec()));
+        assert_eq!(get(&css, "app/../app/globals.css"), Some(b"done".to_vec()));
+        assert_eq!(get(&css, "app/other.css"), None);
+        assert_eq!(get(&css, "app/page.ts"), None, "stylesheets only");
+        assert_eq!(css.precompiled(root, Path::new("/elsewhere/a.css")), None);
     }
 }
