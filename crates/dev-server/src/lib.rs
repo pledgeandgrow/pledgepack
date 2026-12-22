@@ -6191,14 +6191,19 @@ mod security_100_c_tests {
         assert!(peer_uid_matches(&peer));
         drop(client);
 
-        // A stale file from a previous run is replaced, not a bind error.
-        // (Dropping the listener leaves its socket file, and writing to a
-        // socket file fails with ENXIO on Linux: replace it with a file.)
+        // A stale socket from a previous run is replaced, not a bind error
+        // (dropping the listener leaves its socket file behind).
         drop(listener);
-        std::fs::remove_file(&path).unwrap();
-        std::fs::write(&path, b"stale").unwrap();
+        assert!(path.exists());
         let listener = bind_unix_listener(path.to_str().unwrap()).unwrap();
         drop(listener);
+
+        // Anything else at that path is refused and left untouched.
+        std::fs::remove_file(&path).unwrap();
+        std::fs::write(&path, b"mine").unwrap();
+        let err = bind_unix_listener(path.to_str().unwrap()).unwrap_err();
+        assert!(err.to_string().contains("not a socket"), "{err}");
+        assert_eq!(std::fs::read(&path).unwrap(), b"mine");
     }
 }
 

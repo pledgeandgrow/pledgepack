@@ -207,12 +207,12 @@ fn write_new_key(path: &Path, replace: bool) -> std::io::Result<[u8; 32]> {
         f.sync_all()?;
     }
     let published = if replace {
-        std::fs::rename(&tmp, path)
+        retry_denied(|| std::fs::rename(&tmp, path))
     } else {
         match std::fs::hard_link(&tmp, path) {
-            Ok(()) => std::fs::remove_file(&tmp),
+            Ok(()) => retry_denied(|| std::fs::remove_file(&tmp)),
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
-                let _ = std::fs::remove_file(&tmp);
+                let _ = retry_denied(|| std::fs::remove_file(&tmp));
                 let existing = std::fs::read(path)?;
                 return existing.as_slice().try_into().map_err(|_| {
                     std::io::Error::new(
@@ -222,7 +222,7 @@ fn write_new_key(path: &Path, replace: bool) -> std::io::Result<[u8; 32]> {
                 });
             }
             // A filesystem without hard links: plain rename (no race guard).
-            Err(_) => std::fs::rename(&tmp, path),
+            Err(_) => retry_denied(|| std::fs::rename(&tmp, path)),
         }
     };
     if published.is_err() {
@@ -314,7 +314,7 @@ pub fn rotate_local_integrity_key(cache_dir: &Path) -> Result<RotateReport> {
         // Indexes first: a pack without its index is never loaded.
         files.sort_by_key(|p| !p.extension().is_some_and(|x| x == "idx"));
         for f in files {
-            std::fs::remove_file(&f)?;
+            retry_denied(|| std::fs::remove_file(&f))?;
             report.invalidated.push(f);
         }
     }
@@ -921,6 +921,23 @@ pub fn unique_temp_path(target: &std::path::Path) -> PathBuf {
     target.with_file_name(name)
 }
 
+/// Windows can transiently refuse a rename or delete while another process
+/// (a reader, a virus scanner) has the file open; retry with a growing pause
+/// (about 2 s in all: 100 ms was not enough under a loaded parallel test
+/// run).
+fn retry_denied(mut op: impl FnMut() -> std::io::Result<()>) -> std::io::Result<()> {
+    let mut attempt: u64 = 0;
+    loop {
+        match op() {
+            Err(e) if attempt < 200 && e.kind() == std::io::ErrorKind::PermissionDenied => {
+                attempt += 1;
+                std::thread::sleep(std::time::Duration::from_millis((1 + attempt / 4).min(10)));
+            }
+            result => return result,
+        }
+    }
+}
+
 /// Atomically write `data` to `path`: write a uniquely named temp file
 /// (created with `create_new`, so an existing file or symlink at that name is
 /// never followed), then rename over `path`. The temp file is removed on error.
@@ -935,21 +952,7 @@ pub fn atomic_write(path: &std::path::Path, data: &[u8]) -> std::io::Result<()> 
         f.write_all(data)?;
         f.flush()?;
         drop(f);
-        // Windows can transiently refuse a replace-rename while another
-        // writer/reader has the destination open; retry with a growing
-        // pause (about 2 s in all: 100 ms was not enough under a loaded
-        // parallel test run).
-        let mut attempt: u64 = 0;
-        loop {
-            match std::fs::rename(&tmp, path) {
-                Ok(()) => break Ok(()),
-                Err(e) if attempt < 200 && e.kind() == std::io::ErrorKind::PermissionDenied => {
-                    attempt += 1;
-                    std::thread::sleep(std::time::Duration::from_millis((1 + attempt / 4).min(10)));
-                }
-                Err(e) => break Err(e),
-            }
-        }
+        retry_denied(|| std::fs::rename(&tmp, path))
     })();
     if result.is_err() {
         let _ = std::fs::remove_file(&tmp);

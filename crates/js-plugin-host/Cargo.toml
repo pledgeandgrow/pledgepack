@@ -15,7 +15,7 @@ serde = { workspace = true }
 serde_json = { workspace = true }
 anyhow = { workspace = true }
 tracing = { workspace = true }
-rquickjs = "0.12"
+rquickjs = "0.15"
 pledgepack-core = { workspace = true }
 # Parses transformed test modules to rewrite ESM imports/exports for the test bundle.
 oxc = { workspace = true }

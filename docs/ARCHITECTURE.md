@@ -17,7 +17,7 @@ Pledge is a hybrid Rust + Zig bundler that uses:
 - **Zig** for hot paths (file I/O, module graph, SIMD scanning, hashing) via C ABI
 - **Rust** for orchestration (build engine, resolver, cache, dev server, optimizer, plugin host)
 - **Oxc** for JavaScript/TypeScript/JSX transformation (replacing SWC/esbuild)
-- **QuickJS** (rquickjs 0.12.2) for JS plugin execution (Vite-compatible plugin API, ES2020 compliant)
+- **QuickJS** (rquickjs 0.15.0) for JS plugin execution (Vite-compatible plugin API, ES2020 compliant)
 
 ## Data Flow
 
@@ -180,7 +180,7 @@ server skips `plugins/` with a warning.
 | 74 | `rand` | 0.8 |  | cache, core |
 | 75 | `rcgen` | 0.14 |  | dev-server |
 | 76 | `reqwest` | 0.13 | rustls-no-provider, json, stream | dev-server |
-| 77 | `rquickjs` | 0.12 |  | js-plugin-host |
+| 77 | `rquickjs` | 0.15 |  | js-plugin-host |
 | 78 | `rustls` | 0.23 | ring, logging, std, tls12 | cache, dev-server |
 | 79 | `rustls-pki-types` | 1 | alloc | dev-server |
 | 80 | `syn` | 2 | full, parsing, visit, extra-traits | task-system-macros |
@@ -386,7 +386,7 @@ TanStack adapter crates no longer exist.
 
 ### JS Plugin Host (`crates/js-plugin-host/src/lib.rs`)
 - **Vite-compatible hooks**: `resolveId`, `load`, `transform`, `transformIndexHtml`, `renderChunk`, `handleHotUpdate`, `configureServer`, `buildStart`, `buildEnd`, `generateBundle`
-- **Embedded JS runtime**: **QuickJS** (rquickjs 0.12.2)
+- **Embedded JS runtime**: **QuickJS** (rquickjs 0.15.0)
 - **Console support**: `console.log()` injected for plugin debugging; the plugin realm exposes only the ECMAScript intrinsics plus `console`
 - **Plugin parsing**: Scans JS/TS source for hook definitions, evaluates source in JS context
 - **Hook execution**: `transform()` hook calls JS function and parses JSON result
@@ -736,7 +736,7 @@ All assets       → AssetManifest with content-hashed output paths
 
 ```
 1. Plugin discovery — scan configured plugin paths
-2. Plugin loading — JS plugins via QuickJS (rquickjs 0.12.2) in `pledgepack build`;
+2. Plugin loading — JS plugins via QuickJS (rquickjs 0.15.0) in `pledgepack build`;
    WASM plugins via wasmtime 48.0.2 in `pledgepack-wasm-plugin-host` (not wired into the build)
 3. Hot reload — PluginHotReloader watches for file changes, reloads without restart
 4. Sandboxing — SandboxLimits (memory, CPU time) + SandboxedFs (filesystem access)
@@ -1173,7 +1173,7 @@ interface ImportMeta {
 ## Test Runner (`crates/js-plugin-host/src/test_runner.rs`)
 
 ### Overview
-The built-in test runner provides a Vitest-compatible testing experience using the **QuickJS** (rquickjs 0.12.2) embedded JS runtime. Tests are run without external dependencies (no Node.js, Jest, or Vitest required). It is built only with the CLI feature `extras` (`pledgepack-js-plugin-host/test-runner`).
+The built-in test runner provides a Vitest-compatible testing experience using the **QuickJS** (rquickjs 0.15.0) embedded JS runtime. Tests are run without external dependencies (no Node.js, Jest, or Vitest required). It is built only with the CLI feature `extras` (`pledgepack-js-plugin-host/test-runner`).
 
 ### Configuration
 In `pledge.config.ts`:

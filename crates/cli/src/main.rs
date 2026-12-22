@@ -574,9 +574,6 @@ fn unsupported_framework(f: &Framework) -> Option<&'static str> {
 /// npm postinstall refuses binaries without a verified cosign signature.
 const SELF_UPDATE_ENV: &[(&str, &str)] = &[("PLEDGE_REQUIRE_SIGNATURE", "1")];
 
-/// The error for a side command that is not built into this binary
-/// (ROADMAP goal 25).
-#[cfg(not(feature = "extras"))]
 /// `pledge cache clear` deletes the configured cache directory: refuse a
 /// value that would take the project (or more) with it, e.g. `cache.dir: "."`
 /// or `".."`, or the home directory.
@@ -654,6 +651,9 @@ async fn serve_static(
     Ok(())
 }
 
+/// The error for a side command that is not built into this binary
+/// (ROADMAP goal 25).
+#[cfg(not(feature = "extras"))]
 fn extras_not_built(command: &str) -> anyhow::Error {
     anyhow::anyhow!(
         "`pledge {command}` is not built into this binary: the playground, \

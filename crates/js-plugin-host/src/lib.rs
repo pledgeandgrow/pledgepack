@@ -324,6 +324,44 @@ impl JsPluginHost {
         self.with_guarded_ctx(&self.contexts[realm], f)
     }
 
+    /// Run queued promise jobs until none is left, one throws, or the hook
+    /// deadline passes. Returns `false` on the deadline.
+    ///
+    /// The deadline is checked between jobs, which `Ctx::drain_jobs` cannot
+    /// do: the interrupt handler only ends the job it fires in, so promises
+    /// that keep queueing more promises would outlive the timeout. rquickjs
+    /// has no public single-step call since 0.13, hence the raw one.
+    fn settle_jobs(&self, realm: usize) -> bool {
+        use rquickjs::qjs;
+        self.with_guarded_in(realm, |ctx| {
+            let deadline = self.deadline.load(Ordering::Relaxed);
+            // SAFETY: `ctx` is a live context and `Context::with` holds the
+            // runtime lock for this whole closure, so the runtime pointer is
+            // valid and not used elsewhere. QuickJS sets `job_ctx` to the
+            // (borrowed) context of a failed job, which owns the pending
+            // exception taken and freed here.
+            unsafe {
+                let rt = qjs::JS_GetRuntime(ctx.as_raw().as_ptr());
+                loop {
+                    let mut job_ctx = std::ptr::null_mut();
+                    match qjs::JS_ExecutePendingJob(rt, &mut job_ctx) {
+                        0 => return true,
+                        1 => {}
+                        _ => {
+                            if !job_ctx.is_null() {
+                                qjs::JS_FreeValue(job_ctx, qjs::JS_GetException(job_ctx));
+                            }
+                            return true;
+                        }
+                    }
+                    if self.epoch.elapsed().as_millis() as u64 + 1 >= deadline {
+                        return false;
+                    }
+                }
+            }
+        })
+    }
+
     /// SECURITY-100 goal 35: drop a serialized hook result that exceeds
     /// [`MAX_PLUGIN_OUTPUT_BYTES`] before it is parsed — bounds what a
     /// hostile or buggy plugin can push into host memory in a single call.
@@ -741,20 +779,12 @@ impl JsPluginHost {
                 continue;
             }
             // Settle any promise the hook returned (microtasks only).
-            self.arm_deadline();
-            while matches!(self.runtime.execute_pending_job(), Ok(true)) {
-                if self.deadline.load(Ordering::Relaxed) != 0
-                    && self.epoch.elapsed().as_millis() as u64 + 1
-                        >= self.deadline.load(Ordering::Relaxed)
-                {
-                    failures.push(format!(
-                        "[plugin:{}] {hook_name}: timed out settling promises",
-                        plugin.name
-                    ));
-                    break;
-                }
+            if !self.settle_jobs(index) {
+                failures.push(format!(
+                    "[plugin:{}] {hook_name}: timed out settling promises",
+                    plugin.name
+                ));
             }
-            self.deadline.store(0, Ordering::Relaxed);
 
             let state: Option<String> = self
                 .with_guarded_in(index, |ctx| {
@@ -1344,17 +1374,7 @@ impl JsPluginHost {
         self.with_guarded_in(plugin_idx, |ctx| ctx.eval::<(), _>(js_code.as_str()))
             .map_err(|e| anyhow::anyhow!("{e}"))?;
         // Settle any promise the hook returned (microtasks only).
-        self.arm_deadline();
-        let mut timed_out = false;
-        while matches!(self.runtime.execute_pending_job(), Ok(true)) {
-            if self.epoch.elapsed().as_millis() as u64 + 1 >= self.deadline.load(Ordering::Relaxed)
-            {
-                timed_out = true;
-                break;
-            }
-        }
-        self.deadline.store(0, Ordering::Relaxed);
-        if timed_out {
+        if !self.settle_jobs(plugin_idx) {
             anyhow::bail!("timed out settling the hook's promise");
         }
         let state: Option<String> = self
@@ -2251,6 +2271,28 @@ mod tests {
             assert!(start.elapsed() < std::time::Duration::from_secs(10));
             // The host stays usable after an interrupted hook.
             assert_eq!(global(&host, 0, "1 + 1"), "2");
+        }
+
+        #[test]
+        fn promises_that_keep_multiplying_stop_at_the_deadline() {
+            let dir = tempfile::tempdir().unwrap();
+            let p = dir.path().join("fork.js");
+            std::fs::write(&p, "export default { name: 'fork' };").unwrap();
+            let mut host =
+                JsPluginHost::new().with_hook_timeout(std::time::Duration::from_millis(200));
+            host.load_plugins(&[p.to_string_lossy().to_string()])
+                .unwrap();
+            let start = std::time::Instant::now();
+            // Every job queues two more, so ending one job never ends the chain.
+            host.contexts[0]
+                .with(|ctx| {
+                    ctx.eval::<(), _>(
+                        "globalThis.fork = function () { Promise.resolve().then(fork); Promise.resolve().then(fork); }; fork();",
+                    )
+                })
+                .unwrap();
+            assert!(!host.settle_jobs(0), "must report the deadline");
+            assert!(start.elapsed() < std::time::Duration::from_secs(10));
         }
 
         #[test]

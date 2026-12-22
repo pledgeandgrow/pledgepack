@@ -23,6 +23,9 @@ Development history of the Pledge build system enhancements.
 - **Plugins.** A WASM plugin can emit at most 10,000 files and 256 MiB. JS
   plugin hooks and fields are matched as whole keys, and plugins load in a
   stable order.
+- **QuickJS memory-safety fixes.** `rquickjs` is updated from 0.12 to 0.15,
+  which vendors a quickjs-ng with the use-after-free fixes of
+  RUSTSEC-2026-0709. It only runs JS plugins (feature `js-plugins`).
 - **Resolver.** A package `exports`/`imports` star cannot expand to `..`,
   `.`, `node_modules` or an encoded slash or dot.
 - **Cache.** The local integrity key is created atomically and never
