@@ -521,8 +521,14 @@ fn scan_module_deps(
     );
     // The JSX transform will add a runtime import (`react/jsx-runtime`)
     // that is not in the source.
-    let jsx_runtime =
-        crate::transform::jsx_runtime_import(module.kind, &source_str, None, config, is_production);
+    let jsx_runtime = crate::transform::jsx_runtime_import(
+        module.kind,
+        &module.path.to_string_lossy(),
+        &source_str,
+        None,
+        config,
+        is_production,
+    );
     ScannedDeps {
         specifiers,
         jsx_runtime,
@@ -2264,6 +2270,7 @@ impl BuildEngine {
                     // scan above can't see.
                     deps.extend(crate::transform::jsx_runtime_import(
                         module.kind,
+                        file_path,
                         &source_str,
                         Some(&transform_output.code),
                         &config,
@@ -5872,6 +5879,12 @@ pub fn transform_env_fingerprint(config: &PledgeConfig) -> u64 {
     if let Some(t) = crate::transform::effective_js_target(config) {
         h.update(b"|target:");
         h.update(t.as_bytes());
+    }
+    // tsconfig `jsxImportSource` (`pledgestack/html`) decides every JSX
+    // module's runtime import.
+    if let Some(jsx) = crate::transform::tsconfig_jsx_import_source(config) {
+        h.update(b"|jsx:");
+        h.update(jsx.as_bytes());
     }
     if config.build.strip_legal_comments {
         h.update(b"|legal:none");

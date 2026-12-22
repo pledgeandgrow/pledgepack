@@ -29,6 +29,9 @@ struct RootSettings {
     legacy_decorators: bool,
     /// tsconfig `compilerOptions.emitDecoratorMetadata`.
     emit_decorator_metadata: bool,
+    /// tsconfig `compilerOptions.jsxImportSource` (`pledgestack/html` in a
+    /// `render: 'html'` app).
+    jsx_import_source: Option<String>,
 }
 
 static ROOT_SETTINGS: OnceLock<Mutex<HashMap<PathBuf, RootSettings>>> = OnceLock::new();
@@ -65,6 +68,12 @@ fn load_root_settings(root: &Path) -> RootSettings {
             .get("emitDecoratorMetadata")
             .and_then(|v| v.as_bool())
             .unwrap_or(false);
+        settings.jsx_import_source = opts
+            .get("jsxImportSource")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| is_package_specifier(s))
+            .map(str::to_string);
     }
 
     // Browserslist: reuse the same discovery used for CSS targets.
@@ -303,7 +312,7 @@ pub(super) fn transform_js(
 
     options.jsx.runtime = JsxRuntime::Automatic;
     options.jsx.development = !is_production;
-    options.jsx.import_source = Some(jsx_import_source(config).to_string());
+    options.jsx.import_source = Some(jsx_import_source_for(config, file_path, source));
 
     let semantic_result = oxc::semantic::SemanticBuilder::new()
         .with_check_syntax_error(false)
@@ -664,13 +673,61 @@ fn extract_component_name(code: &str) -> Option<String> {
 /// Detect dynamic import() specifiers from a pre-parsed Oxc AST Program.
 /// This is used by the AstPool and task_transform modules to extract
 /// dynamic imports from cached ASTs without re-parsing.
-/// The package the automatic JSX runtime is imported from.
+/// The framework's JSX runtime package, used when neither the file nor
+/// tsconfig names one.
 pub fn jsx_import_source(config: &PledgeConfig) -> &'static str {
     match config.framework {
         Framework::Solid => "solid-js",
         Framework::Vue => "vue",
         _ => "react",
     }
+}
+
+/// tsconfig's `compilerOptions.jsxImportSource`, if set. Part of the
+/// transform cache keys: changing it changes every JSX module's output.
+pub fn tsconfig_jsx_import_source(config: &PledgeConfig) -> Option<String> {
+    root_settings(&config.root).jsx_import_source
+}
+
+/// The package one file's automatic JSX runtime is imported from, as in
+/// pledgejs's Vite adapter and `pledge dev`: the file's own
+/// `@jsxImportSource` pragma; else the framework default for a sprout
+/// (`*.sprout.tsx`/`.jsx`, which renders with React in the browser); else
+/// tsconfig's `jsxImportSource` (`pledgestack/html` in a `render: 'html'`
+/// app); else the framework default.
+pub fn jsx_import_source_for(config: &PledgeConfig, file: &str, source: &str) -> String {
+    if let Some(pragma) = jsx_import_source_pragma(source) {
+        return pragma.to_string();
+    }
+    let name = file.rsplit(['/', '\\']).next().unwrap_or(file);
+    let is_sprout = name.ends_with(".sprout.tsx") || name.ends_with(".sprout.jsx");
+    match tsconfig_jsx_import_source(config) {
+        Some(from_tsconfig) if !is_sprout => from_tsconfig,
+        _ => jsx_import_source(config).to_string(),
+    }
+}
+
+/// The package named by a `@jsxImportSource <pkg>` pragma comment.
+fn jsx_import_source_pragma(source: &str) -> Option<&str> {
+    let at = source.find("@jsxImportSource")?;
+    let rest = &source[at + "@jsxImportSource".len()..];
+    let pkg = rest
+        .split_whitespace()
+        .next()?
+        .trim_end_matches("*/")
+        .trim_end_matches('*');
+    is_package_specifier(pkg).then_some(pkg)
+}
+
+/// A bare package specifier (`react`, `pledgestack/html`, `@scope/pkg`):
+/// never a path, URL or anything with quotes or spaces.
+fn is_package_specifier(s: &str) -> bool {
+    !s.is_empty()
+        && !s.starts_with(['.', '/'])
+        && !s.contains("..")
+        && !s.contains(':')
+        && s.chars()
+            .all(|c| c.is_ascii_alphanumeric() || "@/-_.".contains(c))
 }
 
 /// The import the JSX transform adds to a module (`react/jsx-runtime`, or
@@ -684,6 +741,7 @@ pub fn jsx_import_source(config: &PledgeConfig) -> &'static str {
 /// contain JSX counts.
 pub fn jsx_runtime_import(
     kind: ModuleKind,
+    path: &str,
     source: &str,
     transformed: Option<&str>,
     config: &PledgeConfig,
@@ -697,7 +755,7 @@ pub fn jsx_runtime_import(
     } else {
         "jsx-dev-runtime"
     };
-    let spec = format!("{}/{file}", jsx_import_source(config));
+    let spec = format!("{}/{file}", jsx_import_source_for(config, path, source));
     match transformed {
         Some(code) if !code.contains(spec.as_str()) => None,
         _ => Some(spec),
@@ -822,5 +880,83 @@ mod tests {
         assert!(!out.code.contains(": string"), "{}", out.code);
         let css = out.extracted_css.expect("extracted css");
         assert!(css.contains("color: red"), "{css}");
+    }
+
+    /// A `render: 'html'` app (tsconfig `jsxImportSource:
+    /// "pledgestack/html"`) compiles its pages for the HTML renderer and its
+    /// sprouts for React, in production builds as in `pledge dev`.
+    #[test]
+    fn jsx_import_source_follows_tsconfig_with_sprouts_on_react() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("tsconfig.json"),
+            r#"{ "compilerOptions": { "jsx": "react-jsx", "jsxImportSource": "pledgestack/html" } }"#,
+        )
+        .unwrap();
+        let config = PledgeConfig {
+            root: dir.path().to_path_buf(),
+            ..PledgeConfig::default()
+        };
+        let page = "export default () => <h1>Hi</h1>;";
+        let for_file = |file: &str, src: &str| super::jsx_import_source_for(&config, file, src);
+        assert_eq!(for_file("/app/app/page.tsx", page), "pledgestack/html");
+        assert_eq!(for_file("/app/app/Share.sprout.tsx", page), "react");
+        assert_eq!(for_file(r"C:\app\app\Share.sprout.jsx", page), "react");
+        // A file's own pragma wins over both.
+        let pragma = "/** @jsxImportSource react */\nexport default () => <b/>;";
+        assert_eq!(for_file("/app/app/page.tsx", pragma), "react");
+
+        let out =
+            super::transform_js(page, ModuleKind::Tsx, "/app/app/page.tsx", true, &config).unwrap();
+        assert!(
+            out.code.contains("pledgestack/html/jsx-runtime"),
+            "{}",
+            out.code
+        );
+        let out = super::transform_js(
+            page,
+            ModuleKind::Tsx,
+            "/app/app/S.sprout.tsx",
+            true,
+            &config,
+        )
+        .unwrap();
+        assert!(out.code.contains("react/jsx-runtime"), "{}", out.code);
+
+        // The dependency scan names the runtime the transform imports.
+        let scan = |file: &str| {
+            super::jsx_runtime_import(ModuleKind::Tsx, file, page, None, &config, true)
+        };
+        assert_eq!(
+            scan("/app/app/page.tsx").as_deref(),
+            Some("pledgestack/html/jsx-runtime")
+        );
+        assert_eq!(
+            scan("/app/app/S.sprout.tsx").as_deref(),
+            Some("react/jsx-runtime")
+        );
+    }
+
+    /// Without tsconfig `jsxImportSource`, and for values that are not a
+    /// package name, the framework default (React) is kept.
+    #[test]
+    fn jsx_import_source_defaults_to_react_and_ignores_unsafe_values() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = PledgeConfig {
+            root: dir.path().to_path_buf(),
+            ..PledgeConfig::default()
+        };
+        assert_eq!(
+            super::jsx_import_source_for(&config, "/a/page.tsx", "<a/>"),
+            "react"
+        );
+        for bad in ["../evil", "./local", "/abs", "https://x.test/y", "a b"] {
+            assert!(!super::is_package_specifier(bad), "{bad}");
+        }
+        let src = "/** @jsxImportSource ../evil */ <a/>";
+        assert_eq!(
+            super::jsx_import_source_for(&config, "/a/page.tsx", src),
+            "react"
+        );
     }
 }

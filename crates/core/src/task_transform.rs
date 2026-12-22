@@ -597,6 +597,7 @@ impl TaskTransformEngine {
                 // above can't see.
                 deps.extend(transform::jsx_runtime_import(
                     kind,
+                    &file_path_clone,
                     &source_clone,
                     Some(&task_output.code),
                     &config_clone,
@@ -697,6 +698,7 @@ impl TaskTransformEngine {
                 // above can't see.
                 deps.extend(transform::jsx_runtime_import(
                     kind,
+                    &file_path_clone,
                     &source_clone,
                     Some(&task_output.code),
                     &config_clone,
@@ -809,6 +811,7 @@ impl TaskTransformEngine {
                 // above can't see.
                 deps.extend(transform::jsx_runtime_import(
                     kind,
+                    &file_path_clone,
                     &source_clone,
                     Some(&task_output.code),
                     &config_clone,
@@ -1421,6 +1424,7 @@ fn config_hash(config: &PledgeConfig) -> u64 {
     config.build.env_inline.hash(&mut hasher);
     config.build.dynamic_import_globs.hash(&mut hasher);
     crate::transform::effective_js_target(config).hash(&mut hasher);
+    crate::transform::tsconfig_jsx_import_source(config).hash(&mut hasher);
 
     if let Some(opt) = &config.optimize {
         opt.minify.hash(&mut hasher);

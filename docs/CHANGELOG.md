@@ -10,6 +10,12 @@ Development history of the Pledge build system enhancements.
 
 ### Fixed
 
+- **Production builds follow tsconfig's `jsxImportSource`.** `pledge dev`
+  and the Vite adapter already did; `pledge build` compiled every file for
+  React, so an app on `render: 'html'` failed in production with "a React
+  element reached the HTML renderer". A file's own `@jsxImportSource`
+  comment still wins, and `*.sprout.tsx` files stay on React. The setting
+  is part of the transform cache key, so changing it never reuses output.
 - **No false "Another build process" error.** On Linux and macOS a build
   that took the output lock just after the same process spawned a child
   could find it busy: the child holds a copy of the lock file's descriptor

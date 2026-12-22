@@ -27,7 +27,9 @@ pub use css::{css_module_js_body, scope_css_module_classes};
 pub use env::generate_env_dts;
 pub use js::detect_dynamic_imports_from_program;
 pub use js::{derived_inputs, effective_js_target, template_import_specifiers};
-pub use js::{jsx_import_source, jsx_runtime_import};
+pub use js::{
+    jsx_import_source, jsx_import_source_for, jsx_runtime_import, tsconfig_jsx_import_source,
+};
 
 /// Output of transforming a single module
 pub struct TransformOutput {
