@@ -1903,39 +1903,84 @@ fn imported_files_run_in_the_order_written() {
     write(
         dir,
         "src/index.ts",
-        "import './setup';\nimport { f } from './mixed';\nconsole.log('RUN end', f);",
+        "import './setup';\nconsole.log('RUN end');",
     );
     write(
         dir,
         "src/setup.ts",
         "import '@/a';\nimport './b';\nimport 'pk/c';\nimport './d';",
     );
-    for n in ["a", "b", "d", "h"] {
+    for n in ["a", "b", "d"] {
         write(
             dir,
             &format!("src/{n}.ts"),
             &format!("console.log('RUN {n}');"),
         );
     }
-    write(
-        dir,
-        "src/mixed.ts",
-        "export { f } from './f';\nexport * from './g';\nimport './h';\nconsole.log('RUN mixed');\nexport { i } from './i';",
-    );
-    for n in ["f", "g", "i"] {
-        write(
-            dir,
-            &format!("src/{n}.ts"),
-            &format!("console.log('RUN {n}');\nexport const {n} = '{n}';"),
-        );
-    }
     let out = build_and_run(dir, "entry");
     let ran: Vec<&str> = out.lines().filter_map(|l| l.strip_prefix("RUN ")).collect();
-    assert_eq!(
-        ran,
-        ["a", "b", "c", "d", "f", "g", "h", "i", "mixed", "end f"],
-        "{out}"
-    );
+    assert_eq!(ran, ["a", "b", "c", "d", "end"], "{out}");
+}
+
+/// A barrel whose second file imports the barrel for a base class: the base
+/// is there when the class is made, whatever else the barrel has.
+#[test]
+fn a_barrel_in_a_cycle_has_the_base_class_in_time() {
+    if !node_available() {
+        skip_e2e!("node not installed; skipping");
+        return;
+    }
+    let named = "export {Base} from './Base.js'; export {A} from './A.js';";
+    let star = "export * from './Base.js'; export * from './A.js';";
+    let barrels = [
+        named.to_string(),
+        format!("export const v=1; {named}"),
+        format!("{named} import './q.js';"),
+        "import {Base} from './Base.js'; export {Base}; export {A} from './A.js'; import './q.js';"
+            .to_string(),
+        star.to_string(),
+        format!("{star} import './q.js';"),
+    ];
+    for (folder, from) in [("src", "./index.js"), ("node_modules/lib", "lib")] {
+        for hoist in [true, false] {
+            for barrel in &barrels {
+                let tmp = tempfile::tempdir().unwrap();
+                let dir = tmp.path();
+                write(
+                    dir,
+                    "pledge.json",
+                    &format!(r#"{{"entry":["src/main.js"],"build":{{"scopeHoist":{hoist}}}}}"#),
+                );
+                write(
+                    dir,
+                    "node_modules/lib/package.json",
+                    r#"{"name":"lib","version":"1.0.0","type":"module","main":"index.js"}"#,
+                );
+                write(
+                    dir,
+                    "src/main.js",
+                    &format!("import {{A}} from '{from}'; console.log('N', new A().n());"),
+                );
+                write(dir, &format!("{folder}/index.js"), barrel);
+                write(
+                    dir,
+                    &format!("{folder}/Base.js"),
+                    "export class Base{n(){return 1}}",
+                );
+                write(
+                    dir,
+                    &format!("{folder}/A.js"),
+                    "import {Base} from './index.js'; export class A extends Base{}",
+                );
+                write(dir, &format!("{folder}/q.js"), "globalThis.q=1;");
+                let out = build_and_run(dir, "entry");
+                assert!(
+                    out.contains("N 1"),
+                    "{folder}, scopeHoist {hoist}: {barrel}\n{out}"
+                );
+            }
+        }
+    }
 }
 
 /// A package linked into `node_modules` from elsewhere brings its own files.

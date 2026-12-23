@@ -1046,44 +1046,8 @@ where
         let nodes = semantic.nodes();
         let mut ref_edits: Vec<Edit> = Vec::new();
         let mut n = 0usize;
-        // An `export … from` runs its module where it is written among the
-        // imports, which all run before the rest of the file.
-        let last_import = program.body.iter().rposition(|s| {
-            matches!(s, Statement::ImportDeclaration(d) if d.import_kind != ImportOrExportKind::Type)
-        });
-        let mut code_before = false;
-        for (at, stmt) in program.body.iter().enumerate() {
+        for stmt in &program.body {
             let Statement::ImportDeclaration(d) = stmt else {
-                let source = match stmt {
-                    Statement::ExportAllDeclaration(d)
-                        if d.export_kind != ImportOrExportKind::Type =>
-                    {
-                        Some(&d.source)
-                    }
-                    Statement::ExportNamedDeclaration(d)
-                        if d.export_kind != ImportOrExportKind::Type =>
-                    {
-                        d.source.as_ref()
-                    }
-                    _ => None,
-                };
-                if let Some(source) = source
-                    && (code_before || last_import.is_some_and(|last| at < last))
-                {
-                    let key = match resolve(&source.value) {
-                        SpecResolution::Module(k) | SpecResolution::External(k) => k,
-                    };
-                    if is_async_key(&key) {
-                        let t = format!("__pp_i{n}");
-                        n += 1;
-                        import_starts.push(format!("var {t}=__pp.reqa({});", js_str(&key)));
-                        import_awaits.push(format!("await {t};"));
-                        awaits_import = true;
-                    } else {
-                        import_starts.push(format!("__pp.req({});", js_str(&key)));
-                    }
-                }
-                code_before |= source.is_none();
                 continue;
             };
             if d.import_kind == ImportOrExportKind::Type {
