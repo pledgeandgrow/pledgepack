@@ -82,7 +82,7 @@ if (!globalThis.crypto) globalThis.crypto = (await import('node:crypto')).webcry
 try { eval(readFileSync(join(dir, '__pp_manifest.js'), 'utf8')); } catch {}
 if (globalThis.__pp && __pp.chunks) {
   for (const k of Object.keys(__pp.chunks)) {
-    __pp.chunks[k] = './' + __pp.chunks[k].split('/').pop();
+    __pp.chunks[k] = [].concat(__pp.chunks[k]).map(u => './' + u.split('/').pop());
   }
 }
 // Load every non-async chunk first (vendor/shared), mirroring the HTML
@@ -1731,4 +1731,180 @@ fn module_relative_files_and_every_kind_of_base() {
         );
         assert!(html.contains("integrity="), "{base}: {html}");
     }
+}
+
+/// Two lazy parts that share a module: each loads on its own. The shared
+/// module used to sit in the first part's chunk only, so opening the second
+/// one first failed with "cannot find module".
+#[test]
+fn lazy_parts_that_share_a_module_load_in_any_order() {
+    if !node_available() {
+        skip_e2e!("node not installed; skipping");
+        return;
+    }
+    for (first, second) in [("a", "b"), ("b", "a")] {
+        for size in [10, 9000] {
+            let tmp = tempfile::tempdir().unwrap();
+            let dir = tmp.path();
+            scaffold(dir);
+            write(
+                dir,
+                "src/shared.ts",
+                &format!(
+                    "import './shared.css'; export const s = 'S';\nexport const pad = '{}';",
+                    "p".repeat(size)
+                ),
+            );
+            write(dir, "src/shared.css", "b { color: red }");
+            for part in ["a", "b"] {
+                write(
+                    dir,
+                    &format!("src/{part}/index.ts"),
+                    &format!(
+                        "import {{ s, pad }} from '../shared'; export default '{part}' + s + (pad.length > 9);"
+                    ),
+                );
+            }
+            write(
+                dir,
+                "src/index.ts",
+                &format!(
+                    "const show = (m: any) => console.log('PART', m.default);\nimport('./{first}').then(async (m) => {{ show(m); show(await import('./{second}')); }});\nif (Math.random() > 2) import('./b');\n"
+                ),
+            );
+            let out = build_and_run(dir, "entry");
+            assert!(out.contains(&format!("PART {first}Strue")), "{out}");
+            assert!(out.contains(&format!("PART {second}Strue")), "{out}");
+        }
+    }
+}
+
+/// Without a config the page's own scripts are the entries, wherever the page
+/// is, and every page of the project is built with its own ones.
+#[test]
+fn html_pages_decide_what_is_built() {
+    if !node_available() {
+        skip_e2e!("node not installed; skipping");
+        return;
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    write(
+        dir,
+        "index.html",
+        "<html><body><script type=\"module\" src=\"/src/app.js\"></script></body></html>",
+    );
+    write(
+        dir,
+        "admin.html",
+        "<html><body><h1>Admin</h1><script type=\"module\" src=\"./src/admin.js\"></script></body></html>",
+    );
+    write(dir, "note.html", "<p>not a page of the app</p>");
+    write(
+        dir,
+        "src/app.js",
+        "import './app.css'; console.log('app runs');",
+    );
+    write(
+        dir,
+        "src/admin.js",
+        "import './admin.css'; console.log('admin runs');",
+    );
+    write(dir, "src/app.css", ".app { color: red }");
+    write(dir, "src/admin.css", ".admin { color: blue }");
+    let out = pledge(dir, &["build"]);
+    assert!(out.status.success(), "{}", text(&out));
+    let page = |name: &str| std::fs::read_to_string(dir.join(".pledge").join(name)).unwrap();
+    let (index, admin) = (page("index.html"), page("admin.html"));
+    assert!(admin.contains("<h1>Admin</h1>") && !index.contains("Admin"));
+    assert!(!dir.join(".pledge/note.html").exists());
+    let local = regex_scripts(&index);
+    let other = regex_scripts(&admin);
+    assert_eq!((local.len(), other.len()), (1, 1), "{index}\n{admin}");
+    assert_ne!(local, other);
+    let read = |f: &str| std::fs::read_to_string(dir.join(".pledge").join(f)).unwrap();
+    assert!(read(&local[0]).contains("app runs"));
+    assert!(read(&other[0]).contains("admin runs"));
+    for html in [&index, &admin] {
+        assert_eq!(html.matches("rel=\"stylesheet\"").count(), 1, "{html}");
+        assert!(
+            html.contains("integrity=") && !html.contains("/src/"),
+            "{html}"
+        );
+    }
+
+    // The page can live in `src/`, next to what it loads.
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    write(
+        dir,
+        "src/index.html",
+        "<html><body><p id=here></p><img src=\"./pic.png\"><script type=\"module\" src=\"./start.ts\"></script></body></html>",
+    );
+    write(dir, "src/pic.png", "pic");
+    write(dir, "src/start.ts", "console.log('from src');");
+    let out = build_and_run(dir, "entry");
+    assert!(out.contains("from src"), "{out}");
+    let html = std::fs::read_to_string(dir.join(".pledge/index.html")).unwrap();
+    assert!(
+        html.contains("id=here") && html.contains("/assets/pic."),
+        "{html}"
+    );
+    assert!(!html.contains("start.ts"), "{html}");
+}
+
+/// The files of a page's module scripts that start with `/entry`.
+fn regex_scripts(html: &str) -> Vec<String> {
+    html.split("src=\"/entry")
+        .skip(1)
+        .map(|rest| format!("entry{}", rest.split('"').next().unwrap()))
+        .collect()
+}
+
+/// `build --watch` writes the output again after a change, and survives an
+/// error. It used to re-check the modules without writing anything.
+#[test]
+fn watch_mode_writes_new_output_and_survives_errors() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    scaffold(dir);
+    write(dir, "src/index.ts", "console.log('version one');");
+    let mut child = Command::new(env!("CARGO_BIN_EXE_pledge"))
+        .current_dir(dir)
+        .args(["build", "--watch"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let mut wait_for = |what: &str| {
+        let deadline = Instant::now() + Duration::from_secs(60);
+        loop {
+            let js: String = std::fs::read_dir(dir.join(".pledge"))
+                .into_iter()
+                .flatten()
+                .flatten()
+                .filter(|e| e.file_name().to_string_lossy().starts_with("entry"))
+                .filter_map(|e| std::fs::read_to_string(e.path()).ok())
+                .collect();
+            if js.contains(what) {
+                return true;
+            }
+            if Instant::now() > deadline || child.try_wait().unwrap().is_some() {
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    };
+    let mut seen = vec![wait_for("version one")];
+    std::thread::sleep(Duration::from_millis(500));
+    write(dir, "src/index.ts", "console.log('version two');");
+    seen.push(wait_for("version two"));
+    write(dir, "src/index.ts", "console.log('broken");
+    std::thread::sleep(Duration::from_millis(1500));
+    write(dir, "src/index.ts", "console.log('version three');");
+    seen.push(wait_for("version three"));
+    let _ = child.kill();
+    let _ = child.wait();
+    assert_eq!(seen, [true, true, true]);
 }

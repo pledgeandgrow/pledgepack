@@ -324,6 +324,127 @@ fn extract_script_srcs(html: &str) -> Vec<String> {
         .collect()
 }
 
+/// An HTML page of the project.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Page {
+    /// The file it is read from.
+    pub file: PathBuf,
+    /// Its name in the output: `index.html`, `admin.html`.
+    pub output: String,
+    /// Its module scripts: as written, and as project-relative paths.
+    pub scripts: Vec<(String, String)>,
+}
+
+/// The pages of a project: the main one first, then every other `*.html` in
+/// the root or `src/` that loads one of the project's modules. The dev server
+/// serves the same ones.
+pub fn pages(config: &crate::config::PledgeConfig) -> Vec<Page> {
+    let main = config.html_page();
+    let mut out: Vec<Page> = main
+        .iter()
+        .map(|file| Page {
+            file: file.clone(),
+            output: "index.html".to_string(),
+            scripts: page_scripts(config, file),
+        })
+        .collect();
+    if config.html_entry.is_some() {
+        return out;
+    }
+    let mut others: Vec<PathBuf> = [config.root.clone(), config.root.join("src")]
+        .iter()
+        .filter_map(|dir| std::fs::read_dir(dir).ok())
+        .flat_map(|dir| dir.flatten().map(|e| e.path()))
+        .filter(|p| p.extension().is_some_and(|e| e == "html") && p.is_file())
+        .collect();
+    others.sort();
+    for file in others {
+        let output = match file.file_name().and_then(|n| n.to_str()) {
+            Some("index.html") | None => continue,
+            Some(name) => name.to_string(),
+        };
+        let scripts = page_scripts(config, &file);
+        if !scripts.is_empty() && out.iter().all(|p| p.output != output) {
+            out.push(Page {
+                file,
+                output,
+                scripts,
+            });
+        }
+    }
+    out
+}
+
+fn page_scripts(
+    config: &crate::config::PledgeConfig,
+    page: &std::path::Path,
+) -> Vec<(String, String)> {
+    let Ok(html) = std::fs::read_to_string(page) else {
+        return Vec::new();
+    };
+    let root = &config.root;
+    let dir = page.parent().unwrap_or(root);
+    module_scripts(&html)
+        .into_iter()
+        .filter_map(|src| {
+            let rel = src.trim_start_matches('/');
+            if crate::asset_emit::public_file(config, &format!("/{rel}")).is_some() {
+                return None;
+            }
+            let places = if src.starts_with('/') {
+                [root.join(rel), dir.join(rel)]
+            } else {
+                [dir.join(rel), root.join(rel)]
+            };
+            let file = places
+                .iter()
+                .map(|p| crate::transform::lexical_normalize(p))
+                .find(|p| p.is_file())?;
+            let rel = file.strip_prefix(root).ok()?;
+            Some((src, crate::normalize_path(rel)))
+        })
+        .collect()
+}
+
+/// Make the module scripts of the project's pages entries of the build.
+/// Without an `entry` in the config they are the only ones.
+pub fn adopt_entries(config: &mut crate::config::PledgeConfig) {
+    let exists =
+        |config: &crate::config::PledgeConfig, entry: &String| config.root.join(entry).is_file();
+    if !config.entry_explicit && !config.entry.iter().any(|e| exists(config, e)) {
+        if let Some(entry) = crate::config::PledgeConfig::default_entry(&config.root) {
+            config.entry = vec![entry];
+        } else if config
+            .resolve_app_dir()
+            .is_some_and(|d| config.root.join(d).is_dir())
+        {
+            // The routes under `app/` are the entry.
+            config.entry.clear();
+        }
+    }
+    let mut scripts: Vec<String> = Vec::new();
+    for (_, script) in pages(config).into_iter().flat_map(|p| p.scripts) {
+        if !scripts.contains(&script) {
+            scripts.push(script);
+        }
+    }
+    if scripts.is_empty() {
+        return;
+    }
+    if !config.entry_explicit {
+        config.entry = scripts;
+        return;
+    }
+    let same = |a: &str, b: &str| {
+        crate::normalize_path_str(a).trim_start_matches("./") == b.trim_start_matches("./")
+    };
+    for script in scripts {
+        if !config.entry.iter().any(|e| same(e, &script)) {
+            config.entry.push(script);
+        }
+    }
+}
+
 /// `src` of the page's own module scripts, in order (no other origins).
 pub fn module_scripts(html: &str) -> Vec<String> {
     extract_script_srcs(html)

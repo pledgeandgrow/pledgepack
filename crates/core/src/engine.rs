@@ -2641,6 +2641,132 @@ impl BuildEngine {
         async_reach
     }
 
+    /// Chunks for the modules only `import()` reaches. A module one lazy part
+    /// needs is in that part's chunk; one that several need is in a chunk
+    /// they share, so opening one part never loads another.
+    pub fn async_chunks(&self, export_demand: Option<ExportDemand>) -> Vec<EmitChunk> {
+        let lazy = self.async_module_set();
+        if lazy.is_empty() {
+            return Vec::new();
+        }
+        let nodes = &self.module_graph.modules;
+        let mut roots: Vec<ModuleId> = nodes
+            .values()
+            .flat_map(|n| n.dynamic_dependencies.iter().copied())
+            .filter(|id| lazy.contains(id))
+            .collect();
+        roots.sort_unstable();
+        roots.dedup();
+        let mut needed_by: std::collections::BTreeMap<ModuleId, Vec<ModuleId>> = Default::default();
+        for &root in &roots {
+            let mut seen = HashSet::from([root]);
+            let mut stack = vec![root];
+            while let Some(id) = stack.pop() {
+                needed_by.entry(id).or_default().push(root);
+                for &dep in nodes.get(&id).map_or(&[][..], |n| &n.dependencies) {
+                    if lazy.contains(&dep) && seen.insert(dep) {
+                        stack.push(dep);
+                    }
+                }
+            }
+        }
+        // Small shared parts travel together: a request each costs more than
+        // the few bytes a page may not need.
+        const SMALL: usize = 4096;
+        let mut groups: std::collections::BTreeMap<Vec<ModuleId>, Vec<ModuleId>> =
+            Default::default();
+        for (id, users) in needed_by {
+            groups.entry(users).or_default().push(id);
+        }
+        let mut names: HashMap<String, usize> = HashMap::new();
+        let mut chunk = |name: String, modules: Vec<ModuleId>| {
+            let n = names.entry(name.clone()).or_default();
+            *n += 1;
+            EmitChunk {
+                id: if *n == 1 {
+                    format!("{name}-async")
+                } else {
+                    format!("{name}-{n}-async")
+                },
+                modules,
+                is_entry: false,
+                is_async: true,
+                stubbed: Vec::new(),
+                export_demand: export_demand.clone(),
+            }
+        };
+        let mut out = Vec::new();
+        let (mut common, mut shared) = (Vec::new(), Vec::new());
+        for (users, members) in groups {
+            if let [root] = users[..] {
+                out.push(chunk(self.chunk_name(root), members));
+                continue;
+            }
+            let size: usize = members
+                .iter()
+                .filter_map(|id| self.modules.get(id))
+                .map(|m| m.source.len())
+                .sum();
+            if size < SMALL {
+                common.extend(members);
+            } else {
+                shared.push(members);
+            }
+        }
+        common.sort_unstable();
+        shared.push(common);
+        for members in shared.into_iter().filter(|m| !m.is_empty()) {
+            out.push(chunk("shared".to_string(), members));
+        }
+        out
+    }
+
+    /// A chunk name for a module: its file name, or its folder's for
+    /// `pages/about/index.tsx`.
+    fn chunk_name(&self, id: ModuleId) -> String {
+        let stem = |p: &Path| p.file_stem().map(|s| s.to_string_lossy().into_owned());
+        let Some(path) = self.modules.get(&id).map(|m| m.path.as_path()) else {
+            return format!("chunk-{id}");
+        };
+        match stem(path) {
+            Some(name) if name == "index" => path.parent().and_then(stem).unwrap_or(name),
+            Some(name) => name,
+            None => format!("chunk-{id}"),
+        }
+    }
+
+    /// The lazy chunks a module of one needs besides its own.
+    fn lazy_chunks_needed(
+        &self,
+        id: ModuleId,
+        chunk_of: &HashMap<ModuleId, usize>,
+        chunks: &[EmitChunk],
+    ) -> Vec<usize> {
+        let own = chunk_of.get(&id).copied();
+        let mut found = std::collections::BTreeSet::new();
+        let mut seen = HashSet::from([id]);
+        let mut stack = vec![id];
+        while let Some(id) = stack.pop() {
+            for &dep in self
+                .module_graph
+                .modules
+                .get(&id)
+                .map_or(&[][..], |n| &n.dependencies)
+            {
+                if seen.insert(dep) {
+                    if let Some(&at) = chunk_of.get(&dep)
+                        && chunks[at].is_async
+                        && Some(at) != own
+                    {
+                        found.insert(at);
+                    }
+                    stack.push(dep);
+                }
+            }
+        }
+        found.into_iter().collect()
+    }
+
     /// Modules ordered by id. `self.modules` is a `HashMap`, so iterating it
     /// directly makes the order of emitted files, CSS `<link>` tags and entry
     /// `<script>` tags differ from run to run (CSS cascade order included).
@@ -3945,6 +4071,8 @@ impl BuildEngine {
         let mut manifest_entries: std::collections::BTreeMap<String, ManifestEntry> =
             std::collections::BTreeMap::new();
         let mut entry_chunks: Vec<(String, String)> = Vec::new();
+        // stylesheet → the entry chunk it belongs to
+        let mut entry_css: HashMap<String, String> = HashMap::new();
 
         // Determine entry modules from config or auto-discovered entries
         let entries: Vec<String> = if !self.auto_entries.is_empty() {
@@ -3971,7 +4099,7 @@ impl BuildEngine {
         }
         let mut res_memo: HashMap<(String, PathBuf), Resolution> = HashMap::new();
         // module key → async chunk file, written to __pp_manifest.js
-        let mut manifest_map: Vec<(String, String)> = Vec::new();
+        let mut manifest_map: Vec<(String, Vec<String>)> = Vec::new();
         // non-entry, non-async chunk files — emitted as <script> tags
         let mut static_chunk_files: Vec<String> = Vec::new();
 
@@ -4078,7 +4206,8 @@ impl BuildEngine {
         }
 
         // Emit each chunk as a single file of `__pp.def`-wrapped modules.
-        for (chunk, rendered) in chunks.iter().zip(rendered_all) {
+        let mut async_files: HashMap<usize, String> = HashMap::new();
+        for (chunk_index, (chunk, rendered)) in chunks.iter().zip(rendered_all).enumerate() {
             let mut chunk_content = rendered.content;
             // Goal 129: repeated rules (a stylesheet `@import`ed by several
             // modules of the chunk) ship once; unused selectors only when
@@ -4161,6 +4290,9 @@ impl BuildEngine {
                 let css_rel = crate::normalize_path_str(&css_filename);
                 std::fs::write(&css_path, &chunk_css)?;
                 css_files.push(css_rel.clone());
+                if chunk.is_entry {
+                    entry_css.insert(css_rel.clone(), chunk.id.clone());
+                }
                 tracing::info!("Emitted chunk CSS: {}", crate::display_path(&css_path));
             }
 
@@ -4169,15 +4301,7 @@ impl BuildEngine {
 
             if is_async {
                 async_chunks.push(chunk_rel.clone());
-                // Every module in an async chunk is reachable via `import()` —
-                // map its runtime key to this file in __pp_manifest.js. Store
-                // the asset URL so `import()` resolves from any page path.
-                let chunk_url = self.config.asset_url(&chunk_rel);
-                for module_id in &chunk.modules {
-                    if let Some(key) = module_keys.get(module_id) {
-                        manifest_map.push((key.clone(), chunk_url.clone()));
-                    }
-                }
+                async_files.insert(chunk_index, self.config.asset_url(&chunk_rel));
             } else {
                 js_files.push(chunk_rel.clone());
                 if !is_entry {
@@ -4273,6 +4397,33 @@ impl BuildEngine {
             tracing::info!("Emitted worker bundle: {}", crate::display_path(&wpath));
         }
 
+        // What each `import()` target loads: its chunk, and the lazy chunks
+        // that hold what it imports. Asset URLs, so they resolve from any page.
+        let mut targets: Vec<ModuleId> = self
+            .module_graph
+            .modules
+            .values()
+            .flat_map(|n| n.dynamic_dependencies.iter().copied())
+            .collect();
+        targets.sort_unstable();
+        targets.dedup();
+        for id in targets {
+            let Some((own, key)) = chunk_of
+                .get(&id)
+                .and_then(|at| async_files.get(at))
+                .zip(module_keys.get(&id))
+            else {
+                continue;
+            };
+            let mut files = vec![own.clone()];
+            files.extend(
+                self.lazy_chunks_needed(id, &chunk_of, chunks)
+                    .iter()
+                    .filter_map(|at| async_files.get(at).cloned()),
+            );
+            manifest_map.push((key.clone(), files));
+        }
+
         // The async-chunk manifest wires `__pp.dyn` module keys to hashed
         // files — written after all chunks so every hash is known.
         let manifest_name = "__pp_manifest.js";
@@ -4324,155 +4475,201 @@ impl BuildEngine {
             }
         }
 
-        // Generate index.html with CSS links and module script tags for entry chunks
-        let css_links: String = css_files
-            .iter()
-            .map(|css| {
-                format!(
-                    r#"    <link rel="stylesheet" href="{}" />"#,
-                    self.config.asset_url(css)
-                )
-            })
-            .chain(font_preloads)
-            .collect::<Vec<_>>()
-            .join("\n");
-
-        // Module preload directives — strategy-based (#52)
-        let module_preloads: String = match self.config.build.preload_strategy.as_str() {
-            "manual" => String::new(),
-            "eager" => {
-                let mut chunks_to_preload: Vec<&String> = Vec::new();
-                for (_, hashed) in &entry_chunks {
-                    chunks_to_preload.push(hashed);
+        // Every page of the project, with the CSS links and module scripts of
+        // its own entries. A project without a page gets a default one.
+        let pages = crate::html::pages(&self.config);
+        let entries_of = |page: &crate::html::Page| -> HashSet<&str> {
+            let paths: HashSet<PathBuf> = page
+                .scripts
+                .iter()
+                .filter_map(|(_, rel)| self.config.root.join(rel).canonicalize().ok())
+                .collect();
+            chunks
+                .iter()
+                .filter(|c| c.is_entry)
+                .filter(|c| {
+                    c.modules
+                        .first()
+                        .and_then(|m| self.modules.get(m))
+                        .and_then(|m| m.path.canonicalize().ok())
+                        .is_some_and(|p| paths.contains(&p))
+                })
+                .map(|c| c.id.as_str())
+                .collect()
+        };
+        let page_entries: Vec<HashSet<&str>> = pages.iter().map(entries_of).collect();
+        let (all_entry_chunks, all_css_files) = (entry_chunks, css_files);
+        for page_index in 0..pages.len().max(1) {
+            let page = pages.get(page_index);
+            // The main page also gets the entries no page names.
+            let on_page = |chunk: &str| match page_index {
+                0 => {
+                    page_entries.first().is_some_and(|own| own.contains(chunk))
+                        || !page_entries.iter().any(|own| own.contains(chunk))
                 }
-                for chunk in &async_chunks {
-                    if !chunks_to_preload.contains(&chunk) {
-                        chunks_to_preload.push(chunk);
+                i => page_entries[i].contains(chunk),
+            };
+            let entry_chunks: Vec<&(String, String)> = all_entry_chunks
+                .iter()
+                .filter(|(id, _)| on_page(id))
+                .collect();
+            let css_files: Vec<&String> = all_css_files
+                .iter()
+                .filter(|css| entry_css.get(*css).is_none_or(|id| on_page(id)))
+                .collect();
+            let css_links: String = css_files
+                .iter()
+                .map(|css| {
+                    format!(
+                        r#"    <link rel="stylesheet" href="{}" />"#,
+                        self.config.asset_url(css)
+                    )
+                })
+                .chain(font_preloads.iter().cloned())
+                .collect::<Vec<_>>()
+                .join("\n");
+
+            // Module preload directives — strategy-based (#52)
+            let module_preloads: String = match self.config.build.preload_strategy.as_str() {
+                "manual" => String::new(),
+                "eager" => {
+                    let mut chunks_to_preload: Vec<&String> = Vec::new();
+                    for (_, hashed) in &entry_chunks {
+                        chunks_to_preload.push(hashed);
+                    }
+                    for chunk in &async_chunks {
+                        if !chunks_to_preload.contains(&chunk) {
+                            chunks_to_preload.push(chunk);
+                        }
+                    }
+                    if self.config.build.module_preload {
+                        chunks_to_preload
+                            .iter()
+                            .map(|chunk| {
+                                format!(
+                                    r#"    <link rel="modulepreload" href="{}" />"#,
+                                    self.config.asset_url(chunk)
+                                )
+                            })
+                            .collect::<Vec<_>>()
+                            .join("\n")
+                    } else {
+                        String::new()
                     }
                 }
-                if self.config.build.module_preload {
-                    chunks_to_preload
-                        .iter()
-                        .map(|chunk| {
-                            format!(
-                                r#"    <link rel="modulepreload" href="{}" />"#,
-                                self.config.asset_url(chunk)
-                            )
-                        })
-                        .collect::<Vec<_>>()
-                        .join("\n")
-                } else {
-                    String::new()
+                _ => {
+                    if self.config.build.module_preload {
+                        entry_chunks
+                            .iter()
+                            .map(|(_, hashed)| {
+                                format!(
+                                    r#"    <link rel="modulepreload" href="{}" />"#,
+                                    self.config.asset_url(hashed)
+                                )
+                            })
+                            .collect::<Vec<_>>()
+                            .join("\n")
+                    } else {
+                        String::new()
+                    }
                 }
+            };
+
+            // Build script tags: the __pp manifest + non-entry static chunks load
+            // before entry chunks so every `__pp.def` a `__pp.req` might hit is
+            // already registered (async chunks load on demand via `__pp.dyn`).
+            let mut script_tags = String::from("    <script src=\"");
+            script_tags.push_str(&self.config.asset_url("__pp_manifest.js"));
+            script_tags.push_str("\"></script>\n");
+            for file in &static_chunk_files {
+                script_tags.push_str(&format!(
+                    "    <script src=\"{}\"></script>\n",
+                    self.config.asset_url(file)
+                ));
             }
-            _ => {
-                if self.config.build.module_preload {
-                    entry_chunks
+            if entry_chunks.is_empty() {
+                if entries.is_empty() {
+                    tracing::warn!(
+                        "No entry points configured — skipping entry script tag generation"
+                    );
+                } else {
+                    let entry = &entries[0];
+                    let entry_js = entry
+                        .replace(".tsx", ".js")
+                        .replace(".ts", ".js")
+                        .replace(".jsx", ".js");
+                    let entry_hashed = manifest_entries
+                        .values()
+                        .find(|m| m.is_entry)
+                        .map(|m| m.file.clone())
+                        .unwrap_or(entry_js);
+                    script_tags.push_str(&format!(
+                        r#"    <script type="module" src="{}"></script>"#,
+                        self.config.asset_url(&entry_hashed)
+                    ));
+                }
+            } else {
+                script_tags.push_str(
+                    &entry_chunks
                         .iter()
                         .map(|(_, hashed)| {
                             format!(
-                                r#"    <link rel="modulepreload" href="{}" />"#,
+                                r#"    <script type="module" src="{}"></script>"#,
                                 self.config.asset_url(hashed)
                             )
                         })
                         .collect::<Vec<_>>()
-                        .join("\n")
+                        .join("\n"),
+                );
+            }
+            let script_tags = script_tags.trim_end().to_string();
+
+            // Use the project's page as template if it exists, otherwise generate default
+            let html = if let Some(page) = page {
+                if let Ok(template) = std::fs::read_to_string(&page.file) {
+                    // Strip the dev-mode entry `<script src="...">` tag(s) — the
+                    // template's index.html references the raw source entry
+                    // (e.g. `src="/src/index.tsx"`, transformed on the fly by
+                    // the dev server) so it can't be left in a production build:
+                    // the built output doesn't serve `/src/*` at all, and even
+                    // if it did, unstripped TSX isn't valid browser JS. Without
+                    // this, the emitted HTML below both this raw-source tag
+                    // (untouched) *and* the new hashed chunk's script tag,
+                    // producing a broken page that 404s trying to load the
+                    // former.
+                    let mut named = entries.clone();
+                    named.extend(page.scripts.iter().map(|(src, _)| src.clone()));
+                    let template = remove_entry_script_tags(&template, &named);
+                    // ROADMAP goal 1: a template without <head>/<body> gets them.
+                    let template = self.place_html_files(&template, &page.file, &assets_to)?;
+                    let mut html = crate::html_doc::normalize_document(&template);
+
+                    if !css_links.is_empty() {
+                        html = crate::html_doc::inject_head_end(&html, &css_links);
+                    }
+                    if !module_preloads.is_empty() {
+                        html = crate::html_doc::inject_head_end(&html, &module_preloads);
+                    }
+                    if !script_tags.is_empty() {
+                        html = crate::html_doc::inject_body_end(&html, &script_tags);
+                    }
+                    html
                 } else {
-                    String::new()
+                    Self::generate_default_html(&css_links, &module_preloads, &script_tags)
                 }
-            }
-        };
-
-        // Build script tags: the __pp manifest + non-entry static chunks load
-        // before entry chunks so every `__pp.def` a `__pp.req` might hit is
-        // already registered (async chunks load on demand via `__pp.dyn`).
-        let mut script_tags = String::from("    <script src=\"");
-        script_tags.push_str(&self.config.asset_url("__pp_manifest.js"));
-        script_tags.push_str("\"></script>\n");
-        for file in &static_chunk_files {
-            script_tags.push_str(&format!(
-                "    <script src=\"{}\"></script>\n",
-                self.config.asset_url(file)
-            ));
-        }
-        if entry_chunks.is_empty() {
-            if entries.is_empty() {
-                tracing::warn!("No entry points configured — skipping entry script tag generation");
-            } else {
-                let entry = &entries[0];
-                let entry_js = entry
-                    .replace(".tsx", ".js")
-                    .replace(".ts", ".js")
-                    .replace(".jsx", ".js");
-                let entry_hashed = manifest_entries
-                    .values()
-                    .find(|m| m.is_entry)
-                    .map(|m| m.file.clone())
-                    .unwrap_or(entry_js);
-                script_tags.push_str(&format!(
-                    r#"    <script type="module" src="{}"></script>"#,
-                    self.config.asset_url(&entry_hashed)
-                ));
-            }
-        } else {
-            script_tags.push_str(
-                &entry_chunks
-                    .iter()
-                    .map(|(_, hashed)| {
-                        format!(
-                            r#"    <script type="module" src="{}"></script>"#,
-                            self.config.asset_url(hashed)
-                        )
-                    })
-                    .collect::<Vec<_>>()
-                    .join("\n"),
-            );
-        }
-        let script_tags = script_tags.trim_end().to_string();
-
-        // Use project's index.html as template if it exists, otherwise generate default
-        let project_html_path = self.config.root.join("index.html");
-        let html = if project_html_path.exists() {
-            if let Ok(template) = std::fs::read_to_string(&project_html_path) {
-                // Strip the dev-mode entry `<script src="...">` tag(s) — the
-                // template's index.html references the raw source entry
-                // (e.g. `src="/src/index.tsx"`, transformed on the fly by
-                // the dev server) so it can't be left in a production build:
-                // the built output doesn't serve `/src/*` at all, and even
-                // if it did, unstripped TSX isn't valid browser JS. Without
-                // this, the emitted HTML below both this raw-source tag
-                // (untouched) *and* the new hashed chunk's script tag,
-                // producing a broken page that 404s trying to load the
-                // former.
-                let template = remove_entry_script_tags(&template, &entries);
-                // ROADMAP goal 1: a template without <head>/<body> gets them.
-                let template = self.place_html_files(&template, &assets_to)?;
-                let mut html = crate::html_doc::normalize_document(&template);
-
-                if !css_links.is_empty() {
-                    html = crate::html_doc::inject_head_end(&html, &css_links);
-                }
-                if !module_preloads.is_empty() {
-                    html = crate::html_doc::inject_head_end(&html, &module_preloads);
-                }
-                if !script_tags.is_empty() {
-                    html = crate::html_doc::inject_body_end(&html, &script_tags);
-                }
-                html
             } else {
                 Self::generate_default_html(&css_links, &module_preloads, &script_tags)
-            }
-        } else {
-            Self::generate_default_html(&css_links, &module_preloads, &script_tags)
-        };
+            };
 
-        let html = match runner {
-            Some(r) => r.transform_index_html(&html, "index.html")?,
-            None => html,
-        };
-        let html_path = out_dir.join("index.html");
-        std::fs::write(&html_path, html)?;
-        info!("Generated: {}", crate::display_path(&html_path));
+            let output = page.map_or("index.html", |p| p.output.as_str());
+            let html = match runner {
+                Some(r) => r.transform_index_html(&html, output)?,
+                None => html,
+            };
+            let html_path = out_dir.join(output);
+            std::fs::write(&html_path, html)?;
+            info!("Generated: {}", crate::display_path(&html_path));
+        }
 
         // Secret scan: emitted output is the last choke point before code
         // reaches a browser. Recognized credential shapes and `.env` values
@@ -4498,14 +4695,15 @@ impl BuildEngine {
     /// Point the files a page names (icons, images, linked stylesheets) at
     /// their copies in the output. `public/` files keep their address, under
     /// the site's base.
-    fn place_html_files(&self, html: &str, assets_to: &Assets) -> Result<String> {
+    fn place_html_files(&self, html: &str, page: &Path, assets_to: &Assets) -> Result<String> {
         let mut out = Vec::new();
         let mut failed: Option<anyhow::Error> = None;
         let root = &self.config.root;
-        let page = root.join("index.html");
+        let dir = page.parent().unwrap_or(root);
+        let page_name = crate::display_path(page.strip_prefix(root).unwrap_or(page));
         let html = crate::html_files::rewrite(html, |what, target| {
             if let crate::html_files::Ref::Style = what {
-                return match self.place_css_urls(target, &page, assets_to, &mut out) {
+                return match self.place_css_urls(target, page, assets_to, &mut out) {
                     Ok(css) => Some(css),
                     Err(e) => {
                         failed.get_or_insert(e);
@@ -4526,7 +4724,11 @@ impl BuildEngine {
                 return (self.config.base_path() != "/")
                     .then(|| self.config.asset_url(target.trim_start_matches('/')));
             }
-            let found = root.join(file.trim_start_matches('/'));
+            let rel = file.trim_start_matches('/');
+            let mut found = if target.starts_with('/') { root } else { dir }.join(rel);
+            if !found.is_file() {
+                found = root.join(rel);
+            }
             if !found.is_file() {
                 // `./logo.png` for `public/logo.png` works at the site root.
                 if crate::asset_emit::public_file(&self.config, file.trim_start_matches("./"))
@@ -4534,7 +4736,7 @@ impl BuildEngine {
                     && file.contains('.')
                     && !file.ends_with('/')
                 {
-                    tracing::warn!("index.html names {target}, which does not exist");
+                    tracing::warn!("{page_name} names {target}, which does not exist");
                 }
                 return None;
             }

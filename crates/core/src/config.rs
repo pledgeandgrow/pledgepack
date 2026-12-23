@@ -193,6 +193,12 @@ pub struct PledgeConfig {
     #[schemars(skip)]
     pub source_maps_explicit: bool,
 
+    /// Set when the config file names `entry`. Without it the page's own
+    /// module scripts are the entries ([`crate::html::adopt_entries`]).
+    #[serde(skip)]
+    #[schemars(skip)]
+    pub entry_explicit: bool,
+
     /// Resolve aliases (e.g., { "@": "./src" })
     #[serde(default)]
     pub resolve_alias: Vec<PathAlias>,
@@ -1418,23 +1424,9 @@ pub struct BudgetConfig {
 
 impl Default for PledgeConfig {
     fn default() -> Self {
-        // Auto-detect entry point based on project structure
-        // Priority: app/entry.tsx → src/app/entry.tsx → src/index.tsx → index.tsx
-        let entry = {
-            let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
-            let candidates = [
-                cwd.join("app").join("entry.tsx"),
-                cwd.join("src").join("app").join("entry.tsx"),
-                cwd.join("src").join("index.tsx"),
-                cwd.join("index.tsx"),
-            ];
-            candidates
-                .iter()
-                .find(|p| p.exists())
-                .and_then(|p| p.strip_prefix(&cwd).ok())
-                .map(crate::normalize_path)
-                .unwrap_or_else(|| "src/index.tsx".to_string())
-        };
+        let entry =
+            Self::default_entry(&std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")))
+                .unwrap_or_else(|| "src/index.tsx".to_string());
         Self {
             entry: vec![entry],
             out_dir: PathBuf::from(".pledge"),
@@ -1455,6 +1447,7 @@ impl Default for PledgeConfig {
             dev_server: DevServerConfig::default(),
             source_maps: true,
             source_maps_explicit: false,
+            entry_explicit: false,
             resolve_alias: vec![],
             resolve: None,
             optimize: None,
@@ -1702,6 +1695,34 @@ impl PledgeConfig {
         Ok(())
     }
 
+    /// The entry of a project that names none, by convention.
+    pub fn default_entry(root: &Path) -> Option<String> {
+        [
+            "app/entry",
+            "src/app/entry",
+            "src/index",
+            "src/main",
+            "index",
+            "main",
+        ]
+        .iter()
+        .flat_map(|stem| ["tsx", "ts", "jsx", "js"].map(|ext| format!("{stem}.{ext}")))
+        .find(|entry| root.join(entry).is_file())
+    }
+
+    /// The project's page: `html_entry`, else `index.html` in the base folder
+    /// (`app/`, `src/app/`, `src/`), else the one in the root.
+    pub fn html_page(&self) -> Option<PathBuf> {
+        if let Some(entry) = &self.html_entry {
+            return Some(self.root.join(entry)).filter(|p| p.is_file());
+        }
+        self.resolve_base_dir()
+            .into_iter()
+            .map(|base| self.root.join(base).join("index.html"))
+            .chain([self.root.join("index.html")])
+            .find(|p| p.is_file())
+    }
+
     /// Resolve the app directory for file-based routing.
     /// If `app_dir` is explicitly set, use that.
     /// Otherwise auto-detect in priority order:
@@ -1866,6 +1887,7 @@ impl PledgeConfig {
                 .iter()
                 .any(|k| v.get(k).is_some())
         });
+        config.entry_explicit = raw.as_ref().is_some_and(|v| v.get("entry").is_some());
         config.apply_security_preset();
         Ok((config, issues))
     }

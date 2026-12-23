@@ -140,8 +140,8 @@ pub const RUNTIME_PRELUDE: &str = concat!(
     "    if(k!==\"default\"&&k!==\"__esModule\"&&!Object.prototype.hasOwnProperty.call(e,k))\n",
     "      (function(k){P.live(e,k,function(){return m[k]})})(k)\n",
     "};\n",
-    "P.dyn=function(id){var f=P.chunks[id];\n",
-    "  return(f?import(f):Promise.resolve()).then(function(){return P.req(id)})\n",
+    "P.dyn=function(id){var f=P.chunks[id]||[];\n",
+    "  return Promise.all([].concat(f).map(function(u){return import(u)})).then(function(){return P.req(id)})\n",
     "};\n",
     "})();\n",
 );
@@ -1808,13 +1808,19 @@ pub fn js_str_pub(s: &str) -> String {
     js_str(s)
 }
 
-/// The manifest file: maps module keys to async chunk files for `__pp.dyn`.
-pub fn manifest_code(map: &[(String, String)]) -> String {
+/// The manifest file: maps `import()` targets to the chunk files `__pp.dyn`
+/// loads for them (one URL, or a list).
+pub fn manifest_code(map: &[(String, Vec<String>)]) -> String {
     let mut s = String::from(
         "// pledgepack async-chunk manifest\nglobalThis.__pp=globalThis.__pp||{m:{},c:{},chunks:{}};\n__pp.chunks=__pp.chunks||{};\n",
     );
-    for (k, v) in map {
-        s.push_str(&format!("__pp.chunks[{}]={};\n", js_str(k), js_str(v)));
+    for (k, files) in map {
+        let files: Vec<String> = files.iter().map(|f| js_str(f)).collect();
+        let v = match &files[..] {
+            [one] => one.clone(),
+            many => format!("[{}]", many.join(",")),
+        };
+        s.push_str(&format!("__pp.chunks[{}]={v};\n", js_str(k)));
     }
     s
 }

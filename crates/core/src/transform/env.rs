@@ -435,7 +435,7 @@ pub(super) type GlobMatch = (String, String, std::path::PathBuf);
 /// Lexically resolve `.` / `..` components without touching the filesystem.
 /// Keeps the root / Windows drive prefix (BUGS-2026-12-17 pledgepack #22:
 /// rebuilding the base from non-empty string parts dropped it).
-pub(super) fn lexical_normalize(p: &Path) -> std::path::PathBuf {
+pub(crate) fn lexical_normalize(p: &Path) -> std::path::PathBuf {
     use std::path::Component;
     let mut out = std::path::PathBuf::new();
     for comp in p.components() {

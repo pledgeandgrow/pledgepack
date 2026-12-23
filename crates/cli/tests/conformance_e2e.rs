@@ -68,7 +68,7 @@ const html = readFileSync(join(dir, 'index.html'), 'utf8');
 try { (0, eval)(readFileSync(join(dir, '__pp_manifest.js'), 'utf8')); } catch {}
 if (globalThis.__pp && __pp.chunks) {
   for (const k of Object.keys(__pp.chunks)) {
-    __pp.chunks[k] = './' + __pp.chunks[k].split('/').pop();
+    __pp.chunks[k] = [].concat(__pp.chunks[k]).map(u => './' + u.split('/').pop());
   }
 }
 const order = [...html.matchAll(/<script[^>]*src="([^"]+)"/g)]

@@ -46,6 +46,7 @@ mod crash;
 mod env_cmds;
 mod json_out;
 mod redact;
+mod watch;
 
 /// The `tsconfig.json` `pledgepack init` writes into a TypeScript project
 /// that has none; only the JSX settings differ per framework.
@@ -1051,6 +1052,10 @@ async fn run(cli: Cli) -> Result<()> {
     // CONTRACT-V3: a v2 policy supplies the entries (possibly none for a
     // zero-JS app); missing entry files are PP-ENT-001, not this message.
     let v2_policy = policy.as_ref().is_some_and(|p| p.is_v2());
+    if !v2_policy {
+        html::adopt_entries(&mut config);
+        tracing::info!("Entry points: {:?}", config.entry);
+    }
     if matches!(cli.command, Commands::Build { .. } | Commands::Dev { .. })
         && !v2_policy
         && let Some(guidance) = config_validate::missing_entry_guidance(&config)
@@ -1223,6 +1228,9 @@ async fn run(cli: Cli) -> Result<()> {
                 let out = out.into_std_path_buf();
                 // A `--out` given on the command line is relative to the cwd.
                 config.out_dir = std::path::absolute(&out).unwrap_or(out);
+            }
+            if watch {
+                return watch::run(&config);
             }
             if no_sourcemap {
                 config.source_maps = false;
@@ -1517,60 +1525,7 @@ async fn run(cli: Cli) -> Result<()> {
                     for chunk in emit_chunks.iter_mut() {
                         chunk.modules.retain(|m| !async_set.contains(m));
                     }
-                    // Group each dynamic root with the async modules only it
-                    // reaches; modules shared between roots land in the first
-                    // root's chunk.
-                    let mut async_chunks: Vec<pledgepack_core::engine::EmitChunk> = Vec::new();
-                    let mut assigned = std::collections::HashSet::new();
-                    let roots: Vec<pledgepack_core::module::ModuleId> = {
-                        let mut r: Vec<_> = engine
-                            .module_graph()
-                            .modules
-                            .values()
-                            .flat_map(|n| n.dynamic_dependencies.iter().copied())
-                            .filter(|id| async_set.contains(id))
-                            .collect();
-                        r.sort_unstable();
-                        r.dedup();
-                        r
-                    };
-                    for root in roots {
-                        // BFS the root's closure over all edges, keeping only
-                        // unassigned async members.
-                        let mut members = Vec::new();
-                        let mut frontier = vec![root];
-                        while let Some(id) = frontier.pop() {
-                            if !async_set.contains(&id) || !assigned.insert(id) {
-                                continue;
-                            }
-                            members.push(id);
-                            if let Some(node) = engine.module_graph().modules.get(&id) {
-                                frontier.extend(
-                                    node.dependencies
-                                        .iter()
-                                        .chain(node.dynamic_dependencies.iter())
-                                        .copied(),
-                                );
-                            }
-                        }
-                        if !members.is_empty() {
-                            members.sort_unstable();
-                            let name = engine
-                                .modules()
-                                .get(&root)
-                                .and_then(|m| m.path.file_stem())
-                                .map(|s| s.to_string_lossy().to_string())
-                                .unwrap_or_else(|| format!("chunk-{root}"));
-                            async_chunks.push(pledgepack_core::engine::EmitChunk {
-                                id: format!("{name}-async"),
-                                modules: members,
-                                is_entry: false,
-                                is_async: true,
-                                stubbed: Vec::new(),
-                                export_demand: Some(export_demand.clone()),
-                            });
-                        }
-                    }
+                    let async_chunks = engine.async_chunks(Some(export_demand.clone()));
                     emit_chunks.extend(async_chunks);
                     emit_chunks.retain(|c| !c.modules.is_empty() || c.is_entry);
                 }
@@ -1589,49 +1544,6 @@ async fn run(cli: Cli) -> Result<()> {
                 let dts = env.generate_dts(&config.env_prefix);
                 let dts_path = config.root.join("pledge-env.d.ts");
                 std::fs::write(&dts_path, &dts)?;
-            }
-
-            // Process HTML entry point if it exists — supports multiple script entries
-            // Convention: auto-detect from app/ → src/app/ → src/ → root
-            let html_path = if let Some(entry) = &config.html_entry {
-                config.root.join(entry)
-            } else {
-                let base = config.resolve_base_dir();
-                match &base {
-                    Some(b) => config.root.join(b).join("index.html"),
-                    None => config.root.join("index.html"),
-                }
-            };
-            if html_path.exists() {
-                let html_entry = html::process_html(&html_path)?;
-                tracing::info!(
-                    "HTML entry: {} scripts, {} stylesheets, {} preloads",
-                    html_entry.scripts.len(),
-                    html_entry.stylesheets.len(),
-                    html_entry.module_preloads.len()
-                );
-
-                // Add HTML script entries to config so the engine processes them
-                for script in &html_entry.scripts {
-                    let script_path = script.trim_start_matches("./").trim_start_matches("/");
-                    // Resolve relative to the HTML file's directory
-                    let resolved =
-                        if script_path.starts_with("http") || script_path.starts_with("//") {
-                            continue; // Skip external URLs
-                        } else {
-                            let base = config.resolve_base_dir().unwrap_or_default();
-
-                            if base.is_empty() {
-                                script_path.to_string()
-                            } else {
-                                format!("{}/{}", base, script_path)
-                            }
-                        };
-                    if !config.entry.contains(&resolved) {
-                        config.entry.push(resolved);
-                    }
-                }
-                tracing::info!("Entry points: {:?}", config.entry);
             }
 
             // File-based routing: scan app/ directory if auto-detected or configured
@@ -1904,60 +1816,77 @@ async fn run(cli: Cli) -> Result<()> {
             {
                 let sec_cfg = &config.security.clone().unwrap_or_default();
                 let out_dir_full = config.root.join(&config.out_dir);
-                let html_path = out_dir_full.join("index.html");
-
-                if sec_cfg.sri && html_path.exists() {
-                    let html = std::fs::read_to_string(&html_path)?;
-                    let html_with_sri = pledgepack_core::security::inject_sri_into_html_based(
-                        &html,
-                        &out_dir_full,
-                        &sec_cfg.sri_algorithm,
-                        &config.base,
-                    );
-                    std::fs::write(&html_path, &html_with_sri)?;
-                    println!("  \x1b[32m✓ SRI\x1b[0m integrity hashes injected into HTML");
-                }
-
-                if (sec_cfg.csp == "auto" || sec_cfg.csp == "strict-dynamic") && html_path.exists()
-                {
-                    let mut html = std::fs::read_to_string(&html_path)?;
-                    // Goal 177: one hashed bootstrap loads the scripts.
-                    if sec_cfg.csp == "strict-dynamic" {
-                        html = pledgepack_core::security::strict_dynamic_bootstrap(&html);
-                        std::fs::write(&html_path, &html)?;
-                    }
-                    // Inline `on*=` handlers can't run under CSP without
-                    // 'unsafe-inline' — strict refuses to ship them, other
-                    // presets warn loudly (SECURITY-100 goal 8).
-                    let handlers = pledgepack_core::security::detect_inline_handlers(&html);
-                    if !handlers.is_empty() {
-                        let strict = config.is_security_strict();
-                        let msg = format!(
-                            "inline event handler(s) in emitted HTML: {}",
-                            handlers.join(", ")
+                let mut sri_done = false;
+                let mut csp_done = false;
+                // `index.html` last: `_headers` holds its policy.
+                let mut pages: Vec<PathBuf> = html::pages(&config)
+                    .iter()
+                    .map(|p| out_dir_full.join(&p.output))
+                    .collect();
+                let index = out_dir_full.join("index.html");
+                pages.retain(|p| *p != index);
+                pages.push(index);
+                for html_path in pages {
+                    if sec_cfg.sri && html_path.exists() {
+                        let html = std::fs::read_to_string(&html_path)?;
+                        let html_with_sri = pledgepack_core::security::inject_sri_into_html_based(
+                            &html,
+                            &out_dir_full,
+                            &sec_cfg.sri_algorithm,
+                            &config.base,
                         );
-                        if strict {
-                            anyhow::bail!(
-                                "Build refused (security preset 'strict'): {msg}. \
+                        std::fs::write(&html_path, &html_with_sri)?;
+                        sri_done = true;
+                    }
+
+                    if (sec_cfg.csp == "auto" || sec_cfg.csp == "strict-dynamic")
+                        && html_path.exists()
+                    {
+                        let mut html = std::fs::read_to_string(&html_path)?;
+                        // Goal 177: one hashed bootstrap loads the scripts.
+                        if sec_cfg.csp == "strict-dynamic" {
+                            html = pledgepack_core::security::strict_dynamic_bootstrap(&html);
+                            std::fs::write(&html_path, &html)?;
+                        }
+                        // Inline `on*=` handlers can't run under CSP without
+                        // 'unsafe-inline' — strict refuses to ship them, other
+                        // presets warn loudly (SECURITY-100 goal 8).
+                        let handlers = pledgepack_core::security::detect_inline_handlers(&html);
+                        if !handlers.is_empty() {
+                            let strict = config.is_security_strict();
+                            let msg = format!(
+                                "inline event handler(s) in emitted HTML: {}",
+                                handlers.join(", ")
+                            );
+                            if strict {
+                                anyhow::bail!(
+                                    "Build refused (security preset 'strict'): {msg}. \
                                  Move handlers into a bundled script — inline \
                                  handlers require 'unsafe-inline' and defeat the CSP."
-                            );
+                                );
+                            }
+                            eprintln!("  \x1b[33m⚠\x1b[0m {}", msg);
                         }
-                        eprintln!("  \x1b[33m⚠\x1b[0m {}", msg);
+                        let csp = pledgepack_core::security::generate_csp_from_build_based(
+                            &html,
+                            &out_dir_full,
+                            sec_cfg,
+                            &config.base,
+                        );
+                        // `_headers` only applies on Netlify-style hosts — also
+                        // embed the policy as a <meta> tag so it works anywhere.
+                        let html_with_csp = pledgepack_core::security::inject_csp_meta(&html, &csp);
+                        if html_with_csp != html {
+                            std::fs::write(&html_path, &html_with_csp)?;
+                        }
+                        tracing::info!("CSP generated: {}", csp);
+                        csp_done = true;
                     }
-                    let csp = pledgepack_core::security::generate_csp_from_build_based(
-                        &html,
-                        &out_dir_full,
-                        sec_cfg,
-                        &config.base,
-                    );
-                    // `_headers` only applies on Netlify-style hosts — also
-                    // embed the policy as a <meta> tag so it works anywhere.
-                    let html_with_csp = pledgepack_core::security::inject_csp_meta(&html, &csp);
-                    if html_with_csp != html {
-                        std::fs::write(&html_path, &html_with_csp)?;
-                    }
-                    tracing::info!("CSP generated: {}", csp);
+                }
+                if sri_done {
+                    println!("  \x1b[32m✓ SRI\x1b[0m integrity hashes injected into HTML");
+                }
+                if csp_done {
                     println!("  \x1b[32m✓ CSP\x1b[0m _headers file + <meta> fallback generated");
                 }
             }
@@ -2092,110 +2021,6 @@ async fn run(cli: Cli) -> Result<()> {
                     "  \x1b[33m⚠\x1b[0m Package {name} is bundled in {} versions: {list}",
                     versions.len()
                 );
-            }
-
-            // Watch mode: monitor files and rebuild on change with debounce
-            if watch {
-                println!("  \x1b[90mWatching for changes... (Ctrl+C to exit)\x1b[0m\n");
-                use notify::{EventKind, RecursiveMode, Watcher, recommended_watcher};
-                use std::collections::HashSet;
-                use std::sync::mpsc::channel;
-                use std::time::{Duration, Instant};
-
-                let (tx, rx) = channel::<notify::Result<notify::Event>>();
-                let mut watcher =
-                    recommended_watcher(move |res: notify::Result<notify::Event>| {
-                        let _ = tx.send(res);
-                    })?;
-
-                watcher.watch(&config.root, RecursiveMode::Recursive)?;
-
-                let debounce_ms = Duration::from_millis(200);
-                let mut last_rebuild: Option<Instant> = None;
-                let mut pending_paths: HashSet<std::path::PathBuf> = HashSet::new();
-
-                loop {
-                    match rx.recv_timeout(Duration::from_millis(100)) {
-                        Ok(Ok(event)) => {
-                            let is_relevant = matches!(
-                                event.kind,
-                                EventKind::Modify(_) | EventKind::Create(_) | EventKind::Remove(_)
-                            );
-                            if !is_relevant {
-                                continue;
-                            }
-
-                            for path in &event.paths {
-                                let path_str = path.to_string_lossy();
-                                if path_str.contains("node_modules")
-                                    || path_str.contains(".pledge")
-                                    || path_str.contains("target")
-                                    || path_str.contains(".git")
-                                {
-                                    continue;
-                                }
-                                let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("");
-                                if !matches!(
-                                    ext,
-                                    "ts" | "tsx"
-                                        | "js"
-                                        | "jsx"
-                                        | "css"
-                                        | "scss"
-                                        | "less"
-                                        | "html"
-                                        | "json"
-                                ) {
-                                    continue;
-                                }
-                                pending_paths.insert(path.clone());
-                            }
-
-                            last_rebuild = Some(Instant::now());
-                        }
-                        Ok(Err(e)) => {
-                            tracing::warn!("Watch error: {}", e);
-                        }
-                        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
-                            if let Some(last) = last_rebuild
-                                && last.elapsed() >= debounce_ms
-                                && !pending_paths.is_empty()
-                            {
-                                let changed: Vec<_> = pending_paths.drain().collect();
-                                let changed_count = changed.len();
-
-                                for path in &changed {
-                                    let rel = pledgepack_core::normalize_path(
-                                        path.strip_prefix(&config.root).unwrap_or(path),
-                                    );
-                                    println!("  \x1b[33mchanged:\x1b[0m {}", rel);
-                                }
-
-                                println!("  \x1b[36mrebuilding...\x1b[0m");
-                                let rebuild_start = std::time::Instant::now();
-
-                                match engine.build().await {
-                                    Ok(_result) => {
-                                        let elapsed = rebuild_start.elapsed();
-                                        println!(
-                                            "  \x1b[32m✓ rebuilt\x1b[0m {} file(s) in {:.0?}\n",
-                                            changed_count, elapsed
-                                        );
-                                    }
-                                    Err(e) => {
-                                        eprintln!("  \x1b[31m✗ rebuild failed:\x1b[0m {}\n", e);
-                                    }
-                                }
-
-                                last_rebuild = None;
-                            }
-                        }
-                        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
-                            println!("  \x1b[33mWatch channel disconnected, exiting...\x1b[0m");
-                            break;
-                        }
-                    }
-                }
             }
         }
 
