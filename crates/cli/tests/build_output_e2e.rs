@@ -839,28 +839,7 @@ fn unicode_and_long_paths_build_identically_everywhere() {
     );
 }
 
-/// A directory link, as pnpm makes them: a junction on Windows (no
-/// privilege needed), a symlink elsewhere.
-fn link_dir(target: &Path, link: &Path) {
-    std::fs::create_dir_all(link.parent().unwrap()).unwrap();
-    #[cfg(windows)]
-    {
-        let s = |p: &Path| {
-            // `cmd` reads `/x` as a switch: backslashes only.
-            let s = p.to_string_lossy().replace('/', "\\");
-            s.strip_prefix(r"\\?\").unwrap_or(&s).to_string()
-        };
-        let o = Command::new("cmd")
-            .args(["/C", "mklink", "/J"])
-            .arg(s(link))
-            .arg(s(target))
-            .output()
-            .unwrap();
-        assert!(o.status.success(), "mklink /J: {}", text(&o));
-    }
-    #[cfg(unix)]
-    std::os::unix::fs::symlink(target, link).unwrap();
-}
+include!("support/barrels.rs");
 
 #[test]
 fn pnpm_duplicate_package_copies_are_bundled_once_and_versions_reported() {
@@ -1980,6 +1959,31 @@ fn a_barrel_in_a_cycle_has_the_base_class_in_time() {
                 );
             }
         }
+    }
+}
+
+/// A file that only passes on the exports of others keeps them when it is
+/// imported through an alias, a `tsconfig.json` path or a linked package.
+#[test]
+fn a_barrel_behind_an_alias_keeps_its_exports() {
+    if !node_available() {
+        skip_e2e!("node not installed; skipping");
+        return;
+    }
+    for hoist in [true, false] {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        write(
+            dir,
+            "pledge.json",
+            &format!(
+                r#"{{"entry":["src/index.ts"],"resolve":{{"alias":{{"@":"./barrels"}}}},"build":{{"scopeHoist":{hoist}}}}}"#
+            ),
+        );
+        let code = barrels(dir);
+        write(dir, "src/index.ts", &format!("{code}console.log(said);\n"));
+        let out = build_and_run(dir, "entry");
+        assert!(out.contains(BARRELS), "scopeHoist {hoist}: {out}");
     }
 }
 

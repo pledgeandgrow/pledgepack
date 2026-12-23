@@ -158,6 +158,61 @@ fn framework_flag_writes_manifest_v2_with_matching_sri() {
     assert!(html.contains("crossorigin=\"anonymous\""), "{html}");
 }
 
+include!("support/barrels.rs");
+
+/// Apps of PledgeStack import through `@/`.
+#[test]
+fn a_barrel_behind_an_alias_keeps_its_exports() {
+    let t = tempfile::tempdir().unwrap();
+    let dir = t.path();
+    app(dir);
+    policy(dir, "");
+    write(
+        dir,
+        "pledge.json",
+        r#"{"entry":["app/entry.client.tsx"],"outDir":"dist","resolve":{"alias":{"@":"./barrels"}}}"#,
+    );
+    let code = barrels(dir);
+    write(
+        dir,
+        "app/entry.client.tsx",
+        &format!("{code}console.log(said);\n"),
+    );
+    let out = pledge(
+        dir,
+        &[
+            "--framework",
+            "pledgestack",
+            "--policy",
+            ".pledge/build-policy.json",
+            "build",
+        ],
+    );
+    assert!(out.status.success(), "{}", text(&out));
+    if Command::new("node").arg("--version").output().is_err() {
+        eprintln!("node not installed; skipping the run");
+        return;
+    }
+    let js: Vec<String> = std::fs::read_dir(dir.join("dist"))
+        .unwrap()
+        .flatten()
+        .map(|f| f.file_name().to_string_lossy().to_string())
+        .filter(|n| n.starts_with("entry") && n.ends_with(".js"))
+        .collect();
+    assert_eq!(js.len(), 1, "{js:?}");
+    write(
+        dir,
+        "run.mjs",
+        &format!("await import('./dist/{}');\n", js[0]),
+    );
+    let o = Command::new("node")
+        .arg("run.mjs")
+        .current_dir(dir)
+        .output()
+        .unwrap();
+    assert!(text(&o).contains(BARRELS), "{}", text(&o));
+}
+
 /// Every chunk has the runtime helpers that the build's chunks call, also
 /// when only an `import()` of a CommonJS file needs one.
 #[test]

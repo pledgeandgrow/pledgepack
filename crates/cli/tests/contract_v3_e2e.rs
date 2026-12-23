@@ -2428,6 +2428,51 @@ fn v3_import_calls_with_a_plain_template_literal_are_lazy() {
     assert!(log.iter().any(|l| l == "tiny 1505"), "{log:?}");
 }
 
+include!("support/barrels.rs");
+
+/// Apps of PledgeStack import through `@/`: in client routes and on the
+/// server.
+#[test]
+fn v3_a_barrel_behind_an_alias_keeps_its_exports() {
+    let t = tempfile::tempdir().unwrap();
+    let dir = t.path();
+    app(dir);
+    write(
+        dir,
+        "pledge.json",
+        r#"{"resolve":{"alias":{"@":"./barrels"}}}"#,
+    );
+    let code = barrels(dir);
+    write(
+        dir,
+        ".pledge/gen/client/routes/orders.tsx",
+        &format!("{code}(globalThis as any).__log.push(said);\n"),
+    );
+    write(
+        dir,
+        "app/api/orders/route.ts",
+        &format!("{code}export function GET() {{ return said; }}\n"),
+    );
+    let out = build(dir);
+    assert!(out.status.success(), "{}", text(&out));
+    let Some(log) = run_orders_route(dir) else {
+        skip_e2e!("node not installed; skipping the run");
+        return;
+    };
+    assert!(log.iter().any(|l| l == BARRELS), "{log:?}");
+    write(
+        dir,
+        "server.mjs",
+        "const m = await import('./.pledge/server/api-api-orders.js');\nconsole.log(m.GET());\n",
+    );
+    let o = Command::new("node")
+        .arg("server.mjs")
+        .current_dir(dir)
+        .output()
+        .unwrap();
+    assert!(text(&o).contains(BARRELS), "{}", text(&o));
+}
+
 /// Bytes of every client `.js` file and their concatenated text.
 fn client_js_bytes(dir: &Path) -> (u64, String) {
     let mut total = 0;

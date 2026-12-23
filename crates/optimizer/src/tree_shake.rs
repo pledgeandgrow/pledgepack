@@ -521,10 +521,12 @@ pub fn analyze_demand(
                     }
                 }
             }
+            // An alias or a linked package names these, so what is read of
+            // them is not known: all of it, also what they pass on from
+            // other files (`export { A } from './A'`).
             for &d in unmatched.get(&src).into_iter().flatten() {
-                if needed.insert(d) {
-                    changed = true;
-                }
+                changed |= needed.insert(d);
+                changed |= all_used.insert(d);
             }
         }
 
