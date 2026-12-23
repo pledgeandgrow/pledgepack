@@ -51,7 +51,7 @@ Server code in a client chunk, an inline script the CSP forbids or a page over i
 </table>
 
 > [!NOTE]
-> This README describes the `main` branch. **0.5.0** is on npm; `main` is slightly ahead of it. See [Status](#status).
+> This README describes the `main` branch. The version on npm can be slightly behind it. See [Status](#status).
 
 ## What it is
 
@@ -266,9 +266,8 @@ The Rust crates aren't published to crates.io (`publish = false`). npm is the on
 
 ## Status
 
-**0.5.0**, the current npm release, implements contract v3 with PledgeStack (`CONTRACT-V3.md`, kept in the parent `pledgestack/` workspace; [docs/CONTRACT.md](docs/CONTRACT.md) is the v2 contract it extends). Contract v3 covers per-route and island entries, a manifest with sizes and preload order, server bundles, and the dev server with live diagnostics.
+**0.6.0** implements contract v3 with PledgeStack (`CONTRACT-V3.md`, kept in the parent `pledgestack/` workspace; [docs/CONTRACT.md](docs/CONTRACT.md) is the v2 contract it extends). Contract v3 covers per-route and island entries, a manifest with sizes and preload order, server bundles, and the dev server with live diagnostics.
 
-- Windows: the 0.5.0 `postinstall` can fail to unpack the binary when it runs under PowerShell 7. The fix is on `main` and ships with the next release; until then, [build from source](#building-from-source).
 - [ROADMAP.md](ROADMAP.md) and [ROADMAP-2.md](ROADMAP-2.md) list the goals. A goal is ticked only when a named test proves it.
 - [docs/STATUS.md](docs/STATUS.md) has generated counts and the known limitations.
 - Output format: production builds are scope-hoisted by default (`build.scopeHoist`). The ES modules of a chunk are folded into as few records as evaluation order allows, exports nothing uses are dropped, and minified builds get short names. Chunks still link through the small `__pp` runtime, which keeps only the helpers a build calls, and CommonJS modules stay as their own records. It is not runtime-free ESM.

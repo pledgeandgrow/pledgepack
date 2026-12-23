@@ -6,6 +6,8 @@ Development history of the Pledge build system enhancements.
 
 ## [Unreleased]
 
+## [0.6.0] - 2026-12-23
+
 ### Security
 
 - **npm install only downloads over HTTPS.** The postinstall refuses any

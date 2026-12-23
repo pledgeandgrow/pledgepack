@@ -22,7 +22,7 @@ in CI when it is stale.
 | Rust source files under `crates/` | 173 |
 | Non-blank Rust lines under `crates/` | 122214 |
 | `#[test]` / `#[tokio::test]` functions | 1444 |
-| Version | 0.5.1 |
+| Version | 0.6.0 |
 <!-- /generated:counts -->
 
 ## Binary size (2026-12-14, Windows x86_64)
