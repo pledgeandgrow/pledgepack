@@ -107,6 +107,7 @@ behaviour; each needs something this repository cannot do on its own.
 | R3-306 | Top-level `this` in a module | [ ] | time after 0.6.0 | none |
 | R3-307 | Every JSON key on `import * as` | [ ] | time after 0.6.0 | none |
 | R3-308 | Pages in folders are built | [ ] | time after 0.6.0 | none |
+| R3-309 | Package styles between the app's own | [ ] | time after 0.6.0 | none |
 
 ### Needs people
 

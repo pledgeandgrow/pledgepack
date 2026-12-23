@@ -368,7 +368,7 @@ TanStack adapter crates no longer exist.
 - **WebSocket proxy**: `ws: true` on proxy config enables bidirectional WS proxying
 - **Source maps**: `sourceMappingURL` comments appended to dev server responses
 - **React Fast Refresh**: with the PledgeStack contract, modules that export only components register with `react-refresh/runtime` (served at `/__pledge_refresh_runtime.js`; boundaries from `crates/core/src/refresh.rs`). Otherwise a `window.__pledge_fast_refresh` hook re-imports the module
-- **Web Workers**: `new Worker(new URL(...))` patterns + `?worker`/`?sharedworker` import suffixes transformed for dev
+- **Web Workers**: `new Worker(new URL(...))` patterns + `?worker`/`?sharedworker` import suffixes transformed for dev. Browsers refuse workers from another origin, so they do not start when `base` is a CDN address
 - **Dynamic imports**: Oxc AST `ImportExpression` visitor for accurate detection
 - **Network URL display**: Local network IP address shown alongside localhost URL via `local-ip-address` crate (e.g., `→ Network: http://192.168.x.x:3000`)
 

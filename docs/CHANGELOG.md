@@ -82,7 +82,8 @@ Development history of the Pledge build system enhancements.
   `import.meta.glob`, `import.meta.hot` and `import.meta.env`.
 - `import.meta.glob` takes lists, `!` exclusions, aliases, `eager`, `import`
   and `query`. `paths` and `baseUrl` in `tsconfig.json` work everywhere.
-- `base` may be a CDN address or `./`.
+- `base` may be a CDN address or `./`. Browsers refuse to start a worker from
+  another origin, so an app with workers needs a `base` on its own origin.
 - A build lists the files it wrote with their gzip sizes, and `analyze --out`
   writes its report to a file.
 - Config files may have comments, constants, template strings and spreads.
@@ -94,6 +95,14 @@ Development history of the Pledge build system enhancements.
   wrong one could win. Now imported files come first, then the file that
   imports them, as in dev and in other bundlers. If you worked around the old
   order, look at your styles once.
+  Styles of packages, and styles that several pages or lazy parts share, are
+  files of their own. A page links its files in the order in which it first
+  needs a stylesheet of each: a reset from a package comes before the app's
+  styles if you import it first. One case is not exact: when imports go back
+  and forth between the app's own styles and those of packages or shared ones,
+  each file has one place, that of its first stylesheet. After "own, package,
+  own" the package's styles come last, and after "package, own, package" the
+  app's do. Importing package styles together, before your own, avoids it.
 - **Files that only import other files count.** A `polyfills.ts`, an
   `index.ts` of re-exports or a file that only imports a stylesheet was
   dropped together with what it imports. Builds can get larger by what was
@@ -110,9 +119,11 @@ Development history of the Pledge build system enhancements.
 - **CSS Modules follow the standard.** Ids, keyframes and every class of a
   compound selector are scoped, `composes` works across files, and the scoped
   names no longer depend on the project's folder. All scoped names change once.
-- A CSS `@import` that is missing or outside the workspace, invalid YAML, a glob that cannot be worked out, a
-  decorator without `experimentalDecorators` and an `accessor` field stop the
-  build with the file and line. They were dropped or shipped broken.
+- A CSS `@import` of a file that does not exist, invalid YAML, a glob that
+  cannot be worked out, a decorator without `experimentalDecorators` and an
+  `accessor` field stop the build with the file and line. They were dropped or
+  shipped broken. A CSS `@import` of a file outside the workspace is left as
+  written, as before, now with a warning.
 - Budgets are compared with the files that are written. A build may cross a
   budget it did not cross before, or the other way round.
 - The terminal shows warnings and errors only, without colour codes in a pipe
@@ -163,14 +174,19 @@ Development history of the Pledge build system enhancements.
 - A module that one file reads with `import`, and with `import()` or
   `import.meta.glob` as well, has all its exports.
 - `(await import('react')).default` works for CommonJS packages, and `import()`
-  waits for a top-level `await`.
+  waits for a top-level `await`, also in a file without `import` or `export`.
 - Sass finds partials and packages. CSS `@import` keeps `layer()`, `supports()`
   and media conditions, also around a remote stylesheet, and one in a comment
   is a comment.
 - `composes` brings along what the composed class composes itself. CSS Modules
   may have a class called `window` or `document` in dev.
 - Files named by the strings of `image-set()`, or with `%20`, are in the output.
-- Workers are found when the site has a `base`.
+- Workers are found when the site has a `base`, and `?worker` imports work in
+  JavaScript files too.
+- `@import` in CSS finds stylesheets through an alias and through the `exports`
+  of a package (first under `style`). A linked package can import its own.
+- `export … from` between imports runs its file in the order written.
+- `import.meta["env"].X` is the same as `import.meta.env.X`.
 - Imported JSON and YAML files keep the order of their keys.
 - `optimize.treeShake`, `splitChunks` and `minify` do what they say.
 - `build --watch` writes the new output and goes on after an error, also with
