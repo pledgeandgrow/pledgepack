@@ -229,7 +229,7 @@ fn lexically_suspicious(raw: &str) -> bool {
 ///
 /// Every served file asks for these, so they are canonicalized once per
 /// (root, `PLEDGE_DEV_FS_ALLOW` value) rather than on every request.
-fn allowed_roots(root: &Path) -> Vec<PathBuf> {
+pub(crate) fn allowed_roots(root: &Path) -> Vec<PathBuf> {
     use std::collections::HashMap;
     use std::ffi::OsString;
     use std::sync::{Mutex, OnceLock};

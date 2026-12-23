@@ -302,6 +302,7 @@ async fn a_workspace_file_is_served_once_it_is_imported_and_secrets_never() {
                 "app/src/main.ts",
                 "import { ui } from '../../ui/index';\nimport env from '../../ui/.env?raw';\nconsole.log(ui, env);\n",
             ),
+            ("package.json", r#"{"workspaces":["app","ui"]}"#),
             ("ui/index.ts", "export const ui: number = 1;"),
             ("ui/other.ts", "export const other = 1;"),
             ("ui/.env", "TOKEN=1"),
@@ -331,6 +332,47 @@ async fn a_workspace_file_is_served_once_it_is_imported_and_secrets_never() {
     );
     let env = ui.replace("index.ts", ".env?import&raw");
     assert_eq!(fetch(port, &env, &[]).await.0, 403);
+    server.abort();
+}
+
+/// A path in a stylesheet or a package does not open the rest of the disk.
+#[tokio::test]
+async fn a_file_outside_the_project_is_not_served_because_something_names_it() {
+    let tmp = tempfile::tempdir().unwrap();
+    let app = tmp.path().join("app");
+    write(
+        tmp.path(),
+        &[
+            (
+                "app/src/main.ts",
+                "import './a.css';\nimport 'kit/kit.css';\nimport t from '../../outside.txt?raw';\nconsole.log(t);\n",
+            ),
+            ("app/src/a.css", "a { background: url(../../outside.txt) }"),
+            (
+                "app/node_modules/kit/kit.css",
+                "b { background: url(../../../outside.txt); color: red }",
+            ),
+            ("app/node_modules/kit/package.json", r#"{"name":"kit"}"#),
+            ("outside.txt", "private"),
+        ],
+    );
+    let (port, server) = start(&app).await;
+    let (_, _, main) = fetch(port, "/src/main.ts", &[]).await;
+    for url in ["/src/a.css", "/node_modules/kit/kit.css"] {
+        let (status, _, _) = fetch(port, url, &[("Sec-Fetch-Dest", "script")]).await;
+        assert_eq!(status, 200, "{url}: {main}");
+    }
+    let outside = tmp.path().canonicalize().unwrap().join("outside.txt");
+    let outside = outside.to_string_lossy().replace('\\', "/");
+    let url = format!(
+        "/@fs/{}",
+        outside.trim_start_matches("//?/").trim_start_matches('/')
+    );
+    for query in ["", "?raw", "?import&raw", "?url"] {
+        let (status, _, body) = fetch(port, &format!("{url}{query}"), &[]).await;
+        assert_eq!(status, 403, "{query}");
+        assert!(!body.contains("private"), "{body}");
+    }
     server.abort();
 }
 

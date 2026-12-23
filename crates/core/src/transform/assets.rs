@@ -1,6 +1,7 @@
 // Asset transforms: JSON, static assets, WASM, shaders
 
 use super::TransformOutput;
+use super::data::Data;
 use crate::config::PledgeConfig;
 use anyhow::Result;
 use std::path::Path;
@@ -10,7 +11,7 @@ use std::path::Path;
 /// In production mode, JSON is minified (compact serialization)
 pub(super) fn transform_json(source: &str, file: &str, root: &Path) -> Result<TransformOutput> {
     let source = source.trim_start_matches('\u{feff}');
-    let value: serde_json::Value = serde_json::from_str(source).map_err(|e| {
+    let value: Data = serde_json::from_str(source).map_err(|e| {
         let message = e.to_string();
         let message = message.split(" at line ").next().unwrap_or_default();
         invalid_data("JSON", message, (e.line(), e.column()), source, file, root)
@@ -44,13 +45,13 @@ pub(super) fn invalid_data(
 /// export for each top-level key that can be one. Other keys (`my-key`, and
 /// reserved words: ajv's json-schema-draft-07.json has a `"default"` key) are
 /// on the default export only.
-pub(crate) fn json_module(value: &serde_json::Value) -> String {
+pub(crate) fn json_module(value: &Data) -> String {
     // `"__proto__":` in an object literal sets the prototype; in data it is a
     // key like any other.
     let own_key = |json: String| json.replace("\"__proto__\":", "[\"__proto__\"]:");
     let mut code = String::new();
-    if let serde_json::Value::Object(map) = value {
-        for (key, val) in map {
+    if let Data::Object(entries) = value {
+        for (key, val) in entries {
             let is_name = key
                 .chars()
                 .all(|c| c.is_alphanumeric() || c == '_' || c == '$')

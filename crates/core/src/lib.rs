@@ -50,6 +50,7 @@ pub mod a11y;
 pub mod advanced;
 pub mod analyzer;
 pub(crate) mod asset_emit;
+pub use asset_emit::is_publishable;
 pub mod asset_pipeline;
 pub mod ast_pool;
 pub mod bench;
@@ -81,6 +82,7 @@ pub mod hoist;
 pub mod html;
 pub mod html_doc;
 pub(crate) mod html_files;
+pub use html_files::decode_percent;
 #[cfg(feature = "i18n")]
 pub mod i18n;
 /// ROADMAP goal 25: i18n is optional; without the feature an enabled i18n

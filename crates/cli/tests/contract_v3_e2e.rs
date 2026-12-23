@@ -2320,6 +2320,53 @@ fn run_orders_route(dir: &Path) -> Option<Vec<String>> {
     Some(serde_json::from_str(String::from_utf8_lossy(&o.stdout).trim()).unwrap())
 }
 
+/// A client route that reads one name statically and another through
+/// `import()`, and one that only imports for the effects, behind a file with
+/// no code of its own.
+#[test]
+fn v3_lazy_exports_and_forwarded_effects_reach_the_browser() {
+    let t = tempfile::tempdir().unwrap();
+    let dir = t.path();
+    app(dir);
+    write(
+        dir,
+        "lib/both.ts",
+        "export const now = 'now';\nexport const later = 'later';\n",
+    );
+    write(
+        dir,
+        "lib/setup.ts",
+        "import './effect';\nimport './effect.css';\n",
+    );
+    write(
+        dir,
+        "lib/effect.ts",
+        "(globalThis as any).__log.push('effect');\n",
+    );
+    write(dir, "lib/effect.css", ".effect { color: red }");
+    write(
+        dir,
+        ".pledge/gen/client/routes/orders.tsx",
+        "import '../../../../lib/setup';\nimport { now } from '../../../../lib/both';\n(globalThis as any).__log.push(now);\nimport('../../../../lib/both').then((m) => (globalThis as any).__log.push(m.later));\n",
+    );
+    let out = build(dir);
+    assert!(out.status.success(), "{}", text(&out));
+    let css: String = std::fs::read_dir(dir.join(".pledge/client"))
+        .unwrap()
+        .flatten()
+        .filter(|e| e.path().extension().is_some_and(|x| x == "css"))
+        .map(|e| std::fs::read_to_string(e.path()).unwrap())
+        .collect();
+    assert!(css.contains(".effect"), "{css}");
+    let Some(log) = run_orders_route(dir) else {
+        skip_e2e!("node not installed; skipping the run");
+        return;
+    };
+    for said in ["effect", "now", "later"] {
+        assert!(log.iter().any(|l| l == said), "{said}: {log:?}");
+    }
+}
+
 /// Bytes of every client `.js` file and their concatenated text.
 fn client_js_bytes(dir: &Path) -> (u64, String) {
     let mut total = 0;

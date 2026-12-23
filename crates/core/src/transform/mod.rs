@@ -14,7 +14,9 @@ mod asset_refs;
 mod assets;
 mod css;
 mod data;
+#[cfg(test)]
 pub(crate) use assets::json_module;
+pub use data::Data;
 mod dynamic_import_vars;
 mod env;
 mod glob;

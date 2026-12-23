@@ -9,9 +9,11 @@
 use crate::config::PledgeConfig;
 use anyhow::Result;
 use oxc::ast::ast::{
-    Argument, CallExpression, Expression, ObjectPropertyKind, Program, PropertyKey,
+    Argument, ArrowFunctionExpression, CallExpression, Expression, ExpressionStatement,
+    ObjectPropertyKind, Program, PropertyKey,
 };
 use oxc::ast_visit::{Visit, walk};
+use oxc::span::GetSpan;
 use std::path::{Path, PathBuf};
 
 pub(super) fn is_used(source: &str) -> bool {
@@ -28,12 +30,31 @@ struct Call {
     query: String,
 }
 
+#[derive(Default)]
 struct Finder {
+    /// Where expression statements start.
+    statements: Vec<usize>,
     /// A call, or what is wrong with it and where.
     found: Vec<Result<Call, (usize, String)>>,
 }
 
 impl<'a> Visit<'a> for Finder {
+    fn visit_expression_statement(&mut self, it: &ExpressionStatement<'a>) {
+        self.statements.push(it.span.start as usize);
+        walk::walk_expression_statement(self, it);
+    }
+
+    fn visit_arrow_function_expression(&mut self, it: &ArrowFunctionExpression<'a>) {
+        walk::walk_arrow_function_expression(self, it);
+        // What `=>` returns is stored as a statement but is none.
+        if it.expression
+            && let Some(body) = it.body.statements.first()
+        {
+            let start = body.span().start as usize;
+            self.statements.retain(|s| *s != start);
+        }
+    }
+
     fn visit_call_expression(&mut self, it: &CallExpression<'a>) {
         if let Expression::StaticMemberExpression(m) = &it.callee
             && m.property.name == "glob"
@@ -139,13 +160,13 @@ pub(super) fn apply(
     file_path: &str,
     config: &PledgeConfig,
 ) -> Result<Option<String>> {
-    let mut finder = Finder { found: Vec::new() };
+    let mut finder = Finder::default();
     finder.visit_program(program);
     if finder.found.is_empty() {
         return Ok(None);
     }
     let mut calls = Vec::new();
-    for call in finder.found {
+    for call in std::mem::take(&mut finder.found) {
         match call {
             Ok(c) => calls.push(c),
             Err((at, message)) => {
@@ -198,11 +219,12 @@ pub(super) fn apply(
         } else {
             format!("{{ {} }}{lines}", entries.join(", "))
         };
-        // `import.meta.glob(…)` may start a statement; `{` there is a block.
-        let map = if source[..call.start].trim_end().ends_with([';', '}', '{']) {
-            format!("({map})")
+        // `{` after `=>` or at the start of a statement is a block, and a `(`
+        // at the start of a line may call what the line before ends with.
+        let map = if finder.statements.contains(&call.start) {
+            format!("0, ({map})")
         } else {
-            map
+            format!("({map})")
         };
         out.replace_range(call.start..call.end, &map);
     }
@@ -250,7 +272,15 @@ fn files(call: &Call, file_path: &str, config: &PledgeConfig) -> Vec<(String, St
         .map(|(key, spec, _)| (key, spec))
         .collect();
     out.sort();
-    if out.is_empty() {
+    // The file is read more than once in a build; say it once.
+    static SAID: std::sync::Mutex<Option<std::collections::HashSet<(String, String)>>> =
+        std::sync::Mutex::new(None);
+    if out.is_empty()
+        && SAID.lock().is_ok_and(|mut said| {
+            said.get_or_insert_default()
+                .insert((file_path.to_string(), call.patterns.join(", ")))
+        })
+    {
         tracing::warn!(
             "{}: import.meta.glob({}) matches no file",
             crate::diagnostics::display_file(file_path, &config.root),
@@ -314,12 +344,12 @@ mod tests {
         )
         .unwrap();
         assert!(
-            out.contains(r#"const x = { "./p/a.ts": () => import("./p/a.ts").then((m) => m.setup), "./p/b.ts""#),
+            out.contains(r#"const x = ({ "./p/a.ts": () => import("./p/a.ts").then((m) => m.setup), "./p/b.ts""#),
             "{out}"
         );
         assert!(!out.contains("b.test"), "{out}");
         assert!(
-            out.contains(r#"const y = { "/src/p/a.ts": __pledge_glob_1_0 }"#),
+            out.contains(r#"const y = ({ "/src/p/a.ts": __pledge_glob_1_0 }"#),
             "{out}"
         );
         assert!(
@@ -332,7 +362,7 @@ mod tests {
             t.path(),
             "f(import.meta.glob('./*.ts'), \"import.meta.glob('./p/*')\")",
         );
-        assert_eq!(own.unwrap(), "f({}, \"import.meta.glob('./p/*')\")");
+        assert_eq!(own.unwrap(), "f(({}), \"import.meta.glob('./p/*')\")");
         let raw = run(
             t.path(),
             "f(import.meta.glob('./p/a.ts', { query: '?raw', import: 'default' }))",
@@ -341,6 +371,24 @@ mod tests {
             raw.unwrap()
                 .contains(r#"import("./p/a.ts?raw").then((m) => m.default)"#)
         );
+    }
+
+    #[test]
+    fn the_map_is_a_value_wherever_the_call_stands() {
+        let t = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(t.path().join("src/p")).unwrap();
+        std::fs::write(t.path().join("src/p/a.ts"), "").unwrap();
+        let arrow = run(t.path(), "const f = () => import.meta.glob('./none/*.ts');").unwrap();
+        assert_eq!(arrow, "const f = () => ({});");
+        // Nothing ends the first line but the line break.
+        let line = run(
+            t.path(),
+            "const a = b\nimport.meta.glob('./p/*.ts', { eager: true })\n",
+        )
+        .unwrap();
+        assert!(line.starts_with("const a = b\n0, ({"), "{line}");
+        let branch = run(t.path(), "if (a) import.meta.glob('./p/*.ts')\nelse b()").unwrap();
+        assert!(branch.starts_with("if (a) 0, ({"), "{branch}");
     }
 
     #[test]

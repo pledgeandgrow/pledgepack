@@ -63,32 +63,33 @@ fn compile(
              set css.precompiledDir."
         );
     }
-    let processed_source = if tw_v4.is_v4 {
-        crate::tailwind_v4::process_tailwind_v4(source, &config.root)
-    } else {
-        let postcss_config = crate::postcss::PostCssConfig::from_file(&config.root);
-        if let Some(ref pc) = postcss_config {
-            // Tailwind's own `@import`s are for its plugin, not for this.
-            let (inlined, _) = crate::postcss::bundle_css_imports(source, file_path, &config.root);
-            crate::postcss::process_css(&inlined, file_path, pc, &config.root, is_production)
-        } else {
-            let (inlined, _) = crate::postcss::bundle_css_imports(source, file_path, &config.root);
-            process_postcss(&inlined, file_path)
-        }
-    };
-
-    if let Some(spec) = crate::postcss::missing_import(&processed_source, file_path) {
-        let at = source.find(&spec).unwrap_or(0);
+    // Tailwind's own `@import`s stay for its plugin.
+    let inlined = crate::postcss::inline_css_imports(source, file_path, &config.root);
+    if let Some(e) = inlined.error {
+        let file = e.file.to_string_lossy();
+        let own = (*file != *file_path).then(|| std::fs::read_to_string(&e.file).ok());
+        let text = own.flatten().unwrap_or_else(|| source.to_string());
+        let at = crate::css_urls::import_rules(&text)
+            .into_iter()
+            .find(|r| r.specifier == e.specifier)
+            .and_then(|r| Some(r.span.start + text[r.span].find(&e.specifier)?));
         return Err(crate::diagnostics::diagnostic_at(
-            &crate::diagnostics::display_file(file_path, &config.root),
-            source,
-            at,
-            spec.len(),
-            format!("Cannot find the stylesheet \"{spec}\""),
+            &crate::diagnostics::display_file(&file, &config.root),
+            &text,
+            at.unwrap_or(0),
+            e.specifier.len(),
+            e.message,
             None,
         )
         .into());
     }
+    let processed_source = if tw_v4.is_v4 {
+        crate::tailwind_v4::process_tailwind_v4(&inlined.css, &config.root)
+    } else if let Some(pc) = crate::postcss::PostCssConfig::from_file(&config.root) {
+        crate::postcss::process_css(&inlined.css, file_path, &pc, &config.root, is_production)
+    } else {
+        process_postcss(&inlined.css, file_path)
+    };
 
     // Resolve browser targets from browserslist (package.json or .browserslistrc),
     // falling back to modern-browser defaults. Targets drive autoprefixing and
@@ -252,7 +253,9 @@ fn finish_scoping(
     let file = std::path::Path::new(file_path);
     let mut exports: Vec<_> = exports.into_iter().collect();
     exports.sort_by(|a, b| a.0.cmp(&b.0));
-    let mut classes = Vec::new();
+    // Name in the file, scoped name, and the names it composes: `true` for
+    // a scoped name of this file.
+    let mut classes: Vec<(String, String, Vec<(bool, String)>)> = Vec::new();
     let mut composed = String::new();
     let mut others: std::collections::HashMap<String, Scoped> = Default::default();
     for (name, export) in exports {
@@ -265,10 +268,11 @@ fn finish_scoping(
             css = css.replace(&export.name, &name);
             continue;
         }
-        let mut names = vec![export.name];
+        let mut names = Vec::new();
         for reference in export.composes {
             match reference {
-                Ref::Local { name } | Ref::Global { name } => names.push(name),
+                Ref::Local { name } => names.push((true, name)),
+                Ref::Global { name } => names.push((false, name)),
                 Ref::Dependency {
                     name: wanted,
                     specifier,
@@ -285,17 +289,44 @@ fn finish_scoping(
                         .iter()
                         .find(|(n, _)| *n == wanted)
                         .map(|(_, scoped)| scoped.clone());
-                    names.push(found.ok_or_else(|| {
+                    let found = found.ok_or_else(|| {
                         anyhow::anyhow!(
                             "{}: `.{name}` composes `{wanted}` from \"{specifier}\", which has no class `{wanted}`",
                             crate::diagnostics::display_file(file_path, &config.root)
                         )
-                    })?);
+                    })?;
+                    names.push((false, found));
                 }
             }
         }
-        classes.push((name, names.join(" ")));
+        classes.push((name, export.name, names));
     }
+    // A class of this file brings along what it composes itself.
+    fn collect(
+        at: usize,
+        classes: &[(String, String, Vec<(bool, String)>)],
+        out: &mut Vec<String>,
+    ) {
+        let (_, scoped, composed) = &classes[at];
+        if out.contains(scoped) {
+            return;
+        }
+        out.push(scoped.clone());
+        for (local, name) in composed {
+            match classes.iter().position(|(_, scoped, _)| scoped == name) {
+                Some(next) if *local => collect(next, classes, out),
+                _ if out.contains(name) => {}
+                _ => out.push(name.clone()),
+            }
+        }
+    }
+    let classes = (0..classes.len())
+        .map(|i| {
+            let mut names = Vec::new();
+            collect(i, &classes, &mut names);
+            (classes[i].0.clone(), names.join(" "))
+        })
+        .collect();
     Ok(Scoped {
         css,
         classes,
@@ -966,6 +997,16 @@ mod css_modules_tests {
                 .unwrap()
                 .to_string()
         };
+        // Through a class of the same file.
+        std::fs::write(
+            config.root.join("deep.module.css"),
+            ".top { composes: mid }\n.mid { composes: low; composes: big from './ui/b.module.css' }\n.low { x: y }",
+        )
+        .unwrap();
+        let (_, deep) = run(&config, "deep.module.css");
+        for name in [&deep["mid"], &deep["low"], &other["big"]] {
+            assert!(deep["top"].contains(name.as_str()), "{deep:?}");
+        }
         assert!(failure("bad.module.css").contains("has no class `nope`"));
         assert!(failure("loop.module.css").contains("circle"));
         // An edit of the composed file must not leave a stale result.

@@ -256,6 +256,21 @@ struct Edge {
     /// CommonJS `module.exports = require(target)`: the source's whole
     /// demand flows to the target (goal 124).
     forward: bool,
+    /// `import()`: runs the target when called, not when the source runs.
+    dynamic: bool,
+}
+
+/// Kinds whose evaluation does something: scripts by what their code says,
+/// stylesheets because they style the page. Data and files only have a
+/// value, and a CSS Module only matters to who reads its names.
+fn may_have_effects(m: &ResolvedModule) -> bool {
+    // The file name only: a Windows path may start with `\\?\`.
+    let name = m.path.file_name().unwrap_or_default().to_string_lossy();
+    match m.kind {
+        ModuleKind::Css | ModuleKind::Sass => !name.contains(".module.") && !name.contains('?'),
+        ModuleKind::Vue | ModuleKind::Svelte | ModuleKind::Astro => true,
+        k => eligible_kind(k),
+    }
 }
 
 /// Full export-demand analysis: which modules must be emitted for real,
@@ -277,6 +292,10 @@ pub struct DemandAnalysis {
     /// `export *`, dynamic `import()`, or any unmatched dep edge), plus
     /// entry modules (whose exports are not tracked at all).
     pub opaque: HashSet<ModuleId>,
+    /// Modules outside `needed` whose own code does nothing and is read by
+    /// nobody, but which import modules that do something: running such a
+    /// module comes down to running these, in this order.
+    pub effects: HashMap<ModuleId, Vec<ModuleId>>,
 }
 
 /// Compute the full export-demand analysis for the reachable graph.
@@ -300,12 +319,18 @@ pub fn analyze_demand(
     // Package-level sideEffects flag, cached per package dir.
     let p = pledgepack_core::profile::phase("demand_free");
     let mut pkg_flag_cache = PkgSideEffects::default();
+    // Modules whose package says that nothing in them has effects, whatever
+    // they import.
+    let mut declared: HashSet<ModuleId> = HashSet::new();
     let free: HashMap<ModuleId, bool> = modules
         .iter()
         .map(|(id, m)| {
             let eligible = eligible_kind(m.kind);
             let pkg_free = package_side_effect_free(&m.path, &mut pkg_flag_cache);
             let ast_free = analyses.get(id).is_some_and(|a| !a.has_side_effects);
+            if eligible && pkg_free == Some(true) {
+                declared.insert(*id);
+            }
             (*id, eligible && pkg_free.unwrap_or(ast_free))
         })
         .collect();
@@ -325,24 +350,96 @@ pub fn analyze_demand(
         let mut covered: HashSet<ModuleId> = HashSet::new();
         if let Some(analysis) = analyses.get(&id) {
             let importer_dir = module.path.parent().unwrap_or(Path::new("."));
+            let edge = |pe: &side_effects::ParsedEdge, target| Edge {
+                target,
+                import_names: pe.import_names.clone(),
+                reexports: pe.reexports.clone(),
+                all: pe.all,
+                forward: pe.forward,
+                dynamic: pe.dynamic,
+            };
+            // Unmatched specifiers (aliases, externals) don't constrain the
+            // dep they mean, which stays covered by `unmatched`…
+            let mut unknown = Vec::new();
             for pe in &analysis.edges {
-                if let Some(target) = match_dep(&pe.specifier, importer_dir, &deps, &dep_paths) {
-                    covered.insert(target);
+                match match_dep(&pe.specifier, importer_dir, &deps, &dep_paths) {
+                    Some(target) => {
+                        covered.insert(target);
+                        edges.push(edge(pe, target));
+                    }
+                    None => unknown.push(pe),
+                }
+            }
+            // …unless another import of the file names the same one: any of
+            // them may be what an alias or `import.meta.glob` stands for.
+            let own = |d: &&ModuleId| {
+                dep_paths
+                    .get(d)
+                    .is_some_and(|p| !p.contains("/node_modules/"))
+            };
+            let mut named: Vec<ModuleId> = covered.iter().filter(own).copied().collect();
+            named.sort_unstable();
+            for &target in &named {
+                edges.extend(unknown.iter().map(|pe| edge(pe, target)));
+                if analysis.loads_unnamed {
                     edges.push(Edge {
                         target,
-                        import_names: pe.import_names.clone(),
-                        reexports: pe.reexports.clone(),
-                        all: pe.all,
-                        forward: pe.forward,
+                        import_names: Vec::new(),
+                        reexports: Vec::new(),
+                        all: true,
+                        forward: false,
+                        dynamic: true,
                     });
                 }
-                // Unmatched specifiers (aliases, externals) simply don't
-                // constrain any dep — the dep stays covered by `unmatched`.
             }
         }
         let rest: Vec<ModuleId> = deps.into_iter().filter(|d| !covered.contains(d)).collect();
         edges_of.insert(id, edges);
         unmatched.insert(id, rest);
+    }
+
+    // What each module runs by importing it, in order. The JSX runtime only
+    // provides functions, and an `import()` runs nothing by itself.
+    let mut runs: HashMap<ModuleId, Vec<ModuleId>> = HashMap::new();
+    for (&id, edges) in &edges_of {
+        if declared.contains(&id) || !free.get(&id).copied().unwrap_or(false) {
+            continue;
+        }
+        let imported = edges.iter().filter(|e| !e.dynamic).map(|e| e.target);
+        let rest = unmatched[&id].iter().copied().filter(|d| {
+            let path = dep_paths.get(d).map_or("", String::as_str);
+            !path.contains("/jsx-runtime") && !path.contains("/jsx-dev-runtime")
+        });
+        let mut list: Vec<ModuleId> = Vec::new();
+        for d in imported.chain(rest) {
+            if !list.contains(&d) {
+                list.push(d);
+            }
+        }
+        runs.insert(id, list);
+    }
+    // Modules that do something when they run, or import one that does.
+    let mut importers: HashMap<ModuleId, Vec<ModuleId>> = HashMap::new();
+    for (&id, list) in &runs {
+        for &d in list {
+            importers.entry(d).or_default().push(id);
+        }
+    }
+    let mut queue: Vec<ModuleId> = modules
+        .iter()
+        .filter(|(id, m)| !free.get(id).copied().unwrap_or(false) && may_have_effects(m))
+        .map(|(id, _)| *id)
+        .collect();
+    let mut active: HashSet<ModuleId> = queue.iter().copied().collect();
+    while let Some(id) = queue.pop() {
+        for &importer in importers.get(&id).into_iter().flatten() {
+            if active.insert(importer) {
+                queue.push(importer);
+            }
+        }
+    }
+    for list in runs.values_mut() {
+        list.retain(|d| active.contains(d));
     }
 
     drop(p);
@@ -352,6 +449,7 @@ pub fn analyze_demand(
     let mut needed: HashSet<ModuleId> = entry_modules.iter().copied().collect();
     let mut used: HashMap<ModuleId, HashSet<String>> = HashMap::new();
     let mut all_used: HashSet<ModuleId> = HashSet::new();
+    let mut effects: HashSet<ModuleId> = HashSet::new();
 
     loop {
         let mut changed = false;
@@ -407,6 +505,21 @@ pub fn analyze_demand(
                 if keeps && needed.insert(e.target) {
                     changed = true;
                 }
+                // Nobody reads it, but importing it runs what it imports.
+                if !keeps && active.contains(&e.target) {
+                    let mut stack = vec![e.target];
+                    while let Some(id) = stack.pop() {
+                        if needed.contains(&id) {
+                            continue;
+                        }
+                        if !free.get(&id).copied().unwrap_or(false) {
+                            changed |= needed.insert(id);
+                        } else if effects.insert(id) {
+                            changed = true;
+                            stack.extend(runs.get(&id).into_iter().flatten());
+                        }
+                    }
+                }
             }
             for &d in unmatched.get(&src).into_iter().flatten() {
                 if needed.insert(d) {
@@ -451,11 +564,17 @@ pub fn analyze_demand(
     // Only needed modules' export sets are meaningful to callers.
     used.retain(|id, _| needed.contains(id));
     opaque.retain(|id| needed.contains(id));
+    let effects = effects
+        .into_iter()
+        .filter(|id| !needed.contains(id))
+        .map(|id| (id, runs.remove(&id).unwrap_or_default()))
+        .collect();
 
     DemandAnalysis {
         needed,
         used_exports: used,
         opaque,
+        effects,
     }
 }
 
@@ -725,6 +844,52 @@ mod tests {
         )
         .needed;
         assert!(needed.contains(&1), "side-effectful dep must survive");
+    }
+
+    #[test]
+    fn import_calls_and_globs_ask_for_whole_modules() {
+        for load in [
+            "import('./m').then((m) => m.other);",
+            "import(`./m`);",
+            "import('@/m');",
+            "import.meta.glob('./*.js');",
+            "import('./' + x);",
+        ] {
+            let entry = format!("import {{ n }} from './m';\nuse(n);\n{load}");
+            let (graph, modules) = fixture(&[
+                ("/p/entry.js", &entry, &[1]),
+                ("/p/m.js", "export const n = 1, other = 2;", &[]),
+            ]);
+            let demand = analyze_demand(
+                &[0],
+                &reachable_all(&modules),
+                &modules,
+                &analyses(&modules),
+                &graph,
+            );
+            assert!(demand.opaque.contains(&1), "{load}");
+        }
+    }
+
+    #[test]
+    fn a_pure_module_with_effectful_imports_becomes_a_list_of_them() {
+        let (graph, modules) = fixture(&[
+            ("/p/entry.js", "import './all';\nimport './none';", &[1, 4]),
+            ("/p/all.js", "import './a';\nexport * from './b';", &[2, 3]),
+            ("/p/a.js", "globalThis.a = 1;", &[]),
+            ("/p/b.js", "export const b = 1;", &[]),
+            ("/p/none.js", "import './b';", &[3]),
+        ]);
+        let demand = analyze_demand(
+            &[0],
+            &reachable_all(&modules),
+            &modules,
+            &analyses(&modules),
+            &graph,
+        );
+        assert_eq!(demand.effects.get(&1), Some(&vec![2]));
+        assert!(demand.needed.contains(&2) && !demand.needed.contains(&1));
+        assert!(!demand.needed.contains(&4) && !demand.effects.contains_key(&4));
     }
 
     #[test]

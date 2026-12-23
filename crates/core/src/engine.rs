@@ -86,7 +86,7 @@ fn trim_runtime<'a>(chunks: impl Iterator<Item = &'a mut String>) {
 ///    stub; assets, CSS Modules and `import.meta.glob` compile differently
 ///    (ROADMAP-3).
 /// 13: `define` and environment values go into the syntax tree.
-pub(crate) const TRANSFORM_REVISION: u32 = 13;
+pub(crate) const TRANSFORM_REVISION: u32 = 14;
 
 /// Maximum number of modules the engine will hold before bailing.
 /// Protects against unbounded memory growth on pathological builds.
@@ -249,9 +249,16 @@ pub struct ExportDemand {
     pub used: HashMap<ModuleId, HashSet<String>>,
     /// Modules whose full export surface must be preserved.
     pub opaque: HashSet<ModuleId>,
+    /// Stubbed modules that still run what they import, in order.
+    pub effects: HashMap<ModuleId, Vec<ModuleId>>,
 }
 
 impl ExportDemand {
+    /// Whether the stub `module` runs other modules.
+    fn has_effects(&self, module: ModuleId) -> bool {
+        self.effects.get(&module).is_some_and(|l| !l.is_empty())
+    }
+
     /// The export names `module` must keep, or `None` when pruning is
     /// unsafe for it (opaque / no demand data).
     pub fn keep_set(&self, module: ModuleId) -> Option<HashSet<String>> {
@@ -391,6 +398,8 @@ pub struct BuildEngine {
     /// Module keys whose evaluation is asynchronous (goal 157), computed
     /// once per build on first emit; `None` until then.
     async_keys: Mutex<Option<Arc<HashSet<String>>>>,
+    /// Which modules that an `import()` loads are CommonJS.
+    common_js: Mutex<HashMap<ModuleId, bool>>,
     /// Directory → is it under a `"type": "module"` package (goal 156).
     esm_dirs: Mutex<HashMap<PathBuf, bool>>,
     /// Goal 127: package-file dedupe — resolved path → the path every
@@ -832,6 +841,7 @@ impl BuildEngine {
             plugin_transform_cache: HashMap::new(),
             post_transformed: HashSet::new(),
             async_keys: Mutex::new(None),
+            common_js: Default::default(),
             esm_dirs: Mutex::new(HashMap::new()),
             pkg_dedupe: Mutex::new(PackageDedupe::default()),
             plugin_source_maps: HashMap::new(),
@@ -886,6 +896,10 @@ impl BuildEngine {
     /// is `async` is API compatibility; nothing in the pipeline awaits.
     pub fn build_with_hooks(&mut self, hooks: Option<&dyn PluginHooks>) -> Result<BuildResult> {
         *self.async_keys.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        self.common_js
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
         self.esm_dirs
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -1556,9 +1570,8 @@ impl BuildEngine {
                 // `import.meta.glob` writes imports the source does not show.
                 let expands = std::str::from_utf8(&module.source)
                     .is_ok_and(|s| s.contains("import.meta.glob") || s.contains("import.meta.url"));
-                let also_static: HashSet<String> = if cached.dynamic_imports.is_empty() && !expands
-                {
-                    HashSet::new()
+                let also_static: Vec<String> = if cached.dynamic_imports.is_empty() && !expands {
+                    Vec::new()
                 } else {
                     crate::import_scan::scan(
                         &cached.code,
@@ -3249,6 +3262,13 @@ impl BuildEngine {
             /// Targets of pinned specifiers.
             pinned: HashSet<ModuleId>,
         }
+        let demand = chunk.export_demand.as_ref();
+        let empty_stubs: HashSet<ModuleId> = chunk
+            .stubbed
+            .iter()
+            .copied()
+            .filter(|id| !demand.is_some_and(|d| d.has_effects(*id)))
+            .collect();
         let mut inert: HashSet<ModuleId> = HashSet::new();
         let mut cands: HashMap<ModuleId, Cand> = HashMap::new();
         for &id in &chunk.modules {
@@ -3497,7 +3517,7 @@ impl BuildEngine {
                             // A tree-shaken stub is an empty record: running
                             // it later than ESM would cannot be observed.
                             let fresh = !reqs.contains(&t)
-                                && !matches!(t, Ok(i) if inert.contains(i) || chunk.stubbed.contains(i));
+                                && !matches!(t, Ok(i) if inert.contains(i) || empty_stubs.contains(i));
                             if first_body.is_some() && fresh {
                                 bad = true;
                                 break;
@@ -3531,8 +3551,7 @@ impl BuildEngine {
         }
         // Tree-shaken stubs of this chunk, by key: side-effect free with no
         // export anyone reads, so unread imports of them can go.
-        let pure: HashSet<String> = chunk
-            .stubbed
+        let pure: HashSet<String> = empty_stubs
             .iter()
             .filter_map(|id| module_keys.get(id).cloned())
             .collect();
@@ -3720,6 +3739,17 @@ impl BuildEngine {
         k
     }
 
+    /// Whether a module that an `import()` loads is CommonJS.
+    fn is_common_js(&self, id: ModuleId) -> bool {
+        let mut known = self.common_js.lock().unwrap_or_else(|e| e.into_inner());
+        *known.entry(id).or_insert_with(|| {
+            self.modules
+                .get(&id)
+                .and_then(|m| self.cached_for(m))
+                .is_some_and(|c| !c.is_css && !crate::bundle::has_module_syntax(&c.code))
+        })
+    }
+
     /// Goal 156: is `path` ESM in Node's sense (`.mjs`/`.mts`, or under the
     /// nearest `package.json` with `"type": "module"`)? `.cjs`/`.cts` never.
     fn node_esm(&self, path: &Path) -> bool {
@@ -3771,6 +3801,7 @@ impl BuildEngine {
         extra_roots: &HashSet<ModuleId>,
     ) -> Result<RenderedChunk> {
         let async_keys = self.async_module_keys(module_keys, res_memo, runner);
+        let common_js = |key: &str| id_by_key.get(key).is_some_and(|id| self.is_common_js(*id));
         let hoist = if self.config.build.scope_hoist {
             self.plan_hoisting(
                 chunk,
@@ -3785,7 +3816,8 @@ impl BuildEngine {
             HoistPlan::default()
         };
         let mut chunk_content = String::from(prelude);
-        let mut chunk_css = String::new();
+        // The CSS of each module of the chunk; put in order below.
+        let mut styles: Vec<(ModuleId, String)> = Vec::new();
         let mut assets: Vec<String> = Vec::new();
         // (0-based line in the chunk where the module starts, module map)
         let mut map_sections: Vec<(usize, String)> = Vec::new();
@@ -3844,13 +3876,10 @@ impl BuildEngine {
                         String::new(),
                     ),
                 };
-                chunk_css.push_str(&self.place_css_urls(
-                    &css,
-                    &module.path,
-                    assets_to,
-                    &mut assets,
-                )?);
-                chunk_css.push('\n');
+                styles.push((
+                    module_id,
+                    self.place_css_urls(&css, &module.path, assets_to, &mut assets)?,
+                ));
                 // Register a module so a lowered `import "./x.css"`
                 // (now `__pp.req("key")`) resolves instead of throwing.
                 let wrapped = crate::bundle::wrap_module(&module_key, &body, false);
@@ -3927,6 +3956,7 @@ impl BuildEngine {
                 let lower_opts = crate::bundle::LowerOptions {
                     node_interop: self.node_esm(&module.path),
                     async_keys: Some(&async_keys),
+                    common_js: Some(&common_js),
                     meta_env: Some(&meta_env),
                 };
                 if !folded {
@@ -3975,13 +4005,10 @@ impl BuildEngine {
                 }
                 // Extract CSS from JS modules
                 if let Some(ref extracted_css) = cached.extracted_css {
-                    chunk_css.push_str(&self.place_css_urls(
-                        extracted_css,
-                        &module.path,
-                        assets_to,
-                        &mut assets,
-                    )?);
-                    chunk_css.push('\n');
+                    styles.push((
+                        module_id,
+                        self.place_css_urls(extracted_css, &module.path, assets_to, &mut assets)?,
+                    ));
                 }
             }
         }
@@ -3996,11 +4023,40 @@ impl BuildEngine {
         // Tree-shaken modules: register empty factories so importers'
         // `__pp.req` calls resolve to `{}` instead of throwing. Stubs are
         // only emitted for modules proven side-effect-free, so skipping
-        // the real body is unobservable.
+        // the real body is unobservable, except for what it imports.
+        let effects = chunk.export_demand.as_ref().map(|d| &d.effects);
         for &stub_id in &chunk.stubbed {
-            if let Some(key) = module_keys.get(&stub_id) {
+            let Some(key) = module_keys.get(&stub_id) else {
+                continue;
+            };
+            let runs: String = effects
+                .and_then(|e| e.get(&stub_id))
+                .into_iter()
+                .flatten()
+                .filter_map(|id| module_keys.get(id))
+                .map(|k| format!("import {};\n", crate::bundle::js_str_pub(k)))
+                .collect();
+            if runs.is_empty() {
                 chunk_content.push_str(&crate::bundle::wrap_module(key, "", false));
+                continue;
             }
+            let lowered = crate::bundle::lower_module_with(
+                &runs,
+                &mut |k: &str| crate::bundle::SpecResolution::Module(k.to_string()),
+                &mut |_: &str, _: &crate::bundle::SpecResolution| true,
+                None,
+                &crate::bundle::LowerOptions {
+                    node_interop: false,
+                    async_keys: Some(&async_keys),
+                    common_js: Some(&common_js),
+                    meta_env: None,
+                },
+            );
+            chunk_content.push_str(&crate::bundle::wrap_module(
+                key,
+                &lowered.body,
+                lowered.has_top_level_await,
+            ));
         }
 
         // Entry chunks bootstrap their entry modules once everything is
@@ -4014,6 +4070,19 @@ impl BuildEngine {
                         .push_str(&format!("__pp.req({});\n", crate::bundle::js_str_pub(key)));
                 }
             }
+        }
+
+        // Of two rules that match alike the later one wins, so stylesheets
+        // follow each other as their imports run, however the chunk's modules
+        // were collected.
+        if styles.len() > 1 {
+            let order = self.module_graph.evaluation_order(&self.entry_ids());
+            styles.sort_by_key(|(id, _)| (order.get(id).copied().unwrap_or(usize::MAX), *id));
+        }
+        let mut chunk_css = String::new();
+        for (_, css) in &styles {
+            chunk_css.push_str(css);
+            chunk_css.push('\n');
         }
 
         Ok(RenderedChunk {
@@ -4511,6 +4580,16 @@ impl BuildEngine {
         // Every page of the project, with the CSS links and module scripts of
         // its own entries. A project without a page gets a default one.
         let pages = crate::html::pages(&self.config);
+        if self.config.html_entry.is_none() {
+            for page in crate::html::unbuilt_pages(&self.config) {
+                let name = page.trim_end_matches(".html").trim_end_matches("/index");
+                tracing::warn!(
+                    "{page} is not in the build: only the pages next to index.html and in src/ \
+                     are. Move it to {}.html to include it.",
+                    name.rsplit('/').next().unwrap_or(name)
+                );
+            }
+        }
         let entries_of = |page: &crate::html::Page| -> HashSet<&str> {
             let paths: HashSet<PathBuf> = page
                 .scripts

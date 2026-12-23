@@ -1628,6 +1628,7 @@ async fn run(cli: Cli) -> Result<()> {
             let export_demand = pledgepack_core::engine::ExportDemand {
                 used: optimizer.used_exports().clone(),
                 opaque: optimizer.export_opaque().clone(),
+                effects: optimizer.stub_effects().clone(),
             };
             let mut emit_chunks: Vec<pledgepack_core::engine::EmitChunk> = chunks
                 .iter()

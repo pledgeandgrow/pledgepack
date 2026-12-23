@@ -10,7 +10,7 @@
 
 use oxc::allocator::Allocator;
 use oxc::ast::ast::*;
-use oxc::ast_visit::Visit;
+use oxc::ast_visit::{Visit, walk};
 use oxc::parser::{Parser, ParserReturn};
 use oxc::span::SourceType;
 
@@ -329,6 +329,9 @@ pub struct ParsedEdge {
     /// nothing else (the React entry pattern, ROADMAP-2 goal 124): every
     /// name demanded of this module is demanded of the target.
     pub forward: bool,
+    /// `import("x")`: the target is loaded when the call runs, and whoever
+    /// gets the module may read any export of it.
+    pub dynamic: bool,
 }
 
 /// `module.exports = require("<lit>")` → the literal.
@@ -406,8 +409,62 @@ pub fn forwarding_targets(program: &Program) -> Option<Vec<String>> {
 pub struct ModuleAnalysis {
     /// Top-level side effects (see [`has_side_effects_ast`]).
     pub has_side_effects: bool,
-    /// Static `import` / `export … from` statements in source order.
+    /// Static `import` / `export … from` statements in source order, then
+    /// the `import()` and mixed-in `require()` calls (whole modules).
     pub edges: Vec<ParsedEdge>,
+    /// The module loads files its imports do not name: `import.meta.glob`
+    /// or an `import()` put together at run time.
+    pub loads_unnamed: bool,
+}
+
+/// `import()`, `require()` and `import.meta.glob` calls anywhere in a file.
+#[derive(Default)]
+struct Loads {
+    dynamic: Vec<String>,
+    required: Vec<String>,
+    unnamed: bool,
+}
+
+impl Loads {
+    fn literal(e: &Expression) -> Option<String> {
+        match e.without_parentheses() {
+            Expression::StringLiteral(s) => Some(s.value.to_string()),
+            Expression::TemplateLiteral(t) if t.expressions.is_empty() => t
+                .quasis
+                .first()?
+                .value
+                .cooked
+                .as_ref()
+                .map(|c| c.to_string()),
+            _ => None,
+        }
+    }
+}
+
+impl<'a> Visit<'a> for Loads {
+    fn visit_import_expression(&mut self, it: &ImportExpression<'a>) {
+        match Self::literal(&it.source) {
+            Some(s) => self.dynamic.push(s),
+            None => self.unnamed = true,
+        }
+        walk::walk_import_expression(self, it);
+    }
+
+    fn visit_call_expression(&mut self, it: &CallExpression<'a>) {
+        match &it.callee {
+            Expression::Identifier(f) if f.name == "require" => {
+                let argument = it.arguments.first().and_then(Argument::as_expression);
+                self.required.extend(argument.and_then(Self::literal));
+            }
+            Expression::StaticMemberExpression(m)
+                if m.property.name == "glob" && matches!(&m.object, Expression::ImportMeta(_)) =>
+            {
+                self.unnamed = true;
+            }
+            _ => {}
+        }
+        walk::walk_call_expression(self, it);
+    }
 }
 
 fn export_name_string(name: &ModuleExportName) -> String {
@@ -430,7 +487,7 @@ pub fn analyze_module(source: &str, source_type: SourceType) -> ModuleAnalysis {
     if panicked {
         return ModuleAnalysis {
             has_side_effects: true,
-            edges: Vec::new(),
+            ..Default::default()
         };
     }
 
@@ -512,9 +569,36 @@ pub fn analyze_module(source: &str, source_type: SourceType) -> ModuleAnalysis {
         }
     }
 
+    // `import {n} from "./a"` says which names it reads; an `import("./a")`
+    // next to it does not, whatever the first one says.
+    let mut loads = Loads::default();
+    let imports_once = edges.len();
+    if source.matches("import").count() > imports_once || source.contains("require") {
+        loads.visit_program(&program);
+    }
+    for specifier in loads.dynamic {
+        edges.push(ParsedEdge {
+            specifier,
+            all: true,
+            dynamic: true,
+            ..Default::default()
+        });
+    }
+    // In a file that only `require`s nothing else constrains the target.
+    if imports_once > 0 && !edges[..imports_once].iter().any(|e| e.forward) {
+        for specifier in loads.required {
+            edges.push(ParsedEdge {
+                specifier,
+                all: true,
+                ..Default::default()
+            });
+        }
+    }
+
     ModuleAnalysis {
         has_side_effects: detector.has_side_effects,
         edges,
+        loads_unnamed: loads.unnamed,
     }
 }
 

@@ -39,8 +39,10 @@ pub struct ImportRef {
     pub start: usize,
     pub end: usize,
     pub kind: ImportKind,
-    /// The program handles this dependency being absent: a `require` inside
-    /// a `try` block. Bundlers leave such a call to fail at run time.
+    /// The program may do without this dependency: a `require` inside a `try`
+    /// block, or one that calls a parameter named `require` (UMD wrappers
+    /// pass the real one, others something else). Bundlers leave such a call
+    /// alone when nothing provides it.
     pub optional: bool,
 }
 
@@ -82,6 +84,8 @@ struct Scanner {
     found: Vec<ImportRef>,
     /// Nesting depth of `try` blocks (not their handlers).
     in_try: usize,
+    /// Nesting depth of functions with a parameter named `require`.
+    own_require: usize,
 }
 
 impl Scanner {
@@ -91,9 +95,18 @@ impl Scanner {
             start: span.start as usize,
             end: span.end as usize,
             kind,
-            optional: kind == ImportKind::Require && self.in_try > 0,
+            optional: kind == ImportKind::Require && self.in_try + self.own_require > 0,
         });
     }
+}
+
+fn takes_require(params: &FormalParameters<'_>) -> bool {
+    params.items.iter().any(|p| {
+        p.pattern
+            .get_binding_identifiers()
+            .iter()
+            .any(|b| b.name == "require")
+    })
 }
 
 /// The value of a string literal or a template without `${…}`.
@@ -199,6 +212,20 @@ impl<'a> Visit<'a> for Scanner {
             self.push(spec, span, ImportKind::Worker);
         }
         walk::walk_new_expression(self, it);
+    }
+
+    fn visit_function(&mut self, it: &Function<'a>, flags: oxc::semantic::ScopeFlags) {
+        let own = usize::from(takes_require(&it.params));
+        self.own_require += own;
+        walk::walk_function(self, it, flags);
+        self.own_require -= own;
+    }
+
+    fn visit_arrow_function_expression(&mut self, it: &ArrowFunctionExpression<'a>) {
+        let own = usize::from(takes_require(&it.params));
+        self.own_require += own;
+        walk::walk_arrow_function_expression(self, it);
+        self.own_require -= own;
     }
 
     fn visit_try_statement(&mut self, it: &TryStatement<'a>) {
@@ -490,6 +517,26 @@ import real from "./real";
             .map(|i| (i.specifier.as_str(), i.optional))
             .collect();
         assert_eq!(optional, [("a", true), ("b", false), ("c", false)]);
+    }
+
+    #[test]
+    fn a_require_of_ones_own_need_not_resolve() {
+        let optional = |src: &str| -> Vec<bool> {
+            scan(src, Path::new("a.js"), ModuleKind::JavaScript)
+                .unwrap()
+                .iter()
+                .map(|i| i.optional)
+                .collect()
+        };
+        assert_eq!(
+            optional("function g(require) { return require('x') } require('y')"),
+            [true, false]
+        );
+        assert_eq!(optional("((a, require) => () => require('x'))()"), [true]);
+        assert_eq!(
+            optional("(function (r) { require('x') })(require)"),
+            [false]
+        );
     }
 
     #[test]

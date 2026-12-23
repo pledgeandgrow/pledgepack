@@ -860,7 +860,7 @@ fn run_cssnano(css: &str) -> String {
 /// Inline local `@import`s, recursively, in place (goal 129). Before this a
 /// project without a PostCSS config shipped `@import "./reset.css"` pointing
 /// at a file the build never emitted. Rules:
-/// - only files inside the project root are read, and stylesheets of
+/// - only files of the project or its workspace are read, and stylesheets of
 ///   packages (`@import "normalize.css"`, with or without a `~`);
 /// - a media query, `layer(…)` and `supports(…)` become the at-rules that
 ///   mean the same around the file's content;
@@ -871,41 +871,50 @@ fn run_cssnano(css: &str) -> String {
 ///
 /// Returns the CSS and every file read, in order (for cache keys).
 pub fn bundle_css_imports(css: &str, file_path: &str, root: &Path) -> (String, Vec<PathBuf>) {
-    let canonical_root = std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
-    let mut read = Vec::new();
-    let mut stack = Vec::new();
-    if let Ok(c) = std::fs::canonicalize(file_path) {
-        stack.push(c);
-    }
-    let out = bundle_rec(
-        css,
-        Path::new(file_path),
-        root,
-        &canonical_root,
-        &mut stack,
-        &mut read,
-    );
-    if read.is_empty() {
-        return (out, read);
-    }
-    (crate::css_urls::hoist_imports(&out).into_owned(), read)
+    let inlined = inline_css_imports(css, file_path, root);
+    (inlined.css, inlined.read)
 }
 
-/// The first `@import` of a file next to the stylesheet that does not exist.
-pub fn missing_import(css: &str, file_path: &str) -> Option<String> {
-    let dir = Path::new(file_path).parent()?;
-    split_import_statements(css).lines().find_map(|line| {
-        let t = line.trim();
-        let spec = extract_import_path(t).or_else(|| extract_import_url(t))?;
-        let (file, _) = crate::css_urls::split_suffix(&spec);
-        (file.starts_with("./") || file.starts_with("../"))
-            .then(|| !dir.join(file).exists())?
-            .then_some(spec)
-    })
+/// A stylesheet with its `@import`s in place.
+pub struct InlinedCss {
+    pub css: String,
+    /// Every file read, in order.
+    pub read: Vec<PathBuf>,
+    /// The first import that cannot work.
+    pub error: Option<ImportError>,
+}
+
+pub struct ImportError {
+    /// The stylesheet that holds the `@import`.
+    pub file: PathBuf,
+    pub specifier: String,
+    pub message: String,
+}
+
+/// [`bundle_css_imports`], and what went wrong.
+pub fn inline_css_imports(css: &str, file_path: &str, root: &Path) -> InlinedCss {
+    let mut inliner = Inliner {
+        root,
+        canonical_root: std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf()),
+        stack: std::fs::canonicalize(file_path).into_iter().collect(),
+        read: Vec::new(),
+        error: None,
+    };
+    let css = inliner.inline(css, Path::new(file_path));
+    InlinedCss {
+        css: if inliner.read.is_empty() {
+            css
+        } else {
+            crate::css_urls::hoist_imports(&css).into_owned()
+        },
+        read: inliner.read,
+        error: inliner.error,
+    }
 }
 
 /// What follows the address of an `@import`: `layer`, `supports()`, media.
 struct ImportConditions {
+    text: String,
     layer: Option<String>,
     supports: Option<String>,
     media: String,
@@ -953,10 +962,35 @@ impl ImportConditions {
             rest = after;
         }
         Self {
+            text: text.trim().to_string(),
             layer,
             supports,
             media: rest.to_string(),
         }
+    }
+
+    /// An `@import` left in a file that is itself imported under these
+    /// conditions. It moves to the top, out of the at-rules around the file,
+    /// so it takes them along.
+    fn import(&self, statement: &str, rule: &crate::css_urls::ImportRule) -> String {
+        if self.text.is_empty() {
+            return format!("{statement}\n");
+        }
+        if rule.conditions.is_empty() {
+            let address = rule.specifier.replace('"', "%22");
+            return format!("@import \"{address}\" {};\n", self.text);
+        }
+        // Conditions of its own: a stylesheet with only this import.
+        let mut sheet = String::new();
+        for c in statement.trim_end_matches(';').chars() {
+            match c {
+                '%' | '#' | '"' | '\\' | '\n' | '\r' => {
+                    sheet.push_str(&format!("%{:02X}", c as u32))
+                }
+                c => sheet.push(c),
+            }
+        }
+        format!("@import \"data:text/css,{sheet};\" {};\n", self.text)
     }
 
     fn wrap(&self, css: &str) -> String {
@@ -1008,168 +1042,112 @@ fn package_stylesheet(spec: &str, dir: &Path) -> Option<PathBuf> {
     })
 }
 
-fn bundle_rec(
-    css: &str,
-    file: &Path,
-    root: &Path,
-    canonical_root: &Path,
-    stack: &mut Vec<PathBuf>,
-    read: &mut Vec<PathBuf>,
-) -> String {
-    if !css.contains("@import") || stack.len() > 32 {
-        return css.to_string();
-    }
-    let css = &split_import_statements(css);
-    let dir = file.parent().unwrap_or(root);
-    let mut out = String::with_capacity(css.len());
-    for line in css.split_inclusive('\n') {
-        let t = line.trim();
-        let spec = t
-            .starts_with("@import")
-            .then(|| extract_import_path(t).or_else(|| extract_import_url(t)))
-            .flatten();
-        let Some(spec) = spec.filter(|s| !s.contains("://") && !s.starts_with("//")) else {
-            out.push_str(line);
-            continue;
-        };
-        // What follows the specifier: media query, layer(), supports().
-        let after = t.strip_prefix("@import").unwrap_or("").trim();
-        let after = after
-            .strip_prefix("url(")
-            .and_then(|r| r.find(')').map(|i| &r[i + 1..]))
-            .unwrap_or_else(|| {
-                let q = after.chars().next().unwrap_or('"');
-                after[1..].find(q).map(|i| &after[i + 2..]).unwrap_or("")
-            });
-        let conditions = ImportConditions::parse(after.trim().trim_end_matches(';'));
-        let joined = if spec.starts_with('/') {
-            root.join(spec.trim_start_matches('/'))
-        } else {
-            dir.join(&spec)
-        };
-        let Some(canonical) = std::fs::canonicalize(&joined)
-            .ok()
-            .filter(|c| c.is_file() && c.starts_with(canonical_root))
-            .or_else(|| package_stylesheet(&spec, dir)?.canonicalize().ok())
-        else {
-            out.push_str(line);
-            continue;
-        };
-        if stack.contains(&canonical) {
-            continue; // cycle: the file is already being inlined
-        }
-        let Ok(body) = std::fs::read_to_string(&canonical) else {
-            out.push_str(line);
-            continue;
-        };
-        if !read.contains(&canonical) {
-            read.push(canonical.clone());
-        }
-        stack.push(canonical.clone());
-        let inner = bundle_rec(&body, &canonical, root, canonical_root, stack, read);
-        stack.pop();
-        // `url(./a.png)` means "next to that file": say it from this one.
-        let inner = match (canonical.parent(), std::fs::canonicalize(dir)) {
-            (Some(from), Ok(to)) => crate::css_urls::rebase(&inner, from, &to),
-            _ => inner,
-        };
-        out.push_str(&conditions.wrap(&inner));
-        out.push('\n');
-    }
-    out
+struct Inliner<'a> {
+    root: &'a Path,
+    canonical_root: PathBuf,
+    stack: Vec<PathBuf>,
+    read: Vec<PathBuf>,
+    error: Option<ImportError>,
 }
 
-/// Put every `@import …;` statement on a line of its own (BUGS-2026-12-17
-/// pledgepack #36): in `@import "a.css";body{…}` the rule after the `;`
-/// used to be read as the import's media query and lost. The `;` that ends
-/// the statement is found outside quotes and parentheses.
-fn split_import_statements(css: &str) -> String {
-    if !css.contains("@import") {
-        return css.to_string();
-    }
-    let mut out = String::with_capacity(css.len() + 8);
-    for line in css.split_inclusive('\n') {
-        let mut rest = line;
-        loop {
-            let t = rest.trim_start();
-            if !t.starts_with("@import") {
-                out.push_str(rest);
-                break;
+impl Inliner<'_> {
+    fn inline(&mut self, css: &str, file: &Path) -> String {
+        if !css.contains("@import") || self.stack.len() > 32 {
+            return css.to_string();
+        }
+        let dir = file.parent().unwrap_or(self.root);
+        let mut out = String::with_capacity(css.len());
+        let mut copied = 0;
+        for rule in crate::css_urls::import_rules(css) {
+            let spec = rule.specifier.as_str();
+            if spec.contains("://") || spec.starts_with("//") || spec.starts_with("data:") {
+                continue;
             }
-            let lead = rest.len() - t.len();
-            let bytes = t.as_bytes();
-            let (mut i, mut depth, mut quote) = (0, 0usize, None::<u8>);
-            let mut end = None;
-            while i < bytes.len() {
-                let c = bytes[i];
-                match quote {
-                    Some(_) if c == b'\\' => i += 1,
-                    Some(q) if c == q => quote = None,
-                    Some(_) => {}
-                    None => match c {
-                        b'"' | b'\'' => quote = Some(c),
-                        b'(' => depth += 1,
-                        b')' => depth = depth.saturating_sub(1),
-                        b';' if depth == 0 => {
-                            end = Some(i);
-                            break;
-                        }
-                        _ => {}
-                    },
-                }
-                i += 1;
-            }
-            let Some(end) = end else {
-                out.push_str(rest);
-                break;
+            let Some(canonical) = self.find(spec, file, dir) else {
+                continue;
             };
-            let after = &t[end + 1..];
-            if after.trim().is_empty() {
-                out.push_str(rest);
-                break;
+            out.push_str(&css[copied..rule.span.start]);
+            copied = rule.span.end;
+            if self.stack.contains(&canonical) {
+                continue; // cycle: the file is already being inlined
             }
-            out.push_str(&rest[..lead + end + 1]);
+            let Ok(body) = std::fs::read_to_string(&canonical) else {
+                self.fail(file, spec, format!("Cannot read the stylesheet \"{spec}\""));
+                continue;
+            };
+            if !self.read.contains(&canonical) {
+                self.read.push(canonical.clone());
+            }
+            self.stack.push(canonical.clone());
+            let inner = self.inline(&body, &canonical);
+            self.stack.pop();
+            // `url(./a.png)` means "next to that file": say it from this one.
+            let inner = match (canonical.parent(), std::fs::canonicalize(dir)) {
+                (Some(from), Ok(to)) => crate::css_urls::rebase(&inner, from, &to),
+                _ => inner,
+            };
+            let conditions = ImportConditions::parse(&rule.conditions);
+            let (mut rules, mut from) = (String::with_capacity(inner.len()), 0);
+            for left in crate::css_urls::import_rules(&inner) {
+                rules.push_str(&inner[from..left.span.start]);
+                from = left.span.end;
+                out.push_str(&conditions.import(&inner[left.span.clone()], &left));
+            }
+            rules.push_str(&inner[from..]);
+            out.push_str(&conditions.wrap(&rules));
             out.push('\n');
-            rest = after;
         }
+        out.push_str(&css[copied..]);
+        out
     }
-    out
-}
 
-/// Extract the path from `@import "path"` or `@import 'path'`.
-/// Strips any media query suffix (everything after the quoted path).
-fn extract_import_path(line: &str) -> Option<String> {
-    let after_import = line.strip_prefix("@import")?.trim();
-    // Take everything up to the semicolon (or end of line)
-    let path_part = after_import.split(';').next()?.trim();
-    // Must start with a quote
-    if !path_part.starts_with('"') && !path_part.starts_with('\'') {
-        return None;
+    /// The file an `@import` means. `None` leaves the statement as written.
+    fn find(&mut self, spec: &str, file: &Path, dir: &Path) -> Option<PathBuf> {
+        let (path, _) = crate::css_urls::split_suffix(spec);
+        let joined = match path.strip_prefix('/') {
+            Some(rest) => self.root.join(rest.trim_start_matches('/')),
+            None => dir.join(path),
+        };
+        if let Some(found) = joined.canonicalize().ok().filter(|c| c.is_file()) {
+            // Judged by its place, unless a package brought this stylesheet.
+            if found.starts_with(&self.canonical_root)
+                || crate::ecosystem::within_workspace(&found, self.root)
+                || found.components().any(|c| c.as_os_str() == "node_modules")
+            {
+                return Some(found);
+            }
+            self.fail(
+                file,
+                spec,
+                format!("The stylesheet \"{spec}\" is outside the project"),
+            );
+            return None;
+        }
+        if let Some(found) = package_stylesheet(path, dir) {
+            return found.canonicalize().ok();
+        }
+        // Tailwind compiles its own; `/x.css` may be in `public/`.
+        if path.starts_with('/') || path.split('/').next() == Some("tailwindcss") {
+            return None;
+        }
+        if path.starts_with("./") || path.starts_with("../") || path.ends_with(".css") {
+            self.fail(file, spec, format!("Cannot find the stylesheet \"{spec}\""));
+        } else {
+            tracing::warn!(
+                "{}: no stylesheet for @import \"{spec}\"; it stays as written",
+                crate::diagnostics::display_file(&file.to_string_lossy(), self.root)
+            );
+        }
+        None
     }
-    let quote = path_part.as_bytes()[0] as char;
-    let rest = &path_part[1..];
-    let end = rest.find(quote)?;
-    let path = &rest[..end];
-    if path.is_empty() {
-        return None;
-    }
-    Some(path.to_string())
-}
 
-/// Extract the URL from `@import url(...)` or `@import url("...")`.
-/// Returns None if the line doesn't use the url() functional notation.
-fn extract_import_url(line: &str) -> Option<String> {
-    let after_import = line.strip_prefix("@import")?.trim();
-    let rest = after_import.strip_prefix("url(")?;
-    // Find the closing paren
-    let end = rest.find(')')?;
-    let inner = rest[..end].trim();
-    // Strip surrounding quotes if present
-    let url = inner.trim_matches(|c| c == '"' || c == '\'');
-    if url.is_empty() {
-        return None;
+    fn fail(&mut self, file: &Path, specifier: &str, message: String) {
+        self.error.get_or_insert_with(|| ImportError {
+            file: file.to_path_buf(),
+            specifier: specifier.to_string(),
+            message,
+        });
     }
-    Some(url.to_string())
 }
 
 const TAILWIND_BASE: &str = r"*, ::before, ::after { box-sizing: border-box; border: 0 solid; }
@@ -1937,14 +1915,78 @@ mod bundle_imports_tests {
         );
         assert!(out.contains(".x{x:2}"), "{out}");
         // Browsers drop an `@import` that comes after a rule.
-        let remote = out.find("@import 'https://fonts.test/f.css';").unwrap();
+        let remote = "@import \"https://fonts.test/f.css\" layer supports(display: grid) screen and (min-width: 1px);";
+        let remote = out.find(remote).unwrap_or_else(|| panic!("{out}"));
         assert!(remote < out.find('{').unwrap(), "{out}");
         assert!(out.starts_with("@charset"), "{out}");
         assert!(run("@import 'tailwindcss';\n").contains("@import 'tailwindcss'"));
-        let missing = super::missing_import(
-            "@import './a.css';\n@import './nope.css';",
-            main.to_str().unwrap(),
-        );
+        let error = |src: &str| {
+            let out = super::inline_css_imports(src, main.to_str().unwrap(), r);
+            out.error.map(|e| e.specifier)
+        };
+        let missing = error("@import './a.css';\n@import './nope.css';");
         assert_eq!(missing.as_deref(), Some("./nope.css"));
+        // `"x.css"` is a file next to this one, too.
+        assert_eq!(error("@import 'sub/x.css';").as_deref(), Some("sub/x.css"));
+        assert_eq!(error("@import 'tailwindcss/theme.css';"), None);
+        // Only what the browser would read is an import.
+        let src = "/* @import './nope.css'; */\n.a{content:\"@import './nope.css';\"}\n/*\n@import './a.css';\n*/";
+        assert_eq!(error(src), None);
+        assert_eq!(run(src), src);
+        // Over several lines, with comments, and without the `;`.
+        let out = run("@import /* the reset; */ './a.css'\n  screen;.b{x:2}");
+        assert!(out.contains("@media screen {\n"), "{out}");
+        assert!(out.trim_end().ends_with(".b{x:2}"), "{out}");
+        assert!(run("@import './a.css'\n.b{x:2}").contains(".b{x:2}"));
+    }
+
+    #[test]
+    fn a_remote_import_keeps_the_conditions_around_it() {
+        let t = tempfile::tempdir().unwrap();
+        let r = t.path();
+        std::fs::write(
+            r.join("print.css"),
+            "@import url(https://f.test/a.css);\n@import 'https://f.test/b.css' screen;\n.p{x:1}\n",
+        )
+        .unwrap();
+        let main = r.join("main.css");
+        let (out, _) = bundle_css_imports(
+            "@import './print.css' layer(l) print;\n.m{x:2}",
+            main.to_str().unwrap(),
+            r,
+        );
+        assert!(
+            out.starts_with(
+                "@import \"https://f.test/a.css\" layer(l) print;\n\
+                 @import \"data:text/css,@import 'https://f.test/b.css' screen;\" layer(l) print;\n"
+            ),
+            "{out}"
+        );
+        assert!(out.contains("@media print {\n@layer l {"), "{out}");
+    }
+
+    #[test]
+    fn an_import_from_outside_the_project_is_an_error_or_from_the_workspace() {
+        let t = tempfile::tempdir().unwrap();
+        let r = t.path();
+        std::fs::create_dir_all(r.join("app")).unwrap();
+        std::fs::write(r.join("ui.css"), ".ui{x:1}\n").unwrap();
+        let main = r.join("app/main.css");
+        let run = || {
+            super::inline_css_imports(
+                "@import '../ui.css';",
+                main.to_str().unwrap(),
+                &r.join("app"),
+            )
+        };
+        let message = run().error.unwrap().message;
+        assert!(message.contains("outside the project"), "{message}");
+        std::fs::write(r.join("package.json"), r#"{"workspaces":["app"]}"#).unwrap();
+        let out = run();
+        assert!(
+            out.error.is_none() && out.css.contains(".ui{x:1}"),
+            "{}",
+            out.css
+        );
     }
 }

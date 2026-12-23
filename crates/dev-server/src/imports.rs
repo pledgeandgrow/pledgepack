@@ -25,6 +25,8 @@ pub struct Rewritten {
 
 pub struct Imports {
     config: PledgeConfig,
+    /// The project's real path.
+    root: PathBuf,
     resolver: pledgepack_resolver::Resolver,
     bundler: Mutex<DepBundler>,
     /// Specifier → address, as project files import it.
@@ -76,6 +78,10 @@ impl Imports {
     pub fn new(config: &PledgeConfig) -> Self {
         let imports = Self {
             config: config.clone(),
+            root: config
+                .root
+                .canonicalize()
+                .unwrap_or_else(|_| config.root.clone()),
             resolver: pledgepack_core::engine::module_resolver(config),
             bundler: Mutex::new(DepBundler::new()),
             deps: Default::default(),
@@ -174,7 +180,9 @@ impl Imports {
         pledgepack_core::css_urls::rewrite(css, |target| {
             let (path, suffix) = pledgepack_core::css_urls::split_suffix(target);
             let found = if pledgepack_core::css_urls::is_relative(target) {
-                dir.join(path).canonicalize().ok()?
+                let decoded = pledgepack_core::decode_percent(path);
+                let file = dir.join(path).canonicalize();
+                file.or_else(|_| dir.join(decoded).canonicalize()).ok()?
             } else {
                 // `~pkg/font.woff2`, `@/logo.svg`.
                 let spec = path.strip_prefix('~').filter(|p| !p.starts_with('/'));
@@ -201,7 +209,26 @@ impl Imports {
             .collect()
     }
 
+    /// Let the browser ask for `file`. A path in a stylesheet or a package
+    /// must not open the rest of the disk: outside the project the rule is
+    /// that of the build's output.
     fn remember(&self, file: &Path) {
+        if self.is_imported(file) {
+            return;
+        }
+        if !file.starts_with(&self.root)
+            && !pledgepack_core::is_publishable(file, &self.root)
+            && !crate::fs_guard::allowed_roots(&self.root)
+                .iter()
+                .any(|r| file.starts_with(r))
+        {
+            tracing::warn!(
+                "{} is outside the project and its workspace, so it is not served. {} can list more folders.",
+                pledgepack_core::display_path(file),
+                crate::fs_guard::FS_ALLOW_ENV
+            );
+            return;
+        }
         if let Ok(mut seen) = self.imported.write()
             && seen.len() < 200_000
         {

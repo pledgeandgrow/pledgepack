@@ -389,6 +389,7 @@ pub fn build(b: V3Build<'_>) -> Result<V3Summary> {
         let demand = ExportDemand {
             used: optimizer.used_exports().clone(),
             opaque: optimizer.export_opaque().clone(),
+            effects: optimizer.stub_effects().clone(),
         };
         drop(optimize_phase);
         let plan_phase = pledgepack_core::profile::phase("chunk_plan");
@@ -907,6 +908,7 @@ fn build_server(
     let demand = ExportDemand {
         used: optimizer.used_exports().clone(),
         opaque: optimizer.export_opaque().clone(),
+        effects: optimizer.stub_effects().clone(),
     };
     let by_path: HashMap<PathBuf, ModuleId> = e
         .modules()

@@ -123,6 +123,38 @@ impl SerializableModuleGraph {
         }
     }
 
+    /// The order modules run in when `roots` are loaded one after the other:
+    /// what a module imports, in the order written, before the module. Lazy
+    /// parts follow.
+    pub fn evaluation_order(&self, roots: &[ModuleId]) -> HashMap<ModuleId, usize> {
+        let mut order: HashMap<ModuleId, usize> = HashMap::new();
+        let mut lazy: Vec<ModuleId> = self
+            .modules
+            .values()
+            .flat_map(|m| m.dynamic_dependencies.iter().copied())
+            .collect();
+        lazy.sort_unstable();
+        let mut seen = std::collections::HashSet::new();
+        for root in roots.iter().copied().chain(lazy) {
+            if !seen.insert(root) {
+                continue;
+            }
+            let mut stack = vec![(root, 0usize)];
+            while let Some((id, next)) = stack.pop() {
+                let dep = self.modules.get(&id).and_then(|m| m.dependencies.get(next));
+                let Some(&dep) = dep else {
+                    order.insert(id, order.len());
+                    continue;
+                };
+                stack.push((id, next + 1));
+                if seen.insert(dep) {
+                    stack.push((dep, 0));
+                }
+            }
+        }
+        order
+    }
+
     /// Files of the project that import each other in a circle, statically:
     /// one circle for each group of files, starting at the first by name.
     pub fn static_cycles(&self) -> Vec<Vec<PathBuf>> {

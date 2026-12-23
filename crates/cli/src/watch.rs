@@ -70,8 +70,17 @@ fn build() {
 /// The project-relative name of a changed file a build may read; `None` for
 /// what builds write and for folders of other tools.
 fn relevant(path: &Path, config: &PledgeConfig) -> Option<String> {
-    let place = |p: &PathBuf| config.root.join(p);
-    if path.starts_with(place(&config.out_dir)) || path.starts_with(place(&config.cache.dir)) {
+    // `-o` gives an absolute folder, which spells the root in another way.
+    let plain = |p: &Path| PathBuf::from(pledgepack_core::normalize_path(p));
+    let changed = plain(path);
+    let written = |dir: &Path| {
+        let dir = config.root.join(dir);
+        changed.starts_with(plain(&dir))
+            || dir
+                .canonicalize()
+                .is_ok_and(|d| changed.starts_with(plain(&d)))
+    };
+    if written(&config.out_dir) || written(&config.cache.dir) {
         return None;
     }
     let rel = path.strip_prefix(&config.root).ok()?;
@@ -120,6 +129,25 @@ mod tests {
             "src/a.ts~",
         ] {
             assert!(!ask(no), "{no}");
+        }
+    }
+
+    #[test]
+    fn the_output_folder_of_an_option_is_not_a_change() {
+        let t = tempfile::tempdir().unwrap();
+        let root = t.path().canonicalize().unwrap();
+        std::fs::create_dir(root.join("dist2")).unwrap();
+        let absolute =
+            pledgepack_core::strip_verbatim_prefix(&root.join("dist2").to_string_lossy());
+        for out_dir in ["dist2".to_string(), "./dist2".to_string(), absolute] {
+            let config = PledgeConfig {
+                root: root.clone(),
+                out_dir: out_dir.clone().into(),
+                ..Default::default()
+            };
+            let ask = |p: &str| relevant(&root.join(p), &config);
+            assert_eq!(ask("dist2/index.js"), None, "{out_dir}");
+            assert_eq!(ask("dist2x.js").as_deref(), Some("dist2x.js"), "{out_dir}");
         }
     }
 }

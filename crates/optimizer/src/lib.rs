@@ -42,6 +42,8 @@ pub struct Optimizer {
     /// could not be tracked (namespace imports, `export *`, dynamic
     /// `import()`, unmatched edges, entry modules).
     export_opaque: HashSet<ModuleId>,
+    /// Stubbed modules that still run what they import.
+    effects: HashMap<ModuleId, Vec<ModuleId>>,
     /// `optimize.treeShake`
     tree_shaking: bool,
     /// `optimize.splitChunks`
@@ -94,6 +96,7 @@ impl Optimizer {
             stubbed: Vec::new(),
             used_exports: HashMap::new(),
             export_opaque: HashSet::new(),
+            effects: HashMap::new(),
             tree_shaking: true,
             splitting: true,
         }
@@ -132,6 +135,13 @@ impl Optimizer {
         &self.export_opaque
     }
 
+    /// Stubbed modules whose imports have side effects → those imports, in
+    /// order: all that is left of `import './polyfills'` when the file only
+    /// imports others.
+    pub fn stub_effects(&self) -> &HashMap<ModuleId, Vec<ModuleId>> {
+        &self.effects
+    }
+
     /// Run all optimization passes
     pub fn optimize(
         &mut self,
@@ -146,6 +156,7 @@ impl Optimizer {
         self.stubbed.clear();
         self.used_exports.clear();
         self.export_opaque.clear();
+        self.effects.clear();
 
         // Phase 1: Parse each JS module once — side effects + import edges.
         let analyses = tree_shake::analyze_all(all_modules);
@@ -164,10 +175,12 @@ impl Optimizer {
         self.stubbed.sort_unstable();
         self.used_exports = demand.used_exports;
         self.export_opaque = demand.opaque;
+        self.effects = demand.effects;
         let needed = if self.tree_shaking {
             demand.needed
         } else {
             self.stubbed.clear();
+            self.effects.clear();
             self.export_opaque = reachable.clone();
             reachable
         };
@@ -196,6 +209,7 @@ impl Optimizer {
         self.stubbed.clear();
         self.used_exports.clear();
         self.export_opaque.clear();
+        self.effects.clear();
 
         // Phase 1: Parse each JS module once — side effects + import edges.
         let p = pledgepack_core::profile::phase("opt_analyze");
@@ -218,10 +232,12 @@ impl Optimizer {
         self.stubbed.sort_unstable();
         self.used_exports = demand.used_exports;
         self.export_opaque = demand.opaque;
+        self.effects = demand.effects;
         let needed = if self.tree_shaking {
             demand.needed
         } else {
             self.stubbed.clear();
+            self.effects.clear();
             self.export_opaque = reachable.clone();
             reachable
         };
@@ -429,11 +445,10 @@ impl Optimizer {
                     }
                     visited.insert(id);
                     // Export-demand shaking may drop reachable modules — they
-                    // are emitted as stubs, not as members of this chunk.
-                    if !reachable.contains(&id) {
-                        continue;
-                    }
+                    // are emitted as stubs, not as members of this chunk. What
+                    // they import may still have to run.
                     if id != *entry
+                        && reachable.contains(&id)
                         && !vendor_set.contains(&id)
                         && !shared_set.contains(&id)
                         && !entry_module_set.contains(&id)

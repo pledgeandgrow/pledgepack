@@ -2941,14 +2941,16 @@ __existing.textContent = __css;
     );
     if let Some(classes) = classes {
         let mut object = String::new();
-        for (original, scoped) in classes {
+        for (i, (original, scoped)) in classes.iter().enumerate() {
             object.push_str(&format!("  {}: {},\n", json(original), json(scoped)));
-            // `import { btn } from './x.module.css'`, as in the build.
-            if pledgepack_core::is_valid_js_ident(original)
-                && !pledgepack_core::is_reserved_js_word(original)
-                && !original.starts_with("__")
-            {
-                js.push_str(&format!("export const {original} = {};\n", json(scoped)));
+            // `import { btn } from './x.module.css'`, as in the build. The
+            // class may be called `document` or `class`: only the exported
+            // name says so.
+            if pledgepack_core::is_valid_js_ident(original) && original != "default" {
+                js.push_str(&format!(
+                    "const __c{i} = {};\nexport {{ __c{i} as {original} }};\n",
+                    json(scoped)
+                ));
             }
         }
         js.push_str(&format!(
@@ -4712,6 +4714,28 @@ mod css_module_dev_tests {
         let js = super::css_module_dev_js(".btn{a:1}.btn-primary{b:2}", &map, "/a.module.css");
         assert!(js.contains(r#".btn_h1{a:1}.btn-primary{b:2}"#), "{js}");
         assert!(js.contains(r#""btn": "btn_h1""#), "{js}");
+    }
+
+    /// The module uses `document` and `window` itself.
+    #[test]
+    fn a_class_may_have_the_name_of_anything() {
+        let map: Vec<(String, String)> = ["window", "document", "class", "default", "a-b", "__css"]
+            .iter()
+            .map(|n| (n.to_string(), format!("_{n}_h")))
+            .collect();
+        let js = super::style_module("", Some(&map), "/a.module.css");
+        assert!(
+            pledgepack_core::bundle::chunk_syntax_errors(&js, "m.js").is_empty(),
+            "{js}"
+        );
+        for name in ["window", "document", "class", "__css"] {
+            assert!(js.contains(&format!(" as {name} }};")), "{js}");
+            assert!(
+                name == "__css" || !js.contains(&format!("const {name} ")),
+                "{js}"
+            );
+        }
+        assert!(!js.contains("as default"), "{js}");
     }
 }
 

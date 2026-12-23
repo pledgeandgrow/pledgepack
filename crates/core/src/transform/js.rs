@@ -129,10 +129,34 @@ pub fn tsconfig_decorators(config: &PledgeConfig) -> (bool, bool) {
     (settings.legacy_decorators, settings.emit_decorator_metadata)
 }
 
-/// Whether `source` may hold an `import()` put together at run time.
+/// Whether `source` may hold an `import()` put together at run time: one
+/// whose argument is not just a string.
 fn has_computed_import(source: &str) -> bool {
-    (source.contains("import(") || source.contains("import ("))
-        && (source.contains('`') || source.contains('+'))
+    if !source.contains('`') && !source.contains('+') {
+        return false;
+    }
+    source.match_indices("import").any(|(at, word)| {
+        let Some(argument) = source[at + word.len()..].trim_start().strip_prefix('(') else {
+            return false;
+        };
+        let argument = argument.trim_start();
+        let Some(quote) = argument.chars().next().filter(|c| matches!(c, '"' | '\'')) else {
+            return true;
+        };
+        let after = argument[1..].split_once(quote).map(|(_, after)| after);
+        !after.is_some_and(|a| a.trim_start().starts_with([')', ',']))
+    })
+}
+
+/// Whether `source` may hold import attributes: `with {`, not every file
+/// that has the word in a comment.
+fn may_have_attributes(source: &str) -> bool {
+    source.match_indices("with").any(|(at, word)| {
+        source[at + word.len()..]
+            .trim_start()
+            .starts_with(['{', '/'])
+            && !source[..at].ends_with(|c: char| c.is_alphanumeric() || c == '_' || c == '$')
+    })
 }
 
 /// The files a template-string `import()` (goal 161) or `import.meta.glob`
@@ -152,20 +176,11 @@ pub fn template_import_specifiers(
             ModuleKind::from_path(Path::new(file_path)),
         ));
     }
-    if !has_computed_import(source) {
-        return specifiers;
-    }
-    let rewritten = pre_pass(source, file_path, |program, src| {
-        super::dynamic_import_vars::apply(
-            program,
-            src,
-            file_path,
-            &config.root,
-            &config.build.dynamic_import_globs,
-        )
-    });
-    if let Ok(Some(code)) = rewritten {
-        specifiers.extend(detect_dynamic_imports(&code));
+    if let Ok(Some(code)) = expand_computed_imports(source, file_path, config) {
+        let _ = pre_pass(&code, file_path, |program, _| {
+            specifiers.extend(detect_dynamic_imports_from_program(program));
+            Ok(None)
+        });
     }
     specifiers
 }
@@ -197,31 +212,51 @@ pub fn derived_inputs(source: &str, file_path: &str, config: &PledgeConfig) -> V
         out.extend_from_slice(code.as_bytes());
         return out;
     }
-    if !source.contains("with") && !has_computed_import(source) {
-        return Vec::new();
-    }
-    let attrs = pre_pass(source, file_path, |program, src| {
-        super::import_attrs::apply(program, src, file_path, &config.root)
-    })
-    .ok()
-    .flatten();
+    let attrs = expand_attributes(source, file_path, config).ok().flatten();
     let src = attrs.as_deref().unwrap_or(source);
-    let dynamic = pre_pass(src, file_path, |program, s| {
-        super::dynamic_import_vars::apply(
-            program,
-            s,
-            file_path,
-            &config.root,
-            &config.build.dynamic_import_globs,
-        )
-    })
-    .ok()
-    .flatten();
+    let dynamic = expand_computed_imports(src, file_path, config)
+        .ok()
+        .flatten();
     match (attrs.is_some(), dynamic) {
         (_, Some(d)) => d.into_bytes(),
         (true, None) => src.as_bytes().to_vec(),
         (false, None) => Vec::new(),
     }
+}
+
+/// ROADMAP-2 goal 160: check import attributes, and replace
+/// `with { type: 'css' }` imports.
+fn expand_attributes(
+    source: &str,
+    file_path: &str,
+    config: &PledgeConfig,
+) -> Result<Option<String>> {
+    if !may_have_attributes(source) {
+        return Ok(None);
+    }
+    pre_pass(source, file_path, |program, src| {
+        super::import_attrs::apply(program, src, file_path, &config.root)
+    })
+}
+
+/// Goal 161: template-string `import()` limited to declared globs.
+fn expand_computed_imports(
+    source: &str,
+    file_path: &str,
+    config: &PledgeConfig,
+) -> Result<Option<String>> {
+    if !has_computed_import(source) {
+        return Ok(None);
+    }
+    pre_pass(source, file_path, |program, src| {
+        super::dynamic_import_vars::apply(
+            program,
+            src,
+            file_path,
+            &config.root,
+            &config.build.dynamic_import_globs,
+        )
+    })
 }
 
 /// Files named without an `import`: `import.meta.glob(…)` and
@@ -271,30 +306,9 @@ pub(super) fn transform_js(
     is_production: bool,
     config: &PledgeConfig,
 ) -> Result<TransformOutput> {
-    // ROADMAP-2 goal 160: check import attributes and replace
-    // `with { type: 'css' }` imports before the real parse.
-    // Goal 161: template-string `import()` limited to declared globs.
-    let rewritten = pre_pass(source, file_path, |program, src| {
-        if src.contains("with") {
-            super::import_attrs::apply(program, src, file_path, &config.root)
-        } else {
-            Ok(None)
-        }
-    })?;
+    let rewritten = expand_attributes(source, file_path, config)?;
     let source = rewritten.as_deref().unwrap_or(source);
-    let rewritten = pre_pass(source, file_path, |program, src| {
-        if has_computed_import(src) {
-            super::dynamic_import_vars::apply(
-                program,
-                src,
-                file_path,
-                &config.root,
-                &config.build.dynamic_import_globs,
-            )
-        } else {
-            Ok(None)
-        }
-    })?;
+    let rewritten = expand_computed_imports(source, file_path, config)?;
     let source = rewritten.as_deref().unwrap_or(source);
     let rewritten = expand_file_references(source, file_path, config)?;
     let source = rewritten.as_deref().unwrap_or(source);
@@ -336,6 +350,8 @@ pub(super) fn transform_js(
         }
         return Err(rendered.into());
     }
+
+    let dynamic_imports = detect_dynamic_imports_from_program(&program);
 
     // `#!/usr/bin/env node` belongs to a file that is run, not to a bundle.
     program.hashbang = None;
@@ -533,8 +549,6 @@ pub(super) fn transform_js(
         .with_private_member_mappings(private_mappings)
         .build(&program);
 
-    let dynamic_imports = detect_dynamic_imports(source);
-
     let is_worker = file_path.contains(".worker.")
         || file_path.contains("?worker")
         || file_path.contains("?sharedworker")
@@ -548,7 +562,12 @@ pub(super) fn transform_js(
         || source.contains("?worker")
         || source.contains("?sharedworker")
     {
-        code = utils::transform_worker_imports(&code, file_path, &config.root);
+        // The dev server serves the project at `/`.
+        let base = match is_production {
+            true => config.base_path(),
+            false => "/".to_string(),
+        };
+        code = utils::transform_worker_imports(&code, file_path, &config.root, &base);
     }
 
     let source_map = if config.source_maps {
@@ -717,10 +736,7 @@ pub fn detect_dynamic_imports_from_program(program: &oxc::ast::ast::Program) -> 
     impl Visit<'_> for ImportCollector {
         fn visit_import_expression(&mut self, expr: &oxc::ast::ast::ImportExpression) {
             if let oxc::ast::ast::Expression::StringLiteral(lit) = &expr.source {
-                let spec = &lit.value;
-                if spec.starts_with("./") || spec.starts_with("../") {
-                    self.imports.push(spec.to_string());
-                }
+                self.imports.push(lit.value.to_string());
             }
         }
     }
@@ -732,78 +748,46 @@ pub fn detect_dynamic_imports_from_program(program: &oxc::ast::ast::Program) -> 
     collector.imports
 }
 
-/// Detect dynamic import() specifiers for code splitting.
-/// Uses Oxc AST parsing to find ImportExpression nodes accurately.
-/// Falls back to string-based detection if parsing fails.
-fn detect_dynamic_imports(source: &str) -> Vec<String> {
-    if let Some(imports) = detect_dynamic_imports_ast(source) {
-        return imports;
-    }
-
-    let mut imports = Vec::new();
-    let mut search_pos = 0;
-
-    while let Some(pos) = source[search_pos..].find("import(") {
-        let abs_pos = search_pos + pos;
-        let after = &source[abs_pos + 7..];
-
-        if let Some(quote_pos) = after.find(['"', '\'']) {
-            let quote_char = after.as_bytes()[quote_pos] as char;
-            let spec_start = quote_pos + 1;
-            let spec_rest = &after[spec_start..];
-            if let Some(end) = spec_rest.find(quote_char) {
-                let specifier = &spec_rest[..end];
-                if specifier.starts_with("./") || specifier.starts_with("../") {
-                    imports.push(specifier.to_string());
-                }
-            }
-        }
-
-        search_pos = abs_pos + 7;
-    }
-
-    imports
-}
-
-/// AST-based dynamic import detection using Oxc
-fn detect_dynamic_imports_ast(source: &str) -> Option<Vec<String>> {
-    use oxc::ast_visit::Visit;
-
-    let allocator = Allocator::default();
-    let ParserReturn {
-        program, panicked, ..
-    } = Parser::new(&allocator, source, SourceType::mjs()).parse();
-
-    if panicked {
-        return None;
-    }
-
-    struct ImportCollector {
-        imports: Vec<String>,
-    }
-
-    impl Visit<'_> for ImportCollector {
-        fn visit_import_expression(&mut self, expr: &oxc::ast::ast::ImportExpression) {
-            if let oxc::ast::ast::Expression::StringLiteral(lit) = &expr.source {
-                let spec = &lit.value;
-                if spec.starts_with("./") || spec.starts_with("../") {
-                    self.imports.push(spec.to_string());
-                }
-            }
-        }
-    }
-
-    let mut collector = ImportCollector {
-        imports: Vec::new(),
-    };
-    collector.visit_program(&program);
-    Some(collector.imports)
-}
-
 #[cfg(test)]
 mod tests {
     use crate::config::PledgeConfig;
     use crate::module::ModuleKind;
+
+    #[test]
+    fn extra_parses_are_for_files_that_need_them() {
+        for computed in [
+            "import(`./a/${x}.js`)",
+            "import('./a/' + x)",
+            "import (\n './a/' + x)",
+            "import(/* + */ x)",
+        ] {
+            assert!(super::has_computed_import(computed), "{computed}");
+        }
+        for plain in [
+            "import('./a.js'); 1 + 1",
+            "import a from 'a'; const b = `x`;",
+            "import( \"./a\" , { with: {} }); `x`",
+        ] {
+            assert!(!super::has_computed_import(plain), "{plain}");
+        }
+        assert!(super::may_have_attributes(
+            "import a from 'a' with{type:'json'}"
+        ));
+        assert!(!super::may_have_attributes(
+            "// works with x\nstartsWith({})"
+        ));
+        // Found in the tree, so not in a comment or a type.
+        let source = "// import('./no.js')\nconst f = (x: string) => import('./yes.js');\nf('a');";
+        let out = super::transform_js(
+            source,
+            ModuleKind::TypeScript,
+            "/app/a.ts",
+            false,
+            &PledgeConfig::default(),
+        )
+        .unwrap();
+        assert_eq!(out.dynamic_imports, ["./yes.js"]);
+    }
 
     #[test]
     fn css_in_js_extraction_keeps_ts_stripping() {

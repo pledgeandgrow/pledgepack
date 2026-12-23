@@ -276,7 +276,7 @@ fn decode_entities(s: &str) -> String {
 }
 
 /// `My%20logo.png` → `My logo.png`; text that is not an escape stays.
-pub(crate) fn decode_percent(s: &str) -> String {
+pub fn decode_percent(s: &str) -> String {
     let b = s.as_bytes();
     let mut out = Vec::with_capacity(b.len());
     let mut i = 0;

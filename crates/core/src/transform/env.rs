@@ -719,7 +719,7 @@ mod tests {
             importer,
             &config,
         );
-        assert!(escape.contains("const m = {}"), "{escape}");
+        assert!(escape.contains("const m = ({})"), "{escape}");
         assert!(!escape.contains("secret"), "{escape}");
     }
 

@@ -376,6 +376,56 @@ pub fn pages(config: &crate::config::PledgeConfig) -> Vec<Page> {
     out
 }
 
+/// The pages below other folders (`admin/index.html`) that load a module of
+/// the project: the dev server shows them, a build leaves them out.
+pub fn unbuilt_pages(config: &crate::config::PledgeConfig) -> Vec<String> {
+    let root = &config.root;
+    let skipped: Vec<PathBuf> = [config.out_dir.as_path(), &config.cache.dir]
+        .into_iter()
+        .map(|dir| root.join(dir))
+        .chain([root.join(&config.dev_server.public_dir)])
+        .collect();
+    let built = pages(config);
+    let mut found = Vec::new();
+    let mut folders = vec![(root.clone(), 0)];
+    while let Some((folder, depth)) = folders.pop() {
+        for entry in std::fs::read_dir(folder).into_iter().flatten().flatten() {
+            let (path, name) = (entry.path(), entry.file_name());
+            let name = name.to_string_lossy();
+            let is_dir = entry.file_type().is_ok_and(|t| t.is_dir());
+            if is_dir {
+                if depth < 4
+                    && !name.starts_with('.')
+                    && name != "node_modules"
+                    && !skipped.contains(&path)
+                    // A project of its own.
+                    && !path.join("package.json").is_file()
+                {
+                    folders.push((path, depth + 1));
+                }
+            } else if name.ends_with(".html")
+                && path.parent() != Some(root)
+                && path.parent() != Some(&root.join("src"))
+                && built.iter().all(|p| p.file != path)
+                && std::fs::read_to_string(&path).is_ok_and(|html| {
+                    module_scripts(&html).iter().any(|src| {
+                        let from = match src.strip_prefix('/') {
+                            Some(rest) => root.join(rest),
+                            None => path.with_file_name(src),
+                        };
+                        from.is_file()
+                    })
+                })
+            {
+                let rel = path.strip_prefix(root).unwrap_or(&path);
+                found.push(crate::normalize_path(rel));
+            }
+        }
+    }
+    found.sort();
+    found
+}
+
 fn page_scripts(
     config: &crate::config::PledgeConfig,
     page: &std::path::Path,
@@ -701,6 +751,38 @@ mod tests {
         "#;
         let scripts = extract_script_srcs(html);
         assert_eq!(scripts, vec!["/src/index.tsx", "/src/app.ts"]);
+    }
+
+    #[test]
+    fn a_page_the_build_leaves_out_is_named() {
+        let t = tempfile::tempdir().unwrap();
+        let page = r#"<script type="module" src="./m.js"></script>"#;
+        for (file, text) in [
+            ("index.html", page),
+            ("about.html", page),
+            ("m.js", ""),
+            ("admin/index.html", page),
+            ("admin/m.js", ""),
+            ("docs/plain.html", "<h1>No module</h1>"),
+            ("dist/admin/index.html", page),
+            ("dist/admin/m.js", ""),
+            ("public/x/index.html", page),
+            ("public/x/m.js", ""),
+            ("examples/one/package.json", "{}"),
+            ("examples/one/index.html", page),
+            ("examples/one/m.js", ""),
+        ] {
+            let file = t.path().join(file);
+            std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+            std::fs::write(file, text).unwrap();
+        }
+        let config = crate::config::PledgeConfig {
+            root: t.path().to_path_buf(),
+            out_dir: "dist".into(),
+            ..Default::default()
+        };
+        assert_eq!(unbuilt_pages(&config), ["admin/index.html"]);
+        assert_eq!(pages(&config).len(), 2);
     }
 
     #[test]

@@ -223,6 +223,19 @@ pub fn detect_workspace_root(start: &Path) -> Option<PathBuf> {
     None
 }
 
+/// Whether the real path `file` lies in the workspace that `root` is part of.
+/// A hidden file, or one in a hidden folder, never does.
+pub fn within_workspace(file: &Path, root: &Path) -> bool {
+    root.canonicalize()
+        .ok()
+        .and_then(|root| detect_workspace_root(&root))
+        .and_then(|workspace| file.strip_prefix(workspace).ok())
+        .is_some_and(|rel| {
+            !rel.components()
+                .any(|c| c.as_os_str().to_string_lossy().starts_with('.'))
+        })
+}
+
 fn detect_package_manager(root: &Path) -> String {
     if root.join("pnpm-lock.yaml").is_file() {
         "pnpm".into()

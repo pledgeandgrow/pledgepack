@@ -118,7 +118,10 @@ impl Assets {
         let new = crate::css_urls::rewrite(css, |target| {
             let (file, suffix) = crate::css_urls::split_suffix(target);
             let found = if crate::css_urls::is_relative(target) {
-                Some(base.join(file)).filter(|f| f.is_file()).or_else(|| {
+                // `a%20b.png` is `a b.png`.
+                let decoded = base.join(crate::html_files::decode_percent(file));
+                let places = [base.join(file), decoded];
+                places.into_iter().find(|f| f.is_file()).or_else(|| {
                     tracing::warn!(
                         "{}: url({target}) names a file that does not exist",
                         crate::diagnostics::display_file(&css_path.to_string_lossy(), &config.root)
@@ -192,33 +195,59 @@ pub(crate) fn hashed_name(path: &Path, bytes: &[u8]) -> String {
     }
 }
 
-/// A file a stylesheet or page may copy into the public output. From a
+/// A file a stylesheet, a page or an import may make public. From a
 /// `node_modules` tree (pnpm's `.pnpm` store included), any file whose name
-/// does not start with `.`; otherwise only a file inside the project that is
-/// not a dotfile or in a dot-directory. So a dependency's
-/// `url(../../../.env)` or `url(../../../../.ssh/id_rsa)` is never shipped.
-pub(crate) fn is_shippable(target: &Path, root: &Path) -> bool {
+/// does not start with `.`; otherwise only a file of the project, of its
+/// workspace or of a package linked into its `node_modules`, that is not a
+/// dotfile or in a dot-directory. So a dependency's `url(../../../.env)` or
+/// `url(../../../../.ssh/id_rsa)` is never shipped.
+pub fn is_publishable(target: &Path, root: &Path) -> bool {
     let Ok(real) = target.canonicalize() else {
         return false;
     };
-    let dot = |s: &std::ffi::OsStr| {
-        s.to_str()
-            .is_some_and(|s| s.starts_with('.') && s != "." && s != "..")
-    };
-    let ok = if real.file_name().is_some_and(dot) {
-        false
-    } else if real.components().any(|c| c.as_os_str() == "node_modules") {
-        true
-    } else {
-        let root = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
-        real.strip_prefix(&root).is_ok_and(|rel| {
-            !rel.components()
-                .any(|c| matches!(c, std::path::Component::Normal(n) if dot(n)))
+    let hidden = |p: &Path| {
+        p.components().any(|c| {
+            matches!(c, std::path::Component::Normal(n) if n.to_string_lossy().starts_with('.'))
         })
     };
+    if real.file_name().is_none_or(|n| hidden(Path::new(n))) {
+        return false;
+    }
+    if real.components().any(|c| c.as_os_str() == "node_modules") {
+        return true;
+    }
+    let root = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
+    match real.strip_prefix(&root) {
+        Ok(rel) => !hidden(rel),
+        Err(_) => {
+            crate::ecosystem::within_workspace(&real, &root)
+                || linked_packages(&root.join("node_modules"))
+                    .iter()
+                    .any(|p| real.strip_prefix(p).is_ok_and(|rel| !hidden(rel)))
+        }
+    }
+}
+
+/// Where the links in a `node_modules` folder lead (`npm link`, `file:`).
+fn linked_packages(dir: &Path) -> Vec<PathBuf> {
+    let mut found = Vec::new();
+    for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+        let path = entry.path();
+        if entry.file_type().is_ok_and(|t| t.is_symlink()) {
+            found.extend(path.canonicalize());
+        } else if entry.file_name().to_string_lossy().starts_with('@') {
+            found.extend(linked_packages(&path));
+        }
+    }
+    found
+}
+
+/// [`is_publishable`], with a warning when it is not.
+pub(crate) fn is_shippable(target: &Path, root: &Path) -> bool {
+    let ok = is_publishable(target, root);
     if !ok {
         tracing::warn!(
-            "not copying {} referenced from CSS: outside the project or a hidden file",
+            "not copying {}: outside the project or a hidden file",
             crate::display_path(target)
         );
     }

@@ -1638,6 +1638,142 @@ fn a_module_imported_statically_and_dynamically_runs() {
     assert!(out.contains("DYNAMIC both ways"), "{out}");
 }
 
+/// What a module is asked for with `import()` or a glob is not known, even
+/// when another import of it names what it reads.
+#[test]
+fn an_import_call_may_read_every_export() {
+    if !node_available() {
+        skip_e2e!("node not installed; skipping");
+        return;
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    scaffold(dir);
+    write(dir, "src/a.ts", "export const n = 1, other = 'A2';");
+    write(dir, "src/g/b.ts", "export const n = 1, other = 'B2';");
+    write(
+        dir,
+        "src/index.ts",
+        "import { n } from './a';\nimport { n as m } from './g/b';\nconsole.log('SUM', n + m);\nimport('./a').then((m) => console.log('CALL', m.other));\nconst all = import.meta.glob('./g/*.ts');\nall['./g/b.ts']().then((m: any) => console.log('GLOB', m.other));\nconst none = () => import.meta.glob('./none/*.ts');\nconsole.log('NONE', typeof none());\n",
+    );
+    let out = build_and_run(dir, "entry");
+    for said in ["SUM 2", "CALL A2", "GLOB B2", "NONE object"] {
+        assert!(out.contains(said), "{said}: {out}");
+    }
+}
+
+/// A file without code of its own still runs what it imports, and brings its
+/// stylesheets; `"sideEffects": false` says it does not have to.
+#[test]
+fn files_that_only_import_keep_what_they_import() {
+    if !node_available() {
+        skip_e2e!("node not installed; skipping");
+        return;
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    scaffold(dir);
+    write(dir, "src/polyfills.ts", "import './p1';\nimport './p2';");
+    write(dir, "src/p1.ts", "console.log('P1');");
+    write(dir, "src/p2.ts", "export * from './p3';");
+    write(dir, "src/p3.ts", "console.log('P3'); export const x = 1;");
+    write(dir, "src/theme.ts", "import './theme.css';");
+    write(dir, "src/theme.css", ".theme { color: red }");
+    for (name, flag) in [("pure", r#","sideEffects":false"#), ("plain", "")] {
+        npm_pkg(
+            dir,
+            name,
+            &format!(r#"{{"name":"{name}","version":"1.0.0","main":"index.js"{flag}}}"#),
+            &[
+                ("index.js", "import './run.js'; export const v = 1;"),
+                ("run.js", &format!("console.log('RAN {name}');")),
+            ],
+        );
+    }
+    write(
+        dir,
+        "src/index.ts",
+        "import './polyfills';\nimport './theme';\nimport 'pure';\nimport 'plain';\nconsole.log('MAIN');\n",
+    );
+    let out = build_and_run(dir, "entry");
+    let said: Vec<&str> = out
+        .lines()
+        .filter(|l| ["P1", "P3", "RAN", "MAIN"].iter().any(|s| l.starts_with(s)))
+        .collect();
+    assert_eq!(said, ["P1", "P3", "RAN plain", "MAIN"], "{out}");
+    assert!(built(dir, "css").contains(".theme"));
+}
+
+/// `import()` of a CommonJS package has it as `default`, one through an
+/// alias is a file of its own, and a top-level `await` is waited for.
+#[test]
+fn import_calls_give_a_namespace() {
+    if !node_available() {
+        skip_e2e!("node not installed; skipping");
+        return;
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    write(
+        dir,
+        "pledge.json",
+        r#"{"entry":["src/index.ts"],"resolve":{"alias":{"@":"./src"}}}"#,
+    );
+    npm_pkg(
+        dir,
+        "cjs",
+        r#"{"name":"cjs","version":"1.0.0","main":"i.js"}"#,
+        &[("i.js", "module.exports = { x: 'X' };")],
+    );
+    write(dir, "src/part.ts", "export const part = 'PART';");
+    write(
+        dir,
+        "src/slow.ts",
+        "export const slow = await new Promise((r) => setTimeout(() => r('SLOW'), 20));",
+    );
+    write(
+        dir,
+        "src/index.ts",
+        "import('cjs').then((m: any) => console.log('CJS', m.default.x, m.x));\nimport('@/part').then((m) => console.log(m.part));\nimport('./slow').then((m) => console.log(String(m.slow)));\n",
+    );
+    let out = build_and_run(dir, "entry");
+    for said in ["CJS X X", "PART", "SLOW"] {
+        assert!(out.contains(said), "{said}: {out}");
+    }
+    let split = std::fs::read_dir(dir.join(".pledge"))
+        .unwrap()
+        .flatten()
+        .any(|e| e.file_name().to_string_lossy().starts_with("part-async"));
+    assert!(split, "`import('@/part')` is loaded with the page");
+}
+
+/// Stylesheets are in the order they are imported, those of an imported file
+/// first: the last rule wins, as in development.
+#[test]
+fn css_is_in_import_order() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    scaffold(dir);
+    write(
+        dir,
+        "src/index.ts",
+        "import './button';\nimport './last.css';\nconsole.log(1);",
+    );
+    write(
+        dir,
+        "src/button.ts",
+        "import './first.css';\nimport './second.css';\nconsole.log(2);",
+    );
+    for (i, name) in ["first", "second", "last"].iter().enumerate() {
+        write(dir, &format!("src/{name}.css"), &format!(".a{{order:{i}}}"));
+    }
+    let out = pledge(dir, &["build"]);
+    assert!(out.status.success(), "{}", text(&out));
+    let css = built(dir, "css");
+    let at = |i: usize| css.find(&format!("order:{i}")).unwrap();
+    assert!(at(0) < at(1) && at(1) < at(2), "{css}");
+}
+
 /// Two CSS Modules, one composing from the other: the page gets both
 /// classes, both rules, and a class two files share stays apart.
 #[test]

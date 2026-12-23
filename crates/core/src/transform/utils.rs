@@ -78,7 +78,12 @@ pub(super) fn generate_source_map_mode(
 /// Also handles ?worker and ?sharedworker import suffixes:
 ///   import MyWorker from './worker.ts?worker'
 ///   → const MyWorker = () => new Worker('/src/worker.js')
-pub(super) fn transform_worker_imports(code: &str, file_path: &str, root: &Path) -> String {
+pub(super) fn transform_worker_imports(
+    code: &str,
+    file_path: &str,
+    root: &Path,
+    base: &str,
+) -> String {
     let mut result = code.to_string();
 
     let worker_patterns = ["new Worker(new URL(", "new SharedWorker(new URL("];
@@ -121,7 +126,7 @@ pub(super) fn transform_worker_imports(code: &str, file_path: &str, root: &Path)
             let clean_spec = specifier
                 .trim_end_matches("?worker")
                 .trim_end_matches("?sharedworker");
-            let url = worker_url(clean_spec, file_path, root);
+            let url = worker_url(clean_spec, file_path, root, base);
             let replacement = trusted_worker_url(&url);
             result.replace_range(url_start..rest_at + close + 1, &replacement);
             from = url_start + replacement.len();
@@ -141,7 +146,7 @@ pub(super) fn transform_worker_imports(code: &str, file_path: &str, root: &Path)
                 let specifier = &after[..end];
                 if specifier.ends_with(suffix) {
                     let clean_spec = specifier.trim_end_matches(suffix);
-                    let url = worker_url(clean_spec, file_path, root);
+                    let url = worker_url(clean_spec, file_path, root, base);
                     if let Some(import_start) = result[..abs_pos].rfind("import ") {
                         let import_end = abs_pos + import_pattern.len() + end + 1;
                         let between = &result[import_start + 7..abs_pos];
@@ -178,10 +183,10 @@ fn trusted_worker_url(url: &str) -> String {
     )
 }
 
-/// Dev-server URL for a worker specifier: resolved relative to the importing
+/// URL under `base` for a worker specifier: resolved relative to the importing
 /// file (not blindly stripped of `./`/`../`), rooted at the project root, with
 /// TypeScript extensions mapped to `.js`.
-fn worker_url(spec: &str, file_path: &str, root: &Path) -> String {
+fn worker_url(spec: &str, file_path: &str, root: &Path, base: &str) -> String {
     use crate::normalize_path_str;
     let mut segs: Vec<String> = Vec::new();
     if spec.starts_with("./") || spec.starts_with("../") {
@@ -217,7 +222,7 @@ fn worker_url(spec: &str, file_path: &str, root: &Path) -> String {
             break;
         }
     }
-    format!("/{url}")
+    format!("{base}{url}")
 }
 
 #[cfg(test)]
@@ -228,15 +233,17 @@ mod tests {
     fn worker_url_is_resolved_relative_to_importer_and_maps_ts_to_js() {
         let root = Path::new("/proj");
         let code = r#"const w = new Worker(new URL("./worker.ts", import.meta.url));"#;
-        let out = transform_worker_imports(code, "/proj/src/app.tsx", root);
+        let out = transform_worker_imports(code, "/proj/src/app.tsx", root, "/");
         assert!(
             out.starts_with("const w = new Worker((function(u){"),
             "{out}"
         );
         assert!(out.ends_with(r#"})("/src/worker.js"));"#), "{out}");
+        let out = transform_worker_imports(code, "/proj/src/app.tsx", root, "/site/");
+        assert!(out.ends_with(r#"})("/site/src/worker.js"));"#), "{out}");
 
         let code = r#"const w = new Worker(new URL("../lib/w.js", import.meta.url));"#;
-        let out = transform_worker_imports(code, "/proj/src/app/main.ts", root);
+        let out = transform_worker_imports(code, "/proj/src/app/main.ts", root, "/");
         assert!(out.ends_with(r#"})("/src/lib/w.js"));"#), "{out}");
     }
 
@@ -244,7 +251,7 @@ mod tests {
     fn worker_options_are_kept_and_the_url_goes_through_a_pinned_tt_policy() {
         let root = Path::new("/proj");
         let code = r#"new Worker(new URL('./job.worker.ts', import.meta.url), { type: "module" }); new SharedWorker(new URL(`./s.ts`,import.meta.url));"#;
-        let out = transform_worker_imports(code, "/proj/src/app.ts", root);
+        let out = transform_worker_imports(code, "/proj/src/app.ts", root, "/");
         assert!(
             out.contains(r#"})("/src/job.worker.js"), { type: "module" });"#),
             "{out}"
@@ -262,7 +269,7 @@ mod tests {
         // A `new URL` without `import.meta.url` is not a bundled worker.
         let code = r#"new Worker(new URL("./w.js", location.href));"#;
         assert_eq!(
-            transform_worker_imports(code, "/proj/src/app.ts", root),
+            transform_worker_imports(code, "/proj/src/app.ts", root, "/"),
             code
         );
     }

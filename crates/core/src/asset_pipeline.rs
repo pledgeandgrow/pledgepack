@@ -556,7 +556,7 @@ fn to_pascal_case(s: &str) -> String {
 
 /// The value of a YAML file (nested structures, lists, anchors, multi-line
 /// strings), or what is wrong at which line and column.
-pub fn parse_yaml(source: &str) -> Result<serde_json::Value, (String, (usize, usize))> {
+pub fn parse_yaml(source: &str) -> Result<crate::transform::Data, (String, (usize, usize))> {
     // YAML 1.2: only `true` and `false` are booleans. `no` is also Norway.
     let options = serde_saphyr::options! { strict_booleans: true };
     serde_saphyr::from_str_with_options(source, options).map_err(|e| {
@@ -567,15 +567,6 @@ pub fn parse_yaml(source: &str) -> Result<serde_json::Value, (String, (usize, us
         let message = message.lines().next().unwrap_or_default().to_string();
         (message, at)
     })
-}
-
-/// Transform YAML to ES module with named exports. Text that is no YAML gives
-/// an empty object; imports go through [`parse_yaml`], which says why.
-pub fn transform_yaml(source: &str) -> String {
-    parse_yaml(source).map_or_else(
-        |_| "export default {};".to_string(),
-        |v| crate::transform::json_module(&v),
-    )
 }
 
 /// The rows of a table of values. A quoted value may hold the separator, line
@@ -1007,6 +998,10 @@ mod tests {
         assert!(code.contains("export default"));
     }
 
+    fn transform_yaml(source: &str) -> String {
+        crate::transform::json_module(&parse_yaml(source).unwrap())
+    }
+
     #[test]
     fn test_transform_yaml() {
         let yaml = "name: Test\nversion: 2\nenabled: true";
@@ -1031,11 +1026,13 @@ multi: |
         assert!(code.contains("export const base = {\"a\":1}"), "{code}");
         assert!(code.contains("\"list\":[\"x\",\"z\"]"), "{code}");
         assert!(code.contains("line1\\nline2"), "{code}");
+        // In the order of the file.
+        assert!(transform_yaml("z: 1\na: 2").ends_with(r#"{"z":1,"a":2};"#));
     }
 
     #[test]
-    fn test_transform_yaml_invalid_falls_back_to_empty_default() {
-        assert_eq!(transform_yaml("a: [unterminated"), "export default {};");
+    fn invalid_yaml_is_an_error() {
+        assert!(parse_yaml("a: [unterminated").is_err());
     }
 
     #[test]

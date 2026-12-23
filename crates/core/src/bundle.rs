@@ -907,7 +907,7 @@ where
 }
 
 /// Per-module lowering options (ROADMAP-2 goals 156, 157).
-#[derive(Debug, Default, Clone)]
+#[derive(Default, Clone)]
 pub struct LowerOptions<'o> {
     /// The importer is ESM in Node's sense (`.mjs`/`.mts`, or a `.js`/`.ts`
     /// file under a `"type": "module"` package): importing CommonJS follows
@@ -918,6 +918,9 @@ pub struct LowerOptions<'o> {
     /// Module keys whose evaluation is asynchronous (top-level `await`, or
     /// a static import of such a module). Importing one awaits it.
     pub async_keys: Option<&'o std::collections::HashSet<String>>,
+    /// Whether the module of a key is CommonJS: an `import()` of it gives a
+    /// namespace whose `default` is `module.exports`, not `module.exports`.
+    pub common_js: Option<&'o dyn Fn(&str) -> bool>,
     /// The `import.meta.env` object literal of this build (see
     /// [`meta_env_object`]); `None` means production with `BASE_URL` `/`.
     pub meta_env: Option<&'o str>,
@@ -988,13 +991,26 @@ where
     for (span, spec, res) in dyn_specs {
         let text = match &res {
             SpecResolution::Module(key) => {
-                if is_same_chunk(&spec, &res) {
-                    format!(
-                        "Promise.resolve().then(function(){{return __pp.req({})}})",
-                        js_str(key)
-                    )
+                let key_text = js_str(key);
+                let value = if opts.common_js.is_some_and(|is| is(key)) {
+                    let node = u8::from(opts.node_interop);
+                    Some(format!("__pp.ns({key_text},{node})"))
                 } else {
-                    format!("__pp.dyn({})", js_str(key))
+                    // A top-level `await` is waited for.
+                    let waits = opts.async_keys.is_some_and(|a| a.contains(key));
+                    waits.then(|| format!("__pp.reqa({key_text})"))
+                };
+                let loaded = if is_same_chunk(&spec, &res) {
+                    let value = value.unwrap_or_else(|| format!("__pp.req({key_text})"));
+                    (String::from("Promise.resolve()"), Some(value))
+                } else {
+                    (format!("__pp.dyn({key_text})"), value)
+                };
+                match loaded {
+                    (start, Some(value)) => {
+                        format!("{start}.then(function(){{return {value}}})")
+                    }
+                    (start, None) => start,
                 }
             }
             // External dynamic import: leave the specifier, keep native import().
@@ -1788,6 +1804,16 @@ pub fn async_scan(code: &str) -> (bool, Vec<String>) {
         }
     }
     (tla, specs)
+}
+
+/// Whether `code` has an `import` or `export` of its own.
+pub fn has_module_syntax(code: &str) -> bool {
+    if !code.contains("import") && !code.contains("export") {
+        return false;
+    }
+    let allocator = Allocator::default();
+    let parsed = Parser::new(&allocator, code, SourceType::mjs()).parse();
+    parsed.panicked || parsed.module_record.has_module_syntax
 }
 
 /// Wrap a lowered module body in its `__pp.def` registration.
