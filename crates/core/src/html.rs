@@ -331,7 +331,8 @@ pub struct Page {
     pub file: PathBuf,
     /// Its name in the output: `index.html`, `admin.html`.
     pub output: String,
-    /// Its module scripts: as written, and as project-relative paths.
+    /// Its module scripts: as written, and as project-relative paths. Code
+    /// written in the page itself has no address there.
     pub scripts: Vec<(String, String)>,
 }
 
@@ -384,7 +385,7 @@ fn page_scripts(
     };
     let root = &config.root;
     let dir = page.parent().unwrap_or(root);
-    module_scripts(&html)
+    let mut scripts: Vec<(String, String)> = module_scripts(&html)
         .into_iter()
         .filter_map(|src| {
             let rel = src.trim_start_matches('/');
@@ -403,7 +404,43 @@ fn page_scripts(
             let rel = file.strip_prefix(root).ok()?;
             Some((src, crate::normalize_path(rel)))
         })
-        .collect()
+        .collect();
+    // Code written in the page is a module of its own, built like the others.
+    // A relative import in it starts at the page.
+    let stem = page.file_stem().and_then(|s| s.to_str()).unwrap_or("page");
+    for (i, (_, code)) in crate::html_files::inline_modules(&html)
+        .into_iter()
+        .enumerate()
+    {
+        let from = crate::normalize_path(dir.strip_prefix(root).unwrap_or(dir));
+        let code = crate::import_scan::rewrite(
+            &html[code],
+            std::path::Path::new("inline.js"),
+            crate::module::ModuleKind::JavaScript,
+            |import| {
+                let s = &import.specifier;
+                let relative = s.starts_with("./") || s.starts_with("../");
+                let path = std::path::Path::new(&from).join(s);
+                let path = crate::normalize_path(&crate::transform::lexical_normalize(&path));
+                relative.then(|| format!("/{}", path.trim_start_matches('/')))
+            },
+        )
+        .unwrap_or_default();
+        let rel = format!("node_modules/.pledge-cache/pages/{stem}-{i}.js");
+        let file = root.join(&rel);
+        let same = std::fs::read_to_string(&file).is_ok_and(|old| old == code);
+        let written = same
+            || file
+                .parent()
+                .is_some_and(|d| std::fs::create_dir_all(d).is_ok())
+                && std::fs::write(&file, code).is_ok();
+        if written {
+            scripts.push((String::new(), rel));
+        } else {
+            tracing::warn!("Cannot write {}", crate::display_path(&file));
+        }
+    }
+    scripts
 }
 
 /// Make the module scripts of the project's pages entries of the build.

@@ -660,6 +660,7 @@ fn every_done_goal_names_an_existing_test() {
     for (file, label) in [
         ("ROADMAP.md", "ROADMAP"),
         ("ROADMAP-2.md", "ROADMAP-2"),
+        ("ROADMAP-3.md", "ROADMAP-3"),
         ("docs/SECURITY-100.md", "SECURITY-100"),
     ] {
         let doc = std::fs::read_to_string(root.join(file)).unwrap();

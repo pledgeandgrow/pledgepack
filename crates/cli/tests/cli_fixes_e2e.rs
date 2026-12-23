@@ -1623,3 +1623,107 @@ fn a_mistyped_package_gets_the_name_it_resembles() {
         "{seen}"
     );
 }
+
+/// Settings are read once: a change to them says so instead of doing nothing.
+#[test]
+fn a_changed_setting_asks_for_a_restart() {
+    use std::io::BufRead;
+    let tmp = tempfile::tempdir().unwrap();
+    let r = tmp.path();
+    write(r, "pledge.json", r#"{"entry":["src/main.ts"]}"#);
+    write(r, ".env", "PLEDGE_A=1\n");
+    write(r, "src/main.ts", "console.log(1);\n");
+    let mut child = Command::new(env!("CARGO_BIN_EXE_pledge"))
+        .current_dir(r)
+        .arg("dev")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let (send, lines) = std::sync::mpsc::channel();
+    let out = child.stdout.take().unwrap();
+    std::thread::spawn(move || {
+        for line in std::io::BufReader::new(out).lines().map_while(Result::ok) {
+            let _ = send.send(line);
+        }
+    });
+    let mut seen = String::new();
+    let mut wait_for = |what: &str, edit: bool| {
+        for i in 0..60 {
+            if edit {
+                write(r, ".env", &format!("PLEDGE_A={i}\n"));
+            }
+            while let Ok(line) = lines.recv_timeout(std::time::Duration::from_secs(1)) {
+                seen += &(line.clone() + "\n");
+                if line.contains(what) {
+                    return true;
+                }
+            }
+        }
+        false
+    };
+    let ok = wait_for("http://", false) && wait_for(".env changed. Restart the dev server", true);
+    let _ = child.kill();
+    let _ = child.wait();
+    assert!(ok, "{seen}");
+}
+
+/// The crates are not on crates.io: the advice for an optional feature has
+/// to name a place that has them.
+#[test]
+fn advice_to_install_a_feature_can_be_followed() {
+    let crates = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+    let mut wrong = Vec::new();
+    let mut dirs = vec![crates];
+    while let Some(dir) = dirs.pop() {
+        for e in std::fs::read_dir(dir).unwrap().flatten() {
+            let path = e.path();
+            if path.is_dir() {
+                if e.file_name() != "tests" {
+                    dirs.push(path);
+                }
+            } else if path.extension().is_some_and(|x| x == "rs") {
+                let code = std::fs::read_to_string(&path).unwrap();
+                if code.contains("cargo install pledgepack") {
+                    wrong.push(path);
+                }
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:?}");
+}
+
+/// `sourcemap: false` was an unknown setting that switched the maps on.
+#[test]
+fn source_maps_are_written_only_when_asked_for() {
+    let tmp = tempfile::tempdir().unwrap();
+    let r = tmp.path();
+    write(r, "src/main.ts", "console.log(1 as number);\n");
+    for (setting, maps, named) in [
+        ("", false, false),
+        (r#", "sourcemap": false"#, false, false),
+        (r#", "sourceMaps": false"#, false, false),
+        (r#", "sourcemap": true"#, true, true),
+        (r#", "sourceMaps": true"#, true, true),
+        (r#", "sourcemap": "hidden""#, true, false),
+        (r#", "sourceMaps": "hidden""#, true, false),
+    ] {
+        write(
+            r,
+            "pledge.json",
+            &format!(r#"{{"entry":["src/main.ts"]{setting}}}"#),
+        );
+        let o = pledge(r, &["build"]);
+        assert!(o.status.success(), "{setting}: {}", text(&o));
+        assert!(!text(&o).contains("Unknown config"), "{}", text(&o));
+        let files: Vec<_> = std::fs::read_dir(r.join(".pledge"))
+            .unwrap()
+            .flatten()
+            .map(|e| e.path())
+            .collect();
+        let ends = |e: &str| files.iter().find(|p| p.to_string_lossy().ends_with(e));
+        assert_eq!(ends(".js.map").is_some(), maps, "{setting}");
+        let js = std::fs::read_to_string(ends(".js").unwrap()).unwrap();
+        assert_eq!(js.contains("sourceMappingURL"), named, "{setting}");
+    }
+}

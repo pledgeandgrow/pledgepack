@@ -427,3 +427,96 @@ async fn dev_pages_are_not_held_to_a_policy_the_build_does_not_have() {
     }
     server.abort();
 }
+
+#[tokio::test]
+async fn pages_and_modules_get_the_same_variables_as_in_a_build() {
+    let dir = tempfile::tempdir().unwrap();
+    write(
+        dir.path(),
+        &[
+            (".env", "PLEDGE_T=Tea & \"co\"\nDB_PASSWORD=hunter2\n"),
+            (
+                "index.html",
+                "<html><head><title>%PLEDGE_T% %MODE% %DB_PASSWORD% 100%</title></head><body><script type=\"module\" src=\"/src/main.ts\"></script></body></html>",
+            ),
+            (
+                "src/main.ts",
+                "const { MODE, PLEDGE_T } = import.meta.env;\nconsole.log('import.meta.env.MODE', MODE, PLEDGE_T, import.meta.env.BASE_URL);\n",
+            ),
+        ],
+    );
+    let (port, server) = start(dir.path()).await;
+    let (_, _, page) = fetch(port, "/", &[]).await;
+    assert!(
+        page.contains("<title>Tea &amp; &quot;co&quot; development %DB_PASSWORD% 100%</title>"),
+        "{page}"
+    );
+    let (_, _, js) = fetch(port, "/src/main.ts", &[]).await;
+    assert!(
+        js.contains("import.meta.env={SSR:!1,MODE:\"development\""),
+        "{js}"
+    );
+    assert!(js.contains("\"import.meta.env.MODE\""), "{js}");
+    assert!(js.contains("\"PLEDGE_T\": \"Tea & \\\"co\\\"\""), "{js}");
+    server.abort();
+}
+
+/// The kinds of file a project has besides one page and ES modules.
+#[tokio::test]
+async fn other_pages_commonjs_files_and_workers_load() {
+    let dir = tempfile::tempdir().unwrap();
+    write(
+        dir.path(),
+        &[
+            (
+                "index.html",
+                "<html><head></head><body><p>first</p></body></html>",
+            ),
+            (
+                "admin.html",
+                "<html><head><title>%MODE%</title></head><body><p>admin</p></body></html>",
+            ),
+            (
+                "src/old.js",
+                "exports.sum = (a, b) => a + b;\nexports.name = 'old';\n",
+            ),
+            (
+                "src/main.ts",
+                "import { sum } from './old';\nconst w = new Worker(new URL('./job.ts', import.meta.url), { type: 'module' });\nconsole.log(sum(1, 2), w);\n",
+            ),
+            (
+                "src/job.ts",
+                "self.onmessage = (e: MessageEvent) => postMessage(e.data);\n",
+            ),
+        ],
+    );
+    let (port, server) = start(dir.path()).await;
+    let html = [("Accept", "text/html"), ("Sec-Fetch-Dest", "document")];
+    for (path, want) in [("/", "first"), ("/admin.html", "admin")] {
+        let (status, ctype, page) = fetch(port, path, &html).await;
+        assert_eq!(status, 200, "{path}");
+        assert!(ctype.starts_with("text/html"), "{path}: {ctype}");
+        assert!(page.contains(&format!("<p>{want}</p>")), "{path}: {page}");
+    }
+    let (_, _, admin) = fetch(port, "/admin.html", &html).await;
+    assert!(admin.contains("<title>development</title>"), "{admin}");
+    let (_, _, main) = fetch(port, "/src/main.ts", &[]).await;
+    assert!(main.contains("\"/src/job.js\""), "{main}");
+    // `import { sum }` needs an ES module with that export.
+    let old = main
+        .split('"')
+        .find(|s| s.contains("old"))
+        .unwrap()
+        .replace("./", "/src/");
+    let (status, _, code) = fetch(port, &old, &[]).await;
+    assert_eq!(status, 200, "{old}");
+    assert!(
+        code.contains("export") && code.contains("sum"),
+        "{old}: {code}"
+    );
+    // A worker has no `window` for the hot-reload code to keep things on.
+    let (status, _, job) = fetch(port, "/src/job.js", &[]).await;
+    assert_eq!(status, 200);
+    assert!(job.contains("typeof window !== 'undefined'"), "{job}");
+    server.abort();
+}

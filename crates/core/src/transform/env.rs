@@ -9,97 +9,6 @@ use oxc::ast_visit::walk_mut;
 use oxc::span::SPAN;
 use std::path::Path;
 
-/// Replace import.meta.env.* with actual environment variable values from .env files
-pub(super) fn replace_env_vars(code: &str, config: &PledgeConfig) -> String {
-    if !code.contains("import.meta.env") {
-        return code.to_string();
-    }
-
-    let mode = if config.mode == crate::config::BuildMode::Production {
-        crate::config::BuildMode::Production
-    } else {
-        crate::config::BuildMode::Development
-    };
-
-    let env = EnvVars::load_shared(&config.root, mode, &config.env_prefix);
-    // A Node (server) build is SSR; the built-in default is `false`.
-    let server = matches!(
-        config.target,
-        crate::config::TargetConfig::Single(crate::config::Target::Node)
-    );
-    if server && code.contains("import.meta.env.SSR") {
-        let code = crate::env::replace_member_access(code, "import.meta.env.SSR", "true");
-        return env.inject_into_code(&code, &config.env_prefix);
-    }
-    env.inject_into_code(code, &config.env_prefix)
-}
-
-/// Inline `process.env.*` variables sourced from the real build-time OS
-/// environment (`process.env.API_URL`, etc. — not `NODE_ENV`, which is
-/// handled separately and earlier by [`inline_node_env`], at the AST level,
-/// so dead branches it creates can be folded away by the minifier).
-///
-/// This part stays a plain text substitution: unlike `NODE_ENV`, these
-/// values are arbitrary and not known until build time, and nothing depends
-/// on constant-folding them away (no `if (process.env.API_URL) {}` dead-code
-/// pattern to worry about here).
-pub(crate) fn inline_process_env(
-    code: &str,
-    _is_production: bool,
-    env_prefix: &[String],
-) -> String {
-    let mut result = code.to_string();
-
-    let mut env_vars_to_replace: Vec<(String, String)> = Vec::new();
-    let mut search_pos = 0;
-    while let Some(pos) = result[search_pos..].find("process.env.") {
-        let abs_pos = search_pos + pos;
-        let after = &result[abs_pos + "process.env.".len()..];
-        let var_name: String = after
-            .chars()
-            .take_while(|c| c.is_alphanumeric() || *c == '_')
-            .collect();
-        // Security: only variables matching `env_prefix` are inlined. Reading
-        // an unprefixed name like `process.env.AWS_SECRET_ACCESS_KEY`
-        // previously pulled the real secret out of the OS environment and
-        // baked it into the shipped client bundle — the same exposure rule
-        // as `import.meta.env` now applies. Unmatched references are left as
-        // `process.env.X`, which is an `undefined` read at runtime rather
-        // than a leak. Internal build-only vars (signing seeds, the dev
-        // token) match the default PLEDGE_ prefix — denylist overrides.
-        let allowed = !var_name.is_empty()
-            && var_name != "NODE_ENV"
-            && !crate::env::is_internal_env(&var_name)
-            && env_prefix.iter().any(|p| var_name.starts_with(p.as_str()));
-        if allowed {
-            let pattern = format!("process.env.{}", var_name);
-            if !env_vars_to_replace.iter().any(|(p, _)| p == &pattern)
-                && let Ok(value) = std::env::var(&var_name)
-            {
-                env_vars_to_replace.push((pattern, value));
-            }
-        }
-        search_pos = abs_pos + "process.env.".len();
-    }
-
-    for (pattern, value) in env_vars_to_replace {
-        // serde_json produces a fully escaped JS string literal — escaping `\`
-        // before `"` manually still left newlines/control chars able to break
-        // out of the literal.
-        let replacement = if value == "true" || value == "false" || value.parse::<f64>().is_ok() {
-            value.clone()
-        } else {
-            serde_json::to_string(&value).unwrap_or_else(|_| "\"\"".to_string())
-        };
-        // Boundary-aware: `process.env.PLEDGE_AB` is a prefix of
-        // `process.env.PLEDGE_ABCD` — a plain replace corrupts the longer
-        // identifier into `<value>CD`.
-        result = replace_ident_boundary(&result, &pattern, &replacement);
-    }
-
-    result
-}
-
 /// Replace every `process.env.NODE_ENV` read with a string-literal AST node
 /// (`"production"` / `"development"`), in place, before minification runs.
 ///
@@ -158,159 +67,260 @@ impl<'a> VisitMut<'a> for NodeEnvInliner<'a> {
     }
 }
 
-/// SECURITY-100 #70 / ROADMAP goal 43: in client builds, replace every read
-/// of an environment variable the client may not see with `undefined`, so
-/// its *name* does not ship either. `process.env.X` is kept only when `X`
-/// passes the same rule as [`inline_process_env`] (it is inlined later);
-/// `import.meta.env.X` only when `X` is one of `public` (the prefixed `.env`
-/// variables, inlined later) or a built-in (`DEV`, `PROD`, `MODE`, `SSR`,
-/// `BASE_URL`, `PLEDGE_DEV`, `PLEDGE_PROD`, `PLEDGE_MODE`). Without this a
-/// private name such as `DB_PASSWORD` stayed in the shipped JavaScript.
+/// What the names of a module stand for at build time.
+pub(super) struct Constants<'c> {
+    /// `define`, longest key first: `process.env.API` goes before
+    /// `process.env`.
+    define: Vec<(&'c str, String)>,
+    env_prefix: &'c [String],
+    /// The `.env` values the page may see.
+    public: std::collections::HashMap<String, String>,
+    dev: bool,
+    mode: String,
+    server: bool,
+    /// Read `process.env.X` from the build's own environment.
+    process_env: bool,
+}
+
+impl<'c> Constants<'c> {
+    pub(super) fn new(config: &'c PledgeConfig, is_production: bool) -> Self {
+        let mode = if is_production {
+            crate::config::BuildMode::Production
+        } else {
+            crate::config::BuildMode::Development
+        };
+        let env = EnvVars::load_shared(&config.root, mode, &config.env_prefix);
+        let server = matches!(
+            config.target,
+            crate::config::TargetConfig::Single(crate::config::Target::Node)
+        );
+        Self {
+            define: define_values(&config.define),
+            env_prefix: &config.env_prefix,
+            public: env.get_with_prefixes(&config.env_prefix),
+            dev: env.get("PLEDGE_DEV").unwrap_or("false") == "true",
+            mode: env.get("PLEDGE_MODE").unwrap_or("development").to_string(),
+            server,
+            process_env: !server || config.build.env_inline,
+        }
+    }
+
+    /// Whether anything in `source` can be replaced.
+    pub(super) fn concern(&self, source: &str) -> bool {
+        source.contains("process")
+            || source.contains("import.meta")
+            || self
+                .define
+                .iter()
+                .any(|(k, _)| source.contains(k.rsplit(['.', ' ']).next().unwrap_or(k)))
+    }
+}
+
+/// The `define` values as JavaScript expressions. A JSON value (number,
+/// boolean, null, string, object, array) is one already; other text is a
+/// string.
+fn define_values(define: &std::collections::HashMap<String, String>) -> Vec<(&str, String)> {
+    let mut entries: Vec<(&str, String)> = define
+        .iter()
+        .map(|(key, value)| {
+            let js = if value.starts_with('\'')
+                || serde_json::from_str::<serde_json::Value>(value).is_ok()
+            {
+                value.clone()
+            } else {
+                serde_json::Value::String(value.clone()).to_string()
+            };
+            (key.as_str(), js)
+        })
+        .collect();
+    entries.sort_by(|(a, _), (b, _)| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
+    entries
+}
+
+/// Put the values of `define`, `import.meta.env.X` and `process.env.X` into
+/// the program, before the minifier runs: `if (__DEV__)` and
+/// `if (import.meta.env.PLEDGE_NEW_CART === "true")` become literal
+/// conditions, and a branch that cannot run goes with everything it imports
+/// (ROADMAP-2 goal 130). Only expressions change: strings, object keys and
+/// local variables of the same name are not what the option names.
 ///
-/// ROADMAP-2 goal 130: public reads are folded here too, before the
-/// minifier runs, so `if (import.meta.env.PLEDGE_FEATURE_X === "true")`
-/// becomes a literal comparison and the minifier drops the dead branch —
-/// and with it the `import()`/`require()` of the disabled feature, which
-/// then never reaches the module graph (the link phase skips deps whose
-/// specifier is gone from the output). Values are the same ones the later
-/// text passes would inline: `.env` values for `import.meta.env.X`, the
-/// build-time OS environment for `process.env.X`, and the built-ins.
-pub(super) fn fold_private_env_reads<'a>(
+/// In client builds a variable the page may not see becomes `undefined`, so
+/// its *name* does not ship either (SECURITY-100 #70 / ROADMAP goal 43).
+pub(super) fn inline_constants<'a>(
     program: &mut Program<'a>,
-    ast: AstBuilder<'a>,
-    env_prefix: &[String],
-    public: &std::collections::HashMap<String, String>,
-    builtins: &[(&str, EnvLiteral)],
+    allocator: &'a oxc::allocator::Allocator,
+    scoping: &oxc::semantic::Scoping,
+    constants: &Constants,
 ) {
-    let mut visitor = PrivateEnvFolder {
-        ast,
-        env_prefix,
-        public,
-        builtins,
-    };
-    visitor.visit_program(program);
+    ConstantInliner {
+        allocator,
+        scoping,
+        constants,
+    }
+    .visit_program(program);
 }
 
-/// A literal an env read folds to.
-#[derive(Debug, Clone)]
-pub(super) enum EnvLiteral {
-    Bool(bool),
-    Str(String),
+struct ConstantInliner<'a, 'b, 'c> {
+    allocator: &'a oxc::allocator::Allocator,
+    scoping: &'b oxc::semantic::Scoping,
+    constants: &'b Constants<'c>,
 }
 
-/// The `import.meta.env` built-ins for a client build, matching
-/// [`EnvVars::inject_into_code`].
-pub(super) fn meta_env_builtins(env: &EnvVars) -> Vec<(&'static str, EnvLiteral)> {
-    let dev = env.get("PLEDGE_DEV").unwrap_or("false") == "true";
-    let mode = env.get("PLEDGE_MODE").unwrap_or("development").to_string();
-    vec![
-        ("PLEDGE_DEV", EnvLiteral::Bool(dev)),
-        ("PLEDGE_PROD", EnvLiteral::Bool(!dev)),
-        ("DEV", EnvLiteral::Bool(dev)),
-        ("PROD", EnvLiteral::Bool(!dev)),
-        ("SSR", EnvLiteral::Bool(false)),
-        ("PLEDGE_MODE", EnvLiteral::Str(mode.clone())),
-        ("MODE", EnvLiteral::Str(mode)),
-    ]
+/// Inserted code has no place in the source.
+struct NoSpans;
+
+impl<'a> VisitMut<'a> for NoSpans {
+    fn visit_span(&mut self, it: &mut oxc::span::Span) {
+        *it = SPAN;
+    }
 }
 
-struct PrivateEnvFolder<'a, 'b> {
-    ast: AstBuilder<'a>,
-    env_prefix: &'b [String],
-    public: &'b std::collections::HashMap<String, String>,
-    builtins: &'b [(&'b str, EnvLiteral)],
-}
+impl<'a> ConstantInliner<'a, '_, '_> {
+    fn expression(&self, js: &str) -> Option<Expression<'a>> {
+        let js = self.allocator.alloc_str(js);
+        let mut parsed = oxc::parser::Parser::new(self.allocator, js, oxc::span::SourceType::mjs())
+            .with_options(oxc::parser::ParseOptions {
+                preserve_parens: false,
+                ..Default::default()
+            })
+            .parse_expression()
+            .ok()?;
+        NoSpans.visit_expression(&mut parsed);
+        Some(parsed)
+    }
 
-impl<'a> PrivateEnvFolder<'a, '_> {
-    // Deprecated pending oxc's new AstBuilder interface
-    // (oxc-project/oxc#23043); see `NodeEnvInliner`.
-    #[allow(deprecated)]
-    fn literal(&self, lit: &EnvLiteral) -> Expression<'a> {
-        match lit {
-            EnvLiteral::Bool(b) => self.ast.expression_boolean_literal(SPAN, *b),
-            EnvLiteral::Str(s) => {
-                let s = self.ast.str(s);
-                Expression::StringLiteral(self.ast.alloc_string_literal(SPAN, s, None))
+    fn text(&self, text: &str) -> Option<Expression<'a>> {
+        self.expression(&serde_json::Value::from(text).to_string())
+    }
+
+    /// `a.b.c` for a plain chain that starts at a global or at
+    /// `import.meta`. A local variable is not the global it is named after.
+    fn path(&self, expr: &Expression) -> Option<String> {
+        match expr {
+            Expression::Identifier(id) => {
+                // `declare const VERSION: string` only describes the global.
+                let local = id
+                    .reference_id
+                    .get()
+                    .and_then(|r| self.scoping.get_reference(r).symbol_id())
+                    .is_some_and(|s| !self.scoping.symbol_flags(s).is_ambient());
+                (!local).then(|| id.name.to_string())
             }
+            Expression::ImportMeta(_) => Some("import.meta".to_string()),
+            Expression::StaticMemberExpression(m) if !m.optional => {
+                Some(format!("{}.{}", self.path(&m.object)?, m.property.name))
+            }
+            _ => None,
+        }
+    }
+
+    fn value(&self, path: &str) -> Option<Expression<'a>> {
+        let c = self.constants;
+        if let Some((_, js)) = c.define.iter().find(|(key, _)| *key == path) {
+            return self.expression(js).or_else(|| self.text(js));
+        }
+        // `process.env.B` with a `define` for `process.env`: that decides.
+        let inside = |key: &str| path.strip_prefix(key).is_some_and(|p| p.starts_with('.'));
+        if c.define.iter().any(|(key, _)| inside(key)) {
+            return None;
+        }
+        if path == "import.meta.env" {
+            // The object itself, for `const { PLEDGE_API } = import.meta.env`.
+            // The built-ins are on it when the code runs.
+            let public: serde_json::Map<String, serde_json::Value> = {
+                let mut names: Vec<_> = c
+                    .public
+                    .iter()
+                    .filter(|(k, _)| !matches!(k.as_str(), "PLEDGE_DEV" | "PLEDGE_PROD"))
+                    .collect();
+                names.sort();
+                names
+                    .into_iter()
+                    .map(|(k, v)| (k.clone(), v.as_str().into()))
+                    .collect()
+            };
+            if public.is_empty() {
+                return None;
+            }
+            return self.expression(&format!(
+                "Object.assign({{PLEDGE_DEV:{},PLEDGE_PROD:{}}},import.meta.env,{})",
+                c.dev,
+                !c.dev,
+                serde_json::Value::Object(public)
+            ));
+        }
+        if let Some(name) = path.strip_prefix("import.meta.env.") {
+            if name.contains('.') {
+                return None;
+            }
+            return match name {
+                "PLEDGE_DEV" | "DEV" => self.expression(&c.dev.to_string()),
+                "PLEDGE_PROD" | "PROD" => self.expression(&(!c.dev).to_string()),
+                "PLEDGE_MODE" | "MODE" => self.text(&c.mode),
+                "SSR" => self.expression(&c.server.to_string()),
+                // The `base` option: known when the parts are put together.
+                "BASE_URL" => None,
+                _ => match c.public.get(name) {
+                    Some(v) => self.text(v),
+                    None if c.server => None,
+                    None => self.expression("undefined"),
+                },
+            };
+        }
+        let name = path.strip_prefix("process.env.")?;
+        if name.contains('.') || name == "NODE_ENV" {
+            return None;
+        }
+        // Only names with a public prefix are read: an unprefixed one like
+        // `AWS_SECRET_ACCESS_KEY` would bake the secret of the build machine
+        // into the page. Build-only names (signing seeds, the dev token)
+        // match the default prefix and are refused by name.
+        let allowed = !crate::env::is_internal_env(name)
+            && c.env_prefix.iter().any(|p| name.starts_with(p.as_str()));
+        if !allowed {
+            return if c.server {
+                None
+            } else {
+                self.expression("undefined")
+            };
+        }
+        if !c.process_env {
+            return None;
+        }
+        let v = std::env::var(name).ok()?;
+        // Numbers and booleans are written unquoted.
+        match serde_json::from_str::<serde_json::Value>(&v) {
+            Ok(serde_json::Value::Bool(_) | serde_json::Value::Number(_)) => self.expression(&v),
+            _ => self.text(&v),
         }
     }
 }
 
-const BUILTIN_META_ENV: &[&str] = &[
-    "DEV",
-    "PROD",
-    "MODE",
-    "SSR",
-    "BASE_URL",
-    "PLEDGE_DEV",
-    "PLEDGE_PROD",
-    "PLEDGE_MODE",
-];
-
-impl<'a> VisitMut<'a> for PrivateEnvFolder<'a, '_> {
+impl<'a> VisitMut<'a> for ConstantInliner<'a, '_, '_> {
     fn visit_expression(&mut self, it: &mut Expression<'a>) {
-        if let Expression::StaticMemberExpression(outer) = &*it
-            && !outer.optional
-            && let Expression::StaticMemberExpression(inner) = &outer.object
-            && !inner.optional
-            && inner.property.name.as_str() == "env"
-        {
-            let name = outer.property.name.as_str();
-            // Public values fold to literals (goal 130).
-            let folded = match &inner.object {
-                Expression::ImportMeta(_) => self
-                    .public
-                    .get(name)
-                    .map(|v| EnvLiteral::Str(v.clone()))
-                    .or_else(|| {
-                        self.builtins
-                            .iter()
-                            .find(|(n, _)| *n == name)
-                            .map(|(_, l)| l.clone())
-                    }),
-                Expression::Identifier(id)
-                    if id.name.as_str() == "process"
-                        && name != "NODE_ENV"
-                        && !crate::env::is_internal_env(name)
-                        && self.env_prefix.iter().any(|p| name.starts_with(p.as_str())) =>
-                {
-                    // Same rule as `inline_process_env`: booleans stay
-                    // booleans; other values are strings (numbers keep the
-                    // later text pass, which writes them unquoted).
-                    std::env::var(name).ok().and_then(|v| match v.as_str() {
-                        "true" => Some(EnvLiteral::Bool(true)),
-                        "false" => Some(EnvLiteral::Bool(false)),
-                        _ if v.parse::<f64>().is_ok() => None,
-                        _ => Some(EnvLiteral::Str(v)),
-                    })
-                }
-                _ => None,
-            };
-            if let Some(lit) = folded {
-                *it = self.literal(&lit);
-                return;
-            }
-            let private = match &inner.object {
-                Expression::Identifier(id) if id.name.as_str() == "process" => {
-                    name != "NODE_ENV"
-                        && (crate::env::is_internal_env(name)
-                            || !self.env_prefix.iter().any(|p| name.starts_with(p.as_str())))
-                }
-                Expression::ImportMeta(_) => {
-                    !self.public.contains_key(name) && !BUILTIN_META_ENV.contains(&name)
-                }
-                _ => false,
-            };
-            if private {
-                // Deprecated pending oxc's new AstBuilder interface
-                // (oxc-project/oxc#23043); see `NodeEnvInliner`.
-                #[allow(deprecated)]
-                let undefined = self.ast.expression_identifier(SPAN, "undefined");
-                *it = undefined;
-                return;
-            }
+        let found = match &*it {
+            // `typeof window` as a `define` key.
+            Expression::UnaryExpression(u) if u.operator.is_typeof() => self
+                .path(&u.argument)
+                .map(|p| format!("typeof {p}"))
+                .and_then(|p| {
+                    let (_, js) = self.constants.define.iter().find(|(key, _)| *key == p)?;
+                    self.expression(js)
+                }),
+            _ => self.path(it).and_then(|p| self.value(&p)),
+        };
+        match found {
+            Some(value) => *it = value,
+            None => walk_mut::walk_expression(self, it),
         }
-        walk_mut::walk_expression(self, it);
+    }
+
+    fn visit_object_property(&mut self, it: &mut oxc::ast::ast::ObjectProperty<'a>) {
+        walk_mut::walk_object_property(self, it);
+        // `{ VERSION }` is `{ VERSION: "1.0" }` now.
+        if it.shorthand && !matches!(it.value, Expression::Identifier(_)) {
+            it.shorthand = false;
+        }
     }
 }
 
@@ -332,91 +342,6 @@ fn is_process_env_node_env(expr: &Expression) -> bool {
         return false;
     }
     matches!(&inner.object, Expression::Identifier(id) if id.name.as_str() == "process")
-}
-
-/// Replace compile-time constants defined in config.define.
-/// Replaces all occurrences of each key with its corresponding value.
-/// Values are JSON-parsed to determine if they should be string literals, numbers, or booleans.
-pub(super) fn apply_define(
-    code: &str,
-    define: &std::collections::HashMap<String, String>,
-) -> String {
-    let mut result = code.to_string();
-    // Longest key first, then by name: `process.env.API` must be replaced
-    // before `process.env`, and the output must not depend on HashMap order.
-    let mut entries: Vec<(&String, &String)> = define.iter().collect();
-    entries.sort_by(|(a, _), (b, _)| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
-    for (key, value) in entries {
-        // A JSON value (number, boolean, null, string, object, array) is
-        // already an expression and goes in as written (BUGS-2026-12-17
-        // pledgepack #30: `{"a":1}` became the string "{\"a\":1}").
-        let replacement = if value.parse::<f64>().is_ok()
-            || value.starts_with('\'')
-            || serde_json::from_str::<serde_json::Value>(value).is_ok()
-        {
-            value.clone()
-        } else {
-            serde_json::to_string(&value).unwrap_or_else(|_| "\"\"".to_string())
-        };
-        // Boundary-aware: a define key `APP` must not rewrite inside `APPLY`
-        // or `myAPP` — the chars on both sides must not be identifier
-        // characters. (Keys like `process.env.NODE_ID` contain dots, which
-        // is why we don't require the key itself be a bare identifier.)
-        // A property access is not the global either: `pkg.VERSION` keeps
-        // its `VERSION` (#30), while a spread `...VERSION` is replaced.
-        result = replace_define_boundary(&result, key, &replacement);
-    }
-    result
-}
-
-/// [`replace_ident_boundary`] that also skips a match that is a property
-/// name (preceded by `.` or `?.`, but not by the `...` spread).
-fn replace_define_boundary(code: &str, pattern: &str, replacement: &str) -> String {
-    let is_ident =
-        |c: Option<char>| c.is_some_and(|c| c.is_ascii_alphanumeric() || c == '_' || c == '$');
-    let mut out = String::with_capacity(code.len());
-    let mut rest = code;
-    let mut consumed = 0;
-    while let Some(pos) = rest.find(pattern) {
-        let end = pos + pattern.len();
-        let before_text = &code[..consumed + pos];
-        let before = before_text.chars().next_back();
-        let after = rest[end..].chars().next();
-        let member = before_text.ends_with('.') && !before_text.ends_with("...");
-        out.push_str(&rest[..pos]);
-        if is_ident(before) || is_ident(after) || member {
-            out.push_str(&rest[pos..end]);
-        } else {
-            out.push_str(replacement);
-        }
-        rest = &rest[end..];
-        consumed += end;
-    }
-    out.push_str(rest);
-    out
-}
-
-/// Replace `pattern` only where it is not immediately preceded or followed
-/// by an identifier character (`[A-Za-z0-9_$]`).
-fn replace_ident_boundary(code: &str, pattern: &str, replacement: &str) -> String {
-    let is_ident =
-        |c: Option<char>| c.is_some_and(|c| c.is_ascii_alphanumeric() || c == '_' || c == '$');
-    let mut out = String::with_capacity(code.len());
-    let mut rest = code;
-    while let Some(pos) = rest.find(pattern) {
-        let end = pos + pattern.len();
-        let before = rest[..pos].chars().next_back();
-        let after = rest[end..].chars().next();
-        out.push_str(&rest[..pos]);
-        if is_ident(before) || is_ident(after) {
-            out.push_str(&rest[pos..end]);
-        } else {
-            out.push_str(replacement);
-        }
-        rest = &rest[end..];
-    }
-    out.push_str(rest);
-    out
 }
 
 /// [`super::glob::apply`] for a piece of code.
@@ -541,35 +466,6 @@ pub(super) fn glob_files(pattern: &str, importer_dir: &Path, root: &Path) -> Vec
     results
 }
 
-/// Generate a `pledge-env.d.ts` file declaring `import.meta.env` types.
-///
-/// This produces TypeScript ambient declarations so editors and `tsc` know
-/// the shape of `import.meta.env` at build time. Each env var is typed based on
-/// its value: numbers → `number`, booleans → `boolean`, everything else → `string`.
-///
-/// This complements [`EnvVars::generate_dts`] (which includes built-in vars and
-/// is used during the build) by providing a standalone, config-driven entry
-/// point that the transform pipeline can call when `config.env_dts` is enabled.
-pub fn generate_env_dts(env_vars: &[(String, String)]) -> String {
-    let mut content = String::from("/// <reference types=\"vite/client\" />\n\n");
-    content.push_str("interface ImportMetaEnv {\n");
-    for (key, value) in env_vars {
-        let type_str = if value.parse::<i64>().is_ok() {
-            "number"
-        } else if value.parse::<bool>().is_ok() {
-            "boolean"
-        } else {
-            "string"
-        };
-        content.push_str(&format!("  readonly {}: {}\n", key, type_str));
-    }
-    content.push_str("}\n\n");
-    content.push_str("interface ImportMeta {\n");
-    content.push_str("  readonly env: ImportMetaEnv;\n");
-    content.push_str("}\n");
-    content
-}
-
 /// Recursively collect files under `current_dir`, at most `max_depth` levels
 /// deep (skipping symlinks,
 /// `node_modules`, `target` and dot-directories).
@@ -606,41 +502,144 @@ fn glob_walk(current_dir: &Path, max_depth: usize, results: &mut Vec<std::path::
 
 #[cfg(test)]
 mod tests {
+    use crate::config::PledgeConfig;
+
+    /// `code` with the constants of `config` in place, printed on one line.
+    fn inlined(code: &str, config: &PledgeConfig) -> String {
+        let allocator = oxc::allocator::Allocator::default();
+        let mut program = oxc::parser::Parser::new(&allocator, code, oxc::span::SourceType::mjs())
+            .parse()
+            .program;
+        let scoping = oxc::semantic::SemanticBuilder::new()
+            .build(&program)
+            .semantic
+            .into_scoping();
+        let constants = super::Constants::new(config, true);
+        super::inline_constants(&mut program, &allocator, &scoping, &constants);
+        let out = oxc::codegen::Codegen::new().build(&program).code;
+        out.split_whitespace().collect::<Vec<_>>().join(" ")
+    }
+
+    fn config_in(root: &std::path::Path, define: &[(&str, &str)]) -> PledgeConfig {
+        PledgeConfig {
+            root: root.to_path_buf(),
+            define: define
+                .iter()
+                .map(|(k, v)| (k.to_string(), v.to_string()))
+                .collect(),
+            ..Default::default()
+        }
+    }
+
     /// BUGS-2026-12-17 pledgepack #30: `define` leaves property names alone
     /// and keeps JSON values as written.
     #[test]
     fn define_skips_member_access_and_keeps_json() {
-        let mut define = std::collections::HashMap::new();
-        define.insert("VERSION".to_string(), "\"1.0\"".to_string());
-        define.insert("CFG".to_string(), r#"{"a":[1,null]}"#.to_string());
-        define.insert("FLAG".to_string(), "null".to_string());
-        let out = super::apply_define(
+        let dir = tempfile::tempdir().unwrap();
+        let define = [
+            ("VERSION", "\"1.0\""),
+            ("CFG", r#"{"a":[1,null]}"#),
+            ("FLAG", "null"),
+        ];
+        let out = inlined(
             "a(VERSION, pkg.VERSION, o?.VERSION, [...VERSION], CFG.a, FLAG);",
-            &define,
+            &config_in(dir.path(), &define),
         );
         assert_eq!(
             out,
-            r#"a("1.0", pkg.VERSION, o?.VERSION, [..."1.0"], {"a":[1,null]}.a, null);"#
+            r#"a("1.0", pkg.VERSION, o?.VERSION, [..."1.0"], { "a": [1, null] }.a, null);"#
         );
         // Non-JSON text is still a string literal.
-        let mut d = std::collections::HashMap::new();
-        d.insert("MODE".to_string(), "staging".to_string());
-        assert_eq!(super::apply_define("x=MODE", &d), r#"x="staging""#);
+        let c = config_in(dir.path(), &[("MODE", "staging")]);
+        assert_eq!(inlined("x=MODE", &c), r#"x = "staging";"#);
+    }
+
+    #[test]
+    fn define_changes_expressions_and_nothing_else() {
+        let dir = tempfile::tempdir().unwrap();
+        let c = config_in(
+            dir.path(),
+            &[
+                ("V", "2"),
+                ("process.env", "{}"),
+                ("process.env.API", "\"/api\""),
+                ("process.env.NODE_ENV", "\"test\""),
+                ("typeof window", "\"undefined\""),
+            ],
+        );
+        for (code, want) in [
+            (
+                "f('V and process.env.API');",
+                "f(\"V and process.env.API\");",
+            ),
+            ("f({ V: 1 }, { V });", "f({ V: 1 }, { V: 2 });"),
+            ("((V) => V)(V);", "((V) => V)(2);"),
+            (
+                "import { V } from 'x'; f(V);",
+                "import { V } from \"x\"; f(V);",
+            ),
+            (
+                "f(process.env.API, process.env.B, process.env.NODE_ENV);",
+                "f(\"/api\", {}.B, \"test\");",
+            ),
+            ("f(typeof window, typeof V);", "f(\"undefined\", typeof 2);"),
+        ] {
+            assert_eq!(inlined(code, &c), want, "{code}");
+        }
+    }
+
+    #[test]
+    fn import_meta_env_has_the_public_values() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join(".env"),
+            "PLEDGE_N=3000\nPLEDGE_Q=a\"b\nDB_PASSWORD=hunter2\n",
+        )
+        .unwrap();
+        let c = config_in(dir.path(), &[]);
+        let env = "import.meta.env";
+        assert_eq!(
+            inlined(
+                &format!(
+                    "f({env}.PLEDGE_N, {env}.PLEDGE_Q, {env}.PLEDGE_DEV, {env}.PROD, {env}.DEVICE, {env}.PLEDGE_N.length);"
+                ),
+                &c
+            ),
+            "f(\"3000\", \"a\\\"b\", false, true, undefined, \"3000\".length);"
+        );
+        let whole = inlined("const { PLEDGE_N } = import.meta.env;", &c);
+        assert!(
+            whole.contains(r#""PLEDGE_N": "3000""#) && whole.contains(env),
+            "{whole}"
+        );
+        assert!(!whole.contains("DB_PASSWORD") && !whole.contains("hunter2"));
+        let private = inlined(
+            "f(import.meta.env.DB_PASSWORD, process.env.DB_PASSWORD);",
+            &c,
+        );
+        assert_eq!(private, "f(undefined, undefined);");
     }
 
     /// PJ-74 contract: process.env.* inlining honors the internal denylist —
     /// `process.env.PLEDGE_DIST_SIGN_KEY` must stay a runtime-undefined read,
-    /// never a baked-in seed. `inline_process_env` reads the OS env directly,
-    /// so the var is set here to prove the deny isn't just var-absence.
+    /// never a baked-in seed. The OS env is read directly, so the var is set
+    /// here to prove the deny isn't just var-absence.
     #[test]
     fn process_env_inline_respects_internal_denylist() {
         const KEY: &str = "PLEDGE_DIST_SIGN_KEY";
+        let dir = tempfile::tempdir().unwrap();
         let code = format!("const k = process.env.{KEY};");
+        let page = config_in(dir.path(), &[]);
+        let server = PledgeConfig {
+            target: crate::config::TargetConfig::Single(crate::config::Target::Node),
+            ..config_in(dir.path(), &[])
+        };
         // SAFETY: this is the only test in the crate touching this var.
         unsafe { std::env::set_var(KEY, "denylist-test-seed") };
-        let out = super::inline_process_env(&code, false, &["PLEDGE_".to_string()]);
+        let (page, server) = (inlined(&code, &page), inlined(&code, &server));
         unsafe { std::env::remove_var(KEY) };
-        assert_eq!(out, code, "internal seed must not be inlined");
+        assert_eq!(server, code, "internal seed must not be inlined");
+        assert_eq!(page, "const k = undefined;");
     }
 
     /// Sanity check the deny isn't a blanket: a normal prefixed var still
@@ -648,9 +647,10 @@ mod tests {
     #[test]
     fn process_env_inline_still_inlines_public_vars() {
         const KEY: &str = "PLEDGE_TEST_PUBLIC_INLINE";
+        let dir = tempfile::tempdir().unwrap();
         let code = format!("const u = process.env.{KEY};");
         unsafe { std::env::set_var(KEY, "https://api.example") };
-        let out = super::inline_process_env(&code, false, &["PLEDGE_".to_string()]);
+        let out = inlined(&code, &config_in(dir.path(), &[]));
         unsafe { std::env::remove_var(KEY) };
         assert!(out.contains("https://api.example"), "got: {out}");
     }

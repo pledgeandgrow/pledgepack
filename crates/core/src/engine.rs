@@ -85,7 +85,8 @@ fn trim_runtime<'a>(chunks: impl Iterator<Item = &'a mut String>) {
 /// 9: imports are found by the parser; dev modules carry no Fast Refresh
 ///    stub; assets, CSS Modules and `import.meta.glob` compile differently
 ///    (ROADMAP-3).
-pub(crate) const TRANSFORM_REVISION: u32 = 12;
+/// 13: `define` and environment values go into the syntax tree.
+pub(crate) const TRANSFORM_REVISION: u32 = 13;
 
 /// Maximum number of modules the engine will hold before bailing.
 /// Protects against unbounded memory growth on pathological builds.
@@ -1571,6 +1572,12 @@ impl BuildEngine {
                     .collect()
                 };
                 for spec in &cached.dynamic_imports {
+                    // `if (__DEV__) import('./debug')`: gone with its branch,
+                    // like the dead `require`s below.
+                    if is_production && !spec.contains('?') && !cached.code.contains(spec.as_str())
+                    {
+                        continue;
+                    }
                     if let Ok(Resolution::File(dep_path_resolved)) =
                         self.resolve_memo(&mut resolve_memo, spec, &module.path, runner)
                         && let Some(&dep_id) = self.path_to_id.get(&dep_path_resolved)
@@ -4657,6 +4664,16 @@ impl BuildEngine {
             // Use the project's page as template if it exists, otherwise generate default
             let html = if let Some(page) = page {
                 if let Ok(template) = std::fs::read_to_string(&page.file) {
+                    let template = crate::env::EnvVars::load_shared(
+                        &self.config.root,
+                        self.config.mode,
+                        &self.config.env_prefix,
+                    )
+                    .fill_html(
+                        &template,
+                        &self.config.env_prefix,
+                        &self.config.base_path(),
+                    );
                     // Strip the dev-mode entry `<script src="...">` tag(s) — the
                     // template's index.html references the raw source entry
                     // (e.g. `src="/src/index.tsx"`, transformed on the fly by
@@ -4668,7 +4685,9 @@ impl BuildEngine {
                     // producing a broken page that 404s trying to load the
                     // former.
                     let mut named = entries.clone();
-                    named.extend(page.scripts.iter().map(|(src, _)| src.clone()));
+                    let addresses = page.scripts.iter().map(|(src, _)| src.clone());
+                    named.extend(addresses.filter(|src| !src.is_empty()));
+                    let template = crate::html_files::without_inline_modules(&template);
                     let template = remove_entry_script_tags(&template, &named);
                     // ROADMAP goal 1: a template without <head>/<body> gets them.
                     let template = self.place_html_files(&template, &page.file, &assets_to)?;

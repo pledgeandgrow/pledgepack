@@ -14,7 +14,8 @@ use pledgepack_core::plugin_hooks::{BuildHook, CodeResult, HtmlResult, PluginHoo
 pub fn not_built() -> anyhow::Error {
     anyhow::anyhow!(
         "JS plugins are not built into this pledgepack binary (an optional feature since \
-         0.5.0). Install a build with them: `cargo install pledgepack-cli --features js-plugins`"
+         0.5.0). Install a build with them: `cargo install --git \
+         https://github.com/pledgeandgrow/pledgepack pledgepack-cli --features js-plugins`"
     )
 }
 

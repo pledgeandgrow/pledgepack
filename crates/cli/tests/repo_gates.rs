@@ -653,6 +653,7 @@ fn readiness_review_lists_every_open_goal() {
     for (file, prefix) in [
         ("ROADMAP.md", "R1"),
         ("ROADMAP-2.md", "R2"),
+        ("ROADMAP-3.md", "R3"),
         ("docs/SECURITY-100.md", "S"),
     ] {
         for n in not_done(&read(file)) {
@@ -719,4 +720,38 @@ fn release_publishes_with_provenance_and_signs_the_sbom() {
         .find(|l| l.trim_start().starts_with("*.sha256|"))
         .expect("signing loop skip list");
     assert!(!skip.contains("sbom"), "the signing loop skips the SBOM");
+}
+
+/// `/// <reference types="pledgepack/client" />` finds the types of what a
+/// module can import, and they cover the kinds the bundler knows.
+#[test]
+fn client_types_are_in_the_package() {
+    let package: serde_json::Value = serde_json::from_str(&read("package.json")).unwrap();
+    assert_eq!(package["exports"]["./client"]["types"], "./client.d.ts");
+    let files = package["files"].as_array().unwrap();
+    assert!(files.iter().any(|f| f == "client.d.ts"));
+    let types = read("client.d.ts");
+    for name in [
+        "*.module.css",
+        "*.module.scss",
+        "*.css",
+        "*?raw",
+        "*?url",
+        "*?inline",
+        "*.svg",
+        "*.png",
+        "*.woff2",
+        "*.mp4",
+        "*.yaml",
+        "*.toml",
+        "*.csv",
+    ] {
+        assert!(
+            types.contains(&format!("declare module '{name}'")),
+            "{name}"
+        );
+    }
+    for name in ["glob<", "hot?: PledgeHot", "env: ImportMetaEnv", "BASE_URL"] {
+        assert!(types.contains(name), "{name}");
+    }
 }

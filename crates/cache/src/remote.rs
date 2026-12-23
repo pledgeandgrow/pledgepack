@@ -323,7 +323,8 @@ impl RemoteCache {
                 warn!(
                     "Remote cache: not built into this pledgepack binary (an optional feature \
                      since 0.5.0) — building without it. Install a build with it: \
-                     `cargo install pledgepack-cli --features remote-cache`"
+                     `cargo install --git \
+         https://github.com/pledgeandgrow/pledgepack pledgepack-cli --features remote-cache`"
                 );
             }
             None

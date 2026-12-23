@@ -703,6 +703,35 @@ pub struct LanguageConfig {
     pub transformers: Vec<String>,
 }
 
+/// `sourcemap` is what other tools call `sourceMaps`, and `"hidden"` there is
+/// `sourceMaps: true` with that `build.sourceMapMode`. It must not end up as an
+/// unknown setting: `sourcemap: false` would leave the maps on.
+fn with_source_map_names(mut value: serde_json::Value) -> serde_json::Value {
+    let Some(map) = value.as_object_mut() else {
+        return value;
+    };
+    if !map.contains_key("sourceMaps")
+        && let Some(v) = map.remove("sourcemap").or_else(|| map.remove("sourcemaps"))
+    {
+        map.insert("sourceMaps".to_string(), v);
+    }
+    if let Some(mode) = map.get("sourceMaps").and_then(|v| v.as_str())
+        && ["external", "hidden", "nosources"].contains(&mode)
+    {
+        let mode = serde_json::Value::from(mode);
+        map.insert("sourceMaps".to_string(), true.into());
+        if let Some(build) = map
+            .entry("build")
+            .or_insert_with(|| serde_json::json!({}))
+            .as_object_mut()
+            && !build.contains_key("source_map_mode")
+        {
+            build.entry("sourceMapMode").or_insert(mode);
+        }
+    }
+    value
+}
+
 fn default_source_map_mode() -> String {
     "external".to_string()
 }
@@ -1908,7 +1937,7 @@ impl PledgeConfig {
         } else {
             Self::from_config_module(&content, &shown)?
         };
-        let raw = Self::raw_config_value(&content, path);
+        let raw = Self::raw_config_value(&content, path).map(with_source_map_names);
         let issues = raw
             .as_ref()
             .map(crate::config_validate::find_unknown_fields)
@@ -1918,7 +1947,7 @@ impl PledgeConfig {
         }
         let mut config = config;
         config.source_maps_explicit = raw.as_ref().is_some_and(|v| {
-            ["sourceMaps", "source_maps", "sourcemap"]
+            ["sourceMaps", "source_maps"]
                 .iter()
                 .any(|k| v.get(k).is_some())
         });
@@ -2015,7 +2044,8 @@ impl PledgeConfig {
             anyhow::bail!(
                 "image.enabled: image optimization is not built into this pledgepack binary \
                  (an optional feature since 0.5.0). Install a build with it \
-                 (`cargo install pledgepack-cli --features images`), or remove `image.enabled`"
+                 (`cargo install --git \
+         https://github.com/pledgeandgrow/pledgepack pledgepack-cli --features images`), or remove `image.enabled`"
             );
         }
         // SECURITY-100 #69: `base` is interpolated into emitted HTML and URLs.
@@ -2042,6 +2072,7 @@ impl PledgeConfig {
     /// The config a value describes, or an error that names the setting that
     /// does not fit.
     fn from_config_value(value: serde_json::Value, file: &str) -> anyhow::Result<Self> {
+        let value = with_source_map_names(value);
         let failure = |v: &serde_json::Value| {
             serde_json::from_value::<PledgeConfig>(v.clone())
                 .err()

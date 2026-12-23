@@ -110,6 +110,18 @@ pledgepack preview             # check a build locally (not a production server)
 Pledgepack does not scaffold apps. For a new PledgeStack app, run
 `npm create pledge-app@latest`.
 
+The module scripts of `index.html` are what gets built; `entry` in `pledge.json` or `pledge.config.ts` is only needed without a page. Files in `public/` are copied as they are.
+
+```ts
+import logo from './logo.svg'            // its address in the output
+import text from './notes.md?raw'        // its text
+import styles from './card.module.css'   // scoped class names
+const pages = import.meta.glob('./pages/*.tsx')
+const api = import.meta.env.PLEDGE_API   // from .env; only PLEDGE_ names reach the page
+```
+
+For the types, add `/// <reference types="pledgepack/client" />` to a `.d.ts` file. In HTML, `%PLEDGE_API%` is replaced.
+
 ### As PledgeStack's build engine
 
 PledgeStack's `pledge build` writes a policy file and then runs:
@@ -262,13 +274,13 @@ The Rust crates aren't published to crates.io (`publish = false`). npm is the on
 | **Use it** | [Diagnostics](docs/diagnostics/README.md) · [Exit codes](docs/EXIT-CODES.md) · [Plugins](docs/PLUGINS.md) · [CLI JSON output](docs/cli-json/README.md) |
 | **With PledgeStack** | [Contract](docs/CONTRACT.md) · [How the two connect](docs/CONNECTION.md) |
 | **Understand it** | [Architecture](docs/ARCHITECTURE.md) · [Security](docs/SECURITY.md) · [Security register](docs/SECURITY-100.md) · [Benchmarks](docs/BENCHMARK.md) |
-| **Follow it** | [Status](docs/STATUS.md) · [Roadmap](ROADMAP.md) · [Roadmap 2](ROADMAP-2.md) · [1.0 readiness](docs/READINESS-1.0.md) · [Changelog](docs/CHANGELOG.md) |
+| **Follow it** | [Status](docs/STATUS.md) · [Roadmap](ROADMAP.md) · [Roadmap 2](ROADMAP-2.md) · [Roadmap 3](ROADMAP-3.md) · [1.0 readiness](docs/READINESS-1.0.md) · [Changelog](docs/CHANGELOG.md) |
 
 ## Status
 
 **0.6.0** implements contract v3 with PledgeStack (`CONTRACT-V3.md`, kept in the parent `pledgestack/` workspace; [docs/CONTRACT.md](docs/CONTRACT.md) is the v2 contract it extends). Contract v3 covers per-route and island entries, a manifest with sizes and preload order, server bundles, and the dev server with live diagnostics.
 
-- [ROADMAP.md](ROADMAP.md) and [ROADMAP-2.md](ROADMAP-2.md) list the goals. A goal is ticked only when a named test proves it.
+- [ROADMAP.md](ROADMAP.md), [ROADMAP-2.md](ROADMAP-2.md) and [ROADMAP-3.md](ROADMAP-3.md) list the goals. A goal is ticked only when a named test proves it.
 - [docs/STATUS.md](docs/STATUS.md) has generated counts and the known limitations.
 - Output format: production builds are scope-hoisted by default (`build.scopeHoist`). The ES modules of a chunk are folded into as few records as evaluation order allows, exports nothing uses are dropped, and minified builds get short names. Chunks still link through the small `__pp` runtime, which keeps only the helpers a build calls, and CommonJS modules stay as their own records. It is not runtime-free ESM.
 - Supported: React and TypeScript. Vue, Svelte, Astro and Solid sources are rejected as unsupported.

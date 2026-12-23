@@ -2021,4 +2021,173 @@ fn odd_input_is_built_or_named() {
         seen.contains("Invalid JSON: trailing comma") && seen.contains("src/d.json:3:1"),
         "{seen}"
     );
+
+    // The other data files say the same, and never end up as `{}`.
+    for (file, bad, want) in [
+        ("d.yaml", "a: 1\nb: [2\n", "Invalid YAML"),
+        ("d.toml", "a = 1\nb = \n", "Invalid TOML"),
+        (
+            "k.ts",
+            "export class K {\n  accessor x = 1;\n}\n",
+            "`accessor` fields",
+        ),
+    ] {
+        let (name, _) = file.split_once('.').unwrap();
+        let from = if name == "k" { "./k" } else { file };
+        let from = from.trim_start_matches("./");
+        write(
+            r,
+            "src/index.ts",
+            &format!("import * as d from './{from}';\nconsole.log(d);\n"),
+        );
+        write(r, &format!("src/{file}"), bad);
+        let o = pledge(r, &["build"]);
+        let seen = text(&o);
+        assert!(!o.status.success(), "{file}: {seen}");
+        assert!(
+            seen.contains(want) && seen.contains(&format!("src/{file}:")),
+            "{file}: {seen}"
+        );
+    }
+    write(
+        r,
+        "src/index.ts",
+        "import t from './d.toml';\nimport y, { country } from './d.yaml';\nconsole.log('DATA', t.day, y.default, country);\n",
+    );
+    write(r, "src/d.toml", "day = 1979-05-27\n");
+    write(r, "src/d.yaml", "country: no\ndefault: 7\n");
+    let out = build_and_run(r, "entry");
+    assert!(out.contains("DATA 1979-05-27 7 no"), "{out}");
+    let maps = std::fs::read_dir(r.join(".pledge"))
+        .unwrap()
+        .flatten()
+        .filter(|e| e.path().extension().is_some_and(|x| x == "map"));
+    assert_eq!(maps.count(), 0, "source maps nobody asked for");
+}
+
+/// `define` and environment values are values, not text to search for; the
+/// page's HTML and the generated types agree with them.
+#[test]
+fn constants_and_env_reach_code_pages_and_types() {
+    let t = tempfile::tempdir().unwrap();
+    let r = t.path();
+    write(
+        r,
+        "pledge.json",
+        r#"{ "entry": "src/index.ts", "define": { "__DEV__": "false", "V": "2" }, "envDts": true, "base": "/app/" }"#,
+    );
+    write(
+        r,
+        ".env",
+        "PLEDGE_N=3000\nPLEDGE_T=Tea & co\nDB_PASSWORD=hunter2\n",
+    );
+    write(
+        r,
+        "index.html",
+        "<!doctype html><html><head><title>%PLEDGE_T% %BASE_URL% %DB_PASSWORD%</title></head><body><script type=\"module\" src=\"/src/index.ts\"></script></body></html>",
+    );
+    write(
+        r,
+        "src/index.ts",
+        "declare const __DEV__: boolean, V: number;\n\
+         if (__DEV__) import('./debug');\n\
+         const { PLEDGE_N, MODE, BASE_URL } = import.meta.env;\n\
+         console.log('OUT', 'V import.meta.env.MODE', { V: 1 }.V, V, typeof PLEDGE_N, MODE, BASE_URL);\n",
+    );
+    write(r, "src/debug.ts", "console.log('debug tools');\n");
+    let o = pledge(r, &["build"]);
+    assert!(o.status.success(), "{}", text(&o));
+    let out = r.join(".pledge");
+    let mut js = String::new();
+    for f in std::fs::read_dir(&out).unwrap().flatten() {
+        if f.path().extension().is_some_and(|e| e == "js") {
+            js.push_str(&std::fs::read_to_string(f.path()).unwrap());
+        }
+    }
+    assert!(
+        !js.contains("debug tools"),
+        "a branch that never runs ships: {js}"
+    );
+    assert!(
+        !js.contains("hunter2") && !js.contains("DB_PASSWORD"),
+        "{js}"
+    );
+    write(r, "run.mjs", &js);
+    let run = std::process::Command::new("node")
+        .arg(r.join("run.mjs"))
+        .output()
+        .unwrap();
+    assert!(
+        text(&run).contains("OUT V import.meta.env.MODE 1 2 string production /app/"),
+        "{}",
+        text(&run)
+    );
+    let page = std::fs::read_to_string(out.join("index.html")).unwrap();
+    assert!(
+        page.contains("<title>Tea &amp; co /app/ %DB_PASSWORD%</title>"),
+        "{page}"
+    );
+    // Values from a file are text at run time, `3000` too.
+    let types = std::fs::read_to_string(r.join("pledge-env.d.ts")).unwrap();
+    assert!(types.contains("readonly PLEDGE_N: string;"), "{types}");
+    assert!(types.contains("readonly BASE_URL: string;"), "{types}");
+    assert!(!types.contains("reference types"), "{types}");
+    let installed = r.join("node_modules/pledgepack");
+    std::fs::create_dir_all(&installed).unwrap();
+    std::fs::write(installed.join("client.d.ts"), "").unwrap();
+    assert!(pledge(r, &["generate-env-types"]).status.success());
+    let types = std::fs::read_to_string(r.join("pledge-env.d.ts")).unwrap();
+    assert!(
+        types.starts_with("/// <reference types=\"pledgepack/client\" />"),
+        "{types}"
+    );
+}
+
+/// `<script type="module">import …</script>` in the page is built like a file.
+#[test]
+fn code_written_in_the_page_is_built() {
+    if !node_available() {
+        skip_e2e!("node not on PATH — skipping");
+        return;
+    }
+    let t = tempfile::tempdir().unwrap();
+    let r = t.path();
+    write(
+        r,
+        "index.html",
+        "<!doctype html><html><head><script type=\"module\">import { a } from '/src/a.ts';\nimport './src/i.css';\nimport { p } from 'pkg';\nconsole.log('INLINE', a, p, import.meta.env.MODE);</script><script>window.cfg = 1</script></head><body></body></html>",
+    );
+    write(r, "src/a.ts", "export const a: number = 1;\n");
+    write(r, "src/i.css", "b { color: red }\n");
+    write(
+        r,
+        "node_modules/pkg/package.json",
+        r#"{"name":"pkg","main":"i.js"}"#,
+    );
+    write(r, "node_modules/pkg/i.js", "exports.p = 'P';\n");
+    for _cached in [false, true] {
+        let o = pledge(r, &["build"]);
+        assert!(o.status.success(), "{}", text(&o));
+        let page = std::fs::read_to_string(r.join(".pledge/index.html")).unwrap();
+        assert!(
+            !page.contains("import {") && page.contains("window.cfg = 1"),
+            "{page}"
+        );
+        assert!(page.contains("rel=\"stylesheet\""), "{page}");
+        let mut code = String::new();
+        for src in page.split("src=\"/").skip(1) {
+            let src = src.split('"').next().unwrap();
+            code += &std::fs::read_to_string(r.join(".pledge").join(src)).unwrap();
+        }
+        write(r, "run.mjs", &code);
+        let run = std::process::Command::new("node")
+            .arg(r.join("run.mjs"))
+            .output()
+            .unwrap();
+        assert!(
+            text(&run).contains("INLINE 1 P production"),
+            "{}",
+            text(&run)
+        );
+    }
 }

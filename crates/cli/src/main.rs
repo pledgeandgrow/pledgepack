@@ -781,7 +781,8 @@ fn extras_not_built(command: &str) -> anyhow::Error {
     anyhow::anyhow!(
         "`pledge {command}` is not built into this binary: the playground, \
          visual regression, i18n and the test runner are optional since 0.5.0. \
-         Install a build with them: `cargo install pledgepack-cli --features extras`"
+         Install a build with them: `cargo install --git \
+         https://github.com/pledgeandgrow/pledgepack pledgepack-cli --features extras`"
     )
 }
 
@@ -1672,9 +1673,7 @@ async fn run(cli: Cli) -> Result<()> {
             // Generate env type declarations if enabled
             if config.env_dts {
                 let env = EnvVars::load(&config.root, BuildMode::Production, &config.env_prefix);
-                let dts = env.generate_dts(&config.env_prefix);
-                let dts_path = config.root.join("pledge-env.d.ts");
-                std::fs::write(&dts_path, &dts)?;
+                env.write_dts(&config.root, &config.env_prefix)?;
             }
 
             // File-based routing: scan app/ directory if auto-detected or configured
@@ -3319,10 +3318,7 @@ async fn run(cli: Cli) -> Result<()> {
             );
 
             let env = EnvVars::load(&config.root, config.mode, &config.env_prefix);
-            let dts = env.generate_dts(&config.env_prefix);
-
-            let dts_path = config.root.join("pledge-env.d.ts");
-            std::fs::write(&dts_path, &dts)?;
+            let dts_path = env.write_dts(&config.root, &config.env_prefix)?;
             json_out::set_data(serde_json::json!({
                 "file": pledgepack_core::normalize_path(&dts_path),
             }));
@@ -3892,7 +3888,9 @@ async fn run(cli: Cli) -> Result<()> {
             println!("  \x1b[33m⚠\x1b[0m Could not determine installation method.\n");
             println!("  \x1b[90mTo update manually:\x1b[0m");
             println!("    npm:    npm install -g pledgepack@{}", target_version);
-            println!("    cargo:  cargo install pledgepack\n");
+            println!(
+                "    source: cargo install --git https://github.com/pledgeandgrow/pledgepack pledgepack-cli\n"
+            );
         }
 
         Commands::Explain { module } => {

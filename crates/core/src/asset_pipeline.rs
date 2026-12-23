@@ -554,86 +554,85 @@ fn to_pascal_case(s: &str) -> String {
 
 // ─── Feature 33: YAML/CSV/TSV imports ─────────────────────────────────
 
-/// Transform YAML to ES module with named exports using serde-saphyr for proper
-/// parsing of nested structures, lists, anchors, and multi-line strings.
-pub fn transform_yaml(source: &str) -> String {
-    let parsed: serde_json::Value = match serde_saphyr::from_str(source) {
-        Ok(v) => v,
-        Err(_) => {
-            // Fallback: if the YAML is invalid, produce empty default export
-            return "export default {};".to_string();
-        }
-    };
-
-    let mut code = String::new();
-
-    // Generate named exports for top-level object keys with valid JS identifiers
-    if let serde_json::Value::Object(ref map) = parsed {
-        for (key, val) in map {
-            if key
-                .chars()
-                .all(|c| c.is_alphanumeric() || c == '_' || c == '$')
-                && !key.chars().next().map(|c| c.is_numeric()).unwrap_or(true)
-            {
-                code.push_str(&format!(
-                    "export const {} = {};\n",
-                    key,
-                    serde_json::to_string(val).unwrap_or("null".to_string())
-                ));
-            }
-        }
-    }
-
-    // Default export — the full parsed YAML as a JS object
-    code.push_str(&format!(
-        "export default {};",
-        serde_json::to_string(&parsed).unwrap_or_else(|_| "{}".to_string())
-    ));
-
-    code
+/// The value of a YAML file (nested structures, lists, anchors, multi-line
+/// strings), or what is wrong at which line and column.
+pub fn parse_yaml(source: &str) -> Result<serde_json::Value, (String, (usize, usize))> {
+    // YAML 1.2: only `true` and `false` are booleans. `no` is also Norway.
+    let options = serde_saphyr::options! { strict_booleans: true };
+    serde_saphyr::from_str_with_options(source, options).map_err(|e| {
+        let at = e
+            .location()
+            .map_or((1, 1), |l| (l.line() as usize, l.column() as usize));
+        let message = e.without_snippet().to_string();
+        let message = message.lines().next().unwrap_or_default().to_string();
+        (message, at)
+    })
 }
 
-/// Parse a single CSV line, honoring quoted fields.
-/// Handles commas inside quotes and `""` escaped quotes.
-fn parse_csv_line(line: &str) -> Vec<String> {
-    let mut fields = Vec::new();
-    let mut field = String::new();
-    let mut in_quotes = false;
-    let mut chars = line.chars().peekable();
+/// Transform YAML to ES module with named exports. Text that is no YAML gives
+/// an empty object; imports go through [`parse_yaml`], which says why.
+pub fn transform_yaml(source: &str) -> String {
+    parse_yaml(source).map_or_else(
+        |_| "export default {};".to_string(),
+        |v| crate::transform::json_module(&v),
+    )
+}
 
-    while let Some(c) = chars.next() {
+/// The rows of a table of values. A quoted value may hold the separator, line
+/// breaks and `""` for a quote; the space around other values is dropped.
+fn parse_rows(source: &str, separator: char) -> Vec<Vec<String>> {
+    let source = source.trim_start_matches('\u{feff}');
+    let (mut rows, mut row) = (Vec::new(), Vec::new());
+    let (mut value, mut quoted, mut in_quotes) = (String::new(), false, false);
+    let mut chars = source.chars().peekable();
+    loop {
+        let c = chars.next();
         match c {
-            '"' if in_quotes => {
-                // Check for escaped quote
-                if chars.peek() == Some(&'"') {
-                    field.push('"');
-                    chars.next();
-                } else {
-                    in_quotes = false;
+            Some('"') if in_quotes && chars.peek() == Some(&'"') => {
+                value.push('"');
+                chars.next();
+            }
+            Some('"') if in_quotes => in_quotes = false,
+            Some(c) if in_quotes => value.push(c),
+            Some('"') if value.trim().is_empty() && !quoted => {
+                value.clear();
+                (quoted, in_quotes) = (true, true);
+            }
+            Some(c) if c != separator && c != '\n' && c != '\r' => {
+                if !quoted || !c.is_whitespace() {
+                    value.push(c);
                 }
             }
-            '"' => {
-                in_quotes = true;
+            Some('\r') if chars.peek() == Some(&'\n') => {}
+            _ => {
+                let text = std::mem::take(&mut value);
+                row.push(if quoted {
+                    text
+                } else {
+                    text.trim().to_string()
+                });
+                if c != Some(separator) {
+                    // An empty line is no row.
+                    let line = std::mem::take(&mut row);
+                    if quoted || line.len() > 1 || !line[0].is_empty() {
+                        rows.push(line);
+                    }
+                }
+                quoted = false;
+                if c.is_none() {
+                    return rows;
+                }
             }
-            ',' if !in_quotes => {
-                fields.push(field.trim().to_string());
-                field.clear();
-            }
-            _ => field.push(c),
         }
     }
-    fields.push(field.trim().to_string());
-    fields
 }
 
 /// Transform CSV to ES module with named exports
 pub fn transform_csv(source: &str) -> String {
-    let rows: Vec<Vec<String>> = source
-        .lines()
-        .filter(|l| !l.is_empty())
-        .map(parse_csv_line)
-        .collect();
+    rows_module(parse_rows(source, ','))
+}
 
+fn rows_module(rows: Vec<Vec<String>>) -> String {
     if rows.is_empty() {
         return "export default [];".to_string();
     }
@@ -679,8 +678,7 @@ pub fn transform_csv(source: &str) -> String {
 
 /// Transform TSV to ES module with named exports
 pub fn transform_tsv(source: &str) -> String {
-    let csv_source = source.replace('\t', ",");
-    transform_csv(&csv_source)
+    rows_module(parse_rows(source, '\t'))
 }
 
 // ─── Feature 34: Image format auto-selection ──────────────────────────
@@ -1048,6 +1046,29 @@ multi: |
         assert!(code.contains("export const rowCount = 2"));
         assert!(code.contains("export const rows"));
         assert!(code.contains("Alice"));
+    }
+
+    #[test]
+    fn tables_keep_separators_and_line_breaks_in_values() {
+        let rows = |s: &str, sep| parse_rows(s, sep);
+        assert_eq!(
+            rows("a, b\r\n\"x, \"\"y\"\"\n z\" ,2\r\n\r\n,\n", ','),
+            [vec!["a", "b"], vec!["x, \"y\"\n z", "2"], vec!["", ""]]
+        );
+        // Commas are ordinary in a tab-separated file.
+        assert_eq!(rows("a\tb\n1,5\t2", '\t'), [["a", "b"], ["1,5", "2"]]);
+        assert!(rows("", ',').is_empty());
+        assert!(transform_tsv("a\tb\n1,5\t2").contains(r#"{ "a": "1,5", "b": "2" }"#));
+    }
+
+    #[test]
+    fn yaml_words_and_reserved_keys() {
+        // `no` is a word, and `default` cannot be the name of an export.
+        let code = transform_yaml("country: no\ndefault: 1\non: true\n");
+        assert!(code.contains(r#"export const country = "no";"#), "{code}");
+        assert!(!code.contains("export const default"), "{code}");
+        assert!(code.contains(r#""on":true"#), "{code}");
+        assert_eq!(parse_yaml("a: 1\nb: [2\n").unwrap_err().1.0, 2);
     }
 
     #[test]

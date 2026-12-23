@@ -11,67 +11,64 @@ use std::path::Path;
 pub(super) fn transform_json(source: &str, file: &str, root: &Path) -> Result<TransformOutput> {
     let source = source.trim_start_matches('\u{feff}');
     let value: serde_json::Value = serde_json::from_str(source).map_err(|e| {
-        let line = source
-            .split_inclusive('\n')
-            .take(e.line().saturating_sub(1));
-        let offset = line.map(str::len).sum::<usize>() + e.column().saturating_sub(1);
         let message = e.to_string();
         let message = message.split(" at line ").next().unwrap_or_default();
-        crate::diagnostics::SourceDiagnostics(vec![crate::diagnostics::diagnostic_at(
-            &crate::diagnostics::display_file(file, root),
-            source,
-            offset.min(source.len()),
-            1,
-            format!("Invalid JSON: {message}"),
-            None,
-        )])
+        invalid_data("JSON", message, (e.line(), e.column()), source, file, root)
     })?;
+    Ok(module(json_module(&value)))
+}
 
-    // `"__proto__":` in an object literal sets the prototype; in JSON it is a
+/// "Invalid YAML: …" at a line and column (from 1) of a data file.
+pub(super) fn invalid_data(
+    kind: &str,
+    message: &str,
+    (line, column): (usize, usize),
+    source: &str,
+    file: &str,
+    root: &Path,
+) -> anyhow::Error {
+    let before = source.split_inclusive('\n').take(line.saturating_sub(1));
+    let offset = before.map(str::len).sum::<usize>() + column.saturating_sub(1);
+    crate::diagnostics::SourceDiagnostics(vec![crate::diagnostics::diagnostic_at(
+        &crate::diagnostics::display_file(file, root),
+        source,
+        offset.min(source.len()),
+        1,
+        format!("Invalid {kind}: {message}"),
+        None,
+    )])
+    .into()
+}
+
+/// An ES module for a data file: the value as the default export, and a named
+/// export for each top-level key that can be one. Other keys (`my-key`, and
+/// reserved words: ajv's json-schema-draft-07.json has a `"default"` key) are
+/// on the default export only.
+pub(crate) fn json_module(value: &serde_json::Value) -> String {
+    // `"__proto__":` in an object literal sets the prototype; in data it is a
     // key like any other.
     let own_key = |json: String| json.replace("\"__proto__\":", "[\"__proto__\"]:");
     let mut code = String::new();
-
-    if let serde_json::Value::Object(map) = &value {
+    if let serde_json::Value::Object(map) = value {
         for (key, val) in map {
-            // Only generate a named export if the key is a valid JS identifier.
-            // Keys with hyphens (e.g. "my-key"), dots (e.g. "nested.key"), or
-            // other special characters are NOT valid JS identifiers, so they
-            // are skipped for named exports — but they remain fully accessible
-            // via the default export below (which serializes the entire object).
-            if key
+            let is_name = key
                 .chars()
                 .all(|c| c.is_alphanumeric() || c == '_' || c == '$')
-                && !key.chars().next().map(|c| c.is_numeric()).unwrap_or(true)
-                // `export const default = …` is a syntax error (ajv's
-                // json-schema-draft-07.json has a `"default"` key).
-                && !crate::is_reserved_js_word(key)
-            {
-                let val_str = own_key(serde_json::to_string(val).unwrap_or_else(|_| "null".into()));
-                code.push_str(&format!("export const {} = {};\n", key, val_str));
+                && key.chars().next().is_some_and(|c| !c.is_numeric());
+            if is_name && !crate::is_reserved_js_word(key) {
+                code.push_str(&format!(
+                    "export const {key} = {};\n",
+                    own_key(val.to_string())
+                ));
             }
         }
     }
-
-    // Never fall back to emitting the raw JSON source — it would inject
-    // unverified text into the bundle on a serialization failure.
-    let default_export = own_key(serde_json::to_string(&value).unwrap_or_else(|_| "null".into()));
-    code.push_str(&format!("export default {};", default_export));
-
-    Ok(TransformOutput {
-        code,
-        source_map: None,
-        css_modules: None,
-        is_css: false,
-        extracted_css: None,
-        is_worker: false,
-        dynamic_imports: Vec::new(),
-        content_hash: None,
-    })
+    code.push_str(&format!("export default {};", own_key(value.to_string())));
+    code
 }
 
 /// A JavaScript module and nothing else.
-fn module(code: String) -> TransformOutput {
+pub(super) fn module(code: String) -> TransformOutput {
     TransformOutput {
         code,
         source_map: None,

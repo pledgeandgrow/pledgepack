@@ -174,6 +174,57 @@ fn attributes(html: &str, mut i: usize) -> (Vec<Attr>, usize) {
     (out, b.len())
 }
 
+/// `<script type="module">` elements that hold code with imports: the range
+/// of the whole element and of its code.
+pub(crate) fn inline_modules(html: &str) -> Vec<(std::ops::Range<usize>, std::ops::Range<usize>)> {
+    let mut found = Vec::new();
+    let mut i = 0;
+    while let Some(p) = html[i..].find('<') {
+        let start = i + p;
+        if html[start..].starts_with("<!--") {
+            i = html[start..]
+                .find("-->")
+                .map_or(html.len(), |e| start + e + 3);
+            continue;
+        }
+        i = start + 1;
+        if !html
+            .get(i..i + 6)
+            .is_some_and(|n| n.eq_ignore_ascii_case("script"))
+        {
+            continue;
+        }
+        let (attrs, code) = attributes(html, i + 6);
+        let end = find_close(&html[code..], "script").map_or(html.len(), |e| code + e);
+        let close = html[end..].find('>').map_or(html.len(), |e| end + e + 1);
+        i = close;
+        let module = attrs.iter().any(|a| {
+            a.name == "type" && html[a.start..a.end].trim().eq_ignore_ascii_case("module")
+        });
+        if !module || attrs.iter().any(|a| a.name == "src") {
+            continue;
+        }
+        let imports = crate::import_scan::scan(
+            &html[code..end],
+            std::path::Path::new("inline.js"),
+            crate::module::ModuleKind::JavaScript,
+        );
+        if imports.is_some_and(|i| !i.is_empty()) {
+            found.push((start..close, code..end));
+        }
+    }
+    found
+}
+
+/// The page without the elements [`inline_modules`] finds.
+pub(crate) fn without_inline_modules(html: &str) -> String {
+    let mut out = html.to_string();
+    for (element, _) in inline_modules(html).into_iter().rev() {
+        out.replace_range(element, "");
+    }
+    out
+}
+
 fn find_close(html: &str, name: &str) -> Option<usize> {
     let mut from = 0;
     while let Some(p) = html[from..].find("</") {
@@ -279,6 +330,22 @@ mod tests {
         assert!(out.contains("<!-- <img src=\"no.png\"> -->"));
         assert!(out.contains("<a href=\"d.png\">"));
         assert_eq!(rewrite(html, |_, _| None), html);
+    }
+
+    #[test]
+    fn module_scripts_written_in_the_page_are_found() {
+        let html = "<!-- <script type=module>import 'x'</script> --><script>import('y')</script>\
+                    <SCRIPT type='module' nonce=a>import './a.js'; f('<b>');</SCRIPT><p>\
+                    <script type=\"module\">f()</script><script type=module src=a.js></script>";
+        let found = inline_modules(html);
+        assert_eq!(found.len(), 1);
+        assert_eq!(&html[found[0].1.clone()], "import './a.js'; f('<b>');");
+        let rest = without_inline_modules(html);
+        assert!(
+            !rest.contains("nonce") && rest.contains("</script><p><script"),
+            "{rest}"
+        );
+        assert!(inline_modules("<script type=module>import 'x'").len() == 1);
     }
 
     #[test]

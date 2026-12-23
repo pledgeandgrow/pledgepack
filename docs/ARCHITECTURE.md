@@ -418,8 +418,9 @@ Built only with the `test-runner` feature (CLI feature `extras`).
 ### Environment Variables (`crates/core/src/env.rs`)
 - **File loading**: `.env` → `.env.local` → `.env.[mode]` → `.env.[mode].local` (highest precedence last)
 - **Variable expansion**: `${VAR}` syntax for referencing other env vars
-- **Injection**: `import.meta.env.PLEDGE_*` replaced in code during transform
-- **Built-in vars**: `PLEDGE_DEV`, `PLEDGE_PROD`, `PLEDGE_MODE`, `MODE`, `DEV`, `PROD`, `SSR`
+- **Injection**: `import.meta.env.PLEDGE_*` becomes its value in the syntax tree; `import.meta.env` as a whole has every public value; `%PLEDGE_X%` in a page is filled in, escaped
+- **Built-in vars**: `PLEDGE_DEV`, `PLEDGE_PROD`, `PLEDGE_MODE`, `MODE`, `DEV`, `PROD`, `SSR`, `BASE_URL`
+- **Types**: `pledge-env.d.ts` refers to `pledgepack/client` (`client.d.ts`: assets, `?raw`, CSS Modules, `import.meta.glob`, `import.meta.hot`) when the package is installed
 - **Type generation**: `generate_dts()` produces `pledge-env.d.ts` with typed `ImportMetaEnv` interface
 
 ### HTML Processing (`crates/core/src/html.rs`)
@@ -913,14 +914,12 @@ TransformOptions {
 - Stored in `TransformOutput.dynamic_imports` for optimizer use
 
 ### React Fast Refresh (Dev Mode)
-- AST-based component detection using Oxc (function declarations, arrow functions with capitalized names)
-- Injects `import.meta.hot.accept()` with component registration
-- Component state preserved via `window.__pledge_fast_refresh` registry
-- Only injected in development mode for React framework
-- With the PledgeStack contract (`fast_refresh`), the dev server instead registers component-only modules with `react-refresh/runtime` (`crates/core/src/refresh.rs`, `/__pledge_refresh_runtime.js`)
+- Active when the contract asks for it or the project has `react-refresh` installed
+- The dev server registers modules that export only components with `react-refresh/runtime` (`crates/core/src/refresh.rs`, `/__pledge_refresh_runtime.js`)
+- Component state is kept; a change of the component's hooks starts it afresh
 
 ### Define / Compile-Time Constants
-- Replace identifiers with literal values at build time via `apply_define()`
+- Expressions that read the name get the value, in the syntax tree and before minifying (`inline_constants()` in `transform/env.rs`), so code behind a false constant is dropped. Strings, object keys and local variables of the same name stay
 - Config: `define: { 'process.env.NODE_ID': '"production"', '__VERSION__': '"1.0.0"' }`
 - Type inference: strings wrapped in quotes, numbers/booleans preserved
 
@@ -981,7 +980,8 @@ make_key(content_hash, "transform", &(path, env_fingerprint))
 ├── index.html            # Generated HTML shell (with hashed asset references)
 ├── entry-0.<hash>.js     # Wrapped chunk: __pp runtime (2 lines) + __pp.def records (one per module or hoisted tree)
 ├── entry-0.<hash>.js.map # Per-chunk source map (module maps merged into sections)
-├── __pp_manifest.js      # Runtime manifest: module key → async chunk URL
+├── __pp_manifest.js      # Module key → lazy chunk addresses (only when there are lazy parts)
+├── assets/               # Imported and page-named files, hashed
 ├── manifest.json         # Chunk-id → output file mapping
 └── ...                   # Vendor/shared/async chunks, CSS files, assets
 ```
@@ -1571,22 +1571,24 @@ Browser requests /src/index.tsx
    │   ├── Semantic analysis (symbols + scopes)
    │   ├── Transform (JSX → react/jsx-dev-runtime calls, TS → strip types)
    │   └── Codegen (JavaScript output)
-   ├── Rewrite imports: "./utils" → "./utils.js"
-   ├── Inject HMR boundary: import.meta.hot.accept()
+   ├── Rewrite imports to the address of the file they resolve to
+   ├── Define import.meta.hot (and import.meta.env when it is read)
    └── Return with Content-Type: application/javascript
 ```
 
 ### Import Rewriting
 
-The browser's ES module loader requires file extensions in import specifiers. Pledge uses Oxc AST-based rewriting with string fallback:
+Every specifier is found by the parser (`crates/core/src/import_scan.rs`) and resolved by the build's resolver (`crates/dev-server/src/imports.rs`), so dev and build load the same files:
 
-| Source import | Rewritten to |
-|---------------|-------------|
-| `import { foo } from "./utils"` | `import { foo } from "./utils.js"` |
-| `import { bar } from "../helpers"` | `import { bar } from "../helpers.js"` |
-| `import { x } from "@/components"` | `import { x } from "/src/components"` (alias rewriting) |
-| `import React from "react"` | Resolved via import map (dep pre-bundling) |
-| `import('./lazy')` | `import('./lazy.js')` (dynamic import rewriting) |
+| Source import | Becomes |
+|---------------|---------|
+| `import { foo } from "./utils"` | the address of `utils.ts` |
+| `import { x } from "@/components"` | the file the alias or tsconfig path names |
+| `import logo from "./logo.svg"` | `./logo.svg?import`, a module (the plain address gives the image) |
+| `import React from "react"` | the pre-bundled package, prepared when first asked for |
+| `import { x } from "@acme/ui"` (workspace) | `/@fs/…`, served once a module imports it |
+
+An import that cannot be resolved makes the module show the overlay with the file, line and a suggestion.
 
 ### Extension Fallback
 
@@ -1609,8 +1611,7 @@ The dev server transforms `new Worker(new URL('./worker.ts', import.meta.url))` 
 ### Dynamic Import Support
 
 `import('./lazy')` specifiers are detected via Oxc AST `ImportExpression` visitor:
-- Relative specifiers get `.js` extension: `import('./lazy')` → `import('./lazy.js')`
-- String-based fallback if parsing fails
+- Specifiers are rewritten like static ones
 - Dynamic imports collected in `TransformOutput.dynamic_imports` for future code splitting
 - Async chunks can be loaded on-demand by the browser
 
@@ -1702,41 +1703,13 @@ ws.onmessage = (event) => {
 };
 ```
 
-### HMR Boundary Injection
+### Hot Updates
 
-For `.ts`, `.tsx`, `.js`, `.jsx` files, the dev server appends:
-```javascript
-// HMR boundary
-if (import.meta.hot) {
-    import.meta.hot.accept();
-}
-```
-
-This allows modules to accept updates without full page reloads.
+Every served module starts with a small `import.meta.hot` (`accept`, `dispose`, `data`, `invalidate`). An update goes up the import graph to the nearest module that accepts it; when none does, the page reloads. Stylesheets change in place.
 
 ### React Fast Refresh
 
-For React components in development mode, there are two paths:
-
-1. **PledgeStack contract (`fast_refresh`)**: `crates/core/src/refresh.rs`
-   decides whether a `.tsx`/`.jsx` module is a refresh boundary (it exports
-   only PascalCase components). Boundary modules register their components
-   with `react-refresh/runtime`, loaded from `/__pledge_refresh_runtime.js`.
-   React Refresh keeps component state. Other modules trigger a full reload.
-2. **Otherwise**: `transform/js.rs` appends a hook that, on update, calls
-   `window.__pledge_fast_refresh(name, reload)`, and `reload` re-imports the
-   module. This path does not preserve component state.
-
-```javascript
-// Appended by crates/core/src/transform/js.rs (path 2)
-if (import.meta.hot) {
-  import.meta.hot.accept(() => {
-    if (typeof window !== 'undefined' && window.__pledge_fast_refresh) {
-      window.__pledge_fast_refresh('App', () => import(import.meta.url));
-    }
-  });
-}
-```
+`crates/core/src/refresh.rs` decides whether a `.tsx`/`.jsx` module is a refresh boundary (it exports only PascalCase components). Boundary modules register their components with `react-refresh/runtime`, loaded from `/__pledge_refresh_runtime.js`, and React Refresh keeps component state. It runs when the PledgeStack contract sets `fast_refresh`, or when the project has `react-refresh` installed.
 
 ### Framework-Specific Dev Support
 

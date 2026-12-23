@@ -15,7 +15,7 @@ Development history of the Pledge build system enhancements.
   and the cosign identity is pinned to `release.yml` on a `v*` tag or `main`.
 - **Dev server.** The control socket is only reused when it is a socket; the
   token file is written 0600 through a temp file; a token set by hand must be
-  16â€“128 URL-safe characters (400 otherwise) and the rotate response is
+  16–128 URL-safe characters (400 otherwise) and the rotate response is
   `no-store`. Static files are only served from inside `public/`, with
   `Cache-Control: no-cache`. The proxy has a read timeout, refuses bodies
   over 100 MiB and streams responses with a size cap, and rejects `..` with
@@ -47,6 +47,18 @@ Development history of the Pledge build system enhancements.
   CSP. The `'strict-dynamic'` bootstrap keeps `crossorigin`, skips `nomodule`
   scripts in modern browsers, decodes `&amp;` in URLs, and its Trusted Types
   policy only admits the page's own scripts.
+- **Source maps stay private.** `sourcemap: false` was read as an unknown
+  setting and turned production source maps *on*. `sourcemap` and `sourceMaps`
+  now mean the same and take `true`, `false`, `"hidden"` or `"nosources"`.
+  Importing a YAML, TOML or CSV file no longer writes a map either.
+- **An import alias cannot go around a policy**, no path of the build machine
+  is in the output, and hidden files in `public/` are not copied.
+- The dev server serves a workspace file only once the app imports it, and
+  never a `.env` file or key next to it. Packages are no longer loaded from a
+  public CDN when they are missing.
+- A project without a content security policy gets a smaller one in dev (no
+  plugins, no foreign frames, no changed base address): the old one blocked
+  fonts and APIs that the build allows. With a policy nothing changes.
 
 ### Added
 
@@ -55,6 +67,23 @@ Development history of the Pledge build system enhancements.
   it for the real Tailwind compiler's output, so utilities such as `flex`,
   `p-4` or `bg-[var(--accent)]` are in the page's CSS. A stylesheet that
   imports Tailwind without it now logs what the built-in processing covers.
+- **Files in the output.** Imported images, fonts and other files, files named
+  by `index.html`, by CSS or by `new URL('./x', import.meta.url)`, and all of
+  `public/` are written, under names that follow their content. `?raw`, `?url`
+  and `?inline` work in dev and in builds.
+- **The page decides what is built.** Module scripts of `index.html` are the
+  entries, code written in the page is bundled, and further `*.html` pages are
+  built with their own scripts and styles.
+- **Variables in pages.** `%PLEDGE_TITLE%`, `%MODE%` and `%BASE_URL%` in HTML
+  are filled in. Only public variables are.
+- **`pledgepack/client`** has the types of importable files,
+  `import.meta.glob`, `import.meta.hot` and `import.meta.env`.
+- `import.meta.glob` takes lists, `!` exclusions, aliases, `eager`, `import`
+  and `query`. `paths` and `baseUrl` in `tsconfig.json` work everywhere.
+- `base` may be a CDN address or `./`.
+- A build lists the files it wrote with their gzip sizes, and `analyze --out`
+  writes its report to a file.
+- Config files may have comments, constants, template strings and spreads.
 
 ### Changed
 
@@ -62,6 +91,21 @@ Development history of the Pledge build system enhancements.
   default engine never used it, yet every build loaded it, warned about it
   ("saved by another pledgepack version or config") and rewrote it.
 - **No warning in a project without git.** Content hashes are used silently.
+- **CSS Modules follow the standard.** Ids, keyframes and every class of a
+  compound selector are scoped, `composes` works across files, and the scoped
+  names no longer depend on the project's folder. All scoped names change once.
+- A missing CSS `@import`, invalid YAML, a glob that cannot be worked out, a
+  decorator without `experimentalDecorators` and an `accessor` field stop the
+  build with the file and line. They were dropped or shipped broken.
+- Budgets are compared with the files that are written. A build may cross a
+  budget it did not cross before, or the other way round.
+- The terminal shows warnings and errors only, without colour codes in a pipe
+  or file. `RUST_LOG=info` brings the rest back.
+- `dev` and `preview` take the next free port unless one was chosen.
+- `pledge why` fails when nothing matches, `verify-dist` looks in the
+  configured output folder, and `clean` leaves a folder that no build wrote.
+- `__pp_manifest.js` is only written when the app has lazy parts, and
+  comments other than licences are left out of minified output.
 
 ### Fixed
 
@@ -71,9 +115,9 @@ Development history of the Pledge build system enhancements.
   with an untransformed file and stopped the page's scripts. Alias targets may
   be absolute, the most specific alias wins, and `@` no longer matches
   `@scope/pkg`.
-- `sourcemap: "hidden"` writes the `.map` files without a
+- `sourceMaps: "hidden"` writes the `.map` files without a
   `sourceMappingURL` comment (the maps were missing before).
-- `.env` files accept `export KEY=â€¦`, inline `# comments`, and single-quoted
+- `.env` files accept `export KEY=…`, inline `# comments`, and single-quoted
   values, which are not expanded. Parsed `.env` files are reused across
   modules instead of being read for every file.
 - Per-entry budgets match `app` and `app.<hash>.js`, not `app-admin.js`; the
@@ -86,6 +130,30 @@ Development history of the Pledge build system enhancements.
 - `pledge preview` and `pledge serve` share one server, fail when the output
   is missing, and bind IPv6 hosts. `pledge update` reports why npm failed.
 - Output files are written without a per-file `fsync`.
+- **Imports are found by the parser** in the build, the dev server and the
+  dependency pre-bundler. Text that looks like an import stays as written, and
+  packages used outside `src`, `app`, `components` and `lib` are found.
+- **All unresolved imports are listed at once**, each with its line and a
+  suggestion for a mistyped file or package name.
+- **Hot reload without a policy file.** `import.meta.hot`, styles and React
+  Fast Refresh work in any project; changes to images, data files and text are
+  noticed, and a build no longer reloads the page.
+- `define` and `import.meta.env` replace values only, not text in strings or
+  object keys, and code behind a false constant is left out together with the
+  files it would load. `const { PLEDGE_API } = import.meta.env` works.
+- A module that is imported normally and with `import()`, or by two lazy
+  parts, runs. So do string enums, `export default class {}` followed by other
+  code, and files that start with `#!`.
+- Sass finds partials and packages. CSS `@import` keeps `layer()`, `supports()`
+  and media conditions.
+- `optimize.treeShake`, `splitChunks` and `minify` do what they say.
+- `build --watch` writes the new output and goes on after an error.
+- CSV and TSV values may hold separators and line breaks; TOML dates and YAML
+  words such as `no` are text.
+- `analyze` ends in scripts, and `preview` serves a build made for a sub-folder.
+- Messages about optional features name an install command that works.
+- Two versions of one package, CommonJS packages that load JSON, and optional
+  `require`s work in the dev server.
 
 ### Removed
 

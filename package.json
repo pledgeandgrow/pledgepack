@@ -10,6 +10,9 @@
       "types": "./index.d.ts",
       "default": "./index.js"
     },
+    "./client": {
+      "types": "./client.d.ts"
+    },
     "./package.json": "./package.json"
   },
   "bin": {
@@ -37,6 +40,7 @@
   "files": [
     "index.js",
     "index.d.ts",
+    "client.d.ts",
     "bin/pledge.js",
     "bin/postinstall.js",
     "platforms.json",

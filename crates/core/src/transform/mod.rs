@@ -14,6 +14,7 @@ mod asset_refs;
 mod assets;
 mod css;
 mod data;
+pub(crate) use assets::json_module;
 mod dynamic_import_vars;
 mod env;
 mod glob;
@@ -26,7 +27,6 @@ use crate::module::ModuleKind;
 use anyhow::Result;
 
 pub use css::{css_module_js_body, scope_css_module_classes, stylesheet_inputs};
-pub use env::generate_env_dts;
 pub(crate) use env::lexical_normalize;
 pub use js::detect_dynamic_imports_from_program;
 pub use js::{derived_inputs, effective_js_target, template_import_specifiers};
@@ -108,12 +108,12 @@ pub fn transform(
             js::transform_js(source, kind, file_path, is_production, config)
         }
         ModuleKind::Mdx => data::transform_mdx(source, file_path),
-        ModuleKind::Graphql => data::transform_graphql(source, file_path),
-        ModuleKind::Yaml => data::transform_yaml(source, file_path),
-        ModuleKind::Csv => data::transform_csv(source, file_path),
-        ModuleKind::Tsv => data::transform_tsv(source, file_path),
+        ModuleKind::Graphql => data::transform_graphql(source),
+        ModuleKind::Yaml => data::transform_yaml(source, file_path, &config.root),
+        ModuleKind::Csv => data::transform_csv(source),
+        ModuleKind::Tsv => data::transform_tsv(source),
         ModuleKind::Sass => css::transform_sass(source, file_path, is_production, config),
-        ModuleKind::Toml => data::transform_toml(source, file_path),
+        ModuleKind::Toml => data::transform_toml(source, file_path, &config.root),
         ModuleKind::Shader => assets::transform_shader(source, file_path),
         _ => Ok(TransformOutput {
             code: source.to_string(),

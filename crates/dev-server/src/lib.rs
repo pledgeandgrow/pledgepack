@@ -2144,15 +2144,22 @@ fn shell_document(config: &PledgeConfig, generate: impl FnOnce() -> String) -> S
             html = html.replace("href=\"./", &format!("href=\"{}/", prefix));
             html = html.replace("href='./", &format!("href='{}/", prefix));
         }
-        return html;
+        return fill_page(config, &html);
     }
     let root_html = config.root.join("index.html");
     if root_html != html_path
         && let Ok(html) = std::fs::read_to_string(&root_html)
     {
-        return html;
+        return fill_page(config, &html);
     }
     generate()
+}
+
+/// `%NAME%` in a page, as the build fills it in.
+fn fill_page(config: &PledgeConfig, html: &str) -> String {
+    let env =
+        pledgepack_core::env::EnvVars::load_shared(&config.root, config.mode, &config.env_prefix);
+    env.fill_html(html, &config.env_prefix, "/")
 }
 
 /// Add the import map as the first thing in `<head>` (one after a module
@@ -2871,7 +2878,8 @@ async fn resolve_with_plugins(
 /// A page of the project requested by its file name (`/about.html`).
 async fn html_page(state: &DevServerState, file: &std::path::Path) -> Response {
     match tokio::fs::read_to_string(file).await {
-        Ok(mut html) => {
+        Ok(html) => {
+            let mut html = fill_page(&state.config, &html);
             inject_import_map(&mut html, state.import_map());
             inject_hmr_client(&mut html);
             inject_refresh_runtime(&mut html, &state.config);
@@ -3032,10 +3040,18 @@ async fn serve_js_module(
     state.import_graph.write().await.set(path, deps);
 
     // `import.meta.hot`, defined ahead of the module's own code.
-    let hmr_polyfill = HOT_JS.replace(
+    let mut hmr_polyfill = HOT_JS.replace(
         "__PLEDGE_ID__",
         &serde_json::to_string(&path).unwrap_or_else(|_| "\"\"".to_string()),
     );
+    // Browsers have no `import.meta.env`; the reads the transform left are
+    // of the object itself and of `BASE_URL`.
+    if transformed.contains("import.meta.env") {
+        hmr_polyfill.push_str(&format!(
+            "import.meta.env={};\n",
+            pledgepack_core::bundle::meta_env_object(false, "/")
+        ));
+    }
 
     // The code starts below the polyfill: so do the map's lines.
     let source_map = source_map.map(|m| shift_source_map(m, hmr_polyfill.matches('\n').count()));
@@ -3843,7 +3859,7 @@ async fn entry_index_handler(state: Arc<DevServerState>, entry_name: String) -> 
     let html_path = state.config.root.join(&entry.html_file);
 
     let mut html = match std::fs::read_to_string(&html_path) {
-        Ok(content) => content,
+        Ok(content) => fill_page(&state.config, &content),
         Err(_) => {
             // Auto-generate HTML shell from layout.tsx
             let (html_attrs, head_content) =

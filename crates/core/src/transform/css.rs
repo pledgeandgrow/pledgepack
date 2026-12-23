@@ -743,7 +743,8 @@ pub(super) fn transform_sass(
         let _ = (source, is_production, config);
         anyhow::bail!(
             "{file_path}: Sass is not built into this pledgepack binary (an optional feature \
-             since 0.5.0). Install a build with it: `cargo install pledgepack-cli --features sass`"
+             since 0.5.0). Install a build with it: `cargo install --git \
+         https://github.com/pledgeandgrow/pledgepack pledgepack-cli --features sass`"
         );
     }
     #[cfg(feature = "sass")]

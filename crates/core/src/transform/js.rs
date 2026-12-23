@@ -102,17 +102,24 @@ fn targets_browser(target: &TargetConfig) -> bool {
     }
 }
 
-/// Where the first decorator is, if the file has one.
-fn first_decorator(program: &oxc::ast::ast::Program) -> Option<oxc::span::Span> {
-    struct Find(Option<oxc::span::Span>);
+/// The first decorator and the first `accessor` field, if the file has one.
+fn unsupported_class_syntax(
+    program: &oxc::ast::ast::Program,
+) -> (Option<oxc::span::Span>, Option<oxc::span::Span>) {
+    #[derive(Default)]
+    struct Find(Option<oxc::span::Span>, Option<oxc::span::Span>);
     impl<'a> oxc::ast_visit::Visit<'a> for Find {
         fn visit_decorator(&mut self, it: &oxc::ast::ast::Decorator<'a>) {
             self.0.get_or_insert(it.span);
         }
+        fn visit_accessor_property(&mut self, it: &oxc::ast::ast::AccessorProperty<'a>) {
+            self.1.get_or_insert(it.span);
+            oxc::ast_visit::walk::walk_accessor_property(self, it);
+        }
     }
-    let mut find = Find(None);
+    let mut find = Find::default();
     oxc::ast_visit::Visit::visit_program(&mut find, program);
-    find.0
+    (find.0, find.1)
 }
 
 /// Whether tsconfig turns on legacy decorators, and their metadata: part of
@@ -358,6 +365,31 @@ pub(super) fn transform_js(
         }
     }
 
+    // No engine runs decorators or `accessor` fields, and the standard ones
+    // are not lowered here: say so instead of shipping a syntax error.
+    let refuse = |what: &'static str, help: &'static str, span: oxc::span::Span| {
+        let error = oxc::diagnostics::OxcDiagnostic::error(what)
+            .with_label(span)
+            .with_help(help);
+        anyhow::Error::from(crate::diagnostics::from_oxc(
+            file_path,
+            source,
+            &config.root,
+            [&error],
+        ))
+    };
+    let (decorator, accessor) = if source.contains('@') || source.contains("accessor") {
+        unsupported_class_syntax(&program)
+    } else {
+        (None, None)
+    };
+    if let Some(span) = accessor {
+        return Err(refuse(
+            "`accessor` fields run in no browser yet",
+            "Write a getter and a setter instead",
+            span,
+        ));
+    }
     // Enable TypeScript legacy ("experimental") decorators when configured via
     // `build.experimental_decorators` or detected from tsconfig.json
     // (`compilerOptions.experimentalDecorators`).
@@ -365,17 +397,12 @@ pub(super) fn transform_js(
         options.decorator.legacy = true;
         options.decorator.emit_decorator_metadata =
             config.build.emit_decorator_metadata || settings.emit_decorator_metadata;
-    } else if source.contains('@')
-        && let Some(span) = first_decorator(&program)
-    {
-        // No engine runs decorators, and nothing here lowers the standard
-        // ones: say so instead of shipping a syntax error.
-        let error = oxc::diagnostics::OxcDiagnostic::error("Decorators are not enabled")
-            .with_label(span)
-            .with_help(
-                "Set `\"experimentalDecorators\": true` under compilerOptions in tsconfig.json",
-            );
-        return Err(crate::diagnostics::from_oxc(file_path, source, &config.root, [&error]).into());
+    } else if let Some(span) = decorator {
+        return Err(refuse(
+            "Decorators are not enabled",
+            "Set `\"experimentalDecorators\": true` under compilerOptions in tsconfig.json",
+            span,
+        ));
     }
 
     options.jsx.runtime = JsxRuntime::Automatic;
@@ -400,39 +427,22 @@ pub(super) fn transform_js(
         warn!("Transform diagnostic in {}: {}", file_path, diag.message);
     }
 
-    // Inline `process.env.NODE_ENV` as an AST-level string literal before
-    // minification, so the minifier's own constant folding + dead-code
-    // elimination can strip branches it makes unreachable (see
-    // `env::inline_node_env`'s doc comment for why this has to happen here
-    // rather than as a post-minify text pass).
+    // Before the minifier runs, so it can drop the branches that a known
+    // value rules out. `define` first: it may name `process.env.NODE_ENV`.
+    let constants = env::Constants::new(config, is_production);
+    if constants.concern(source) {
+        env::inline_constants(
+            &mut program,
+            &allocator,
+            &transform_result.scoping,
+            &constants,
+        );
+    }
     if config.build.env_inline {
         env::inline_node_env(
             &mut program,
             oxc::ast::AstBuilder::new(&allocator),
             is_production,
-        );
-    }
-
-    // Client builds: private env names never ship (SECURITY-100 #70).
-    let server_target = matches!(
-        config.target,
-        crate::config::TargetConfig::Single(crate::config::Target::Node)
-    );
-    if !server_target && (source.contains("process.env") || source.contains("import.meta.env")) {
-        let mode = if is_production {
-            crate::config::BuildMode::Production
-        } else {
-            crate::config::BuildMode::Development
-        };
-        let vars = crate::env::EnvVars::load_shared(&config.root, mode, &config.env_prefix);
-        let public = vars.get_with_prefixes(&config.env_prefix);
-        let builtins = env::meta_env_builtins(&vars);
-        env::fold_private_env_reads(
-            &mut program,
-            oxc::ast::AstBuilder::new(&allocator),
-            &config.env_prefix,
-            &public,
-            &builtins,
         );
     }
 
@@ -531,15 +541,7 @@ pub(super) fn transform_js(
         || source.contains("new Worker(new URL(")
         || source.contains("new SharedWorker(new URL(");
 
-    let mut code = env::replace_env_vars(&codegen_result.code, config);
-
-    if config.build.env_inline {
-        code = env::inline_process_env(&code, is_production, &config.env_prefix);
-    }
-
-    if !config.define.is_empty() {
-        code = env::apply_define(&code, &config.define);
-    }
+    let mut code = codegen_result.code.clone();
 
     if source.contains("new Worker(new URL(")
         || source.contains("new SharedWorker(new URL(")

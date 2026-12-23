@@ -5,7 +5,8 @@ branch `roadmap-3-ci` (from `main` at ae3050e). **Status: draft, waiting
 for maintainer sign-off** (section 4).
 
 The registers are [../ROADMAP.md](../ROADMAP.md) (goals 1–100),
-[../ROADMAP-2.md](../ROADMAP-2.md) (101–200) and
+[../ROADMAP-2.md](../ROADMAP-2.md) (101–200),
+[../ROADMAP-3.md](../ROADMAP-3.md) (from 201) and
 [SECURITY-100.md](SECURITY-100.md). A goal is done (`[x]`) only when a named
 test or a committed CI job proves it; those are not repeated here. This page
 lists **every goal that is not done**, what it waits for, and the decision
@@ -13,7 +14,7 @@ it needs. The test `readiness_review_lists_every_open_goal`
 (`crates/cli/tests/repo_gates.rs`) fails when a goal that is open or partial
 in a register has no row here. When a goal is closed, delete its row.
 
-IDs: `R1-n` is ROADMAP.md, `R2-n` ROADMAP-2.md, `S-n` SECURITY-100.md.
+IDs: `R1-n` is ROADMAP.md, `R2-n` ROADMAP-2.md, `R3-n` ROADMAP-3.md, `S-n` SECURITY-100.md.
 
 ## 1. Counts (recounted 2026-12-17)
 
@@ -21,6 +22,7 @@ IDs: `R1-n` is ROADMAP.md, `R2-n` ROADMAP-2.md, `S-n` SECURITY-100.md.
 |---|---|---|---|
 | ROADMAP.md | 93 | 7 | 0 |
 | ROADMAP-2.md | 80 | 18 | 2 |
+| ROADMAP-3.md (2026-12-23) | 82 | 0 | 2 |
 | SECURITY-100.md | 96 | 4 | 0 |
 | pledgejs ROADMAP.md (read-only snapshot) | 93 | 7 | 0 |
 | pledgejs ROADMAP-2.md (read-only snapshot) | 89 | 11 | 0 |
@@ -97,6 +99,8 @@ behaviour; each needs something this repository cannot do on its own.
 | R2-152 | Parallel graph walk measured | [~] | scaling result (×1.64 at 8 threads) | accept the measured scaling |
 | R2-163 | Unicode and long file paths | [~] | cross-OS fixture run | none |
 | R2-166 | No panics on any input | [~] | CLI fuzz job run | none |
+| R3-283 | Styles of lazy parts load with them | [ ] | time after 0.6.0 | none |
+| R3-284 | Worker addresses found by the parser | [ ] | time after 0.6.0 | none |
 
 ### Needs people
 

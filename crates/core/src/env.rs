@@ -10,7 +10,7 @@
 
 use crate::config::BuildMode;
 use std::collections::HashMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 /// Internal operator/build-only variables that must NEVER reach a browser
 /// bundle — regardless of `env_prefix`. All of these start with `PLEDGE_`
@@ -298,21 +298,8 @@ impl EnvVars {
             return result;
         }
 
-        // Replace import.meta.env.VAR_NAME with a string literal.
-        //
-        // Boundary-aware: `import.meta.env.PLEDGE_API` must not rewrite the
-        // head of `import.meta.env.PLEDGE_API_KEY` — the char after the var
-        // name must not be an identifier char. serde_json produces a fully
-        // escaped JS string literal, so `\`/`"`/newlines/`${` in a .env value
-        // can't break out of the string and inject code.
-        let env_vars = self.get_with_prefixes(prefixes);
-        for (key, value) in &env_vars {
-            let pattern = format!("import.meta.env.{}", key);
-            let replacement = serde_json::to_string(value).unwrap_or_else(|_| "\"\"".to_string());
-            result = replace_member_access(&result, &pattern, &replacement);
-        }
-
-        // Replace built-in variables
+        // The built-ins first: `PLEDGE_DEV` is also in the prefixed set, as
+        // the text "false", which every `if` takes for yes.
         let dev = self.get("PLEDGE_DEV").unwrap_or("false") == "true";
         let mode = self.get("PLEDGE_MODE").unwrap_or("development");
         for (name, replacement) in [
@@ -332,6 +319,20 @@ impl EnvVars {
             result = replace_member_access(&result, &format!("import.meta.env.{name}"), &lit);
         }
 
+        // Replace import.meta.env.VAR_NAME with a string literal.
+        //
+        // Boundary-aware: `import.meta.env.PLEDGE_API` must not rewrite the
+        // head of `import.meta.env.PLEDGE_API_KEY` — the char after the var
+        // name must not be an identifier char. serde_json produces a fully
+        // escaped JS string literal, so `\`/`"`/newlines/`${` in a .env value
+        // can't break out of the string and inject code.
+        let env_vars = self.get_with_prefixes(prefixes);
+        for (key, value) in &env_vars {
+            let pattern = format!("import.meta.env.{}", key);
+            let replacement = serde_json::to_string(value).unwrap_or_else(|_| "\"\"".to_string());
+            result = replace_member_access(&result, &pattern, &replacement);
+        }
+
         result
     }
 
@@ -339,30 +340,9 @@ impl EnvVars {
     pub fn generate_dts(&self, prefixes: &[String]) -> String {
         let env_vars = self.get_with_prefixes(prefixes);
 
-        let mut entries: Vec<(String, String)> = env_vars
-            .iter()
-            .map(|(k, v)| {
-                let ty = if v == "true" || v == "false" {
-                    "boolean".to_string()
-                } else if v.parse::<f64>().is_ok() {
-                    "number".to_string()
-                } else {
-                    "string".to_string()
-                };
-                (k.clone(), ty)
-            })
-            .collect();
-        entries.sort_by(|a, b| a.0.cmp(&b.0));
-
-        let mut props = String::new();
-        for (key, ty) in &entries {
-            props.push_str(&format!("    readonly {}: {};\n", key, ty));
-        }
-
-        // Built-ins — PLEDGE_DEV/PROD/MODE are injected into `vars` at load
-        // time, so they already appear in `entries` when a `PLEDGE_` prefix is
-        // configured; emitting them again would duplicate interface members.
-        for (key, ty) in [
+        // Every value from a file is text when the code runs, `3000` and
+        // `true` too.
+        const BUILT_IN: [(&str, &str); 8] = [
             ("PLEDGE_DEV", "boolean"),
             ("PLEDGE_PROD", "boolean"),
             ("PLEDGE_MODE", "string"),
@@ -370,25 +350,94 @@ impl EnvVars {
             ("DEV", "boolean"),
             ("PROD", "boolean"),
             ("SSR", "boolean"),
-        ] {
-            if !entries.iter().any(|(k, _)| k == key) {
-                props.push_str(&format!("    readonly {}: {};\n", key, ty));
+            ("BASE_URL", "string"),
+        ];
+        let mut names: Vec<&String> = env_vars
+            .keys()
+            .filter(|k| !BUILT_IN.iter().any(|(name, _)| name == k))
+            .collect();
+        names.sort();
+        let props: String = names
+            .iter()
+            .map(|name| (name.as_str(), "string"))
+            .chain(BUILT_IN)
+            .map(|(name, ty)| format!("    readonly {name}: {ty};\n"))
+            .collect();
+        format!(
+            "interface ImportMetaEnv {{\n{props}}}\n\ninterface ImportMeta {{\n    \
+             readonly env: ImportMetaEnv;\n}}\n"
+        )
+    }
+
+    /// Write [`Self::generate_dts`] to the project's `pledge-env.d.ts`, with
+    /// the types of importable files when the package that has them is
+    /// installed. A file that is already right is left alone.
+    pub fn write_dts(&self, root: &Path, prefixes: &[String]) -> std::io::Result<PathBuf> {
+        let client = root.join("node_modules/pledgepack/client.d.ts").is_file();
+        let reference = if client {
+            "/// <reference types=\"pledgepack/client\" />\n\n"
+        } else {
+            ""
+        };
+        let text = format!("{reference}{}", self.generate_dts(prefixes));
+        let file = root.join("pledge-env.d.ts");
+        if std::fs::read_to_string(&file).is_ok_and(|old| old == text) {
+            return Ok(file);
+        }
+        std::fs::write(&file, text)?;
+        Ok(file)
+    }
+
+    /// `%NAME%` in a page: the value of a public variable or built-in, the
+    /// same ones `import.meta.env` has. Any other text stays.
+    pub fn fill_html(&self, html: &str, prefixes: &[String], base: &str) -> String {
+        if !html.contains('%') {
+            return html.to_string();
+        }
+        let public = self.get_with_prefixes(prefixes);
+        let dev = self.get("PLEDGE_DEV").unwrap_or("false") == "true";
+        let value = |name: &str| -> Option<String> {
+            Some(match name {
+                "MODE" => self.get("PLEDGE_MODE").unwrap_or("development").to_string(),
+                "DEV" => dev.to_string(),
+                "PROD" => (!dev).to_string(),
+                "BASE_URL" => base.to_string(),
+                _ => public.get(name)?.clone(),
+            })
+        };
+        let mut out = String::with_capacity(html.len());
+        let mut rest = html;
+        while let Some(at) = rest.find('%') {
+            out.push_str(&rest[..at]);
+            rest = &rest[at..];
+            let name_len = rest[1..]
+                .find(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+                .unwrap_or(rest.len() - 1);
+            let filled = (rest[1 + name_len..].starts_with('%'))
+                .then(|| value(&rest[1..1 + name_len]))
+                .flatten();
+            match filled {
+                Some(text) => {
+                    for c in text.chars() {
+                        match c {
+                            '&' => out.push_str("&amp;"),
+                            '<' => out.push_str("&lt;"),
+                            '>' => out.push_str("&gt;"),
+                            '"' => out.push_str("&quot;"),
+                            '\'' => out.push_str("&#39;"),
+                            c => out.push(c),
+                        }
+                    }
+                    rest = &rest[name_len + 2..];
+                }
+                None => {
+                    out.push('%');
+                    rest = &rest[1..];
+                }
             }
         }
-
-        format!(
-            r#"/// <reference types="pledge/client" />
-
-interface ImportMetaEnv {{
-{}
-}}
-
-interface ImportMeta {{
-    readonly env: ImportMetaEnv;
-}}
-"#,
-            props
-        )
+        out.push_str(rest);
+        out
     }
 }
 
