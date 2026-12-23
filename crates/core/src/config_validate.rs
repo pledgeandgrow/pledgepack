@@ -397,7 +397,7 @@ pub fn find_closest_match(input: &str, candidates: &[&str]) -> Option<String> {
 }
 
 /// Levenshtein distance between two strings.
-fn levenshtein(a: &str, b: &str) -> usize {
+pub(crate) fn levenshtein(a: &str, b: &str) -> usize {
     let a_chars: Vec<char> = a.chars().collect();
     let b_chars: Vec<char> = b.chars().collect();
     let a_len = a_chars.len();

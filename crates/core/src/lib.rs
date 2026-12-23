@@ -42,6 +42,7 @@ pub mod config_validate;
 pub mod css_advanced;
 pub mod css_features;
 pub mod css_in_js;
+pub mod css_urls;
 pub mod dep_bundler;
 pub mod detect;
 pub mod diagnostics;
@@ -66,9 +67,12 @@ pub mod i18n;
 pub mod i18n;
 #[cfg(feature = "images")]
 pub mod image_pipeline;
+/// Imports of a module, read from its syntax tree.
+pub mod import_scan;
 pub mod integrity;
 pub mod js_config;
 pub mod migrate;
+pub mod mime;
 pub mod module;
 pub mod module_graph;
 pub mod refresh;

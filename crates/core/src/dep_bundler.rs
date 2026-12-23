@@ -37,64 +37,82 @@ pub struct PreBundledDep {
 /// Dep pre-bundler
 pub struct DepBundler {
     deps: HashMap<String, PreBundledDep>,
+    /// Names handed out in `.pledge-deps`, and the file each stands for.
+    files: HashMap<String, PathBuf>,
 }
 
 impl DepBundler {
     pub fn new() -> Self {
         Self {
             deps: HashMap::new(),
+            files: HashMap::new(),
         }
     }
 
     /// Scan source files for bare imports and pre-bundle them.
     /// Returns the list of pre-bundled dependencies.
     pub fn pre_bundle(&mut self, config: &PledgeConfig) -> Result<Vec<PreBundledDep>> {
-        let root = &config.root;
-        let deps_dir = root.join("node_modules").join(".pledge-deps");
-        std::fs::create_dir_all(&deps_dir)?;
-        let node_modules = root
-            .join("node_modules")
-            .canonicalize()
-            .unwrap_or_else(|_| root.join("node_modules"));
         let resolver = crate::engine::module_resolver(config);
-        // Any path inside the root works as the importer for bare specifiers.
-        let importer = root.join("index.js");
-
-        // Step 1: Scan all entry points and their dependencies for bare imports
-        let bare_imports = self.scan_for_bare_imports(config)?;
-
-        info!("Pre-bundling {} dependencies", bare_imports.len());
-
-        // Step 2: Resolve and pre-bundle each dependency
-        for specifier in &bare_imports {
-            if self.deps.contains_key(specifier) {
-                continue;
-            }
-
-            match self.pre_bundle_dep(
-                specifier,
-                root,
-                &node_modules,
-                &deps_dir,
-                &resolver,
-                &importer,
-            ) {
-                Ok(dep) => {
-                    info!(
-                        "  ✓ {} ({} bytes{})",
-                        dep.specifier,
-                        dep.size,
-                        if dep.was_cjs { " [CJS→ESM]" } else { "" }
-                    );
-                    self.deps.insert(specifier.clone(), dep);
-                }
-                Err(e) => {
+        let scan = scan_project(config, &resolver);
+        info!("Pre-bundling {} dependencies", scan.len());
+        for (specifier, found) in &scan {
+            match self.dependency(specifier, &found.importer, config, &resolver) {
+                Ok(dep) => info!(
+                    "  ✓ {} ({} bytes{})",
+                    dep.specifier,
+                    dep.size,
+                    if dep.was_cjs { " [CJS→ESM]" } else { "" }
+                ),
+                Err(e) if found.reachable => {
                     warn!("  ✗ Failed to pre-bundle {}: {}", specifier, e);
                 }
+                Err(e) => tracing::debug!("not pre-bundled: {specifier}: {e}"),
             }
         }
-
         Ok(self.deps.values().cloned().collect())
+    }
+
+    /// The dependency `specifier` names in `importer`, pre-bundled now
+    /// unless it already is. The dev server calls this for an import the
+    /// start-up scan did not see: a new package, or one only used in a
+    /// folder nothing imported yet.
+    pub fn dependency(
+        &mut self,
+        specifier: &str,
+        importer: &Path,
+        config: &PledgeConfig,
+        resolver: &pledgepack_resolver::Resolver,
+    ) -> Result<PreBundledDep> {
+        // Resolve through the shared resolver: exports conditions, subpaths,
+        // workspace packages and pnpm layouts all come for free.
+        let path = resolver
+            .resolve_fresh(specifier, importer)
+            .map_err(|e| anyhow::anyhow!("could not resolve dependency {specifier}: {e}"))?;
+        if let Some(dep) = self.deps.get(specifier)
+            && dep.source_path == path
+            && dep.output_path.exists()
+        {
+            return Ok(dep.clone());
+        }
+        // Two packages can depend on different versions of a third: the
+        // first one seen keeps the plain name.
+        let key = if self.deps.contains_key(specifier) {
+            format!(
+                "{specifier}@{}",
+                &blake3::hash(path.to_string_lossy().as_bytes()).to_hex()[..8]
+            )
+        } else {
+            specifier.to_string()
+        };
+        if let Some(dep) = self.deps.get(&key)
+            && dep.output_path.exists()
+            && key != specifier
+        {
+            return Ok(dep.clone());
+        }
+        let dep = self.pre_bundle_dep(specifier, path, config, resolver)?;
+        self.deps.insert(key, dep.clone());
+        Ok(dep)
     }
 
     /// File name a specifier is pre-bundled to inside `.pledge-deps`
@@ -111,177 +129,73 @@ impl DepBundler {
         )
     }
 
-    /// Scan source files for bare imports (non-relative specifiers)
-    fn scan_for_bare_imports(&self, config: &PledgeConfig) -> Result<HashSet<String>> {
-        let mut imports = HashSet::new();
-
-        for entry in &config.entry {
-            let entry_path = config.root.join(entry);
-            if entry_path.exists() {
-                let source = std::fs::read_to_string(&entry_path)?;
-                Self::extract_bare_imports(&source, &mut imports);
-            }
-        }
-
-        // Also scan common source directories (PledgeStack apps use `app/`;
-        // pledgejs generates client entries under `.pledge/gen/`).
-        for d in ["src", "app", "components", "lib", ".pledge/gen"] {
-            let dir = config.root.join(d);
-            if dir.exists() {
-                self.scan_directory(&dir, &mut imports)?;
-            }
-        }
-
-        // Imports that exist only after transforming: the automatic JSX
-        // runtime (dev uses `jsx-dev-runtime`) and, with Fast Refresh, the
-        // refresh runtime the dev server serves. Without them these fall
-        // back to per-file serving and a second copy of React.
-        let jsx = crate::transform::jsx_import_source(config);
-        if jsx == "react"
-            && imports
-                .iter()
-                .any(|i| i == "react" || i.starts_with("react/") || i.starts_with("react-dom"))
-        {
-            imports.insert("react/jsx-dev-runtime".to_string());
-            imports.insert("react/jsx-runtime".to_string());
-        }
-        if config
-            .dev_server
-            .contract
-            .as_ref()
-            .is_some_and(|c| c.fast_refresh)
-        {
-            imports.insert("react-refresh/runtime".to_string());
-        }
-
-        Ok(imports)
-    }
-
-    /// Recursively scan a directory for bare imports
-    fn scan_directory(&self, dir: &PathBuf, imports: &mut HashSet<String>) -> Result<()> {
-        if !dir.is_dir() {
-            return Ok(());
-        }
-
-        for entry in std::fs::read_dir(dir)? {
-            let entry = entry?;
-            let path = entry.path();
-
-            if path.is_dir() {
-                // Skip node_modules and hidden directories
-                if path
-                    .file_name()
-                    .and_then(|n| n.to_str())
-                    .map(|n| n == "node_modules" || n.starts_with('.'))
-                    .unwrap_or(false)
-                {
-                    continue;
-                }
-                self.scan_directory(&path, imports)?;
-            } else if path.is_file() {
-                let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("");
-                if matches!(ext, "ts" | "tsx" | "js" | "jsx" | "mjs")
-                    && let Ok(source) = std::fs::read_to_string(&path)
-                {
-                    Self::extract_bare_imports(&source, imports);
-                }
-            }
-        }
-
-        Ok(())
-    }
-
-    /// Extract bare import specifiers from source code
-    fn extract_bare_imports(source: &str, imports: &mut HashSet<String>) {
-        // Look for import patterns: from "X", import "X", import("X")
-        for pattern in ["from \"", "from '", "import \"", "import '", "import("] {
-            let mut search_pos = 0;
-            while let Some(pos) = source[search_pos..].find(pattern) {
-                let abs_pos = search_pos + pos;
-                let after_pattern = abs_pos + pattern.len();
-                let rest = &source[after_pattern..];
-
-                let closing = if pattern.ends_with('"') {
-                    '"'
-                } else if pattern.ends_with('\'') {
-                    '\''
-                } else {
-                    '('
-                };
-
-                if closing == '(' {
-                    // Dynamic import: find the string inside
-                    if let Some(q_pos) = rest.find(['"', '\'']) {
-                        let q_char = rest.as_bytes()[q_pos] as char;
-                        let spec_start = q_pos + 1;
-                        if let Some(end) = rest[spec_start..].find(q_char) {
-                            let specifier = &rest[spec_start..spec_start + end];
-                            if Self::is_bare_specifier(specifier) {
-                                imports.insert(specifier.to_string());
-                            }
-                        }
-                    }
-                } else if let Some(end) = rest.find(closing) {
-                    let specifier = &rest[..end];
-                    if Self::is_bare_specifier(specifier) {
-                        imports.insert(specifier.to_string());
-                    }
-                }
-
-                search_pos = after_pattern;
-            }
-        }
-    }
-
-    /// Check if a specifier is a bare import (not relative or absolute)
-    fn is_bare_specifier(specifier: &str) -> bool {
-        !specifier.starts_with("./")
-            && !specifier.starts_with("../")
-            && !specifier.starts_with("/")
-            && !specifier.starts_with("http")
-            && !specifier.is_empty()
+    /// [`dep_file_name`](Self::dep_file_name), made unique when the name
+    /// already stands for another file: `a/b` and `a_b`, or two versions of
+    /// one package.
+    fn unique_file_name(&mut self, specifier: &str, path: &Path) -> String {
+        let plain = Self::dep_file_name(specifier);
+        let taken = self.files.get(&plain).is_some_and(|p| p != path);
+        let name = if taken {
+            let hash = blake3::hash(format!("{specifier}\0{}", path.display()).as_bytes());
+            format!(
+                "{}.{}.js",
+                plain.trim_end_matches(".js"),
+                &hash.to_hex()[..8]
+            )
+        } else {
+            plain
+        };
+        self.files.insert(name.clone(), path.to_path_buf());
+        name
     }
 
     /// Pre-bundle a single dependency
     fn pre_bundle_dep(
-        &self,
+        &mut self,
         specifier: &str,
-        root: &Path,
-        node_modules: &Path,
-        deps_dir: &Path,
+        dep_path: PathBuf,
+        config: &PledgeConfig,
         resolver: &pledgepack_resolver::Resolver,
-        importer: &Path,
     ) -> Result<PreBundledDep> {
-        // Resolve through the shared resolver: exports conditions, subpaths,
-        // workspace packages and pnpm layouts all come for free.
-        let dep_path = resolver
-            .resolve(specifier, importer)
-            .map_err(|e| anyhow::anyhow!("could not resolve dependency {specifier}: {e}"))?;
+        let root = &config.root;
+        let node_modules = root
+            .join("node_modules")
+            .canonicalize()
+            .unwrap_or_else(|_| root.join("node_modules"));
+        let done = |url: String, size: usize| PreBundledDep {
+            specifier: specifier.to_string(),
+            output_path: dep_path.clone(),
+            source_path: dep_path.clone(),
+            url,
+            was_cjs: false,
+            size,
+        };
+        // A stylesheet, an image, … of a package: the browser loads the file.
+        if !crate::import_scan::is_script(crate::module::ModuleKind::from_path(&dep_path))
+            && !pledgepack_resolver::is_browser_disabled_module(&dep_path)
+        {
+            let url = project_file_url(&dep_path, root)
+                .unwrap_or_else(|| Self::dep_web_url(&dep_path, &node_modules));
+            let size = std::fs::metadata(&dep_path).map_or(0, |m| m.len() as usize);
+            return Ok(done(url, size));
+        }
 
         // Read the source
-        let source = std::fs::read_to_string(&dep_path)?;
+        let source = read_dep_source(&dep_path)?;
 
         // Check if it's CJS or ESM: by syntax, not substrings — a comment
         // mentioning `import ` used to turn a CJS package into a broken ESM
         // shim (BUGS-2026-12-17 pledgepack #35).
         let shape = esm_shape(&source);
-        let is_cjs = !shape.is_esm
-            && (source.contains("module.exports")
-                || source.contains("exports.")
-                || source.contains("require("));
+        let is_cjs = source.trim().is_empty() || is_commonjs(&source);
 
         // An alias (`@/components/Button`) looks like a package but is the
         // app's own file: the browser loads it from its own address, so it
         // is transformed, hot-reloaded and exists once.
-        if !is_cjs && let Some(url) = project_file_url(&dep_path, root) {
-            return Ok(PreBundledDep {
-                specifier: specifier.to_string(),
-                output_path: dep_path.clone(),
-                source_path: dep_path,
-                url,
-                was_cjs: false,
-                size: source.len(),
-            });
+        if (!is_cjs || source.trim().is_empty())
+            && let Some(url) = project_file_url(&dep_path, root)
+        {
+            return Ok(done(url, source.len()));
         }
 
         // CJS deps are bundled with every file they `require` into one ES
@@ -292,29 +206,32 @@ impl DepBundler {
         // relative imports.
         let (esm_code, was_cjs) = if is_cjs {
             (
-                Self::bundle_cjs(specifier, &dep_path, node_modules, resolver)?,
+                Self::bundle_cjs(specifier, &dep_path, &node_modules, resolver)?,
                 true,
             )
         } else {
             (
-                Self::esm_shim(specifier, &dep_path, node_modules, shape.has_default),
+                Self::esm_shim(specifier, &dep_path, &node_modules, shape.has_default),
                 false,
             )
         };
 
         // Write pre-bundled output
-        let output_path = deps_dir.join(Self::dep_file_name(specifier));
-        std::fs::write(&output_path, &esm_code)?;
-
-        let size = esm_code.len();
+        let deps_dir = root.join("node_modules").join(".pledge-deps");
+        std::fs::create_dir_all(&deps_dir)?;
+        let name = self.unique_file_name(specifier, &dep_path);
+        let output_path = deps_dir.join(&name);
+        if std::fs::read(&output_path).ok().as_deref() != Some(esm_code.as_bytes()) {
+            std::fs::write(&output_path, &esm_code)?;
+        }
 
         Ok(PreBundledDep {
             specifier: specifier.to_string(),
             source_path: dep_path,
             output_path,
-            url: Self::dep_url(specifier),
+            url: format!("/node_modules/.pledge-deps/{name}"),
             was_cjs,
-            size,
+            size: esm_code.len(),
         })
     }
 
@@ -384,7 +301,7 @@ impl DepBundler {
         seen.insert(entry_key.clone());
         while let Some(file) = queue.pop() {
             let key = key_of(&file);
-            let source = read_dep_source(&file)?;
+            let source = read_cjs_source(&file)?;
             let lex = cjs_lex(&source);
             let specs: Vec<String> = lex.requires.clone();
             let has_dev = specs.iter().any(|s| s.contains(".development."));
@@ -395,13 +312,15 @@ impl DepBundler {
                     map.push((spec, None));
                     continue;
                 }
-                let resolved = if is_node_builtin(&spec) {
+                // `require("events")` is the installed `events` package when
+                // there is one, as in the production build; `node:` never is.
+                let resolved = if spec.starts_with("node:") {
                     None
                 } else {
-                    resolver.resolve(&spec, &file).ok()
+                    resolver.resolve_fresh(&spec, &file).ok()
                 };
                 match resolved {
-                    Some(r) if r.extension().is_some_and(|e| e != "json" && e != "node") => {
+                    Some(r) if can_be_required(&r) => {
                         let k = key_of(&r);
                         if lex.reexports.contains(&spec) {
                             re.push(k.clone());
@@ -442,7 +361,7 @@ impl DepBundler {
             order.len()
         );
         for (key, file) in &order {
-            let source = read_dep_source(file)?;
+            let source = read_cjs_source(file)?;
             let map: Vec<String> = maps[key]
                 .iter()
                 .map(|(s, k)| {
@@ -529,9 +448,164 @@ const DEP_RUNTIME: &str = concat!(
     "  return m.exports};\n",
 );
 
-/// Source of a file of a pre-bundled dependency. A package.json `browser`
-/// map entry set to `false` resolves to a virtual empty module that is not
-/// on disk (ROADMAP-2 goal 155).
+/// A file `require()` can load from a pre-bundle: CommonJS or JSON. A native
+/// addon cannot run in a browser, and an ES module inside a function is a
+/// syntax error that took the whole pre-bundle down.
+fn can_be_required(file: &Path) -> bool {
+    if pledgepack_resolver::is_browser_disabled_module(file) {
+        return true;
+    }
+    match file.extension().and_then(|e| e.to_str()) {
+        Some("json") => true,
+        Some("js" | "cjs") => read_dep_source(file).is_ok_and(|s| !esm_shape(&s).is_esm),
+        _ => false,
+    }
+}
+
+/// [`read_dep_source`] as the body of a CommonJS module: JSON becomes its
+/// value, a `#!` line (a syntax error inside a function) a comment.
+fn read_cjs_source(file: &Path) -> Result<String> {
+    let source = read_dep_source(file)?;
+    if file.extension().is_some_and(|e| e == "json") {
+        let value: serde_json::Value = serde_json::from_str(source.trim_start_matches('\u{feff}'))
+            .map_err(|e| anyhow::anyhow!("{}: {e}", crate::display_path(file)))?;
+        return Ok(format!("module.exports = {value};"));
+    }
+    if source.starts_with("#!") {
+        return Ok(format!("//{source}"));
+    }
+    Ok(source)
+}
+
+/// Where a bare import was found.
+struct Found {
+    importer: PathBuf,
+    /// Reached from an entry (a page will load it), not just present in a
+    /// source folder.
+    reachable: bool,
+}
+
+/// The project's bare imports: every one reachable from the entries, the
+/// scripts of `index.html` and pledgejs's generated entries, wherever the
+/// files are. A PledgeStack app also counts its source folders: its pages
+/// are not all entries yet when the server starts.
+fn scan_project(
+    config: &PledgeConfig,
+    resolver: &pledgepack_resolver::Resolver,
+) -> std::collections::BTreeMap<String, Found> {
+    let root = &config.root;
+    let mut roots: Vec<PathBuf> = config.entry.iter().map(|e| root.join(e)).collect();
+    for dir in [None, config.resolve_base_dir()] {
+        let dir = dir.map_or_else(|| root.clone(), |d| root.join(d));
+        if let Ok(html) = std::fs::read_to_string(dir.join("index.html")) {
+            for src in crate::html::module_scripts(&html) {
+                roots.push(match src.strip_prefix('/') {
+                    Some(rel) => root.join(rel),
+                    None => dir.join(src),
+                });
+            }
+        }
+    }
+    // File routes: every page of the app folder is an entry.
+    if let Some(app) = config.resolve_app_dir() {
+        collect_sources(&root.join(app), &mut roots);
+    }
+    let generated = root.join(".pledge/gen");
+    collect_sources(&generated, &mut roots);
+    let mut folders = Vec::new();
+    if config.dev_server.contract.is_some() || generated.is_dir() {
+        for d in ["src", "app", "components", "lib"] {
+            collect_sources(&root.join(d), &mut folders);
+        }
+    }
+
+    let mut out = std::collections::BTreeMap::new();
+    let mut seen: HashSet<PathBuf> = HashSet::new();
+    let mut queue: Vec<(PathBuf, bool)> = folders.into_iter().map(|f| (f, false)).collect();
+    // Popped first: a file reached both ways counts as reachable.
+    queue.extend(roots.into_iter().map(|f| (f, true)));
+    while let Some((file, reachable)) = queue.pop() {
+        let file = file.canonicalize().unwrap_or(file);
+        if !seen.insert(file.clone()) {
+            continue;
+        }
+        let kind = crate::module::ModuleKind::from_path(&file);
+        let Ok(source) = std::fs::read_to_string(&file) else {
+            continue;
+        };
+        for spec in crate::import_scan::dependencies(&source, &file, kind) {
+            let spec = spec.split('?').next().unwrap_or(&spec).to_string();
+            let bare = crate::import_scan::is_bare(&spec);
+            let own = resolver
+                .resolve(&spec, &file)
+                .ok()
+                .filter(|p| project_file_url(p, root).is_some());
+            if let Some(next) = own {
+                queue.push((next, reachable));
+                // An alias is recorded too, with its own URL.
+                if !bare {
+                    continue;
+                }
+            }
+            if bare {
+                out.entry(spec)
+                    .and_modify(|f: &mut Found| f.reachable |= reachable)
+                    .or_insert(Found {
+                        importer: file.clone(),
+                        reachable,
+                    });
+            }
+        }
+    }
+
+    // Imports that exist only after transforming: the automatic JSX
+    // runtime (dev uses `jsx-dev-runtime`) and, with Fast Refresh, the
+    // refresh runtime the dev server serves. Without them these fall
+    // back to per-file serving and a second copy of React.
+    let mut implied: Vec<&str> = Vec::new();
+    if crate::transform::jsx_import_source(config) == "react"
+        && out
+            .keys()
+            .any(|i| i == "react" || i.starts_with("react/") || i.starts_with("react-dom"))
+    {
+        implied.extend(["react/jsx-dev-runtime", "react/jsx-runtime"]);
+    }
+    if crate::refresh::enabled(config) {
+        implied.push("react-refresh/runtime");
+    }
+    for spec in implied {
+        out.entry(spec.to_string()).or_insert_with(|| Found {
+            importer: root.join("index.js"),
+            reachable: true,
+        });
+    }
+    out
+}
+
+/// Every script below `dir`, without `node_modules` and hidden folders.
+fn collect_sources(dir: &Path, out: &mut Vec<PathBuf>) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    let mut entries: Vec<_> = entries.flatten().map(|e| e.path()).collect();
+    entries.sort();
+    for path in entries {
+        let name = path.file_name().map(|n| n.to_string_lossy().into_owned());
+        let name = name.unwrap_or_default();
+        if path.is_dir() {
+            if name != "node_modules" && !name.starts_with('.') {
+                collect_sources(&path, out);
+            }
+        } else if crate::import_scan::is_script(crate::module::ModuleKind::from_path(&path))
+            && ![".d.ts", ".d.mts", ".d.cts"]
+                .iter()
+                .any(|e| name.ends_with(e))
+        {
+            out.push(path);
+        }
+    }
+}
+
 /// The address of a file of the project itself (`/components/Button.tsx`), or
 /// `None` for one outside `root` or inside a `node_modules`.
 pub fn project_file_url(file: &Path, root: &Path) -> Option<String> {
@@ -546,50 +620,14 @@ pub fn project_file_url(file: &Path, root: &Path) -> Option<String> {
     inside.then(|| rel.to_string())
 }
 
+/// Source of a file of a pre-bundled dependency. A package.json `browser`
+/// map entry set to `false` resolves to a virtual empty module that is not
+/// on disk (ROADMAP-2 goal 155).
 fn read_dep_source(file: &Path) -> Result<String> {
     if pledgepack_resolver::is_browser_disabled_module(file) {
         return Ok(String::new());
     }
     Ok(std::fs::read_to_string(file)?)
-}
-
-/// A Node builtin (`fs`, `node:path`): never bundled for the browser.
-fn is_node_builtin(spec: &str) -> bool {
-    const BUILTINS: &[&str] = &[
-        "assert",
-        "buffer",
-        "child_process",
-        "cluster",
-        "crypto",
-        "dgram",
-        "dns",
-        "events",
-        "fs",
-        "http",
-        "http2",
-        "https",
-        "net",
-        "os",
-        "path",
-        "perf_hooks",
-        "process",
-        "querystring",
-        "readline",
-        "stream",
-        "string_decoder",
-        "timers",
-        "tls",
-        "tty",
-        "url",
-        "util",
-        "v8",
-        "vm",
-        "worker_threads",
-        "zlib",
-        "async_hooks",
-        "module",
-    ];
-    spec.starts_with("node:") || BUILTINS.contains(&spec.split('/').next().unwrap_or(spec))
 }
 
 /// Module syntax of a dependency's entry file.
@@ -600,6 +638,15 @@ struct EsmShape {
     /// It exports a default: `export default …`, `export { x as default }`,
     /// `export { default } from …` (BUGS-2026-12-17 pledgepack #34).
     has_default: bool,
+}
+
+/// Whether a script is CommonJS: it uses `require`, `exports` or `module` and
+/// has no module syntax.
+pub fn is_commonjs(source: &str) -> bool {
+    ["module.exports", "exports.", "exports[", "require("]
+        .iter()
+        .any(|s| source.contains(s))
+        && !esm_shape(source).is_esm
 }
 
 /// Parse `source` as a module and report its [`EsmShape`]. A file that does
@@ -920,28 +967,136 @@ mod tests {
 
     #[test]
     fn test_is_bare_specifier() {
-        assert!(DepBundler::is_bare_specifier("react"));
-        assert!(DepBundler::is_bare_specifier("@tanstack/router"));
-        assert!(!DepBundler::is_bare_specifier("./foo"));
-        assert!(!DepBundler::is_bare_specifier("../bar"));
-        assert!(!DepBundler::is_bare_specifier("/abs/path"));
+        use crate::import_scan::is_bare;
+        assert!(is_bare("react"));
+        assert!(is_bare("@tanstack/router"));
+        assert!(!is_bare("./foo"));
+        assert!(!is_bare("../bar"));
+        assert!(!is_bare("/abs/path"));
+    }
+
+    fn project(files: &[(&str, &str)]) -> (tempfile::TempDir, PledgeConfig) {
+        let dir = tempfile::tempdir().unwrap();
+        for (file, source) in files {
+            let file = dir.path().join(file);
+            std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+            std::fs::write(file, source).unwrap();
+        }
+        let config = PledgeConfig {
+            root: dir.path().to_path_buf(),
+            entry: vec!["src/index.ts".to_string()],
+            ..Default::default()
+        };
+        (dir, config)
+    }
+
+    fn scanned(config: &PledgeConfig) -> Vec<String> {
+        scan_project(config, &crate::engine::module_resolver(config))
+            .into_keys()
+            .filter(|s| !s.starts_with("react/jsx"))
+            .collect()
     }
 
     #[test]
     fn test_extract_bare_imports() {
-        let source = r#"
+        let (_dir, config) = project(&[(
+            "src/index.ts",
+            r#"
             import React from "react";
             import { createRoot } from "react-dom/client";
             import { defineConfig } from "pledgepack";
             import "./local.css";
             import "../utils.js";
-        "#;
-        let mut imports = HashSet::new();
-        DepBundler::extract_bare_imports(source, &mut imports);
-        assert!(imports.contains("react"));
-        assert!(imports.contains("react-dom/client"));
-        assert!(imports.contains("pledgepack"));
-        assert!(!imports.contains("./local.css"));
-        assert!(!imports.contains("../utils.js"));
+        "#,
+        )]);
+        let imports = scanned(&config);
+        assert!(imports.contains(&"react".to_string()));
+        assert!(imports.contains(&"react-dom/client".to_string()));
+        assert!(imports.contains(&"pledgepack".to_string()));
+        assert!(!imports.contains(&"./local.css".to_string()));
+        assert!(!imports.contains(&"../utils.js".to_string()));
+    }
+
+    /// Packages are found by following imports, in whatever folder the
+    /// importing file is, and only in code: not in comments, strings or
+    /// type-only imports.
+    #[test]
+    fn packages_are_found_in_any_imported_folder_and_only_in_code() {
+        let (_dir, config) = project(&[
+            (
+                "src/index.ts",
+                "// import x from \"commented\";\nconst s = `import y from \"in-string\"`;\nimport type { T } from \"types-only\";\nimport \"../widgets/a\";\nimport(\"lazy-pkg\");\nimport \"node:fs\";\nimport \"https://x.test/y.js\";\n",
+            ),
+            ("widgets/a.ts", "import \"far-pkg/sub\";\n"),
+            ("src/unused.ts", "import \"never-loaded\";\n"),
+            (
+                "index.html",
+                "<script type=\"module\" src=\"/tools/panel.ts\"></script>",
+            ),
+            ("tools/panel.ts", "import \"html-pkg\";\n"),
+        ]);
+        assert_eq!(scanned(&config), ["far-pkg/sub", "html-pkg", "lazy-pkg"]);
+    }
+
+    #[test]
+    fn a_commonjs_package_can_require_json_and_an_installed_builtin() {
+        let (dir, config) = project(&[
+            ("src/index.ts", "import \"pkg\";"),
+            ("node_modules/pkg/package.json", r#"{"main":"i.js","v":7}"#),
+            (
+                "node_modules/pkg/i.js",
+                "#!/usr/bin/env node\nexports.v = require('./package.json').v; exports.e = require('events').name;",
+            ),
+            ("node_modules/events/package.json", r#"{"main":"e.js"}"#),
+            ("node_modules/events/e.js", "exports.name = 'ev';"),
+        ]);
+        let deps = DepBundler::new().pre_bundle(&config).unwrap();
+        let pkg = deps.iter().find(|d| d.specifier == "pkg").unwrap();
+        let main = dir.path().join("main.mjs");
+        std::fs::copy(&pkg.output_path, dir.path().join("pkg.mjs")).unwrap();
+        std::fs::write(
+            &main,
+            "import { v, e } from './pkg.mjs'; console.log(v, e);",
+        )
+        .unwrap();
+        let Ok(o) = std::process::Command::new("node").arg(&main).output() else {
+            return;
+        };
+        assert_eq!(
+            String::from_utf8_lossy(&o.stdout).trim(),
+            "7 ev",
+            "{}",
+            String::from_utf8_lossy(&o.stderr)
+        );
+    }
+
+    /// `a` needs c@1, `b` needs c@2: each gets its own.
+    #[test]
+    fn two_versions_of_a_package_stay_apart() {
+        let (dir, config) = project(&[
+            ("src/index.ts", "import \"c\";"),
+            ("node_modules/c/index.js", "exports.v = 1;"),
+            ("node_modules/b/index.js", "export * from 'c';"),
+            ("node_modules/b/node_modules/c/index.js", "exports.v = 2;"),
+            ("node_modules/a_b/index.js", "exports.n = 'a_b';"),
+            ("node_modules/a/b.js", "exports.n = 'a/b';"),
+        ]);
+        let resolver = crate::engine::module_resolver(&config);
+        let mut b = DepBundler::new();
+        let mut get = |spec: &str, from: &str| {
+            let dep = b
+                .dependency(spec, &dir.path().join(from), &config, &resolver)
+                .unwrap();
+            (dep.url, std::fs::read_to_string(dep.output_path).unwrap())
+        };
+        let top = get("c", "src/index.ts");
+        let nested = get("c", "node_modules/b/index.js");
+        assert_eq!(top.0, "/node_modules/.pledge-deps/c.js");
+        assert_ne!(top.0, nested.0);
+        assert!(top.1.contains("v = 1") && nested.1.contains("v = 2"));
+        assert_eq!(get("c", "src/index.ts").0, top.0);
+        assert_eq!(get("c", "node_modules/b/index.js").0, nested.0);
+        assert!(get("a_b", "src/index.ts").1.contains("'a_b'"));
+        assert!(get("a/b", "src/index.ts").1.contains("'a/b'"));
     }
 }

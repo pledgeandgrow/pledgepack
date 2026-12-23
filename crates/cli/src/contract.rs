@@ -18,7 +18,7 @@ use pledgepack_core::PledgeConfig;
 use pledgepack_core::policy::{
     BuildPolicy, Diagnostic, DiagnosticsFile, InlineScripts, PolicyViolation, Severity, codes,
 };
-use pledgepack_core::policy_graph::{GraphInput, GraphReport, analyze};
+use pledgepack_core::policy_graph::{GraphInput, GraphReport, analyze_with_aliases};
 use sha2::Digest;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
@@ -122,13 +122,16 @@ pub fn pre_build_checks(
     routes: &[(String, String)],
 ) -> Result<GraphReport> {
     let out_dir = config.root.join(&config.out_dir);
-    let report = analyze(&GraphInput {
-        root: &config.root,
-        policy,
-        routes: routes.to_vec(),
-        exclude: vec![out_dir],
-        cache: None,
-    });
+    let report = analyze_with_aliases(
+        &GraphInput {
+            root: &config.root,
+            policy,
+            routes: routes.to_vec(),
+            exclude: vec![out_dir],
+            cache: None,
+        },
+        pledgepack_core::engine::resolver_aliases(config),
+    );
     tracing::info!(
         "policy graph: {} modules, {} diagnostics",
         report.modules_scanned,
@@ -474,22 +477,23 @@ pub fn compare_trees(a: &Path, b: &Path) -> Result<Vec<String>> {
 /// entry files (PP-ENT-001) and the §3–§4 graph checks, as a diagnostics
 /// document in the policy's diagnostics version.
 pub fn dev_diagnostics(
-    root: &Path,
-    out_dir: &Path,
+    config: &PledgeConfig,
     policy: &BuildPolicy,
     cache: Option<&pledgepack_core::policy_graph::FactsCache>,
 ) -> pledgepack_core::policy::DiagnosticsFile {
+    let root = config.root.as_path();
     let mut diags = policy.missing_entry_files(root);
     match discover_routes(root) {
         Ok((_, routes)) => {
-            let report = pledgepack_core::policy_graph::analyze(
+            let report = analyze_with_aliases(
                 &pledgepack_core::policy_graph::GraphInput {
                     root,
                     policy,
                     routes,
-                    exclude: vec![root.join(out_dir)],
+                    exclude: vec![root.join(&config.out_dir)],
                     cache,
                 },
+                pledgepack_core::engine::resolver_aliases(config),
             );
             diags.extend(report.diagnostics);
         }

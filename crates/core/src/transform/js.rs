@@ -11,7 +11,6 @@ use oxc::codegen::{Codegen, CodegenOptions};
 use oxc::parser::{Parser, ParserReturn};
 use oxc::span::SourceType;
 use oxc::transformer::{EnvOptions, JsxRuntime, TransformOptions, Transformer};
-use regex::Regex;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
@@ -469,22 +468,6 @@ pub(super) fn transform_js(
         code = env::apply_define(&code, &config.define);
     }
 
-    if !is_production
-        && matches!(
-            config.framework,
-            Framework::React
-                | Framework::Next
-                | Framework::TanStack
-                | Framework::Pledge
-                | Framework::Auto
-        )
-        && is_react_component(source, file_path)
-        // Fast Refresh is a browser runtime: Node (dev SSR) modules skip it.
-        && targets_browser(&config.target)
-    {
-        code = inject_fast_refresh(&code, file_path);
-    }
-
     if source.contains("new Worker(new URL(")
         || source.contains("new SharedWorker(new URL(")
         || source.contains("?worker")
@@ -555,119 +538,6 @@ pub(super) fn transform_js(
         dynamic_imports,
         content_hash: None,
     })
-}
-
-/// Regexes used to detect React components, compiled once on first use.
-static RE_COMPONENT_PATTERNS: OnceLock<Vec<Regex>> = OnceLock::new();
-
-fn component_patterns() -> &'static [Regex] {
-    RE_COMPONENT_PATTERNS.get_or_init(|| {
-        vec![
-            // Uppercase function declarations: `function App(`
-            Regex::new(r"function\s+([A-Z]\w*)\s*\(").unwrap(),
-            // Arrow function components: `const App = (...) =>` (optionally typed)
-            Regex::new(r"const\s+([A-Z]\w*)\s*=\s*(\([^)]*\)\s*=>|\([^)]*\)\s*:\s*\w+\s*=>)")
-                .unwrap(),
-            // `export default function ComponentName` with uppercase name
-            Regex::new(r"export\s+default\s+function\s+([A-Z]\w*)").unwrap(),
-        ]
-    })
-}
-
-/// Check if a source file is a React component.
-/// Detects common React component patterns while avoiding false positives on
-/// files that merely contain `<` and `=>` but aren't actual components.
-fn is_react_component(source: &str, _file_path: &str) -> bool {
-    // Must contain some JSX-like syntax to be a component candidate.
-    if !source.contains('<') {
-        return false;
-    }
-
-    if component_patterns().iter().any(|re| re.is_match(source)) {
-        return true;
-    }
-
-    // React.memo / React.forwardRef wrappers
-    if source.contains("React.memo(") || source.contains("React.forwardRef(") {
-        return true;
-    }
-
-    // `export default ()` or `export default (props` arrow function components
-    if source.contains("export default ()") || source.contains("export default (props") {
-        return true;
-    }
-
-    false
-}
-
-/// Inject React Fast Refresh runtime code for HMR state preservation
-fn inject_fast_refresh(code: &str, file_path: &str) -> String {
-    let component_name = Path::new(file_path)
-        .file_stem()
-        .and_then(|s| s.to_str())
-        .unwrap_or("Component");
-
-    let component_id = extract_component_name(code).unwrap_or(component_name.to_string());
-
-    format!(
-        r#"{}
-
-// React Fast Refresh — injected by Pledge
-if (import.meta.hot) {{
-  import.meta.hot.accept(() => {{
-    if (typeof window !== 'undefined' && window.__pledge_fast_refresh) {{
-      window.__pledge_fast_refresh('{}', () => import(import.meta.url));
-    }}
-  }});
-  // Register for Fast Refresh
-  if (typeof window !== 'undefined') {{
-    window.__pledge_fast_refresh = window.__pledge_fast_refresh || ((name, reload) => {{
-      console.log('[pledge] Fast Refresh:', name);
-      reload();
-    }});
-  }}
-}}
-"#,
-        code, component_id
-    )
-}
-
-/// Extract the main component function name from source
-fn extract_component_name(code: &str) -> Option<String> {
-    for line in code.lines() {
-        let trimmed = line.trim();
-
-        // Strip `export` / `export default` prefixes so exported and plain
-        // declarations are handled uniformly.
-        let decl = trimmed
-            .strip_prefix("export default ")
-            .or_else(|| trimmed.strip_prefix("export "))
-            .unwrap_or(trimmed);
-
-        if let Some(after_fn) = decl
-            .strip_prefix("function ")
-            .or_else(|| decl.strip_prefix("async function "))
-            && let Some(paren) = after_fn.find('(')
-        {
-            let name = after_fn[..paren].trim();
-            if !name.is_empty() && name.chars().next().is_some_and(char::is_uppercase) {
-                return Some(name.to_string());
-            }
-        }
-
-        if let Some(rest) = decl.strip_prefix("const ") {
-            // Take the identifier following `const` (stops at `=`, `:`, whitespace).
-            let rest = rest.trim_start();
-            let end = rest
-                .find(|c: char| !(c.is_alphanumeric() || c == '_' || c == '$'))
-                .unwrap_or(rest.len());
-            let name = &rest[..end];
-            if name.chars().next().is_some_and(char::is_uppercase) {
-                return Some(name.to_string());
-            }
-        }
-    }
-    None
 }
 
 /// Detect dynamic import() specifiers from a pre-parsed Oxc AST Program.

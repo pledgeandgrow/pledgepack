@@ -19,6 +19,27 @@ use std::sync::Arc;
 /// shared with `pledgepack-core` (which re-exports this module).
 pub mod package_map;
 
+/// The error of a specifier that names no file: nothing was refused and
+/// nothing failed, there is just no such module. Callers that can say more
+/// (the line of the import, what to install) look for this type.
+#[derive(Debug, Clone)]
+pub struct NotFound {
+    /// The specifier as written (without a `?worker` marker).
+    pub specifier: String,
+    /// The importing file.
+    pub importer: PathBuf,
+}
+
+impl std::fmt::Display for NotFound {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let importer = self.importer.to_string_lossy();
+        let importer = importer.strip_prefix(r"\\?\").unwrap_or(&importer);
+        write!(f, "Cannot resolve '{}' from {}", self.specifier, importer)
+    }
+}
+
+impl std::error::Error for NotFound {}
+
 /// Resolves module specifiers (imports/exports) to on-disk file paths.
 ///
 /// The resolver understands relative and absolute paths, bare package
@@ -40,7 +61,12 @@ pub mod package_map;
 pub struct Resolver {
     root: PathBuf,
     extensions: Vec<String>,
+    /// Longest prefix first, so `@/` never shadows `@components/`.
     aliases: Vec<Alias>,
+    /// Aliases from tsconfig/jsconfig `paths`, tried after `aliases`.
+    ts_aliases: Vec<Alias>,
+    /// tsconfig `baseUrl`: `components/x` may name `<baseUrl>/components/x`.
+    base_url: Option<PathBuf>,
     /// Custom conditions for package.json exports resolution (#119)
     custom_conditions: Vec<String>,
     /// Optional workspace packages for monorepo resolution (#98), keyed by
@@ -331,6 +357,20 @@ fn is_bare_specifier(specifier: &str) -> bool {
         || Path::new(specifier).is_absolute())
 }
 
+/// `x.d.ts`, `x.d.mts`, `x.d.cts`: types only, nothing to run.
+fn is_declaration_file(path: &Path) -> bool {
+    path.file_name().is_some_and(|n| {
+        let n = n.to_string_lossy();
+        [".d.ts", ".d.mts", ".d.cts"].iter().any(|e| n.ends_with(e))
+    })
+}
+
+/// Aliases with the longest prefix first; equal lengths keep their order.
+fn longest_first(mut aliases: Vec<Alias>) -> Vec<Alias> {
+    aliases.sort_by_key(|a| std::cmp::Reverse(a.from.len()));
+    aliases
+}
+
 /// Warn when `requested`'s filename differs only in case from `canonical`'s
 /// — the actual on-disk name. Windows and macOS filesystems are
 /// case-insensitive-but-preserving: `canonicalize()` returns the real,
@@ -370,7 +410,9 @@ impl Resolver {
         Self {
             root,
             extensions,
-            aliases,
+            aliases: longest_first(aliases),
+            ts_aliases: Vec::new(),
+            base_url: None,
             custom_conditions: vec![],
             workspace: None,
             runtime: ResolveRuntime::default(),
@@ -391,7 +433,9 @@ impl Resolver {
         Self {
             root,
             extensions,
-            aliases,
+            aliases: longest_first(aliases),
+            ts_aliases: Vec::new(),
+            base_url: None,
             custom_conditions: conditions,
             workspace: None,
             runtime: ResolveRuntime::default(),
@@ -415,7 +459,9 @@ impl Resolver {
         Self {
             root,
             extensions,
-            aliases,
+            aliases: longest_first(aliases),
+            ts_aliases: Vec::new(),
+            base_url: None,
             custom_conditions: vec![],
             workspace: Some(workspace),
             runtime: ResolveRuntime::default(),
@@ -438,7 +484,9 @@ impl Resolver {
         Self {
             root,
             extensions,
-            aliases,
+            aliases: longest_first(aliases),
+            ts_aliases: Vec::new(),
+            base_url: None,
             custom_conditions: vec![],
             workspace: None,
             runtime: context.runtime,
@@ -454,6 +502,42 @@ impl Resolver {
     /// workspace map later.
     pub fn set_workspace(&mut self, workspace: HashMap<String, WorkspacePackage>) {
         self.workspace = Some(workspace);
+    }
+
+    /// Use the `compilerOptions.paths` and `baseUrl` of the root's
+    /// `tsconfig.json` (or `jsconfig.json`), as the type checker does.
+    /// Explicit aliases still win.
+    pub fn use_tsconfig_paths(&mut self) {
+        let mut aliases = Vec::new();
+        for name in ["tsconfig.json", "jsconfig.json"] {
+            let file = self.root.join(name);
+            if file.is_file() {
+                self.base_url = Self::parse_tsconfig(&file, &self.root, &mut aliases);
+                break;
+            }
+        }
+        self.ts_aliases = longest_first(aliases);
+    }
+
+    /// The file `alias` maps `specifier` to, if it exists.
+    fn try_alias(&self, alias: &Alias, specifier: &str) -> Result<Option<PathBuf>> {
+        let Some(rest) = specifier.strip_prefix(&alias.from) else {
+            return Ok(None);
+        };
+        // The prefix ends at a path boundary: `@` is not the start of
+        // `@scope/pkg`.
+        if !(rest.is_empty() || rest.starts_with('/') || alias.from.ends_with('/')) {
+            return Ok(None);
+        }
+        // `join("")` appends a trailing separator — a file path plus "/" is
+        // not a file. `rest` may keep its leading `/`; join() would treat
+        // that as a root and discard `to`.
+        let path = if rest.is_empty() {
+            PathBuf::from(&alias.to)
+        } else {
+            PathBuf::from(&alias.to).join(rest.trim_start_matches('/'))
+        };
+        self.try_resolve_path(&path)
     }
 
     /// Set the resolution context (target runtime + importer module type) on
@@ -496,7 +580,13 @@ impl Resolver {
     /// effective `baseUrl`, or to the declaring config's directory when no
     /// `baseUrl` is set. A config's own `paths` replaces the inherited map
     /// as a whole, as in `tsc`; a config without `paths` inherits it.
-    fn parse_tsconfig(config_path: &Path, root: &Path, aliases: &mut Vec<Alias>) {
+    ///
+    /// Returns the effective `baseUrl`.
+    fn parse_tsconfig(
+        config_path: &Path,
+        root: &Path,
+        aliases: &mut Vec<Alias>,
+    ) -> Option<PathBuf> {
         let mut merged = MergedTsOptions::default();
         Self::merge_tsconfig(config_path, root, &mut merged, 0);
 
@@ -515,6 +605,7 @@ impl Resolver {
                 });
             }
         }
+        merged.base_url
     }
 
     /// Fold `config_path` (and, first, everything it extends) into `merged`.
@@ -560,6 +651,13 @@ impl Resolver {
         }
     }
 
+    /// [`resolve`](Self::resolve) without the memo: for a long-lived process
+    /// whose files come and go (the dev server).
+    pub fn resolve_fresh(&self, specifier: &str, importer: &Path) -> Result<PathBuf> {
+        let resolved = self.resolve_uncached(specifier, importer)?;
+        self.remap_browser_file(resolved)
+    }
+
     /// Resolve a module specifier to a file path
     pub fn resolve(&self, specifier: &str, importer: &Path) -> Result<PathBuf> {
         let cache_key = (importer.to_path_buf(), specifier.to_string());
@@ -589,31 +687,22 @@ impl Resolver {
         #[cfg(windows)]
         let specifier = normalized_specifier.as_str();
 
-        // 1. Check aliases (sorted longest-first to avoid prefix mismatches, e.g.
-        //    so that `@/` does not incorrectly match `@components/Button`)
-        let mut sorted_aliases: Vec<&Alias> = self.aliases.iter().collect();
-        sorted_aliases.sort_by_key(|a| std::cmp::Reverse(a.from.len()));
-
-        for alias in &sorted_aliases {
-            if specifier.starts_with(&alias.from) {
-                let rest = &specifier[alias.from.len()..];
-                // Ensure boundary: rest must be empty, start with '/', or the
-                // alias must end with '/' (already a path boundary).
-                if rest.is_empty() || rest.starts_with('/') || alias.from.ends_with('/') {
-                    // `join("")` appends a trailing separator — a file path
-                    // plus "/" is not a file. Exact alias hits use `to` as-is.
-                    // `rest` keeps its leading `/` (`@/` → `/components/x`) —
-                    // join() would treat that as a root and discard `to`, so
-                    // strip it first.
-                    let path = if rest.is_empty() {
-                        PathBuf::from(&alias.to)
-                    } else {
-                        PathBuf::from(&alias.to).join(rest.trim_start_matches('/'))
-                    };
-                    if let Some(resolved) = self.try_resolve_path(&path)? {
-                        return Ok(resolved);
-                    }
-                }
+        // 1. Aliases, longest prefix first; explicit ones before tsconfig's.
+        for alias in &self.aliases {
+            if let Some(resolved) = self.try_alias(alias, specifier)? {
+                return Ok(resolved);
+            }
+        }
+        let own_code = !importer
+            .components()
+            .any(|c| c.as_os_str() == "node_modules");
+        for alias in self.ts_aliases.iter().filter(|_| own_code) {
+            // `paths` often point a package at its type declarations: those
+            // are for the type checker, the bundle needs the package.
+            if let Some(resolved) = self.try_alias(alias, specifier)?
+                && !is_declaration_file(&resolved)
+            {
+                return Ok(resolved);
             }
         }
 
@@ -651,6 +740,13 @@ impl Resolver {
             if let Some(resolved) = self.try_resolve_path(&path)? {
                 return Ok(resolved);
             }
+            // `/src/x` is a URL of the dev server: the project's own file.
+            if specifier.starts_with('/')
+                && let Some(resolved) =
+                    self.try_resolve_path(&self.root.join(specifier.trim_start_matches('/')))?
+            {
+                return Ok(resolved);
+            }
         }
 
         // 5. Bare specifier → workspace packages (#98)
@@ -665,7 +761,22 @@ impl Resolver {
             return Ok(resolved);
         }
 
-        anyhow::bail!("Cannot resolve '{}' from {:?}", specifier, importer)
+        // 7. tsconfig `baseUrl`. Last: a folder that happens to share a
+        //    package's name must not replace the package.
+        if let Some(base) = &self.base_url
+            && own_code
+            && is_bare_specifier(specifier)
+            && let Some(resolved) = self.try_resolve_path(&base.join(specifier))?
+            && !is_declaration_file(&resolved)
+        {
+            return Ok(resolved);
+        }
+
+        Err(NotFound {
+            specifier: specifier.to_string(),
+            importer: importer.to_path_buf(),
+        }
+        .into())
     }
 
     /// [`canonicalize_or_warn_uncached`], memoized per path.
@@ -1739,6 +1850,67 @@ fn strip_comments_only(content: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tsconfig_paths_and_base_url_resolve_like_the_type_checker() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let w = |rel: &str, body: &str| {
+            let p = root.join(rel);
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(p, body).unwrap();
+        };
+        w(
+            "tsconfig.json",
+            r#"{ // comment
+              "compilerOptions": { "baseUrl": ".", "paths": {
+                "@/*": ["./src/*"], "@/ui/*": ["./ui/*"], "typed": ["./types/typed.d.ts"], }, } }"#,
+        );
+        w("src/a.ts", "");
+        w("src/ui/b.ts", "");
+        w("ui/b.ts", "");
+        w("types/typed.d.ts", "");
+        w("node_modules/typed/index.js", "");
+        w("node_modules/typed/package.json", "{}");
+        w("components/x.ts", "");
+        w("typed/index.ts", "");
+        let mut r = Resolver::new(root.clone(), vec![".ts".into(), ".js".into()], vec![]);
+        r.use_tsconfig_paths();
+        let main = root.join("src/main.ts");
+        let get = |spec: &str, from: &Path| {
+            r.resolve(spec, from)
+                .map(|p| {
+                    p.strip_prefix(&root)
+                        .unwrap()
+                        .to_string_lossy()
+                        .replace('\\', "/")
+                })
+                .unwrap_or_default()
+        };
+        assert_eq!(get("@/a", &main), "src/a.ts");
+        assert_eq!(get("@/ui/b", &main), "ui/b.ts");
+        assert_eq!(get("components/x", &main), "components/x.ts");
+        // Declarations are for the checker, and a package beats a folder.
+        assert_eq!(get("typed", &main), "node_modules/typed/index.js");
+        // A dependency's imports are not the project's aliases.
+        let dep = root.join("node_modules/typed/index.js");
+        assert_eq!(get("@/a", &dep), "");
+        assert_eq!(get("components/x", &dep), "");
+    }
+
+    #[test]
+    fn a_root_url_names_the_projects_own_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        std::fs::write(root.join("src/a.ts"), "").unwrap();
+        let r = Resolver::new(root.clone(), vec![".ts".into()], vec![]);
+        let got = r.resolve("/src/a", &root.join("src/main.ts")).unwrap();
+        assert_eq!(got, root.join("src/a.ts"));
+        let e = r.resolve("./gone", &root.join("src/main.ts")).unwrap_err();
+        let e = e.downcast_ref::<NotFound>().expect("typed error");
+        assert!(!e.to_string().contains(r"\\?\"), "{e}");
+    }
 
     #[test]
     fn scoped_package_subpath_honours_exports_map() {

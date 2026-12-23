@@ -1016,6 +1016,11 @@ fn bundle_rec(
         stack.push(canonical.clone());
         let inner = bundle_rec(&body, &canonical, root, canonical_root, stack, read);
         stack.pop();
+        // `url(./a.png)` means "next to that file": say it from this one.
+        let inner = match (canonical.parent(), std::fs::canonicalize(dir)) {
+            (Some(from), Ok(to)) => crate::css_urls::rebase(&inner, from, &to),
+            _ => inner,
+        };
         if media.is_empty() {
             out.push_str(&inner);
         } else {

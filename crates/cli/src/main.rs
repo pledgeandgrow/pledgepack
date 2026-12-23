@@ -1151,8 +1151,7 @@ async fn run(cli: Cli) -> Result<()> {
             if let Some(ref pol) = policy {
                 // Goal 139: reruns parse only the files that changed.
                 let facts = Arc::new(pledgepack_core::policy_graph::FactsCache::new());
-                let file =
-                    contract::dev_diagnostics(&config.root, &config.out_dir, pol, Some(&facts));
+                let file = contract::dev_diagnostics(&config, pol, Some(&facts));
                 if let Err(e) = file.write(&config.root) {
                     tracing::warn!("could not write build diagnostics: {e}");
                 }
@@ -1162,10 +1161,10 @@ async fn run(cli: Cli) -> Result<()> {
                 // live diagnostics, schema header 3).
                 if pol.is_v2() {
                     let root = config.root.clone();
-                    let out_dir = config.out_dir.clone();
+                    let config2 = config.clone();
                     let pol2 = pol.clone();
                     let diagnose: pledgepack_core::config::DiagnoseFn = Arc::new(move || {
-                        let file = contract::dev_diagnostics(&root, &out_dir, &pol2, Some(&facts));
+                        let file = contract::dev_diagnostics(&config2, &pol2, Some(&facts));
                         if let Err(e) = file.write(&root) {
                             tracing::warn!("could not write build diagnostics: {e}");
                         }

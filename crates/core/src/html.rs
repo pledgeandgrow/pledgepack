@@ -324,6 +324,16 @@ fn extract_script_srcs(html: &str) -> Vec<String> {
         .collect()
 }
 
+/// `src` of the page's own module scripts, in order (no other origins).
+pub fn module_scripts(html: &str) -> Vec<String> {
+    extract_script_srcs(html)
+        .into_iter()
+        .filter(|s| !s.starts_with("//") && !s.contains("://"))
+        .map(|s| s.split(['?', '#']).next().unwrap_or_default().to_string())
+        .filter(|s| !s.is_empty())
+        .collect()
+}
+
 /// Extract <link rel="stylesheet" href="..."> href paths
 fn extract_stylesheet_links(html: &str) -> Vec<String> {
     let mut links = Vec::new();

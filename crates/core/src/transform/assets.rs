@@ -234,7 +234,7 @@ export const sprite = `{}`;"#,
     if is_inline {
         use base64::Engine;
         let b64 = base64::engine::general_purpose::STANDARD.encode(source);
-        let mime = guess_mime(clean_path);
+        let mime = crate::mime::guess(clean_path);
         let data_uri = format!("data:{};base64,{}", mime, b64);
         let code = format!("export default \"{}\";", data_uri);
         Ok(TransformOutput {
@@ -336,25 +336,6 @@ fn simd_variant_path(file_path: &str) -> std::path::PathBuf {
     let p = std::path::Path::new(file_path);
     let stem = p.file_stem().and_then(|s| s.to_str()).unwrap_or("");
     p.with_file_name(format!("{stem}.simd.wasm"))
-}
-
-/// Guess MIME type from file extension
-fn guess_mime(path: &str) -> &'static str {
-    match path.rsplit('.').next().unwrap_or("") {
-        "png" => "image/png",
-        "jpg" | "jpeg" => "image/jpeg",
-        "gif" => "image/gif",
-        "svg" => "image/svg+xml",
-        "webp" => "image/webp",
-        "ico" => "image/x-icon",
-        "woff" => "font/woff",
-        "woff2" => "font/woff2",
-        "ttf" => "font/ttf",
-        "otf" => "font/otf",
-        "eot" => "application/vnd.ms-fontobject",
-        "wasm" => "application/wasm",
-        _ => "application/octet-stream",
-    }
 }
 
 /// #63: Transform GLSL/WGSL shader files into ES module string exports

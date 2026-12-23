@@ -138,6 +138,36 @@ pub fn registration_code(module_id: &str, exports: &[(String, String)]) -> Strin
     s
 }
 
+/// Whether component edits keep the page's state: the v2 policy says so, or
+/// the project is a React app with `react-refresh` installed.
+pub fn enabled(config: &crate::config::PledgeConfig) -> bool {
+    match &config.dev_server.contract {
+        Some(contract) => contract.fast_refresh,
+        None => {
+            let nm = config.root.join("node_modules");
+            config.dev_server.hmr
+                && nm.join("react-refresh/package.json").is_file()
+                && nm.join("react-dom/package.json").is_file()
+        }
+    }
+}
+
+/// Tell the refresh runtime which hooks a module calls, in order: state kept
+/// across a change of hooks would go to the wrong ones.
+pub fn hooks_code(module_id: &str, source: &str) -> String {
+    static HOOK: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    let hook = HOOK.get_or_init(|| regex::Regex::new(r"\buse[A-Z]\w*\s*\(").unwrap());
+    let calls: Vec<&str> = hook
+        .find_iter(source)
+        .map(|m| m.as_str().trim_end_matches('(').trim_end())
+        .collect();
+    format!(
+        "if (typeof window !== \"undefined\" && window.__pledge_refresh && window.__pledge_refresh.hooks) window.__pledge_refresh.hooks({}, {});\n",
+        serde_json::to_string(module_id).unwrap_or_default(),
+        serde_json::to_string(&calls.join(",")).unwrap_or_default()
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -66,8 +66,6 @@ fn trim_runtime<'a>(chunks: impl Iterator<Item = &'a mut String>) {
     }
 }
 
-/// Maximum number of modules the engine will hold before bailing.
-/// Protects against unbounded memory growth on pathological builds.
 /// Bump when a change to the transform pipeline changes its output for the
 /// same input (minifier options, env inlining, …). Part of every transform
 /// cache key, so stale outputs are never reused across such changes.
@@ -83,8 +81,13 @@ fn trim_runtime<'a>(chunks: impl Iterator<Item = &'a mut String>) {
 /// 8: JSON/TOML modules export no reserved word (`default`) as a named
 ///    `const`; browser builds apply package.json `browser` maps (ROADMAP-2
 ///    goal 155), which changes cached module graphs.
-pub(crate) const TRANSFORM_REVISION: u32 = 8;
+/// 9: imports are found by the parser; dev modules carry no Fast Refresh
+///    stub; assets, CSS Modules and `import.meta.glob` compile differently
+///    (ROADMAP-3).
+pub(crate) const TRANSFORM_REVISION: u32 = 9;
 
+/// Maximum number of modules the engine will hold before bailing.
+/// Protects against unbounded memory growth on pathological builds.
 const MAX_MODULES: usize = 50_000;
 
 /// Module count at which we start warning about memory usage.
@@ -495,12 +498,11 @@ fn scan_module_deps(
 ) -> ScannedDeps {
     let mut specifiers = Vec::new();
     let source_str = String::from_utf8_lossy(&module.source).to_string();
-    let (_, import_offsets) = pledgepack_native_sys::summarize_module(&module.source);
-    for offset in import_offsets {
-        if let Some(dep) = extract_module_specifier(&source_str, offset) {
-            specifiers.push(dep);
-        }
-    }
+    specifiers.extend(crate::import_scan::dependencies(
+        &source_str,
+        &module.path,
+        module.kind,
+    ));
     // Goal 161: files a template `import()` expands to.
     let file_path = module.path.to_string_lossy();
     specifiers.extend(crate::transform::template_import_specifiers(
@@ -508,18 +510,6 @@ fn scan_module_deps(
         &file_path,
         config,
     ));
-    // CJS `require("x")` calls inside deps (e.g. node_modules index files)
-    // are dependencies the SIMD scan can't see.
-    specifiers.extend(crate::task_transform::scan_require_specifiers(&source_str));
-    // `new Worker(new URL("./x"))` is a dependency the specifier scans can't
-    // see either (it's a constructor call, not an import). The `?worker`
-    // marker survives resolution (the resolver strips it) and identifies the
-    // edge downstream.
-    specifiers.extend(
-        crate::task_transform::scan_worker_specifiers(&source_str)
-            .into_iter()
-            .map(|dep| format!("{dep}?worker")),
-    );
     // The JSX transform will add a runtime import (`react/jsx-runtime`)
     // that is not in the source.
     let jsx_runtime = crate::transform::jsx_runtime_import(
@@ -561,29 +551,47 @@ fn build_transform_pool(parallelism: usize) -> Result<rayon::ThreadPool> {
     bail!("failed to create a rayon thread pool for module transforms")
 }
 
+/// The folder or file an alias stands for: relative to the project root, with
+/// or without a leading `/`, unless it really is an absolute path.
+fn alias_target(to: &str, root: &Path) -> PathBuf {
+    let to = to.trim_end_matches('*');
+    let path = Path::new(to);
+    if let Some(rel) = to.strip_prefix('/')
+        && !path.starts_with(root)
+        && (root.join(rel).exists() || !path.exists())
+    {
+        return root.join(rel);
+    }
+    if path.is_relative() {
+        return root.join(to.trim_start_matches("./"));
+    }
+    path.to_path_buf()
+}
+
+/// The aliases of a config (`resolveAlias`, `resolve.alias`) as the resolver
+/// takes them.
+pub fn resolver_aliases(config: &PledgeConfig) -> Vec<pledgepack_resolver::Alias> {
+    config
+        .alias
+        .iter()
+        .chain(config.resolve_alias.iter())
+        .map(|a| pledgepack_resolver::Alias {
+            // `"@/*": "./src/*"` (the tsconfig spelling) means the same.
+            from: a.from.trim_end_matches('*').to_string(),
+            to: alias_target(&a.to, &config.root)
+                .to_string_lossy()
+                .to_string(),
+        })
+        .collect()
+}
+
 /// Build the [`pledgepack_resolver::Resolver`] a [`PledgeConfig`] describes:
 /// tsconfig-style + `resolve.alias` aliases (relative targets joined onto the
 /// project root), export conditions (`config.conditions` plus the
 /// bundler-standard `module`), and workspace packages when workspace support
 /// is enabled and a workspace is detected above `config.root`.
 pub fn module_resolver(config: &PledgeConfig) -> pledgepack_resolver::Resolver {
-    let aliases = config
-        .alias
-        .iter()
-        .chain(config.resolve_alias.iter())
-        .map(|a| {
-            let to_path = PathBuf::from(&a.to);
-            let to = if to_path.is_relative() {
-                config.root.join(to_path)
-            } else {
-                to_path
-            };
-            pledgepack_resolver::Alias {
-                from: a.from.clone(),
-                to: to.to_string_lossy().to_string(),
-            }
-        })
-        .collect();
+    let aliases = resolver_aliases(config);
 
     let mut conditions = config.conditions.clone();
     if !conditions.iter().any(|c| c == "module") {
@@ -596,6 +604,8 @@ pub fn module_resolver(config: &PledgeConfig) -> pledgepack_resolver::Resolver {
         aliases,
         conditions,
     );
+
+    resolver.use_tsconfig_paths();
 
     // Drive export-condition and `browser`-field handling from the build
     // target (primary target when several are configured).
@@ -1279,41 +1289,36 @@ impl BuildEngine {
                     });
                 }
             }
+            // Every missing import of this level is reported, not the first.
+            let mut unresolved: Vec<anyhow::Error> = Vec::new();
             for (spec, importer) in dep_specs {
                 let is_worker_spec = spec.ends_with("?worker") || spec.ends_with("?sharedworker");
                 let path = match self.resolve_memo(&mut resolve_memo, &spec, &importer, runner) {
                     Ok(Resolution::External) => continue,
                     Ok(Resolution::File(p)) => p,
                     Err(e) => {
-                        // The raw dep scans can match `import("x")`/`require("x")`
-                        // inside string literals or comments (e.g. React's
-                        // lazy() error text contains `import('./MyComponent')`).
-                        // A specifier that fails to resolve *and* only ever
-                        // appears inside strings/comments is a false positive —
-                        // skip it. Real missing imports still fail the build.
                         // An implicit JSX runtime import of a file that
                         // turns out to hold no JSX (e.g. `<T>` generics in a
                         // .tsx file) is not a missing dependency.
                         if implicit_specs.contains(&(spec.clone(), importer.clone())) {
                             continue;
                         }
-                        let rescued = self
+                        let module = self
                             .path_to_id
                             .get(&importer)
-                            .and_then(|id| self.modules.get(id))
-                            .is_some_and(|m| {
-                                let text = String::from_utf8_lossy(&m.source);
-                                crate::bundle::specifier_only_in_strings(&text, &spec)
-                            });
-                        if rescued {
-                            debug!(
-                                "skipping unresolved specifier '{}' inside string/comment in {}",
+                            .and_then(|id| self.modules.get(id));
+                        let Some(module) = module else {
+                            return Err(e);
+                        };
+                        match self.missing_import(module, &spec, e) {
+                            Some(d) => unresolved.push(d),
+                            None => debug!(
+                                "skipping unresolved optional specifier '{}' in {}",
                                 spec,
                                 crate::display_path(&importer)
-                            );
-                            continue;
+                            ),
                         }
-                        return Err(e);
+                        continue;
                     }
                 };
                 if is_worker_spec {
@@ -1330,6 +1335,9 @@ impl BuildEngine {
                 }
             }
             drop(_p_res);
+            if let Some(e) = join_import_errors(unresolved) {
+                return Err(e);
+            }
             if !new_paths.is_empty() {
                 // Plugin `load` hook first (first non-null wins); everything
                 // it declines is batch-read in one FFI call (IOCP / io_uring
@@ -1632,6 +1640,56 @@ impl BuildEngine {
             modules_cached,
             duration_ms: duration.as_millis(),
         })
+    }
+
+    /// The error for a specifier of `module` that did not resolve, with the
+    /// line that names it; `None` when the build can go on without it: a
+    /// `require` in a `try` block (the program handles the failure), or a
+    /// match in a string of a file only the text search could read.
+    fn missing_import(
+        &self,
+        module: &ResolvedModule,
+        spec: &str,
+        error: anyhow::Error,
+    ) -> Option<anyhow::Error> {
+        let text = String::from_utf8_lossy(&module.source);
+        let plain = spec
+            .trim_end_matches("?worker")
+            .trim_end_matches("?sharedworker");
+        let Some(found) = crate::import_scan::scan(&text, &module.path, module.kind) else {
+            return (!crate::bundle::specifier_only_in_strings(&text, spec)).then_some(error);
+        };
+        let named: Vec<_> = found
+            .iter()
+            .filter(|i| i.specifier == spec || i.specifier == plain)
+            .collect();
+        if !named.is_empty() && named.iter().all(|i| i.optional) {
+            return None;
+        }
+        // Only the resolver's "not found" is rephrased; a plugin's own error
+        // or a refused path keeps its message.
+        let Some(first) = named.iter().find(|i| !i.optional) else {
+            return Some(error);
+        };
+        if error
+            .downcast_ref::<pledgepack_resolver::NotFound>()
+            .is_none()
+        {
+            return Some(error);
+        }
+        let file =
+            crate::diagnostics::display_file(&module.path.to_string_lossy(), &self.config.root);
+        Some(
+            crate::diagnostics::diagnostic_at(
+                &file,
+                &text,
+                first.start,
+                first.end - first.start,
+                format!("Cannot resolve module: {plain}"),
+                crate::import_scan::missing_help(plain, &module.path, &self.config.root),
+            )
+            .into(),
+        )
     }
 
     /// `import { x } from './m'` where `./m` has no export `x` (or no default
@@ -2256,15 +2314,8 @@ impl BuildEngine {
                 .par_iter()
                 .map(|(id, module)| {
                     let source_str = String::from_utf8_lossy(&module.source).to_string();
-                    let (_, import_offsets) =
-                        pledgepack_native_sys::summarize_module(&module.source);
-
-                    let mut deps = Vec::new();
-                    for offset in import_offsets {
-                        if let Some(dep) = extract_module_specifier(&source_str, offset) {
-                            deps.push(dep);
-                        }
-                    }
+                    let mut deps =
+                        crate::import_scan::dependencies(&source_str, &module.path, module.kind);
 
                     let file_path = module.path.to_str().unwrap_or("");
                     let transform_output = crate::transform::transform(
@@ -5711,6 +5762,22 @@ document.addEventListener("click", function(e) {{
     )
 }
 
+/// Every missing import found in one level of the graph walk as one error.
+fn join_import_errors(mut errors: Vec<anyhow::Error>) -> Option<anyhow::Error> {
+    if errors.len() < 2 {
+        return errors.pop();
+    }
+    let n = errors.len();
+    let body = errors
+        .iter()
+        .map(|e| format!("{e:#}"))
+        .collect::<Vec<_>>()
+        .join("\n\n");
+    Some(anyhow::anyhow!(
+        "{body}\n\nerror: {n} imports could not be resolved"
+    ))
+}
+
 /// One error for all failed modules (ROADMAP-2 goal 165): a single failure
 /// passes through unchanged; several are listed in path order, each with
 /// its own rendered diagnostic, followed by a count.
@@ -5740,7 +5807,7 @@ fn join_module_errors(mut errors: Vec<anyhow::Error>) -> Option<anyhow::Error> {
     }
 }
 
-fn extract_module_specifier(source: &str, offset: usize) -> Option<String> {
+pub(crate) fn extract_module_specifier(source: &str, offset: usize) -> Option<String> {
     // `offset` comes from a byte scan of the raw source; the lossy UTF-8 string
     // can differ in length, so never slice off a char boundary.
     let rest = source.get(offset..)?;

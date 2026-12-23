@@ -462,21 +462,12 @@ impl TaskTransformEngine {
                 // implemented there).
                 let source = pledgepack_native_sys::read_file(&file_path_clone)?;
 
-                // SIMD scanning for imports (happens inside the task)
-                let (_, import_offsets) = pledgepack_native_sys::summarize_module(&source);
                 let source_str = String::from_utf8_lossy(&source).to_string();
-                let mut imports = Vec::new();
-                for offset in import_offsets {
-                    if let Some(dep) = extract_module_specifier(&source_str, offset) {
-                        imports.push(dep);
-                    }
-                }
-                // CJS `require("x")` calls are dependencies too.
-                imports.extend(scan_require_specifiers(&source_str));
-                imports.extend(
-                    scan_worker_specifiers(&source_str)
-                        .into_iter()
-                        .map(|s| format!("{s}?worker")),
+                let path = Path::new(file_path_clone.as_str());
+                let imports = crate::import_scan::dependencies(
+                    &source_str,
+                    path,
+                    ModuleKind::from_path(path),
                 );
 
                 let output = FileReadOutput {
@@ -579,19 +570,10 @@ impl TaskTransformEngine {
                 // Extract deps from the parsed module (imports)
                 // We re-scan with SIMD here because the transform may have
                 // changed the import structure (e.g., JSX → JS adds imports)
-                let (_, import_offsets) =
-                    pledgepack_native_sys::summarize_module(source_clone.as_bytes());
-                let mut deps = Vec::new();
-                for offset in import_offsets {
-                    if let Some(dep) = extract_module_specifier(&source_clone, offset) {
-                        deps.push(dep);
-                    }
-                }
-                deps.extend(scan_require_specifiers(&source_clone));
-                deps.extend(
-                    scan_worker_specifiers(&source_clone)
-                        .into_iter()
-                        .map(|s| format!("{s}?worker")),
+                let mut deps = crate::import_scan::dependencies(
+                    &source_clone,
+                    Path::new(file_path_clone.as_str()),
+                    kind,
                 );
                 // The JSX transform adds a runtime import the source scan
                 // above can't see.
@@ -680,19 +662,10 @@ impl TaskTransformEngine {
                 }
 
                 // 3. Extract deps
-                let (_, import_offsets) =
-                    pledgepack_native_sys::summarize_module(source_clone.as_bytes());
-                let mut deps = Vec::new();
-                for offset in import_offsets {
-                    if let Some(dep) = extract_module_specifier(&source_clone, offset) {
-                        deps.push(dep);
-                    }
-                }
-                deps.extend(scan_require_specifiers(&source_clone));
-                deps.extend(
-                    scan_worker_specifiers(&source_clone)
-                        .into_iter()
-                        .map(|s| format!("{s}?worker")),
+                let mut deps = crate::import_scan::dependencies(
+                    &source_clone,
+                    Path::new(file_path_clone.as_str()),
+                    kind,
                 );
                 // The JSX transform adds a runtime import the source scan
                 // above can't see.
@@ -793,19 +766,10 @@ impl TaskTransformEngine {
                 }
 
                 // 3. Extract deps
-                let (_, import_offsets) =
-                    pledgepack_native_sys::summarize_module(source_clone.as_bytes());
-                let mut deps = Vec::new();
-                for offset in import_offsets {
-                    if let Some(dep) = extract_module_specifier(&source_clone, offset) {
-                        deps.push(dep);
-                    }
-                }
-                deps.extend(scan_require_specifiers(&source_clone));
-                deps.extend(
-                    scan_worker_specifiers(&source_clone)
-                        .into_iter()
-                        .map(|s| format!("{s}?worker")),
+                let mut deps = crate::import_scan::dependencies(
+                    &source_clone,
+                    Path::new(file_path_clone.as_str()),
+                    kind,
                 );
                 // The JSX transform adds a runtime import the source scan
                 // above can't see.
@@ -1018,21 +982,7 @@ fn parse_module_sync(
         });
     }
 
-    // SIMD scan for imports (fast — no AST needed)
-    let (_, import_offsets) = pledgepack_native_sys::summarize_module(source.as_bytes());
-    let mut imports = Vec::new();
-    for offset in import_offsets {
-        if let Some(dep) = extract_module_specifier(source, offset) {
-            imports.push(dep);
-        }
-    }
-    // CJS `require("x")` specifiers — the SIMD scan only sees import/export.
-    imports.extend(scan_require_specifiers(source));
-    imports.extend(
-        scan_worker_specifiers(source)
-            .into_iter()
-            .map(|s| format!("{s}?worker")),
-    );
+    let imports = crate::import_scan::dependencies(source, Path::new(file_path), kind);
 
     // AST traversal for exports and dynamic imports
     let (exports, has_default_export, dynamic_imports) =
@@ -1185,98 +1135,6 @@ fn string_detect_dynamic_imports(source: &str) -> Vec<String> {
 }
 
 // ─── Helpers ──────────────────────────────────────────────────────────
-
-/// Extract a module specifier from an import statement.
-///
-/// This is the same logic used in engine.rs but duplicated here to avoid
-/// a circular dependency between the task transform module and the engine.
-fn extract_module_specifier(source: &str, offset: usize) -> Option<String> {
-    let rest = &source[offset..];
-    if !rest.starts_with("import") && !rest.starts_with("export") {
-        return None;
-    }
-    let keyword_len = 6;
-    let after = rest[keyword_len..].trim_start();
-
-    // import.meta — a builtin, not a dependency.
-    if after.starts_with(".meta") {
-        return None;
-    }
-
-    let first = after.chars().next()?;
-    let dynamic = first == '(';
-    if !dynamic {
-        // Statement-position check: the match must start a statement. Scanning
-        // back, a newline counts as a boundary (ASI); otherwise the previous
-        // non-whitespace char must be `;`, `{`, or `}`.
-        let mut at_boundary = source[..offset].trim().is_empty();
-        for ch in source[..offset].chars().rev() {
-            if ch == '\n' {
-                at_boundary = true;
-                break;
-            }
-            if ch.is_whitespace() {
-                continue;
-            }
-            at_boundary = matches!(ch, ';' | '{' | '}');
-            break;
-        }
-        if !at_boundary {
-            return None;
-        }
-    }
-
-    if !dynamic && first != '"' && first != '\'' {
-        // Clause form: require a `from` token before the statement ends.
-        let mut has_from = false;
-        let mut cur = String::new();
-        for ch in after.chars() {
-            match ch {
-                ';' | '<' | '>' => break,
-                c if c.is_alphanumeric() || c == '_' || c == '$' => cur.push(c),
-                _ => {
-                    if cur == "from" {
-                        has_from = true;
-                        break;
-                    }
-                    cur.clear();
-                }
-            }
-        }
-        if cur == "from" {
-            has_from = true;
-        }
-        if !has_from {
-            return None;
-        }
-    }
-
-    // Find the first string literal
-    let mut in_string = false;
-    let mut quote_char = '"';
-    let mut specifier = String::new();
-
-    for c in after.chars() {
-        if !in_string && (c == '"' || c == '\'') {
-            in_string = true;
-            quote_char = c;
-            specifier.clear();
-        } else if in_string {
-            if c == quote_char {
-                if !specifier.is_empty() {
-                    return Some(specifier);
-                }
-                in_string = false;
-            } else {
-                specifier.push(c);
-            }
-        } else if c == ';' {
-            break;
-        }
-    }
-
-    None
-}
 
 /// Scan a module's source for CommonJS `require("specifier")` calls and
 /// return every literal specifier. The SIMD import scan only looks for
@@ -1641,6 +1499,7 @@ mod tests {
 
     #[test]
     fn extract_module_specifier_works() {
+        use crate::engine::extract_module_specifier;
         assert_eq!(
             extract_module_specifier(r#"import React from "react";"#, 0),
             Some("react".to_string())

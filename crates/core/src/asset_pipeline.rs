@@ -804,7 +804,7 @@ pub fn transform_audio_asset(file_path: &str, is_inline: bool, source: &[u8]) ->
     if is_inline {
         use base64::Engine;
         let b64 = base64::engine::general_purpose::STANDARD.encode(source);
-        let mime = guess_mime(file_path);
+        let mime = crate::mime::guess(file_path);
         format!("export default \"data:{};base64,{}\";", mime, b64)
     } else {
         let url = format!("/{}", crate::normalize_path_str(file_path));
@@ -818,7 +818,7 @@ pub fn transform_video_asset(file_path: &str, is_inline: bool, source: &[u8]) ->
     if is_inline {
         use base64::Engine;
         let b64 = base64::engine::general_purpose::STANDARD.encode(source);
-        let mime = guess_mime(file_path);
+        let mime = crate::mime::guess(file_path);
         format!("export default \"data:{};base64,{}\";", mime, b64)
     } else {
         let url = format!("/{}", crate::normalize_path_str(file_path));
@@ -949,32 +949,6 @@ pub fn hashed_output_path(source_path: &str, hash: &str) -> String {
 }
 
 // ─── Utility ──────────────────────────────────────────────────────────
-
-/// Guess MIME type from file extension
-fn guess_mime(path: &str) -> &'static str {
-    let ext = Path::new(path)
-        .extension()
-        .and_then(|e| e.to_str())
-        .map(|e| e.to_lowercase())
-        .unwrap_or_default();
-
-    match ext.as_str() {
-        "mp3" => "audio/mpeg",
-        "wav" => "audio/wav",
-        "ogg" => "audio/ogg",
-        "aac" => "audio/aac",
-        "flac" => "audio/flac",
-        "m4a" => "audio/mp4",
-        "mp4" => "video/mp4",
-        "webm" => "video/webm",
-        "mov" => "video/quicktime",
-        "avi" => "video/x-msvideo",
-        "mkv" => "video/x-matroska",
-        "pdf" => "application/pdf",
-        "svg" => "image/svg+xml",
-        _ => "application/octet-stream",
-    }
-}
 
 #[cfg(test)]
 mod tests {

@@ -38,6 +38,7 @@ impl ModuleKind {
             ".tsx" => Self::Tsx,
             ".ts" => Self::TypeScript,
             ".jsx" => Self::Jsx,
+            ".mts" | ".cts" => Self::TypeScript,
             ".js" | ".mjs" | ".cjs" => Self::JavaScript,
             ".css" => Self::Css,
             ".json" => Self::Json,
@@ -59,7 +60,11 @@ impl ModuleKind {
             ".toml" => Self::Toml,
             ".glsl" | ".frag" | ".vert" | ".comp" | ".wgsl" => Self::Shader,
             ".png" | ".jpg" | ".jpeg" | ".gif" | ".svg" | ".webp" | ".ico" | ".woff" | ".woff2"
-            | ".ttf" | ".otf" | ".eot" | ".mp4" | ".webm" | ".mp3" | ".wav" | ".pdf" => Self::Asset,
+            | ".ttf" | ".otf" | ".eot" | ".mp4" | ".webm" | ".mp3" | ".wav" | ".pdf" | ".avif"
+            | ".apng" | ".bmp" | ".jfif" | ".cur" | ".ogg" | ".oga" | ".ogv" | ".opus"
+            | ".flac" | ".aac" | ".m4a" | ".mov" | ".txt" | ".webmanifest" | ".vtt" | ".html"
+            | ".htm" | ".xml" | ".zip" | ".bin" | ".glb" | ".gltf" | ".hdr" | ".obj" | ".mtl"
+            | ".md" => Self::Asset,
             _ => Self::Unknown,
         }
     }

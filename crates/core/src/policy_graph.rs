@@ -761,6 +761,16 @@ fn walk(dir: &Path, exclude: &[PathBuf], out: &mut Vec<PathBuf>) {
 
 /// Run every policy graph check.
 pub fn analyze(input: &GraphInput<'_>) -> GraphReport {
+    analyze_with_aliases(input, Vec::new())
+}
+
+/// [`analyze`] with the config's aliases, which the build resolves imports
+/// through: without them an aliased import (`@/server/db`) was not followed,
+/// so what it reached was missing from every check.
+pub fn analyze_with_aliases(
+    input: &GraphInput<'_>,
+    aliases: Vec<pledgepack_resolver::Alias>,
+) -> GraphReport {
     let root = input
         .root
         .canonicalize()
@@ -823,7 +833,7 @@ pub fn analyze(input: &GraphInput<'_>) -> GraphReport {
     client_roots.dedup();
 
     // ── Build the graph ────────────────────────────────────────────────
-    let resolver = pledgepack_resolver::Resolver::from_tsconfig(
+    let mut resolver = pledgepack_resolver::Resolver::new(
         root.clone(),
         [
             ".tsx", ".ts", ".jsx", ".js", ".mjs", ".cjs", ".mts", ".cts", ".json",
@@ -831,7 +841,9 @@ pub fn analyze(input: &GraphInput<'_>) -> GraphReport {
         .iter()
         .map(|s| s.to_string())
         .collect(),
+        aliases,
     );
+    resolver.use_tsconfig_paths();
     let mut nodes: Vec<Node> = Vec::new();
     let mut index: HashMap<PathBuf, usize> = HashMap::new();
     let mut queue: VecDeque<usize> = VecDeque::new();
@@ -972,7 +984,9 @@ pub fn analyze(input: &GraphInput<'_>) -> GraphReport {
             if spec.starts_with("node:") {
                 continue; // capability-free builtin (path, url, crypto …)
             }
-            let Ok(resolved) = resolver.resolve(spec, &path) else {
+            // `./x.ts?raw` ships the file's text: the same edge.
+            let file_spec = spec.split('?').next().unwrap_or(spec);
+            let Ok(resolved) = resolver.resolve(file_spec, &path) else {
                 continue;
             };
             if !is_source_file(&resolved) {
@@ -1639,6 +1653,41 @@ mod tests {
             "../../../tests/fixtures/contract/build-policy.json"
         ))
         .unwrap()
+    }
+
+    /// An import through a config alias is followed like the build does:
+    /// what it reaches counts for the page that imports it.
+    #[test]
+    fn a_config_alias_is_followed() {
+        let t = tempfile::tempdir().unwrap();
+        let root = t.path();
+        write(
+            root,
+            "app/orders/page.ts",
+            "import { r } from '~srv/run';\nexport { r };\n",
+        );
+        write(
+            root,
+            "lib/run.ts",
+            "import { exec } from 'node:child_process';\nexport const r = exec;\n",
+        );
+        let p = policy();
+        let input = GraphInput {
+            root,
+            policy: &p,
+            routes: vec![("/orders".into(), "app/orders/page.ts".into())],
+            exclude: vec![],
+            cache: None,
+        };
+        let seen = |r: &GraphReport| r.modules_scanned;
+        assert_eq!(seen(&analyze(&input)), 1);
+        let alias = pledgepack_resolver::Alias {
+            from: "~srv".into(),
+            to: root.join("lib").to_string_lossy().into_owned(),
+        };
+        let report = analyze_with_aliases(&input, vec![alias]);
+        assert_eq!(seen(&report), 2);
+        assert!(!report.diagnostics.is_empty(), "exec is not granted");
     }
 
     fn run(root: &Path, routes: &[(&str, &str)]) -> GraphReport {
