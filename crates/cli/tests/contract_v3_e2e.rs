@@ -2407,6 +2407,27 @@ fn v3_import_calls_of_commonjs_have_the_helpers_they_call() {
     assert!(text(&o).contains("tiny:bare"), "{}", text(&o));
 }
 
+/// A route whose only `import()` has a template literal: the same lazy file
+/// as with a string.
+#[test]
+fn v3_import_calls_with_a_plain_template_literal_are_lazy() {
+    let t = tempfile::tempdir().unwrap();
+    let dir = t.path();
+    app(dir);
+    write(
+        dir,
+        ".pledge/gen/client/routes/orders.tsx",
+        "import(`tiny`).then((m: any) => (globalThis as any).__log.push('tiny ' + m.default.tiny().length));\n",
+    );
+    let out = build(dir);
+    assert!(out.status.success(), "{}", text(&out));
+    let Some(log) = run_orders_route(dir) else {
+        skip_e2e!("node not installed; skipping the run");
+        return;
+    };
+    assert!(log.iter().any(|l| l == "tiny 1505"), "{log:?}");
+}
+
 /// Bytes of every client `.js` file and their concatenated text.
 fn client_js_bytes(dir: &Path) -> (u64, String) {
     let mut total = 0;

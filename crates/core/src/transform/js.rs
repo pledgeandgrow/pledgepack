@@ -734,8 +734,15 @@ pub fn detect_dynamic_imports_from_program(program: &oxc::ast::ast::Program) -> 
 
     impl Visit<'_> for ImportCollector {
         fn visit_import_expression(&mut self, expr: &oxc::ast::ast::ImportExpression) {
-            if let oxc::ast::ast::Expression::StringLiteral(lit) = &expr.source {
-                self.imports.push(lit.value.to_string());
+            use oxc::ast::ast::Expression;
+            match &expr.source {
+                Expression::StringLiteral(lit) => self.imports.push(lit.value.to_string()),
+                // import(`./part.js`)
+                Expression::TemplateLiteral(t) if t.expressions.is_empty() => {
+                    let text = t.quasis.first().and_then(|q| q.value.cooked.as_ref());
+                    self.imports.extend(text.map(|s| s.to_string()));
+                }
+                _ => {}
             }
         }
     }
