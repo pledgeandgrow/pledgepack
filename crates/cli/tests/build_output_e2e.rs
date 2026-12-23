@@ -1908,3 +1908,117 @@ fn watch_mode_writes_new_output_and_survives_errors() {
     let _ = child.wait();
     assert_eq!(seen, [true, true, true]);
 }
+
+/// TypeScript that has to become code, not just lose its types: enums (a
+/// string member has no way back from its value), decorators from an
+/// extended tsconfig, a `#!` line.
+#[test]
+fn typescript_constructs_run_as_written() {
+    if !node_available() {
+        skip_e2e!("node not on PATH — skipping");
+        return;
+    }
+    let t = tempfile::tempdir().unwrap();
+    let r = t.path();
+    scaffold(r);
+    write(r, "tsconfig.json", r#"{ "extends": "./base.json" }"#);
+    write(
+        r,
+        "base.json",
+        "{ // shared\n \"compilerOptions\": { \"experimentalDecorators\": true, } }",
+    );
+    write(
+        r,
+        "src/index.ts",
+        r#"#!/usr/bin/env node
+import { tag } from './tag.js';
+enum Color { Red, Blue = 'blue', Next = 5, After }
+const enum Quiet { On = 3 }
+console.log('ENUM', JSON.stringify(Color), Quiet.On);
+import K, { f, p } from './k.js';
+import data from './own.json';
+console.log('K', typeof K, f(), p, Object.keys(data).join());
+@tag class Marked {}
+console.log('DECO', (Marked as any).tagged);
+"#,
+    );
+    write(
+        r,
+        "src/tag.js",
+        "#!/usr/bin/env node\nexport const tag = (c) => { c.tagged = 'yes'; };\n",
+    );
+    write(
+        r,
+        "src/k.js",
+        "export default class {}\nexport function f() { return 'f'; }\nexport const p = 1;\n",
+    );
+    write(r, "src/own.json", r#"{ "a": 1, "__proto__": { "b": 2 } }"#);
+    let out = build_and_run(r, "entry");
+    assert!(
+        out.contains("K function f 1 __proto__,a") || out.contains("K function f 1 a,__proto__"),
+        "{out}"
+    );
+    assert!(
+        out.contains(
+            r#"ENUM {"0":"Red","5":"Next","6":"After","Red":0,"Blue":"blue","Next":5,"After":6} 3"#
+        ),
+        "{out}"
+    );
+    assert!(out.contains("DECO yes"), "{out}");
+
+    // Without the setting the class cannot run anywhere: the build says so.
+    std::fs::remove_file(r.join("tsconfig.json")).unwrap();
+    let o = pledge(r, &["build"]);
+    assert!(!o.status.success());
+    let seen = text(&o);
+    assert!(
+        seen.contains("src/index.ts:9:1") && seen.contains("experimentalDecorators"),
+        "{seen}"
+    );
+}
+
+/// Files nobody writes by hand, and mistakes in ones somebody does.
+#[test]
+fn odd_input_is_built_or_named() {
+    let t = tempfile::tempdir().unwrap();
+    let r = t.path();
+    scaffold(r);
+    // A generated string of 20,000 parts must not overflow the stack.
+    write(
+        r,
+        "src/index.ts",
+        &format!(
+            "import './a';\nconsole.log({} 'end');\n",
+            "'x' + ".repeat(20_000)
+        ),
+    );
+    write(
+        r,
+        "src/a.ts",
+        "import { b } from './b';\nexport const a = () => b;\n",
+    );
+    write(
+        r,
+        "src/b.ts",
+        "import { a } from './a';\nexport const b = 1, c = a;\n",
+    );
+    let o = pledge(r, &["build"]);
+    let seen = text(&o);
+    assert!(o.status.success(), "{}", &seen[..seen.len().min(3000)]);
+    assert!(
+        seen.contains("Circular import: src/a.ts → src/b.ts → src/a.ts"),
+        "{seen}"
+    );
+
+    write(
+        r,
+        "src/index.ts",
+        "import d from './d.json';\nconsole.log(d);\n",
+    );
+    write(r, "src/d.json", "{\n  \"a\": 1,\n}\n");
+    let seen = text(&pledge(r, &["build"]));
+    assert!(
+        seen.contains("Invalid JSON: trailing comma") && seen.contains("src/d.json:3:1"),
+        "{seen}"
+    );
+}

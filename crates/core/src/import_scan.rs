@@ -338,20 +338,35 @@ pub fn missing_help(specifier: &str, importer: &Path, root: &Path) -> Option<Str
             format!("{package} is installed, but it has no \"{sub}\" to import")
         });
     }
-    let listed = std::fs::read_to_string(root.join("package.json"))
+    let own: Vec<String> = std::fs::read_to_string(root.join("package.json"))
         .ok()
         .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok())
-        .is_some_and(|pkg| {
+        .map(|pkg| {
             ["dependencies", "devDependencies", "optionalDependencies"]
                 .iter()
-                .any(|k| pkg.get(k).and_then(|d| d.get(&package)).is_some())
-        });
+                .filter_map(|k| pkg.get(k)?.as_object())
+                .flat_map(|deps| deps.keys().cloned())
+                .collect()
+        })
+        .unwrap_or_default();
+    let listed = own.contains(&package);
     let manager = package_manager(root);
     Some(if listed {
         format!("{package} is in package.json but not installed: run `{manager} install`")
     } else {
         let add = if manager == "npm" { "install" } else { "add" };
-        format!("{package} is not installed: run `{manager} {add} {package}`")
+        // A slip of the finger should not become an install of whatever
+        // someone published under that name.
+        let near = own
+            .iter()
+            .find(|o| o.len() > 3 && crate::config_validate::levenshtein(o, &package) <= 2)
+            .map(|o| format!("Did you mean {o}? If not, "))
+            .unwrap_or_default();
+        if near.is_empty() {
+            format!("{package} is not installed: run `{manager} {add} {package}`")
+        } else {
+            format!("{package} is not installed. {near}install it with `{manager} {add} {package}`")
+        }
     })
 }
 

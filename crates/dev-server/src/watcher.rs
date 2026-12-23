@@ -55,26 +55,24 @@ pub struct WatcherConfig {
     pub extensions: Vec<String>,
     /// Directories to ignore
     pub ignore_dirs: Vec<String>,
+    /// Folders to ignore, by path below the root (the build output)
+    pub ignore_paths: Vec<PathBuf>,
 }
 
 impl Default for WatcherConfig {
     fn default() -> Self {
         Self {
             debounce_ms: 100,
-            extensions: vec![
-                "ts".into(),
-                "tsx".into(),
-                "js".into(),
-                "jsx".into(),
-                "css".into(),
-                "json".into(),
-                "vue".into(),
-                "svelte".into(),
-                "scss".into(),
-                "less".into(),
-                "html".into(),
-                "astro".into(),
-            ],
+            // Every kind of file a page can import or show.
+            extensions: [
+                "ts", "tsx", "js", "jsx", "mjs", "cjs", "mts", "cts", "css", "json", "vue",
+                "svelte", "scss", "sass", "less", "html", "astro", "json5", "yaml", "yml", "toml",
+                "txt", "md", "mdx", "graphql", "gql", "glsl", "wgsl", "vert", "frag", "wasm",
+                "svg", "png", "jpg", "jpeg", "gif", "webp", "avif", "ico", "woff", "woff2", "ttf",
+                "otf", "mp3", "mp4", "webm", "ogg", "wav", "csv",
+            ]
+            .map(String::from)
+            .to_vec(),
             ignore_dirs: vec![
                 "node_modules".into(),
                 ".git".into(),
@@ -82,6 +80,7 @@ impl Default for WatcherConfig {
                 ".pledge-cache".into(),
                 "target".into(),
             ],
+            ignore_paths: Vec::new(),
         }
     }
 }
@@ -187,6 +186,17 @@ fn should_watch(path: &Path, root: &Path, config: &WatcherConfig) -> bool {
         if config.ignore_dirs.contains(&name) {
             return false;
         }
+    }
+
+    if config.ignore_paths.iter().any(|p| rel.starts_with(p)) {
+        return false;
+    }
+    // `.env`, `.env.local`: no extension to go by.
+    if rel
+        .file_name()
+        .is_some_and(|n| n.to_string_lossy().starts_with(".env"))
+    {
+        return true;
     }
 
     // Check extension filter
@@ -1353,7 +1363,11 @@ mod fs_tests {
         assert!(should_watch(&root.join("src/a.ts"), root, &c));
         assert!(!should_watch(&root.join("node_modules/x/a.js"), root, &c));
         assert!(!should_watch(&root.join("src/dist/a.js"), root, &c));
-        assert!(!should_watch(&root.join("src/a.png"), root, &c));
+        assert!(!should_watch(&root.join("src/a.psd"), root, &c));
+        assert!(!should_watch(&root.join("src/a.ts~"), root, &c));
+        // Pages import and show pictures; `.env` has no extension.
+        assert!(should_watch(&root.join("src/a.png"), root, &c));
+        assert!(should_watch(&root.join(".env.local"), root, &c));
     }
 
     #[test]

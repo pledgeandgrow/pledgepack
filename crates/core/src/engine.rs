@@ -85,7 +85,7 @@ fn trim_runtime<'a>(chunks: impl Iterator<Item = &'a mut String>) {
 /// 9: imports are found by the parser; dev modules carry no Fast Refresh
 ///    stub; assets, CSS Modules and `import.meta.glob` compile differently
 ///    (ROADMAP-3).
-pub(crate) const TRANSFORM_REVISION: u32 = 11;
+pub(crate) const TRANSFORM_REVISION: u32 = 12;
 
 /// Maximum number of modules the engine will hold before bailing.
 /// Protects against unbounded memory growth on pathological builds.
@@ -543,9 +543,18 @@ fn module_content_hash(source: &[u8], path: &Path, config: &PledgeConfig) -> u64
     u64::from_be_bytes(h.finalize().as_bytes()[0..8].try_into().unwrap())
 }
 
+/// Stack of the threads that parse and print modules.
+pub const DEEP_STACK_BYTES: usize = 64 << 20;
+
 fn build_transform_pool(parallelism: usize) -> Result<rayon::ThreadPool> {
     for threads in [parallelism, 4, 1] {
-        if let Ok(pool) = rayon::ThreadPoolBuilder::new().num_threads(threads).build() {
+        // Parsing recurses: a long `a + b + …` needs more than the 2 MB a
+        // thread gets by default.
+        if let Ok(pool) = rayon::ThreadPoolBuilder::new()
+            .num_threads(threads)
+            .stack_size(DEEP_STACK_BYTES)
+            .build()
+        {
             return Ok(pool);
         }
     }
@@ -1610,6 +1619,20 @@ impl BuildEngine {
                     }
                 }
             }
+        }
+
+        // Circular imports work, except when a module uses at load time what
+        // the other has not set yet: worth a line, by name.
+        let cycles = self.module_graph.static_cycles();
+        for cycle in cycles.iter().take(5) {
+            let names: Vec<String> = cycle
+                .iter()
+                .map(|p| crate::diagnostics::display_file(&p.to_string_lossy(), &self.config.root))
+                .collect();
+            tracing::warn!("Circular import: {} → {}", names.join(" → "), names[0]);
+        }
+        if cycles.len() > 5 {
+            tracing::warn!("{} more circular imports", cycles.len() - 5);
         }
 
         // Phase 3e: statically verify named / default imports against the
@@ -4426,11 +4449,14 @@ impl BuildEngine {
 
         // The async-chunk manifest wires `__pp.dyn` module keys to hashed
         // files — written after all chunks so every hash is known.
-        let manifest_name = "__pp_manifest.js";
-        std::fs::write(
-            out_dir.join(manifest_name),
-            crate::bundle::manifest_code(&manifest_map),
-        )?;
+        // Nothing lazy, nothing to look up: no file, and no request for it.
+        let has_lazy = !manifest_map.is_empty();
+        if has_lazy {
+            std::fs::write(
+                out_dir.join("__pp_manifest.js"),
+                crate::bundle::manifest_code(&manifest_map),
+            )?;
+        }
 
         // Generate manifest.json with entry-to-chunk mapping
         let manifest_json = serde_json::to_string_pretty(&manifest_entries)?;
@@ -4578,9 +4604,13 @@ impl BuildEngine {
             // Build script tags: the __pp manifest + non-entry static chunks load
             // before entry chunks so every `__pp.def` a `__pp.req` might hit is
             // already registered (async chunks load on demand via `__pp.dyn`).
-            let mut script_tags = String::from("    <script src=\"");
-            script_tags.push_str(&self.config.asset_url("__pp_manifest.js"));
-            script_tags.push_str("\"></script>\n");
+            let mut script_tags = String::new();
+            if has_lazy {
+                script_tags.push_str(&format!(
+                    "    <script src=\"{}\"></script>\n",
+                    self.config.asset_url("__pp_manifest.js")
+                ));
+            }
             for file in &static_chunk_files {
                 script_tags.push_str(&format!(
                     "    <script src=\"{}\"></script>\n",
@@ -5692,6 +5722,8 @@ pub fn transform_env_fingerprint(config: &PledgeConfig) -> u64 {
         h.update(b"|jsx:");
         h.update(jsx.as_bytes());
     }
+    let (decorators, metadata) = crate::transform::tsconfig_decorators(config);
+    h.update(&[b'|', decorators.into(), metadata.into()]);
     if config.build.strip_legal_comments {
         h.update(b"|legal:none");
     }

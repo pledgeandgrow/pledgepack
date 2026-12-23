@@ -409,3 +409,21 @@ async fn package_ids_are_pre_bundled_on_request() {
     );
     server.abort();
 }
+
+/// A page may call the servers it calls once it is built; the policy that
+/// guards the dev server's own pages stays.
+#[tokio::test]
+async fn dev_pages_are_not_held_to_a_policy_the_build_does_not_have() {
+    let tmp = tempfile::tempdir().unwrap();
+    std::fs::write(tmp.path().join("index.html"), "<p>hi</p>").unwrap();
+    let (port, server) = start(tmp.path()).await;
+    let r = reqwest::get(format!("http://127.0.0.1:{port}/"))
+        .await
+        .unwrap();
+    let csp = r.headers()["content-security-policy"].to_str().unwrap();
+    assert!(csp.contains("frame-ancestors 'none'"), "{csp}");
+    for blocked in ["default-src", "connect-src", "img-src", "font-src"] {
+        assert!(!csp.contains(blocked), "{csp}");
+    }
+    server.abort();
+}

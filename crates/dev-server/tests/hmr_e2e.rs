@@ -231,3 +231,41 @@ async fn hmr_socket_closes_on_message_flood() {
     assert!(closed, "flooding client was not disconnected");
     server.abort();
 }
+
+/// Everything a page can import is watched — an icon and a data file as much
+/// as a script. What a build writes next to the dev server is not.
+#[tokio::test]
+async fn every_importable_file_is_watched_and_build_output_is_not() {
+    let tmp = tempfile::tempdir().unwrap();
+    let write = |name: &str, n: usize| {
+        let p = tmp.path().join(name);
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        std::fs::write(p, format!("<svg><!-- {n} --></svg>")).unwrap();
+    };
+    let watched = ["src/logo.svg", "src/data.yaml", "src/util.mts"];
+    let output = ".pledge/entry-0.js";
+    for name in watched.iter().chain([&output]) {
+        write(name, 0);
+    }
+    let (port, server) = start_server(tmp.path(), "127.0.0.1").await;
+    let (mut ws, _) =
+        tokio_tungstenite::connect_async(format!("ws://127.0.0.1:{port}/__pledge_hmr"))
+            .await
+            .unwrap();
+    let mut seen = std::collections::HashSet::new();
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let mut n = 0;
+    while Instant::now() < deadline && watched.iter().any(|w| !seen.contains(*w)) {
+        n += 1;
+        write(output, n);
+        for name in watched {
+            write(name, n);
+        }
+        while let Some(update) = next_of_type(&mut ws, "update", Duration::from_millis(600)).await {
+            seen.insert(update["path"].as_str().unwrap_or_default().to_string());
+        }
+    }
+    assert!(watched.iter().all(|w| seen.contains(*w)), "{seen:?}");
+    assert!(!seen.contains(output), "{seen:?}");
+    server.abort();
+}

@@ -1421,14 +1421,20 @@ fn budgets_measure_the_written_files() {
     assert!(!run().status.success());
 }
 
-/// `preview --port 0` says which port it got.
+/// `preview --port 0` says which port it got, and serves a build made for a
+/// folder of a site under that folder.
 #[test]
 fn preview_prints_the_port_it_listens_on() {
     use std::io::BufRead;
     let tmp = tempfile::tempdir().unwrap();
     let r = tmp.path();
-    write(r, "pledge.json", r#"{"entry":["src/main.ts"]}"#);
+    write(
+        r,
+        "pledge.json",
+        r#"{"entry":["src/main.ts"],"base":"/shop/"}"#,
+    );
     write(r, ".pledge/index.html", "<p>built</p>");
+    write(r, ".pledge/entry.js", "1");
     let mut child = Command::new(env!("CARGO_BIN_EXE_pledge"))
         .current_dir(r)
         .args(["preview", "--port", "0"])
@@ -1445,10 +1451,19 @@ fn preview_prints_the_port_it_listens_on() {
         .next()
         .and_then(|p| p.trim().trim_end_matches('/').parse().ok())
         .unwrap_or(0);
-    let answers = port != 0 && std::net::TcpStream::connect(("127.0.0.1", port)).is_ok();
+    let get = |path: &str| {
+        let mut s = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+        let ask = format!("GET {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+        std::io::Write::write_all(&mut s, ask.as_bytes()).unwrap();
+        let mut answer = String::new();
+        let _ = std::io::Read::read_to_string(&mut s, &mut answer);
+        answer
+    };
+    let answers = (port != 0).then(|| [get("/shop/entry.js"), get("/shop/"), get("/entry.js")]);
     let _ = child.kill();
     let _ = child.wait();
-    assert!(answers, "{line}");
+    let answers = answers.unwrap_or_else(|| panic!("{line}"));
+    assert!(answers.iter().all(|a| a.contains(" 200 ")), "{answers:?}");
 }
 
 /// A config file may be written the way people write them, and one that
@@ -1565,5 +1580,46 @@ fn dev_server_and_a_taken_port() {
         text(&o).contains("Port 3000 is already in use"),
         "{}",
         text(&o)
+    );
+}
+
+/// The table of lazy parts is only written, and only requested, when there
+/// are lazy parts.
+#[test]
+fn a_page_without_lazy_parts_loads_one_script() {
+    let tmp = tempfile::tempdir().unwrap();
+    let r = tmp.path();
+    write(r, "pledge.json", r#"{"entry":["src/main.ts"]}"#);
+    write(r, "src/main.ts", "console.log(1);\n");
+    write(r, "src/lazy.ts", "console.log(2);\n");
+    let scripts = || {
+        let o = pledge(r, &["build"]);
+        assert!(o.status.success(), "{}", text(&o));
+        let html = std::fs::read_to_string(r.join(".pledge/index.html")).unwrap();
+        html.matches("<script").count()
+    };
+    assert_eq!(scripts(), 1);
+    assert!(!r.join(".pledge/__pp_manifest.js").exists());
+    write(r, "src/main.ts", "import('./lazy');\n");
+    assert_eq!(scripts(), 2);
+    assert!(r.join(".pledge/__pp_manifest.js").exists());
+}
+
+/// A mistyped package name is not answered with "install it".
+#[test]
+fn a_mistyped_package_gets_the_name_it_resembles() {
+    let tmp = tempfile::tempdir().unwrap();
+    let r = tmp.path();
+    write(r, "package.json", r#"{"dependencies":{"react-dom":"19"}}"#);
+    write(r, "pledge.json", r#"{"entry":["src/main.ts"]}"#);
+    write(r, "src/main.ts", "import 'react-domm';\nimport 'lodash';\n");
+    let seen = text(&pledge(r, &["build"]));
+    assert!(
+        seen.contains("react-domm is not installed. Did you mean react-dom?"),
+        "{seen}"
+    );
+    assert!(
+        seen.contains("lodash is not installed: run `npm install lodash`"),
+        "{seen}"
     );
 }

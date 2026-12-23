@@ -1730,6 +1730,45 @@ fn conditions_for_context(
     conditions
 }
 
+/// The `compilerOptions` of the project's `tsconfig.json` (or
+/// `jsconfig.json`), with what its `extends` add.
+pub fn compiler_options(root: &Path) -> serde_json::Map<String, serde_json::Value> {
+    fn read(file: &Path, root: &Path, depth: u32) -> serde_json::Map<String, serde_json::Value> {
+        let mut options = serde_json::Map::new();
+        let Some(config) = std::fs::read_to_string(file)
+            .ok()
+            .filter(|_| depth < 16)
+            .map(|text| strip_json_comments(text.trim_start_matches('\u{feff}')))
+            .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok())
+        else {
+            return options;
+        };
+        let dir = file.parent().unwrap_or(root);
+        let parents: Vec<&str> = match config.get("extends") {
+            Some(serde_json::Value::String(one)) => vec![one],
+            Some(serde_json::Value::Array(many)) => {
+                many.iter().filter_map(|v| v.as_str()).collect()
+            }
+            _ => Vec::new(),
+        };
+        for parent in parents {
+            if let Some(parent) = resolve_tsconfig_extends(parent, dir, root) {
+                options.extend(read(&parent, root, depth + 1));
+            }
+        }
+        if let Some(own) = config.get("compilerOptions").and_then(|o| o.as_object()) {
+            options.extend(own.clone());
+        }
+        options
+    }
+    ["tsconfig.json", "jsconfig.json"]
+        .iter()
+        .map(|name| root.join(name))
+        .find(|file| file.is_file())
+        .map(|file| read(&file, root, 0))
+        .unwrap_or_default()
+}
+
 /// Locate the file an `extends` entry names: a path relative to the
 /// declaring config (`./base`, `../tsconfig.base.json`), an absolute path, or
 /// a package in `node_modules` (`@tsconfig/strictest`,

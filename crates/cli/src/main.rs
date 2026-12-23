@@ -627,6 +627,7 @@ async fn serve_static(
     out_dir: Option<std::path::PathBuf>,
     config: &pledgepack_core::PledgeConfig,
 ) -> Result<()> {
+    let chosen = port;
     let port = port.unwrap_or(4000);
     let host = host.unwrap_or_else(|| "127.0.0.1".to_string());
     let out_dir = out_dir.unwrap_or_else(|| config.out_dir.clone());
@@ -641,11 +642,20 @@ async fn serve_static(
             pledgepack_core::display_path(&out_dir)
         );
     }
-    let (app, serve_token) = apply_serve_gate(
-        static_site_service(&out_dir),
-        &host,
-        config.dev_server.access_token.clone(),
-    );
+    let mut site = static_site_service(&out_dir);
+    // The build's addresses start with `base`: they have to work here too.
+    let base = config.base_path();
+    let base = match base.split_once("://") {
+        Some((_, rest)) => rest.split_once('/').map_or("", |(_, path)| path),
+        None => base.trim_start_matches('.'),
+    };
+    let base = base.trim_matches('/');
+    if !base.is_empty() && !base.contains(['{', '}', '*']) {
+        site = axum::Router::new()
+            .nest_service(&format!("/{base}"), site.clone())
+            .fallback_service(site);
+    }
+    let (app, serve_token) = apply_serve_gate(site, &host, config.dev_server.access_token.clone());
     // `::1` and `[::1]` both work; URLs need the brackets.
     let bare_host = host
         .trim_start_matches('[')
@@ -656,9 +666,24 @@ async fn serve_static(
     } else {
         bare_host.clone()
     };
-    let listener = tokio::net::TcpListener::bind((bare_host.as_str(), port))
-        .await
-        .map_err(|e| anyhow::anyhow!("Failed to bind {url_host}:{port}: {e}"))?;
+    let taken = |e: &std::io::Error| e.kind() == std::io::ErrorKind::AddrInUse;
+    let mut listener = tokio::net::TcpListener::bind((bare_host.as_str(), port)).await;
+    // Nobody asked for 4000: the next free one will do.
+    let mut next = port;
+    while chosen.is_none() && next < port + 20 && listener.as_ref().is_err_and(taken) {
+        next += 1;
+        listener = tokio::net::TcpListener::bind((bare_host.as_str(), next)).await;
+    }
+    let listener = listener.map_err(|e| {
+        if taken(&e) {
+            anyhow::anyhow!(
+                "Port {port} is already in use. Stop the program that uses it, or choose another \
+                 port with --port"
+            )
+        } else {
+            anyhow::anyhow!("Failed to bind {url_host}:{port}: {e}")
+        }
+    })?;
     // The real one: port 0 means "any free port".
     let port = listener.local_addr().map_or(port, |a| a.port());
     match &serve_token {
@@ -802,7 +827,7 @@ static PROFILE_OUT: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
 /// Stack of the thread the CLI runs on. Windows gives the main thread
 /// 1 MiB; debug builds of the command dispatcher (one large `match`) plus
 /// deep recursion such as man-page rendering overflowed it now and then.
-const MAIN_STACK_BYTES: usize = 16 * 1024 * 1024;
+const MAIN_STACK_BYTES: usize = pledgepack_core::engine::DEEP_STACK_BYTES;
 
 fn main() {
     let worker = std::thread::Builder::new()
@@ -810,6 +835,8 @@ fn main() {
         .stack_size(MAIN_STACK_BYTES)
         .spawn(|| {
             tokio::runtime::Builder::new_multi_thread()
+                // Reserved, not used: only deeply nested code fills it.
+                .thread_stack_size(pledgepack_core::engine::DEEP_STACK_BYTES)
                 .enable_all()
                 .build()
                 .expect("tokio runtime")

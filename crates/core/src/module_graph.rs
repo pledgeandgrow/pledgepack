@@ -10,7 +10,7 @@ use anyhow::Result;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use tracing::{debug, info, warn};
+use tracing::{debug, info};
 
 /// Serializable representation of a single module in the graph
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -93,15 +93,7 @@ impl SerializableModuleGraph {
     }
 
     /// Add a static dependency edge.
-    ///
-    /// Detects potential circular dependencies: if `to` can already reach `from`
-    /// through the existing dependency graph, adding this edge would create a
-    /// cycle. The edge is still added (some frameworks intentionally use
-    /// circular imports), but a warning is logged so the issue is visible.
     pub fn add_dependency(&mut self, from: ModuleId, to: ModuleId) {
-        if from != to && self.can_reach(to, from) {
-            warn!("Circular dependency detected: {:?} -> {:?}", from, to);
-        }
         if let Some(module) = self.modules.get_mut(&from)
             && !module.dependencies.contains(&to)
         {
@@ -118,17 +110,7 @@ impl SerializableModuleGraph {
     }
 
     /// Add a dynamic import edge.
-    ///
-    /// Like `add_dependency`, this checks for cycles before adding the edge.
-    /// Dynamic import cycles are less problematic (they resolve at runtime),
-    /// but are still logged for visibility.
     pub fn add_dynamic_dependency(&mut self, from: ModuleId, to: ModuleId) {
-        if from != to && self.can_reach(to, from) {
-            warn!(
-                "Circular dynamic dependency detected: {:?} -> {:?}",
-                from, to
-            );
-        }
         if let Some(module) = self.modules.get_mut(&from)
             && !module.dynamic_dependencies.contains(&to)
         {
@@ -141,30 +123,78 @@ impl SerializableModuleGraph {
         }
     }
 
-    /// Check whether `from` can reach `to` by following dependency edges.
-    ///
-    /// Traverses both static and dynamic dependency edges — a cycle formed
-    /// through a dynamic import is still a cycle worth reporting. Uses an
-    /// iterative DFS with a visited set to avoid infinite loops on graphs
-    /// that already contain cycles. Returns `true` if a path exists.
-    fn can_reach(&self, from: ModuleId, to: ModuleId) -> bool {
-        let mut visited = HashSet::new();
-        let mut stack = vec![from];
-        while let Some(current) = stack.pop() {
-            if current == to {
-                return true;
-            }
-            if !visited.insert(current) {
-                continue;
-            }
-            if let Some(module) = self.modules.get(&current) {
-                stack.extend(module.dependencies.iter().copied());
-                // Also follow dynamic dependencies — a static+dynamic
-                // mixed cycle is still a cycle.
-                stack.extend(module.dynamic_dependencies.iter().copied());
+    /// Files of the project that import each other in a circle, statically:
+    /// one circle for each group of files, starting at the first by name.
+    pub fn static_cycles(&self) -> Vec<Vec<PathBuf>> {
+        let own = |id: &ModuleId| {
+            self.modules
+                .get(id)
+                .filter(|m| !m.path.components().any(|c| c.as_os_str() == "node_modules"))
+        };
+        // What imports nothing of the rest is in no circle; repeat.
+        let mut out_edges: HashMap<ModuleId, usize> = HashMap::new();
+        for (id, _) in self.modules.iter().filter(|(id, _)| own(id).is_some()) {
+            let deps = &self.modules[id].dependencies;
+            let n = deps.iter().filter(|d| *d != id && own(d).is_some()).count();
+            out_edges.insert(*id, n);
+        }
+        let mut leaves: Vec<ModuleId> = out_edges
+            .iter()
+            .filter(|(_, n)| **n == 0)
+            .map(|(id, _)| *id)
+            .collect();
+        while let Some(leaf) = leaves.pop() {
+            out_edges.remove(&leaf);
+            for importer in self.reverse_deps.get(&leaf).into_iter().flatten() {
+                let statically = |m: &ModuleNode| m.dependencies.contains(&leaf);
+                if *importer != leaf
+                    && self.modules.get(importer).is_some_and(statically)
+                    && let Some(n) = out_edges.get_mut(importer)
+                {
+                    *n -= 1;
+                    if *n == 0 {
+                        leaves.push(*importer);
+                    }
+                }
             }
         }
-        false
+        let mut rest: Vec<ModuleId> = out_edges.into_keys().collect();
+        rest.sort_by(|a, b| self.modules[a].path.cmp(&self.modules[b].path));
+        let mut open: HashSet<ModuleId> = rest.iter().copied().collect();
+        let mut cycles = Vec::new();
+        for start in rest {
+            if !open.contains(&start) {
+                continue;
+            }
+            // The shortest way from `start` back to itself.
+            let mut came_from: HashMap<ModuleId, ModuleId> = HashMap::new();
+            let mut queue = std::collections::VecDeque::from([start]);
+            while let Some(at) = queue.pop_front() {
+                if came_from.contains_key(&start) {
+                    break;
+                }
+                for dep in &self.modules[&at].dependencies {
+                    if *dep != at && open.contains(dep) && !came_from.contains_key(dep) {
+                        came_from.insert(*dep, at);
+                        queue.push_back(*dep);
+                    }
+                }
+            }
+            open.remove(&start);
+            let Some(mut at) = came_from.get(&start).copied() else {
+                continue;
+            };
+            let mut cycle = vec![];
+            while at != start {
+                open.remove(&at);
+                cycle.push(self.modules[&at].path.clone());
+                at = came_from[&at];
+            }
+            cycle.push(self.modules[&start].path.clone());
+            cycle.reverse();
+            cycles.push(cycle);
+        }
+        cycles
     }
 
     /// Set entry modules
@@ -348,6 +378,52 @@ mod tests {
         let changed = curr.find_changed_modules(&prev);
         assert!(changed.contains(&1));
         assert!(!changed.contains(&0));
+    }
+
+    #[test]
+    fn circles_are_found_once_and_by_name() {
+        let mut g = SerializableModuleGraph::new();
+        let names = [
+            "main",
+            "a",
+            "b",
+            "c",
+            "x",
+            "y",
+            "node_modules/p",
+            "node_modules/q",
+        ];
+        for (i, n) in names.iter().enumerate() {
+            let path = PathBuf::from(format!("/app/{n}.ts"));
+            g.add_module(i as ModuleId, path, ModuleKind::TypeScript, 0);
+        }
+        // main → a → b → c → a (and b → a), x ⇄ y through import(), p ⇄ q.
+        for (from, to) in [
+            (0, 1),
+            (1, 2),
+            (2, 3),
+            (3, 1),
+            (0, 4),
+            (4, 5),
+            (6, 7),
+            (7, 6),
+            (0, 6),
+        ] {
+            g.add_dependency(from, to);
+        }
+        g.add_dynamic_dependency(5, 4);
+        assert_eq!(
+            g.static_cycles(),
+            [["/app/a.ts", "/app/b.ts", "/app/c.ts"]
+                .map(PathBuf::from)
+                .to_vec()]
+        );
+        g.add_dependency(4, 4);
+        assert_eq!(
+            g.static_cycles().len(),
+            1,
+            "a file that imports itself is fine"
+        );
     }
 
     #[test]

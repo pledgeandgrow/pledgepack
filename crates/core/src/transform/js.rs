@@ -53,27 +53,17 @@ fn root_settings(root: &Path) -> RootSettings {
 fn load_root_settings(root: &Path) -> RootSettings {
     let mut settings = RootSettings::default();
 
-    // tsconfig.json: `experimentalDecorators` / `emitDecoratorMetadata`.
-    // Parsed as JSON5 since tsconfig allows comments and trailing commas.
-    if let Ok(content) = std::fs::read_to_string(root.join("tsconfig.json"))
-        && let Ok(json) = json5::from_str::<serde_json::Value>(&content)
-        && let Some(opts) = json.get("compilerOptions")
-    {
-        settings.legacy_decorators = opts
-            .get("experimentalDecorators")
-            .and_then(|v| v.as_bool())
-            .unwrap_or(false);
-        settings.emit_decorator_metadata = opts
-            .get("emitDecoratorMetadata")
-            .and_then(|v| v.as_bool())
-            .unwrap_or(false);
-        settings.jsx_import_source = opts
-            .get("jsxImportSource")
-            .and_then(|v| v.as_str())
-            .map(str::trim)
-            .filter(|s| is_package_specifier(s))
-            .map(str::to_string);
-    }
+    // tsconfig.json and what it extends.
+    let options = pledgepack_resolver::compiler_options(root);
+    let flag = |name: &str| options.get(name).and_then(|v| v.as_bool()) == Some(true);
+    settings.legacy_decorators = flag("experimentalDecorators");
+    settings.emit_decorator_metadata = flag("emitDecoratorMetadata");
+    settings.jsx_import_source = options
+        .get("jsxImportSource")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| is_package_specifier(s))
+        .map(str::to_string);
 
     // Browserslist: reuse the same discovery used for CSS targets.
     let browserslist = crate::postcss::BrowserslistConfig::from_root(root);
@@ -110,6 +100,26 @@ fn targets_browser(target: &TargetConfig) -> bool {
         TargetConfig::Single(t) => *t == Target::Browser,
         TargetConfig::Multiple(ts) => ts.contains(&Target::Browser),
     }
+}
+
+/// Where the first decorator is, if the file has one.
+fn first_decorator(program: &oxc::ast::ast::Program) -> Option<oxc::span::Span> {
+    struct Find(Option<oxc::span::Span>);
+    impl<'a> oxc::ast_visit::Visit<'a> for Find {
+        fn visit_decorator(&mut self, it: &oxc::ast::ast::Decorator<'a>) {
+            self.0.get_or_insert(it.span);
+        }
+    }
+    let mut find = Find(None);
+    oxc::ast_visit::Visit::visit_program(&mut find, program);
+    find.0
+}
+
+/// Whether tsconfig turns on legacy decorators, and their metadata: part of
+/// the transform cache key.
+pub fn tsconfig_decorators(config: &PledgeConfig) -> (bool, bool) {
+    let settings = root_settings(&config.root);
+    (settings.legacy_decorators, settings.emit_decorator_metadata)
 }
 
 /// Whether `source` may hold an `import()` put together at run time.
@@ -320,6 +330,9 @@ pub(super) fn transform_js(
         return Err(rendered.into());
     }
 
+    // `#!/usr/bin/env node` belongs to a file that is run, not to a bundle.
+    program.hashbang = None;
+
     let mut options = TransformOptions::default();
     options.typescript.only_remove_type_imports = false;
 
@@ -352,6 +365,17 @@ pub(super) fn transform_js(
         options.decorator.legacy = true;
         options.decorator.emit_decorator_metadata =
             config.build.emit_decorator_metadata || settings.emit_decorator_metadata;
+    } else if source.contains('@')
+        && let Some(span) = first_decorator(&program)
+    {
+        // No engine runs decorators, and nothing here lowers the standard
+        // ones: say so instead of shipping a syntax error.
+        let error = oxc::diagnostics::OxcDiagnostic::error("Decorators are not enabled")
+            .with_label(span)
+            .with_help(
+                "Set `\"experimentalDecorators\": true` under compilerOptions in tsconfig.json",
+            );
+        return Err(crate::diagnostics::from_oxc(file_path, source, &config.root, [&error]).into());
     }
 
     options.jsx.runtime = JsxRuntime::Automatic;
@@ -360,6 +384,8 @@ pub(super) fn transform_js(
 
     let semantic_result = oxc::semantic::SemanticBuilder::new()
         .with_check_syntax_error(false)
+        // Without the members' values a string enum gets the wrong object.
+        .with_enum_eval(true)
         .build(&program);
 
     let scoping = semantic_result.semantic.into_scoping();

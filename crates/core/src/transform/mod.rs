@@ -31,7 +31,8 @@ pub(crate) use env::lexical_normalize;
 pub use js::detect_dynamic_imports_from_program;
 pub use js::{derived_inputs, effective_js_target, template_import_specifiers};
 pub use js::{
-    jsx_import_source, jsx_import_source_for, jsx_runtime_import, tsconfig_jsx_import_source,
+    jsx_import_source, jsx_import_source_for, jsx_runtime_import, tsconfig_decorators,
+    tsconfig_jsx_import_source,
 };
 
 /// Output of transforming a single module
@@ -76,7 +77,7 @@ pub fn transform(
             js::transform_js(source, kind, file_path, is_production, config)
         }
         ModuleKind::Css => css::transform_css(source, file_path, is_production, config),
-        ModuleKind::Json => assets::transform_json(source),
+        ModuleKind::Json => assets::transform_json(source, file_path, &config.root),
         ModuleKind::Asset => {
             // Callers pass text (lossy UTF-8, CRLF normalized above), which
             // corrupts binary files: read the file's own bytes when it

@@ -936,7 +936,13 @@ fn apply_dev_guard_stack(
     // the injected HMR client `<script>` and for HMR's dynamic
     // module-replacement eval — appropriate for a local dev tool, not
     // intended as the policy a production build should ship.
-    let dev_csp = {
+    let build_has_csp = config.security.as_ref().is_some_and(|s| s.csp != "off");
+    let dev_csp = if config.dev_server.contract.is_none() && !build_has_csp {
+        // The app ships without a policy: an API call, web font or image
+        // that works in the build works here too. What stays protects the
+        // dev server's own pages.
+        "object-src 'none'; base-uri 'self'; frame-ancestors 'none'".to_string()
+    } else {
         let mut csp = pledgepack_core::security::CspGenerator::new();
         csp.add_script_src("'unsafe-inline'");
         csp.add_script_src("'unsafe-eval'");
@@ -3366,7 +3372,23 @@ fn start_native_file_watcher(
     dev_config: &PledgeConfig,
 ) {
     let mut plugin_host = load_dev_plugin_host(dev_config);
-    let config = watcher::WatcherConfig::default();
+    let has_contract = dev_config.dev_server.contract.is_some();
+    let mut config = watcher::WatcherConfig::default();
+    if !has_contract {
+        // A build next to the dev server does not reload its pages.
+        // (PledgeStack generates sources inside its output folder.)
+        let below_root = |dir: &std::path::Path| {
+            let dir = dir.strip_prefix(&root).unwrap_or(dir);
+            let dir = dir.strip_prefix(".").unwrap_or(dir);
+            let holds_sources = dev_config
+                .entry
+                .iter()
+                .any(|e| std::path::Path::new(e.trim_start_matches("./")).starts_with(dir));
+            (dir.is_relative() && dir.components().next().is_some() && !holds_sources)
+                .then(|| dir.to_path_buf())
+        };
+        config.ignore_paths.extend(below_root(&dev_config.out_dir));
+    }
     let rx = watcher::start_watcher(&root, config);
 
     // Determine server-only directories/patterns from server_entry
@@ -3375,6 +3397,14 @@ fn start_native_file_watcher(
     // Process events from the native watcher and send HMR updates
     while let Ok(event) = rx.recv() {
         let rel_path = normalize_path(event.path.strip_prefix(&root).unwrap_or(&event.path));
+
+        // What the server read once, when it started.
+        if !has_contract && needs_restart(&rel_path) {
+            println!(
+                "  \x1b[33m{rel_path} changed.\x1b[0m Restart the dev server to use the new values."
+            );
+            continue;
+        }
 
         let ext = event
             .path
@@ -3623,6 +3653,22 @@ fn push_live_diagnostics(
     }
     *last = Some(doc.clone());
     let _ = tx.send(HmrUpdate::contract("pledge:diagnostics", doc));
+}
+
+/// Files that only count when the dev server starts: its configuration and
+/// the `.env` files.
+fn needs_restart(rel_path: &str) -> bool {
+    rel_path.starts_with(".env")
+        || matches!(
+            rel_path,
+            "pledge.json"
+                | "pledge.config.ts"
+                | "pledge.config.js"
+                | "pledge.config.mjs"
+                | "pledge.config.json"
+                | "tsconfig.json"
+                | "jsconfig.json"
+        )
 }
 
 /// Compute server-only directories from the server_entry config

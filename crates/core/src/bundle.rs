@@ -541,30 +541,36 @@ fn apply_edits_tracked(code: &str, mut edits: Vec<Edit>) -> (String, Vec<(u32, u
     // declaration whose references were rewritten): applying both would
     // shift the outer range and leave fragments behind. Insertions at the
     // outer range's edges are kept.
-    let ranges: Vec<(u32, u32)> = edits
-        .iter()
-        .filter(|e| e.start < e.end)
-        .map(|e| (e.start, e.end))
-        .collect();
-    edits.retain(|e| {
-        !ranges.iter().any(|&(s, t)| {
-            (s, t) != (e.start, e.end)
-                && s <= e.start
-                && e.end <= t
-                && !(e.start == e.end && (e.start == s || e.start == t))
-        })
-    });
-    edits.sort_by_key(|e| std::cmp::Reverse(e.start));
-    let mut out = code.to_string();
+    //
+    // In order of position; at one position, insertions before the range
+    // that starts there, the last one pushed first.
+    edits.sort_by_key(|e| std::cmp::Reverse((e.start, e.end)));
+    edits.reverse();
+    let mut out = String::with_capacity(code.len() + 64);
     let mut applied = Vec::with_capacity(edits.len());
-    for e in edits {
+    // How far `code` is copied, and the range that got there.
+    let mut done = 0;
+    let mut i = 0;
+    while i < edits.len() {
+        let e = &edits[i];
         let (s, t) = (e.start as usize, e.end as usize);
-        if s <= t && t <= out.len() && out.is_char_boundary(s) && out.is_char_boundary(t) {
-            out.replace_range(s..t, &e.text);
+        // The widest range that starts here replaces the others.
+        let narrower = s < t && edits.get(i + 1).is_some_and(|n| n.start == e.start);
+        if !narrower
+            && s >= done
+            && s <= t
+            && let Some(kept) = code.get(done..s)
+            && code.is_char_boundary(t)
+            && t <= code.len()
+        {
+            out.push_str(kept);
+            out.push_str(&e.text);
             applied.push((e.start, e.end, e.text.len() as u32));
+            done = t;
         }
+        i += 1;
     }
-    applied.reverse();
+    out.push_str(&code[done..]);
     (out, applied)
 }
 
@@ -2062,6 +2068,21 @@ mod tests {
             .diagnostics
             .is_empty()
         );
+    }
+
+    #[test]
+    fn an_insertion_stays_before_the_range_that_starts_there() {
+        let edit = |start, end, text: &str| Edit {
+            start,
+            end,
+            text: text.into(),
+        };
+        // `export default class{}export function f(){}`, minified.
+        let out = apply_edits(
+            "class{}export f",
+            vec![edit(0, 0, "d="), edit(7, 7, ";"), edit(7, 14, "")],
+        );
+        assert_eq!(out, "d=class{};f");
     }
 
     #[test]

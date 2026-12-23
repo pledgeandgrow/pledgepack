@@ -8,10 +8,28 @@ use std::path::Path;
 /// Transform JSON into an ES module with named exports
 /// Supports both default export and named exports for top-level keys
 /// In production mode, JSON is minified (compact serialization)
-pub(super) fn transform_json(source: &str) -> Result<TransformOutput> {
-    let value: serde_json::Value =
-        serde_json::from_str(source).map_err(|e| anyhow::anyhow!("JSON parse error: {}", e))?;
+pub(super) fn transform_json(source: &str, file: &str, root: &Path) -> Result<TransformOutput> {
+    let source = source.trim_start_matches('\u{feff}');
+    let value: serde_json::Value = serde_json::from_str(source).map_err(|e| {
+        let line = source
+            .split_inclusive('\n')
+            .take(e.line().saturating_sub(1));
+        let offset = line.map(str::len).sum::<usize>() + e.column().saturating_sub(1);
+        let message = e.to_string();
+        let message = message.split(" at line ").next().unwrap_or_default();
+        crate::diagnostics::SourceDiagnostics(vec![crate::diagnostics::diagnostic_at(
+            &crate::diagnostics::display_file(file, root),
+            source,
+            offset.min(source.len()),
+            1,
+            format!("Invalid JSON: {message}"),
+            None,
+        )])
+    })?;
 
+    // `"__proto__":` in an object literal sets the prototype; in JSON it is a
+    // key like any other.
+    let own_key = |json: String| json.replace("\"__proto__\":", "[\"__proto__\"]:");
     let mut code = String::new();
 
     if let serde_json::Value::Object(map) = &value {
@@ -29,7 +47,7 @@ pub(super) fn transform_json(source: &str) -> Result<TransformOutput> {
                 // json-schema-draft-07.json has a `"default"` key).
                 && !crate::is_reserved_js_word(key)
             {
-                let val_str = serde_json::to_string(val).unwrap_or_else(|_| "null".to_string());
+                let val_str = own_key(serde_json::to_string(val).unwrap_or_else(|_| "null".into()));
                 code.push_str(&format!("export const {} = {};\n", key, val_str));
             }
         }
@@ -37,7 +55,7 @@ pub(super) fn transform_json(source: &str) -> Result<TransformOutput> {
 
     // Never fall back to emitting the raw JSON source — it would inject
     // unverified text into the bundle on a serialization failure.
-    let default_export = serde_json::to_string(&value).unwrap_or_else(|_| "null".to_string());
+    let default_export = own_key(serde_json::to_string(&value).unwrap_or_else(|_| "null".into()));
     code.push_str(&format!("export default {};", default_export));
 
     Ok(TransformOutput {
@@ -442,9 +460,13 @@ mod tests {
         // ROADMAP-2 goal 155: ajv's json-schema-draft-07.json has a
         // `"default"` key; `export const default = true;` is a syntax error
         // and left the module unlowered (`Unexpected token 'export'`).
-        let out = super::transform_json(r#"{"$id":"x","default":true,"if":1,"title":"t"}"#)
-            .unwrap()
-            .code;
+        let out = super::transform_json(
+            r#"{"$id":"x","default":true,"if":1,"title":"t"}"#,
+            "a.json",
+            std::path::Path::new(""),
+        )
+        .unwrap()
+        .code;
         assert!(out.contains("export const $id = \"x\";"), "{out}");
         assert!(out.contains("export const title = \"t\";"), "{out}");
         assert!(!out.contains("export const default"), "{out}");
