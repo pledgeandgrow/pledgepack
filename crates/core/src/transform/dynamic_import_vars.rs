@@ -21,9 +21,52 @@ use std::path::{Component, Path, PathBuf};
 /// Files one template import may expand to.
 const MAX_MATCHES: usize = 1000;
 
-/// Template-string `import()` calls: (start, end, cooked quasis).
+/// An `import()` whose specifier is put together at run time.
+struct Found {
+    start: u32,
+    end: u32,
+    /// The parts between the `${…}`s.
+    quasis: Vec<String>,
+    /// The specifier expression.
+    specifier: oxc::span::Span,
+}
+
 struct Finder {
-    found: Vec<(u32, u32, Vec<String>)>,
+    /// Also look at `'./x/' + name + '.js'`.
+    concatenated: bool,
+    found: Vec<Found>,
+}
+
+/// `'./x/' + name + '.js'` as template parts; `None` when it does not start
+/// with a relative path.
+fn concat_parts(e: &Expression) -> Option<Vec<String>> {
+    fn collect(e: &Expression, out: &mut Vec<Option<String>>) {
+        match e.without_parentheses() {
+            Expression::BinaryExpression(b) if b.operator.as_str() == "+" => {
+                collect(&b.left, out);
+                collect(&b.right, out);
+            }
+            Expression::StringLiteral(s) => out.push(Some(s.value.to_string())),
+            _ => out.push(None),
+        }
+    }
+    if !matches!(e.without_parentheses(), Expression::BinaryExpression(_)) {
+        return None;
+    }
+    let mut parts = Vec::new();
+    collect(e, &mut parts);
+    let relative = |s: &str| s.starts_with("./") || s.starts_with("../");
+    if !matches!(parts.first(), Some(Some(s)) if relative(s)) || parts.iter().all(Option::is_some) {
+        return None;
+    }
+    let mut quasis = vec![String::new()];
+    for part in parts {
+        match part {
+            Some(s) => quasis.last_mut()?.push_str(&s),
+            None => quasis.push(String::new()),
+        }
+    }
+    Some(quasis)
 }
 
 impl<'a> Visit<'a> for Finder {
@@ -42,7 +85,21 @@ impl<'a> Visit<'a> for Finder {
                         .unwrap_or_default()
                 })
                 .collect();
-            self.found.push((it.span.start, it.span.end, quasis));
+            self.found.push(Found {
+                start: it.span.start,
+                end: it.span.end,
+                quasis,
+                specifier: oxc::span::GetSpan::span(&it.source),
+            });
+        } else if self.concatenated
+            && let Some(quasis) = concat_parts(&it.source)
+        {
+            self.found.push(Found {
+                start: it.span.start,
+                end: it.span.end,
+                quasis,
+                specifier: oxc::span::GetSpan::span(&it.source),
+            });
         }
         walk::walk_import_expression(self, it);
     }
@@ -106,7 +163,11 @@ pub(super) fn apply(
     root: &Path,
     declared: &[String],
 ) -> Result<Option<String>> {
-    let mut finder = Finder { found: Vec::new() };
+    let mut finder = Finder {
+        // A package that does this handles the failure itself, as it had to.
+        concatenated: !file_path.contains("node_modules"),
+        found: Vec::new(),
+    };
     finder.visit_program(program);
     if finder.found.is_empty() {
         return Ok(None);
@@ -121,7 +182,13 @@ pub(super) fn apply(
         .map(Path::to_path_buf)
         .unwrap_or_default();
     let mut edits = Vec::new();
-    for (start, end, quasis) in finder.found {
+    for Found {
+        start,
+        end,
+        quasis,
+        specifier,
+    } in finder.found
+    {
         let shown = format!(
             "import(`{}`)",
             quasis
@@ -207,15 +274,9 @@ pub(super) fn apply(
                 serde_json::to_string(&key)?
             ));
         }
-        let template = &source[start as usize..end as usize];
-        let template = template
-            .trim_start_matches("import")
-            .trim_start()
-            .trim_start_matches('(')
-            .trim_end()
-            .trim_end_matches(')');
+        let template = &source[specifier.start as usize..specifier.end as usize];
         let original = &source[start as usize..end as usize];
-        let newlines = "\n".repeat(original.matches('\n').count());
+        let newlines = "\n".repeat(original.matches('\n').count() - template.matches('\n').count());
         edits.push((
             start,
             end,
@@ -341,6 +402,22 @@ mod tests {
             let e = run(src, root, declared).unwrap_err().to_string();
             assert!(e.contains(why), "{src}: {e}");
         }
+
+        // The same put together with `+`, whatever stands around it.
+        let out = run(
+            "import(/* note */ './locales/' + lang + '.json');",
+            root,
+            &["src/locales/*.json"],
+        )
+        .unwrap()
+        .unwrap();
+        assert!(
+            out.contains("('./locales/' + lang + '.json', { \"./locales/en.json\""),
+            "{out}"
+        );
+        let e = run("import('./locales/' + l + '.json');", root, &[]).unwrap_err();
+        assert!(e.to_string().contains("not declared"), "{e}");
+        assert_eq!(run("import(base + '/x.js');", root, &[]).unwrap(), None);
 
         // Plain dynamic imports are untouched.
         assert_eq!(

@@ -17,6 +17,24 @@ pub(super) fn transform_css(
 ) -> Result<TransformOutput> {
     use lightningcss::stylesheet::{ParserOptions, PrinterOptions, StyleSheet};
 
+    // `import css from './x.css?inline'`: the compiled text as a string.
+    if let Some(file) = file_path.strip_suffix("?inline") {
+        let compiled = transform_css(source, file, is_production, config)?;
+        let css = match compiled.css_modules.as_deref() {
+            Some(map) => scope_css_module_classes(&compiled.code, map),
+            None => compiled.code,
+        };
+        return Ok(TransformOutput {
+            code: format!("export default {};", serde_json::to_string(&css)?),
+            source_map: None,
+            css_modules: None,
+            is_css: false,
+            extracted_css: None,
+            is_worker: false,
+            dynamic_imports: Vec::new(),
+            content_hash: None,
+        });
+    }
     let is_css_module = file_path.ends_with(".module.css");
 
     let tw_v4 = crate::tailwind_v4::TailwindV4Theme::from_css(source);

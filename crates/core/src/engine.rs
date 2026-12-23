@@ -4,6 +4,7 @@
 // incremental computation system that caches aggressively
 // and only recomputes what changed.
 
+use crate::asset_emit::Assets;
 use crate::config::PledgeConfig;
 use crate::module::{ModuleId, ModuleKind, ResolvedModule};
 use crate::module_graph::SerializableModuleGraph;
@@ -553,7 +554,7 @@ fn build_transform_pool(parallelism: usize) -> Result<rayon::ThreadPool> {
 
 /// The folder or file an alias stands for: relative to the project root, with
 /// or without a leading `/`, unless it really is an absolute path.
-fn alias_target(to: &str, root: &Path) -> PathBuf {
+pub(crate) fn alias_target(to: &str, root: &Path) -> PathBuf {
     let to = to.trim_end_matches('*');
     let path = Path::new(to);
     if let Some(rel) = to.strip_prefix('/')
@@ -1352,8 +1353,8 @@ impl BuildEngine {
                         None => to_read.push(path.clone()),
                     }
                 }
-                let path_strs: Vec<&str> =
-                    to_read.iter().map(|p| p.to_str().unwrap_or("")).collect();
+                let files: Vec<_> = to_read.iter().map(|p| crate::module::file_of(p)).collect();
+                let path_strs: Vec<&str> = files.iter().map(|p| p.to_str().unwrap_or("")).collect();
                 let _p_read = crate::profile::phase("graph_read");
                 let read = pledgepack_native_sys::read_files_batch(&path_strs);
                 drop(_p_read);
@@ -1540,6 +1541,26 @@ impl BuildEngine {
                 // Dynamic-import specifiers resolve to ids first so the graph
                 // can record them as dynamic edges instead of static ones.
                 let mut dynamic_dep_ids = HashSet::new();
+                // Specifiers the module also imports statically: those need
+                // the target loaded with it, `import()` or not.
+                // `import.meta.glob` writes imports the source does not show.
+                let expands = std::str::from_utf8(&module.source)
+                    .is_ok_and(|s| s.contains("import.meta.glob"));
+                let also_static: HashSet<String> = if cached.dynamic_imports.is_empty() && !expands
+                {
+                    HashSet::new()
+                } else {
+                    crate::import_scan::scan(
+                        &cached.code,
+                        Path::new("m.js"),
+                        ModuleKind::JavaScript,
+                    )
+                    .unwrap_or_default()
+                    .into_iter()
+                    .filter(|i| i.kind != crate::import_scan::ImportKind::Dynamic)
+                    .map(|i| i.specifier)
+                    .collect()
+                };
                 for spec in &cached.dynamic_imports {
                     if let Ok(Resolution::File(dep_path_resolved)) =
                         self.resolve_memo(&mut resolve_memo, spec, &module.path, runner)
@@ -1559,7 +1580,8 @@ impl BuildEngine {
                         }
                     }
                 }
-                for dep_path in &cached.deps {
+                let written = also_static.iter().filter(|s| !cached.deps.contains(*s));
+                for dep_path in cached.deps.iter().chain(written) {
                     // Deps are scanned from the *source*. In production the
                     // minifier folds `process.env.NODE_ENV` and drops dead
                     // branches, e.g. React's
@@ -1582,7 +1604,7 @@ impl BuildEngine {
                             .lock()
                             .unwrap_or_else(|e| e.into_inner())
                             .add_dependency(module_id, dep_id);
-                        if !dynamic_dep_ids.contains(&dep_id) {
+                        if !dynamic_dep_ids.contains(&dep_id) || also_static.contains(dep_path) {
                             self.module_graph.add_dependency(module_id, dep_id);
                         }
                     }
@@ -1907,7 +1929,9 @@ impl BuildEngine {
             // Read source via Zig I/O layer
             None => match self.precompiled_css(&path) {
                 Some(css) => css,
-                None => pledgepack_native_sys::read_file(path.to_str().unwrap_or(""))?,
+                None => pledgepack_native_sys::read_file(
+                    crate::module::file_of(&path).to_str().unwrap_or(""),
+                )?,
             },
         };
         self.add_module_with_source(path, source, hooks)
@@ -2043,7 +2067,7 @@ impl BuildEngine {
         if let Some(r) = h.load(&id)? {
             return Ok(Some(r.code.into_bytes()));
         }
-        if !path.is_file() {
+        if !crate::module::file_of(path).is_file() {
             bail!(
                 "module '{id}' was resolved by a plugin but is not a file, and no plugin `load` hook returned code for it"
             );
@@ -2169,6 +2193,15 @@ impl BuildEngine {
     /// module and a root-relative last resort for specifiers that are not
     /// module specifiers at all.
     fn resolve(&self, specifier: &str, importer: Option<&PathBuf>) -> Result<PathBuf> {
+        // `./logo.svg?raw`: the module is about the file.
+        if let Some((file, query)) = specifier.rsplit_once('?')
+            && matches!(query, "raw" | "url" | "inline" | "no-inline" | "sprite")
+        {
+            let mut path = self.resolve(file, importer)?.into_os_string();
+            path.push("?");
+            path.push(query);
+            return Ok(PathBuf::from(path));
+        }
         // Virtual modules: /__pledge_router → .pledge/gen/__pledge_router.tsx
         if specifier == "/__pledge_router" {
             let gen_router = self
@@ -2860,6 +2893,7 @@ impl BuildEngine {
             std::slice::from_ref(&chunk),
             &mut res_memo,
             None,
+            &Assets::Inline,
         )?;
         let mut bundle = rendered.content;
         trim_runtime(std::iter::once(&mut bundle));
@@ -2898,6 +2932,15 @@ impl BuildEngine {
         self.emit_with_chunks_hooks(chunks, None)
     }
 
+    /// Whether any output of the build is for a browser.
+    fn targets_browser(&self) -> bool {
+        use crate::config::{Target, TargetConfig};
+        match &self.config.target {
+            TargetConfig::Single(t) => *t == Target::Browser,
+            TargetConfig::Multiple(ts) => ts.contains(&Target::Browser),
+        }
+    }
+
     /// Render one chunk's content: runtime prelude + every module lowered to
     /// a `__pp.def` registration (specifiers rewritten to module keys), plus
     /// the entry bootstrap for entry chunks. Returns the JS content, the
@@ -2912,6 +2955,7 @@ impl BuildEngine {
         chunks: &[EmitChunk],
         res_memo: &mut HashMap<(String, PathBuf), Resolution>,
         runner: Option<&HookRunner<'_>>,
+        assets_to: &Assets,
     ) -> Result<RenderedChunk> {
         self.render_chunk_with(
             chunk,
@@ -2923,9 +2967,103 @@ impl BuildEngine {
             runner,
             &crate::bundle::compact_runtime(crate::bundle::RUNTIME_PRELUDE),
             false,
-            None,
+            assets_to,
             &HashSet::new(),
         )
+    }
+
+    /// [`Assets::rewrite_css`] with this build's resolver, for package files
+    /// (`~pkg/font.woff2`) and aliases.
+    fn place_css_urls(
+        &self,
+        css: &str,
+        css_path: &Path,
+        assets_to: &Assets,
+        out: &mut Vec<String>,
+    ) -> Result<String> {
+        let resolve = |spec: &str, importer: &Path| self.resolver.resolve(spec, importer).ok();
+        assets_to.rewrite_css(css, css_path, &self.config, &resolve, out)
+    }
+
+    /// The body of a module that names its own file by its place on disk,
+    /// with the address of the copy in the output instead. `None` when there
+    /// is no file (a virtual module).
+    fn file_module(
+        &self,
+        module: &ResolvedModule,
+        code: &str,
+        assets_to: &Assets,
+        out: &mut Vec<String>,
+    ) -> Result<Option<String>> {
+        let file = crate::module::file_of(&module.path);
+        if matches!(
+            ModuleKind::from_path(&file),
+            ModuleKind::Css | ModuleKind::Sass
+        ) {
+            // `x.css?url`: the compiled stylesheet, not its source.
+            let Some(name) = self.place_stylesheet(&file, assets_to, out)? else {
+                return Ok(None);
+            };
+            return Ok(Some(default_export(&name)));
+        }
+        let Some(url) = assets_to.js_url(&file, out)? else {
+            return Ok(None);
+        };
+        if module.kind == ModuleKind::Asset && matches!(assets_to, Assets::BesideChunk(_)) {
+            return Ok(Some(default_export(&url)));
+        }
+        // Media, WebAssembly: code around the address, and maybe a second
+        // file next to the first.
+        let mut code = code.to_string();
+        for (literal, sibling) in own_file_literals(&file) {
+            if !code.contains(&literal) {
+                continue;
+            }
+            let new = match sibling {
+                None => url.clone(),
+                Some(f) => assets_to
+                    .js_url(&f, out)?
+                    .unwrap_or_else(|| "undefined".to_string()),
+            };
+            code = code.replace(&literal, &new);
+        }
+        let lowered = crate::bundle::lower_module_with(
+            &code,
+            &mut |s: &str| crate::bundle::SpecResolution::External(s.to_string()),
+            &mut |_: &str, _: &crate::bundle::SpecResolution| true,
+            None,
+            &crate::bundle::LowerOptions::default(),
+        );
+        Ok(Some(lowered.body))
+    }
+
+    /// Compile the stylesheet `file` and place it; JavaScript for its
+    /// address.
+    fn place_stylesheet(
+        &self,
+        file: &Path,
+        assets_to: &Assets,
+        out: &mut Vec<String>,
+    ) -> Result<Option<String>> {
+        let Ok(source) = std::fs::read(file) else {
+            return Ok(None);
+        };
+        let source = self.precompiled_css(file).unwrap_or(source);
+        let compiled = crate::transform::transform(
+            &String::from_utf8_lossy(&source),
+            ModuleKind::from_path(file),
+            &file.to_string_lossy(),
+            self.config.mode == crate::config::BuildMode::Production,
+            &self.config,
+        )?;
+        let css = match compiled.css_modules.as_deref() {
+            Some(map) => crate::transform::scope_css_module_classes(&compiled.code, map),
+            None => compiled.code,
+        };
+        let css = self.place_css_urls(&css, file, &assets_to.beside_assets(), out)?;
+        assets_to
+            .js_bytes(&file.with_extension("css"), css.as_bytes(), out)
+            .map(Some)
     }
 
     /// Goal 61: decide which modules of `chunk` fold into their importer
@@ -2944,7 +3082,7 @@ impl BuildEngine {
         module_keys: &HashMap<ModuleId, String>,
         res_memo: &mut HashMap<(String, PathBuf), Resolution>,
         runner: Option<&HookRunner<'_>>,
-        asset_dir: Option<&Path>,
+        assets_to: &Assets,
         extra_roots: &HashSet<ModuleId>,
         async_keys: &HashSet<String>,
     ) -> HoistPlan {
@@ -2964,7 +3102,7 @@ impl BuildEngine {
             let Some(cached) = self.cached_for(module) else {
                 continue;
             };
-            if cached.is_css || (asset_dir.is_some() && module.kind == ModuleKind::Asset) {
+            if cached.is_css || names_its_file(module, &cached.code, assets_to) {
                 inert.insert(id);
                 continue;
             }
@@ -3473,7 +3611,7 @@ impl BuildEngine {
         runner: Option<&HookRunner<'_>>,
         prelude: &str,
         always_dyn: bool,
-        asset_dir: Option<&Path>,
+        assets_to: &Assets,
         extra_roots: &HashSet<ModuleId>,
     ) -> Result<RenderedChunk> {
         let async_keys = self.async_module_keys(module_keys, res_memo, runner);
@@ -3483,7 +3621,7 @@ impl BuildEngine {
                 module_keys,
                 res_memo,
                 runner,
-                asset_dir,
+                assets_to,
                 extra_roots,
                 &async_keys,
             )
@@ -3521,20 +3659,17 @@ impl BuildEngine {
                 .get(&module_id)
                 .cloned()
                 .unwrap_or_else(|| crate::normalize_path(&module.path));
-            // Goal 111: v3 client assets are files next to the chunk; the
-            // module's value is their URL, resolved against the chunk.
-            if let Some(dir) = asset_dir
-                && module.kind == ModuleKind::Asset
-                && let Some(name) = emit_asset_file(dir, &module.path, &mut assets)?
-            {
-                let body = format!(
-                    "Object.defineProperty(exports,\"__esModule\",{{value:!0}});\nexports.default=new URL({},import.meta.url).href;\n",
-                    crate::bundle::js_str_pub(&format!("./{name}"))
-                );
-                let wrapped = crate::bundle::wrap_module(&module_key, &body, false);
-                line += wrapped.matches('\n').count();
-                chunk_content.push_str(&wrapped);
-                continue;
+            // A module that stands for a file (an image, a font, `?url`):
+            // the file goes to the output and the module's value is its
+            // address (goal 111).
+            if names_its_file(module, &cached.code, assets_to) {
+                let body = self.file_module(module, &cached.code, assets_to, &mut assets)?;
+                if let Some(body) = body {
+                    let wrapped = crate::bundle::wrap_module(&module_key, &body, false);
+                    line += wrapped.matches('\n').count();
+                    chunk_content.push_str(&wrapped);
+                    continue;
+                }
             }
             if cached.is_css {
                 // CSS Modules (BUGS-2026-12-17 pledgepack #23): emit the
@@ -3553,16 +3688,12 @@ impl BuildEngine {
                         String::new(),
                     ),
                 };
-                match asset_dir {
-                    Some(dir) => chunk_css.push_str(&rewrite_css_urls(
-                        &css,
-                        &module.path,
-                        dir,
-                        &self.config.root,
-                        &mut assets,
-                    )?),
-                    None => chunk_css.push_str(&css),
-                }
+                chunk_css.push_str(&self.place_css_urls(
+                    &css,
+                    &module.path,
+                    assets_to,
+                    &mut assets,
+                )?);
                 chunk_css.push('\n');
                 // Register a module so a lowered `import "./x.css"`
                 // (now `__pp.req("key")`) resolves instead of throwing.
@@ -3688,16 +3819,12 @@ impl BuildEngine {
                 }
                 // Extract CSS from JS modules
                 if let Some(ref extracted_css) = cached.extracted_css {
-                    match asset_dir {
-                        Some(dir) => chunk_css.push_str(&rewrite_css_urls(
-                            extracted_css,
-                            &module.path,
-                            dir,
-                            &self.config.root,
-                            &mut assets,
-                        )?),
-                        None => chunk_css.push_str(extracted_css),
-                    }
+                    chunk_css.push_str(&self.place_css_urls(
+                        extracted_css,
+                        &module.path,
+                        assets_to,
+                        &mut assets,
+                    )?);
                     chunk_css.push('\n');
                 }
             }
@@ -3797,6 +3924,20 @@ impl BuildEngine {
             std::fs::remove_dir_all(out_dir)?;
         }
         std::fs::create_dir_all(out_dir)?;
+        // First, so what the build writes wins over a file of the same name.
+        if self.targets_browser() {
+            let copied = crate::asset_emit::copy_public_dir(&self.config, out_dir)?;
+            if copied > 0 {
+                info!(
+                    "Copied {copied} files from {}/",
+                    self.config.dev_server.public_dir
+                );
+            }
+        }
+        let assets_to = Assets::Folder {
+            dir: out_dir.join("assets"),
+            url: self.config.asset_url("assets/"),
+        };
 
         let mut css_files: Vec<String> = Vec::new();
         let mut js_files: Vec<String> = Vec::new();
@@ -3885,6 +4026,7 @@ impl BuildEngine {
                                 chunks,
                                 &mut memo,
                                 None,
+                                &assets_to,
                             ))
                         })
                         .collect()
@@ -3904,6 +4046,7 @@ impl BuildEngine {
                     chunks,
                     &mut res_memo,
                     runner,
+                    &assets_to,
                 )?,
             });
         }
@@ -4113,6 +4256,7 @@ impl BuildEngine {
                 chunks,
                 &mut res_memo,
                 runner,
+                &assets_to,
             )?;
             let mut content = rendered.content;
             if let Some(key) = module_keys.get(&wid) {
@@ -4302,6 +4446,7 @@ impl BuildEngine {
                 // former.
                 let template = remove_entry_script_tags(&template, &entries);
                 // ROADMAP goal 1: a template without <head>/<body> gets them.
+                let template = self.place_html_files(&template, &assets_to)?;
                 let mut html = crate::html_doc::normalize_document(&template);
 
                 if !css_links.is_empty() {
@@ -4348,6 +4493,74 @@ impl BuildEngine {
         }
 
         Ok(())
+    }
+
+    /// Point the files a page names (icons, images, linked stylesheets) at
+    /// their copies in the output. `public/` files keep their address, under
+    /// the site's base.
+    fn place_html_files(&self, html: &str, assets_to: &Assets) -> Result<String> {
+        let mut out = Vec::new();
+        let mut failed: Option<anyhow::Error> = None;
+        let root = &self.config.root;
+        let page = root.join("index.html");
+        let html = crate::html_files::rewrite(html, |what, target| {
+            if let crate::html_files::Ref::Style = what {
+                return match self.place_css_urls(target, &page, assets_to, &mut out) {
+                    Ok(css) => Some(css),
+                    Err(e) => {
+                        failed.get_or_insert(e);
+                        None
+                    }
+                };
+            }
+            if !crate::css_urls::is_relative(target)
+                && (!target.starts_with('/') || target.starts_with("//"))
+            {
+                return None;
+            }
+            let (file, suffix) = crate::css_urls::split_suffix(target);
+            let file = crate::html_files::decode_percent(file);
+            if target.starts_with('/')
+                && crate::asset_emit::public_file(&self.config, &file).is_some()
+            {
+                return (self.config.base_path() != "/")
+                    .then(|| self.config.asset_url(target.trim_start_matches('/')));
+            }
+            let found = root.join(file.trim_start_matches('/'));
+            if !found.is_file() {
+                // `./logo.png` for `public/logo.png` works at the site root.
+                if crate::asset_emit::public_file(&self.config, file.trim_start_matches("./"))
+                    .is_none()
+                    && file.contains('.')
+                    && !file.ends_with('/')
+                {
+                    tracing::warn!("index.html names {target}, which does not exist");
+                }
+                return None;
+            }
+            if !crate::asset_emit::is_shippable(&found, root) {
+                return None;
+            }
+            let placed = if let crate::html_files::Ref::Stylesheet = what {
+                self.place_stylesheet(&found, assets_to, &mut out)
+            } else {
+                assets_to.js_url(&found, &mut out)
+            };
+            match placed {
+                // `js_url` gives a JavaScript string literal.
+                Ok(url) => serde_json::from_str::<String>(&url?)
+                    .ok()
+                    .map(|u| format!("{u}{suffix}")),
+                Err(e) => {
+                    failed.get_or_insert(e);
+                    None
+                }
+            }
+        });
+        match failed {
+            Some(e) => Err(e),
+            None => Ok(html),
+        }
     }
 
     /// CONTRACT-V3 client emit (ROADMAP-2 goals 101–105, 109): write the
@@ -4519,7 +4732,11 @@ impl BuildEngine {
                 runner,
                 &prelude,
                 true,
-                (!server).then_some(client_dir.as_path()),
+                &if server {
+                    Assets::Keep
+                } else {
+                    Assets::BesideChunk(client_dir.clone())
+                },
                 &plan_entries,
             )?;
             let mut imports: Vec<String> = pc.imports.iter().map(|&d| files[d].clone()).collect();
@@ -5382,6 +5599,51 @@ pub fn sanitize_chunk_id(id: &str) -> String {
     }
 }
 
+/// The addresses a compiled module gives its own file, as written in its
+/// code; with the sibling file when the address is another file's.
+fn own_file_literals(file: &Path) -> Vec<(String, Option<PathBuf>)> {
+    let own = format!("/{}", crate::normalize_path_str(&file.to_string_lossy()));
+    let mut out = vec![(crate::bundle::js_str_pub(&own), None)];
+    let stem = file.file_stem().map(|s| s.to_string_lossy().into_owned());
+    if let (Some(stem), Some((base, _))) = (stem, own.rsplit_once('.')) {
+        for ext in ["simd.wasm", "poster.jpg"] {
+            out.push((
+                crate::bundle::js_str_pub(&format!("{base}.{ext}")),
+                Some(file.with_file_name(format!("{stem}.{ext}"))),
+            ));
+        }
+    }
+    out
+}
+
+/// Whether `module` stands for a file that must be in the output.
+fn names_its_file(module: &ResolvedModule, code: &str, assets_to: &Assets) -> bool {
+    if !matches!(module.kind, ModuleKind::Asset | ModuleKind::Wasm) {
+        return false;
+    }
+    match assets_to {
+        Assets::Keep => false,
+        // CONTRACT-V3: every asset of a client build is a file.
+        Assets::BesideChunk(_)
+            if module.kind == ModuleKind::Asset
+                && crate::module::split_query(&module.path)
+                    .is_none_or(|(_, q)| matches!(q.as_str(), "url" | "no-inline")) =>
+        {
+            true
+        }
+        _ => own_file_literals(&crate::module::file_of(&module.path))
+            .iter()
+            .any(|(literal, _)| code.contains(literal)),
+    }
+}
+
+/// A module body whose default export is the expression `value`.
+fn default_export(value: &str) -> String {
+    format!(
+        "Object.defineProperty(exports,\"__esModule\",{{value:!0}});\nexports.default={value};\n"
+    )
+}
+
 /// Drop a trailing `//# sourceMappingURL=...` line from module code.
 fn strip_source_mapping_url(code: &str) -> &str {
     let trimmed = code.trim_end();
@@ -5390,147 +5652,6 @@ fn strip_source_mapping_url(code: &str) -> &str {
         None if trimmed.starts_with("//# sourceMappingURL=") => "",
         _ => code,
     }
-}
-
-/// Merge per-module source maps into one map for a concatenated chunk.
-///
-/// `sections` holds `(line, map)` where `line` is the 0-based line of the
-/// chunk at which that module's code starts (columns start at 0). The result
-/// is a standard *indexed* source map (`sections`), which every consumer
-/// (browsers, `source-map`) understands, so no VLQ re-encoding is needed and
-/// mappings stay exact. A single map starting at line 0 is returned as a
-/// plain map. Unparseable maps are skipped.
-/// Copy an asset into `dir` as `<stem>.<hash8>.<ext>` (content hash) and
-/// record its name in `out` once (ROADMAP-2 goal 111). `None` when the file
-/// cannot be read (a virtual or missing module).
-fn emit_asset_file(dir: &Path, path: &Path, out: &mut Vec<String>) -> Result<Option<String>> {
-    let Ok(bytes) = std::fs::read(path) else {
-        return Ok(None);
-    };
-    let stem: String = path
-        .file_stem()
-        .map(|s| s.to_string_lossy().into_owned())
-        .unwrap_or_default()
-        .chars()
-        .map(|c| {
-            if c.is_ascii_alphanumeric() || c == '_' || c == '-' {
-                c
-            } else {
-                '-'
-            }
-        })
-        .take(48)
-        .collect();
-    let stem = if stem.is_empty() {
-        "asset".to_string()
-    } else {
-        stem
-    };
-    let ext: String = path
-        .extension()
-        .map(|e| e.to_string_lossy().to_ascii_lowercase())
-        .unwrap_or_default()
-        .chars()
-        .filter(|c| c.is_ascii_alphanumeric())
-        .collect();
-    let hash = &blake3::hash(&bytes).to_hex()[..8];
-    let name = if ext.is_empty() {
-        format!("{stem}.{hash}")
-    } else {
-        format!("{stem}.{hash}.{ext}")
-    };
-    let target = dir.join(&name);
-    if !target.exists() {
-        std::fs::write(&target, &bytes)?;
-    }
-    if !out.contains(&name) {
-        out.push(name.clone());
-    }
-    Ok(Some(name))
-}
-
-/// Rewrite relative `url(…)` references of `css` (from the file `css_path`)
-/// to hashed copies in `dir` (goal 111): `url(./font.woff2)` →
-/// `url(./font.1a2b3c4d.woff2)`. Data, absolute, protocol-relative and
-/// fragment-only URLs, and files that do not exist, are left alone. A
-/// `?query`/`#hash` suffix is kept.
-/// A file a stylesheet's `url()` may copy into the public output. From a
-/// `node_modules` tree (pnpm's `.pnpm` store included), any file whose name
-/// does not start with `.`; otherwise only a file inside the project that is
-/// not a dotfile or in a dot-directory. So a dependency's
-/// `url(../../../.env)` or `url(../../../../.ssh/id_rsa)` is never shipped.
-fn css_asset_is_shippable(target: &Path, root: &Path) -> bool {
-    let Ok(real) = target.canonicalize() else {
-        return false;
-    };
-    let dot = |s: &std::ffi::OsStr| {
-        s.to_str()
-            .is_some_and(|s| s.starts_with('.') && s != "." && s != "..")
-    };
-    let ok = if real.file_name().is_some_and(dot) {
-        false
-    } else if real.components().any(|c| c.as_os_str() == "node_modules") {
-        true
-    } else {
-        let root = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
-        real.strip_prefix(&root).is_ok_and(|rel| {
-            !rel.components()
-                .any(|c| matches!(c, std::path::Component::Normal(n) if dot(n)))
-        })
-    };
-    if !ok {
-        tracing::warn!(
-            "not copying {} referenced from CSS: outside the project or a hidden file",
-            crate::display_path(target)
-        );
-    }
-    ok
-}
-
-fn rewrite_css_urls(
-    css: &str,
-    css_path: &Path,
-    dir: &Path,
-    root: &Path,
-    out: &mut Vec<String>,
-) -> Result<String> {
-    let base = css_path.parent().unwrap_or(Path::new("."));
-    let mut result = String::with_capacity(css.len());
-    let mut rest = css;
-    while let Some(i) = rest.find("url(") {
-        result.push_str(&rest[..i + 4]);
-        rest = &rest[i + 4..];
-        let Some(close) = rest.find(')') else {
-            break;
-        };
-        let raw = rest[..close].trim();
-        let (quote, inner) = match raw.chars().next() {
-            Some(q @ ('"' | '\'')) if raw.len() >= 2 && raw.ends_with(q) => {
-                (Some(q), &raw[1..raw.len() - 1])
-            }
-            _ => (None, raw),
-        };
-        let skip = inner.is_empty()
-            || inner.starts_with('#')
-            || inner.starts_with('/')
-            || inner.contains(':');
-        let split = inner.find(['?', '#']).unwrap_or(inner.len());
-        let (file_part, suffix) = inner.split_at(split);
-        let target = base.join(file_part);
-        if !skip
-            && target.is_file()
-            && css_asset_is_shippable(&target, root)
-            && let Some(name) = emit_asset_file(dir, &target, out)?
-        {
-            let q = quote.map(String::from).unwrap_or_default();
-            result.push_str(&format!("{q}./{name}{suffix}{q})"));
-        } else {
-            result.push_str(&rest[..close + 1]);
-        }
-        rest = &rest[close + 1..];
-    }
-    result.push_str(rest);
-    Ok(result)
 }
 
 /// Rewrite absolute `sources` of a source map (also inside `sections`)
@@ -5590,6 +5711,14 @@ fn relative_to(base: &str, target: &str) -> String {
     out.join("/")
 }
 
+/// Merge per-module source maps into one map for a concatenated chunk.
+///
+/// `sections` holds `(line, map)` where `line` is the 0-based line of the
+/// chunk at which that module's code starts (columns start at 0). The result
+/// is a standard *indexed* source map (`sections`), which every consumer
+/// (browsers, `source-map`) understands, so no VLQ re-encoding is needed and
+/// mappings stay exact. A single map starting at line 0 is returned as a
+/// plain map. Unparseable maps are skipped.
 ///
 /// With `map_dir`, each module map's `sources` are made relative to it as it
 /// is parsed (what [`relative_map_sources`] does to the merged map, without

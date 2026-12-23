@@ -15,6 +15,7 @@ mod css;
 mod data;
 mod dynamic_import_vars;
 mod env;
+mod glob;
 mod import_attrs;
 mod js;
 mod utils;
@@ -78,8 +79,8 @@ pub fn transform(
             // Callers pass text (lossy UTF-8, CRLF normalized above), which
             // corrupts binary files: read the file's own bytes when it
             // exists (virtual assets keep the text they were given).
-            let clean = file_path.split('?').next().unwrap_or(file_path);
-            match std::fs::read(clean) {
+            // Not a split at `?`: canonical Windows paths begin with `\\?\`.
+            match std::fs::read(crate::module::file_of(std::path::Path::new(file_path))) {
                 Ok(bytes) => assets::transform_asset(file_path, &bytes, is_production, config),
                 Err(_) => {
                     assets::transform_asset(file_path, source.as_bytes(), is_production, config)

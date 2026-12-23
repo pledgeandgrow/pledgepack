@@ -419,191 +419,23 @@ fn replace_ident_boundary(code: &str, pattern: &str, replacement: &str) -> Strin
     out
 }
 
-/// Expand import.meta.glob() calls into static module maps.
-///
-/// Supports two forms:
-///   - `import.meta.glob('./pages/*.tsx')` → `{ './pages/Home.tsx': () => import('./pages/Home.tsx') }`
-///   - `import.meta.glob('./pages/*.tsx', { eager: true })` → `{ './pages/Home.tsx': module0 }` with static imports
-///
-/// Also supports `{ query: '?raw', import: 'default' }` options for raw string imports.
-pub(super) fn expand_import_meta_glob(
-    code: &str,
-    file_path: &str,
-    config: &PledgeConfig,
-) -> String {
-    if !code.contains("import.meta.glob") {
-        return code.to_string();
-    }
-
-    let file_dir = Path::new(file_path).parent().unwrap_or(Path::new("."));
-    let root = &config.root;
-
-    let mut result = code.to_string();
-    let mut imports_prefix = String::new();
-
-    while let Some(pos) = result.find("import.meta.glob(") {
-        let args_start = pos + "import.meta.glob(".len();
-        let mut depth = 1;
-        let mut args_end = args_start;
-        for (i, ch) in result[args_start..].char_indices() {
-            match ch {
-                '(' => depth += 1,
-                ')' => {
-                    depth -= 1;
-                    if depth == 0 {
-                        args_end = args_start + i;
-                        break;
-                    }
-                }
-                _ => {}
-            }
-        }
-
-        if depth != 0 {
-            break;
-        }
-
-        let args_str = &result[args_start..args_end];
-
-        let glob_pattern = match extract_glob_pattern(args_str) {
-            Some(p) => p,
-            None => {
-                result.replace_range(pos..args_end + 1, "{}");
-                continue;
-            }
-        };
-
-        let eager = args_str.contains("eager:") && args_str.contains("true");
-        let is_raw = args_str.contains("query:") && args_str.contains("raw");
-        let import_filter = if args_str.contains("import:") {
-            extract_import_filter(args_str)
-        } else {
-            "default"
-        };
-
-        let matched_files = glob_files(&glob_pattern, file_dir, root);
-
-        if matched_files.is_empty() {
-            result.replace_range(pos..args_end + 1, "{}");
-            continue;
-        }
-
-        let mut map_entries = Vec::new();
-        for (i, (rel_path, spec, abs_path)) in matched_files.iter().enumerate() {
-            if eager {
-                let var_name = format!("__pledge_glob_{}", i);
-                if is_raw {
-                    // Design note: transforms run on rayon workers, not the tokio
-                    // runtime, so this synchronous read blocks only its own worker
-                    // thread. A read failure is logged (not silently turned into an
-                    // empty string) and the glob entry falls back to "".
-                    let content = std::fs::read_to_string(abs_path).unwrap_or_else(|e| {
-                        tracing::warn!(
-                            "import.meta.glob ?raw: cannot read {}: {}",
-                            crate::display_path(abs_path),
-                            e
-                        );
-                        String::new()
-                    });
-                    imports_prefix.push_str(&format!(
-                        "const {} = {};\n",
-                        var_name,
-                        serde_json::to_string(&content).unwrap_or_else(|_| "\"\"".to_string())
-                    ));
-                } else {
-                    imports_prefix.push_str(&format!(
-                        "import * as {} from {};\n",
-                        var_name,
-                        crate::bundle::js_str_pub(spec)
-                    ));
-                }
-                let export_value = if import_filter == "default" {
-                    format!("{}.default", var_name)
-                } else if import_filter == "*" {
-                    var_name.clone()
-                } else {
-                    format!("{}.{}", var_name, import_filter)
-                };
-                map_entries.push(format!(
-                    "{}: {}",
-                    serde_json::to_string(rel_path).unwrap_or_else(|_| "\"\"".to_string()),
-                    export_value
-                ));
-            } else {
-                if is_raw {
-                    // Non-eager + raw: generate a lazy runtime import instead of
-                    // reading the file synchronously at build time. This avoids
-                    // blocking the transform worker thread on file I/O for files
-                    // that are only needed on demand at runtime.
-                    // The `?raw` suffix is a convention for raw string imports.
-                    map_entries.push(format!(
-                        "{}: () => import({}).then(m => m.default)",
-                        serde_json::to_string(rel_path).unwrap_or_else(|_| "\"\"".to_string()),
-                        crate::bundle::js_str_pub(&format!("{}?raw", spec))
-                    ));
-                } else {
-                    map_entries.push(format!(
-                        "{}: () => import({})",
-                        serde_json::to_string(rel_path).unwrap_or_else(|_| "\"\"".to_string()),
-                        crate::bundle::js_str_pub(spec)
-                    ));
-                }
-            }
-        }
-
-        let map_str = format!("{{ {} }}", map_entries.join(", "));
-        result.replace_range(pos..args_end + 1, &map_str);
-    }
-
-    if !imports_prefix.is_empty() {
-        format!("{}\n{}", imports_prefix, result)
-    } else {
-        result
-    }
-}
-
-/// Extract the glob pattern string from import.meta.glob arguments
-fn extract_glob_pattern(args: &str) -> Option<String> {
-    let trimmed = args.trim();
-    for quote in ['"', '\''] {
-        if trimmed.starts_with(quote)
-            && let Some(end) = trimmed[1..].find(quote)
-        {
-            return Some(trimmed[1..1 + end].to_string());
-        }
-    }
-    None
-}
-
-/// Extract the import filter from options (e.g., { import: 'default' })
-fn extract_import_filter(args: &str) -> &str {
-    if let Some(pos) = args.find("import:") {
-        let rest = &args[pos + 7..];
-        let trimmed = rest.trim();
-        for quote in ['"', '\''] {
-            if trimmed.starts_with(quote)
-                && let Some(end) = trimmed[1..].find(quote)
-            {
-                let val = &trimmed[1..1 + end];
-                return match val {
-                    "default" => "default",
-                    "*" => "*",
-                    "named" => "named",
-                    _ => "default",
-                };
-            }
-        }
-    }
-    "default"
+/// [`super::glob::apply`] for a piece of code.
+#[cfg(test)]
+fn expand_import_meta_glob(code: &str, file_path: &str, config: &PledgeConfig) -> String {
+    let alloc = oxc::allocator::Allocator::default();
+    let ret = oxc::parser::Parser::new(&alloc, code, oxc::span::SourceType::tsx()).parse();
+    super::glob::apply(&ret.program, code, file_path, config)
+        .unwrap()
+        .unwrap_or_else(|| code.to_string())
 }
 
 /// One `import.meta.glob` match: `(map key, import specifier, absolute path)`.
-type GlobMatch = (String, String, std::path::PathBuf);
+pub(super) type GlobMatch = (String, String, std::path::PathBuf);
 
 /// Lexically resolve `.` / `..` components without touching the filesystem.
 /// Keeps the root / Windows drive prefix (BUGS-2026-12-17 pledgepack #22:
 /// rebuilding the base from non-empty string parts dropped it).
-fn lexical_normalize(p: &Path) -> std::path::PathBuf {
+pub(super) fn lexical_normalize(p: &Path) -> std::path::PathBuf {
     use std::path::Component;
     let mut out = std::path::PathBuf::new();
     for comp in p.components() {
@@ -645,7 +477,7 @@ fn relative_specifier(from_dir: &Path, to: &Path) -> String {
 /// `*` not crossing `/` (only `**` recurses), like Vite. Keys and specifiers
 /// are relative to the importer (`./pages/x.tsx`); `/`-patterns keep
 /// root-relative keys (`/src/x.tsx`). Matches outside `root` are dropped.
-fn glob_files(pattern: &str, importer_dir: &Path, root: &Path) -> Vec<GlobMatch> {
+pub(super) fn glob_files(pattern: &str, importer_dir: &Path, root: &Path) -> Vec<GlobMatch> {
     let mut results = Vec::new();
     let is_root_pattern = pattern.starts_with('/');
     let importer_dir = lexical_normalize(importer_dir);

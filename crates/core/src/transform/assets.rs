@@ -52,6 +52,20 @@ pub(super) fn transform_json(source: &str) -> Result<TransformOutput> {
     })
 }
 
+/// A JavaScript module and nothing else.
+fn module(code: String) -> TransformOutput {
+    TransformOutput {
+        code,
+        source_map: None,
+        css_modules: None,
+        is_css: false,
+        extracted_css: None,
+        is_worker: false,
+        dynamic_imports: Vec::new(),
+        content_hash: None,
+    }
+}
+
 /// Transform static asset imports into URL strings
 /// import logo from './logo.png' → export default "/src/logo.png"
 /// With ?inline query → base64 data URI
@@ -63,9 +77,22 @@ pub(super) fn transform_asset(
     is_production: bool,
     config: &PledgeConfig,
 ) -> Result<TransformOutput> {
-    let is_inline = file_path.contains("?inline")
-        || (is_production && source.len() < config.build.assets_inline_limit);
-    let clean_path = file_path.split('?').next().unwrap_or(file_path);
+    let parts = crate::module::split_query(Path::new(file_path));
+    let (clean_path, query) = match &parts {
+        Some((file, query)) => (file.to_str().unwrap_or(file_path), query.as_str()),
+        None => (file_path, ""),
+    };
+    if query == "raw" {
+        let text = String::from_utf8_lossy(source).replace("\r\n", "\n");
+        return Ok(module(format!(
+            "export default {};",
+            serde_json::to_string(&text)?
+        )));
+    }
+    let is_inline = query == "inline"
+        || (!matches!(query, "url" | "no-inline")
+            && is_production
+            && source.len() < config.build.assets_inline_limit);
 
     // SVG assets get dedicated handling regardless of image optimization
     // settings: SVGO-style optimization in production, `?sprite` imports in
@@ -79,7 +106,7 @@ pub(super) fn transform_asset(
             svg_source.to_string()
         };
 
-        if file_path.contains("?sprite") {
+        if query == "sprite" {
             let sprite_id = std::path::Path::new(clean_path)
                 .file_stem()
                 .and_then(|s| s.to_str())
@@ -100,7 +127,7 @@ export const sprite = `{}`;"#,
                 source_map: None,
                 css_modules: None,
                 is_css: false,
-                extracted_css: Some(sprite),
+                extracted_css: None,
                 is_worker: false,
                 dynamic_imports: Vec::new(),
                 content_hash: None,
@@ -124,13 +151,13 @@ export const sprite = `{}`;"#,
         }
 
         let url = format!("/{}", crate::normalize_path_str(clean_path));
-        let code = format!("export default \"{}\";", url);
+        let code = format!("export default {};", serde_json::to_string(&url)?);
         return Ok(TransformOutput {
             code,
             source_map: None,
             css_modules: None,
             is_css: false,
-            extracted_css: if optimize { Some(optimized) } else { None },
+            extracted_css: None,
             is_worker: false,
             dynamic_imports: Vec::new(),
             content_hash: None,
@@ -191,6 +218,14 @@ export const sprite = `{}`;"#,
         }
     }
 
+    if query == "url" {
+        let url = format!("/{}", crate::normalize_path_str(clean_path));
+        return Ok(module(format!(
+            "export default {};",
+            serde_json::to_string(&url)?
+        )));
+    }
+
     if crate::asset_pipeline::is_audio_file(clean_path) {
         let code = crate::asset_pipeline::transform_audio_asset(clean_path, is_inline, source);
         return Ok(TransformOutput {
@@ -249,7 +284,7 @@ export const sprite = `{}`;"#,
         })
     } else {
         let url = format!("/{}", crate::normalize_path_str(clean_path));
-        let code = format!("export default \"{}\";", url);
+        let code = format!("export default {};", serde_json::to_string(&url)?);
         Ok(TransformOutput {
             code,
             source_map: None,

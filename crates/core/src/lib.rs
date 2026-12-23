@@ -28,6 +28,7 @@ pub const PLEDGESTACK_MANIFEST_SCHEMA_VERSION_V3: u32 = 3;
 pub mod a11y;
 pub mod advanced;
 pub mod analyzer;
+pub(crate) mod asset_emit;
 pub mod asset_pipeline;
 pub mod ast_pool;
 pub mod bench;
@@ -58,6 +59,7 @@ pub mod fonts;
 pub mod hoist;
 pub mod html;
 pub mod html_doc;
+pub(crate) mod html_files;
 #[cfg(feature = "i18n")]
 pub mod i18n;
 /// ROADMAP goal 25: i18n is optional; without the feature an enabled i18n

@@ -1429,3 +1429,211 @@ fn commonjs_require_of_json_returns_the_json_value() {
     let run = build_and_run(r, "entry");
     assert!(run.contains("OUT 10:true:m:name+v hi x"), "{run}");
 }
+
+/// Names of the files in `<out>/assets/`.
+fn assets(dir: &Path) -> Vec<String> {
+    let mut names: Vec<String> = std::fs::read_dir(dir.join(".pledge/assets"))
+        .map(|d| {
+            d.flatten()
+                .map(|e| e.file_name().to_string_lossy().into_owned())
+                .collect()
+        })
+        .unwrap_or_default();
+    names.sort();
+    names
+}
+
+fn built(dir: &Path, ext: &str) -> String {
+    std::fs::read_dir(dir.join(".pledge"))
+        .unwrap()
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.extension().is_some_and(|e| e == ext))
+        .map(|p| std::fs::read_to_string(p).unwrap())
+        .collect()
+}
+
+/// Every file a module, a stylesheet or the page names is in the output,
+/// under the site's base, and `public/` is copied as it is.
+#[test]
+fn files_the_app_names_are_in_the_output() {
+    if !node_available() {
+        skip_e2e!("node not installed; skipping");
+        return;
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    let big = "x".repeat(6000);
+    write(
+        dir,
+        "pledge.json",
+        r#"{"entry":["src/index.ts"],"base":"/shop/","resolve":{"alias":{"@":"./src"}}}"#,
+    );
+    write(
+        dir,
+        "index.html",
+        "<!doctype html><html><head><title>t</title><link rel=\"icon\" href=\"/src/icon.svg\"><link rel=\"stylesheet\" href=\"./src/page.css\"></head><body><img src=\"/logo.png\"><img src=\"./src/pic.png\" srcset=\"./src/pic.png 1x, https://x.test/y.png 2x\"><script type=\"module\" src=\"/src/index.ts\"></script></body></html>",
+    );
+    write(dir, "public/logo.png", "logo");
+    write(dir, "public/.env", "SECRET=1");
+    write(
+        dir,
+        "src/icon.svg",
+        "<svg xmlns=\"http://www.w3.org/2000/svg\"/>",
+    );
+    write(dir, "src/pic.png", "pic");
+    write(dir, "src/page.css", "body { background: url('./bg.png') }");
+    write(dir, "src/bg.png", "bg");
+    write(dir, "src/photo.png", &big);
+    write(dir, "src/notes.txt", "line \"one\"\n");
+    write(dir, "src/mod.wasm", "\0asm");
+    write(dir, "src/tiny.gif", "GIF");
+    write(
+        dir,
+        "src/ui/ui.css",
+        "@import '../theme/theme.css';\nh1 { color: red; background: url(/logo.png) }",
+    );
+    write(
+        dir,
+        "src/theme/theme.css",
+        "@font-face { font-family: F; src: url(./f.woff2?v=1) }",
+    );
+    write(dir, "src/theme/f.woff2", "font");
+    write(dir, "src/text.css", "a { color: blue }");
+    write(
+        dir,
+        "src/index.ts",
+        "import photo from '@/photo.png';\nimport notes from './notes.txt?raw';\nimport self from './text.css?raw';\nimport css from './text.css?inline';\nimport tinyUrl from './tiny.gif?url';\nimport tiny from './tiny.gif';\nimport load from './mod.wasm';\nimport './ui/ui.css';\nconsole.log('PHOTO', photo);\nconsole.log('NOTES', JSON.stringify(notes));\nconsole.log('RAW', self);\nconsole.log('INLINE', css);\nconsole.log('TINYURL', tinyUrl);\nconsole.log('TINY', tiny);\nconsole.log(typeof load);\n",
+    );
+    let out = build_and_run(dir, "entry");
+    let names = assets(dir);
+    let hashed = |stem: &str, ext: &str| {
+        names
+            .iter()
+            .find(|n| n.starts_with(&format!("{stem}.")) && n.ends_with(ext))
+            .unwrap_or_else(|| panic!("{stem}{ext} missing: {names:?}"))
+            .clone()
+    };
+    assert!(
+        out.contains(&format!("PHOTO /shop/assets/{}", hashed("photo", ".png"))),
+        "{out}"
+    );
+    assert!(out.contains(r#"NOTES "line \"one\"\n""#), "{out}");
+    assert!(out.contains("RAW a { color: blue }"), "{out}");
+    assert!(out.contains("INLINE a{color:"), "{out}");
+    assert!(
+        out.contains(&format!("TINYURL /shop/assets/{}", hashed("tiny", ".gif"))),
+        "{out}"
+    );
+    assert!(out.contains("TINY data:image/gif;base64,"), "{out}");
+
+    let js = built(dir, "js");
+    assert!(js.contains(&format!("/shop/assets/{}", hashed("mod", ".wasm"))));
+    let place = dir
+        .canonicalize()
+        .unwrap()
+        .to_string_lossy()
+        .replace('\\', "/");
+    let place = place.trim_start_matches("//?/");
+    assert!(
+        !js.contains(place),
+        "a path of this machine is in the output"
+    );
+
+    let css = built(dir, "css");
+    assert!(
+        css.contains(&format!("./assets/{}?v=1", hashed("f", ".woff2"))),
+        "{css}"
+    );
+    assert!(css.contains("/shop/logo.png"), "{css}");
+
+    let html = std::fs::read_to_string(dir.join(".pledge/index.html")).unwrap();
+    assert!(
+        html.contains(&format!("href=\"/shop/assets/{}\"", hashed("icon", ".svg"))),
+        "{html}"
+    );
+    assert!(html.contains("src=\"/shop/logo.png\""), "{html}");
+    let pic = hashed("pic", ".png");
+    assert!(
+        html.contains(&format!(
+            "src=\"/shop/assets/{pic}\" srcset=\"/shop/assets/{pic} 1x, https://x.test/y.png 2x\""
+        )),
+        "{html}"
+    );
+    let page = hashed("page", ".css");
+    assert!(
+        html.contains(&format!("href=\"/shop/assets/{page}\"")),
+        "{html}"
+    );
+    let page = std::fs::read_to_string(dir.join(".pledge/assets").join(page)).unwrap();
+    assert!(
+        page.contains(&format!("url(./{})", hashed("bg", ".png")))
+            || page.contains(&hashed("bg", ".png")),
+        "{page}"
+    );
+
+    assert_eq!(
+        std::fs::read_to_string(dir.join(".pledge/logo.png")).unwrap(),
+        "logo"
+    );
+    assert!(!dir.join(".pledge/.env").exists());
+}
+
+/// `import.meta.glob` in a production build: the files are bundled and load.
+#[test]
+fn import_meta_glob_loads_the_files_in_a_build() {
+    if !node_available() {
+        skip_e2e!("node not installed; skipping");
+        return;
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    write(dir, "pledge.json", r#"{"entry":["src/index.ts"]}"#);
+    write(
+        dir,
+        "src/pages/a.ts",
+        "export default 'page a'; export const title = 'A';",
+    );
+    write(
+        dir,
+        "src/pages/b.ts",
+        "export default 'page b'; export const title = 'B';",
+    );
+    write(dir, "src/pages/b.test.ts", "throw new Error('not wanted');");
+    write(
+        dir,
+        "src/index.ts",
+        "const lazy = import.meta.glob(['./pages/*.ts', '!./pages/*.test.ts']);\nconst titles = import.meta.glob('./pages/?.ts', { eager: true, import: 'title' });\nconst text = import.meta.glob('./pages/a.ts', { eager: true, query: '?raw', import: 'default' });\nconsole.log('TITLES', JSON.stringify(titles));\nconsole.log('TEXT', String(text['./pages/a.ts']).length);\nfor (const [k, load] of Object.entries(lazy)) load().then((m: any) => console.log('PAGE', k, m.default));\n",
+    );
+    let out = build_and_run(dir, "entry");
+    assert!(
+        out.contains(r#"TITLES {"./pages/a.ts":"A","./pages/b.ts":"B"}"#),
+        "{out}"
+    );
+    assert!(out.contains("TEXT 50"), "{out}");
+    assert!(out.contains("PAGE ./pages/a.ts page a"), "{out}");
+    assert!(out.contains("PAGE ./pages/b.ts page b"), "{out}");
+    assert!(!built(dir, "js").contains("not wanted"));
+}
+
+/// A module imported both statically and with `import()` by the same file is
+/// loaded with it; it used to end up in a chunk nothing had loaded yet.
+#[test]
+fn a_module_imported_statically_and_dynamically_runs() {
+    if !node_available() {
+        skip_e2e!("node not installed; skipping");
+        return;
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    scaffold(dir);
+    write(dir, "src/a.ts", "export const a = 'both ways';");
+    write(
+        dir,
+        "src/index.ts",
+        "import { a } from './a';\nconsole.log('STATIC', a);\nimport('./a').then((m) => console.log('DYNAMIC', m.a));\n",
+    );
+    let out = build_and_run(dir, "entry");
+    assert!(out.contains("STATIC both ways"), "{out}");
+    assert!(out.contains("DYNAMIC both ways"), "{out}");
+}

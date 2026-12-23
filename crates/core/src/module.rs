@@ -74,6 +74,16 @@ impl ModuleKind {
     /// `.worker.ts` arms can never match there), this recognises
     /// `*.worker.js` / `*.worker.ts` files as [`ModuleKind::Worker`].
     pub fn from_path(path: &std::path::Path) -> Self {
+        // `x.svg?raw`, `x.css?url`: a value about the file, whatever it is.
+        // `x.css?inline` is still compiled as CSS.
+        if let Some((file, query)) = split_query(path) {
+            let kind = Self::from_path(&file);
+            return if query == "inline" && matches!(kind, Self::Css | Self::Sass) {
+                kind
+            } else {
+                Self::Asset
+            };
+        }
         let name = path
             .file_name()
             .and_then(|n| n.to_str())
@@ -96,6 +106,24 @@ impl ModuleKind {
 
     pub fn is_jsx(&self) -> bool {
         matches!(self, Self::Jsx | Self::Tsx)
+    }
+}
+
+/// The file and the query of a module path such as `logo.svg?raw`. Only the
+/// queries that ask for a value about a file count, so a file whose own name
+/// has a `?` stays a file.
+pub fn split_query(path: &std::path::Path) -> Option<(std::path::PathBuf, String)> {
+    let name = path.file_name()?.to_str()?;
+    let (file, query) = name.rsplit_once('?')?;
+    let known = matches!(query, "raw" | "url" | "inline" | "no-inline" | "sprite");
+    (known && !file.is_empty()).then(|| (path.with_file_name(file), query.to_string()))
+}
+
+/// The file on disk behind a module path: the path without such a query.
+pub fn file_of(path: &std::path::Path) -> std::borrow::Cow<'_, std::path::Path> {
+    match split_query(path) {
+        Some((file, _)) => std::borrow::Cow::Owned(file),
+        None => std::borrow::Cow::Borrowed(path),
     }
 }
 
@@ -146,6 +174,17 @@ mod tests {
         );
         // The old extension-only lookup can never see a compound extension.
         assert_eq!(ModuleKind::from_extension(".ts"), ModuleKind::TypeScript);
+    }
+
+    #[test]
+    fn a_query_asks_for_a_value_about_the_file() {
+        use std::path::Path;
+        let kind = |p: &str| ModuleKind::from_path(Path::new(p));
+        assert_eq!(kind("a/x.ts?raw"), ModuleKind::Asset);
+        assert_eq!(kind("a/x.css?url"), ModuleKind::Asset);
+        assert_eq!(kind("a/x.css?inline"), ModuleKind::Css);
+        assert_eq!(&*file_of(Path::new("a/x.ts?raw")), Path::new("a/x.ts"));
+        assert_eq!(&*file_of(Path::new("a/x?y.ts")), Path::new("a/x?y.ts"));
     }
 
     #[test]

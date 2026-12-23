@@ -112,18 +112,35 @@ fn targets_browser(target: &TargetConfig) -> bool {
     }
 }
 
-/// Transform JavaScript/TypeScript/JSX using Oxc
-/// The files a template-string `import()` in `source` expands to (goal
-/// 161), as importer-relative specifiers, for dependency discovery. Empty
-/// when there are none or the template is refused (the transform reports
-/// that error).
+/// Whether `source` may hold an `import()` put together at run time.
+fn has_computed_import(source: &str) -> bool {
+    (source.contains("import(") || source.contains("import ("))
+        && (source.contains('`') || source.contains('+'))
+}
+
+/// The files a template-string `import()` (goal 161) or `import.meta.glob`
+/// in `source` expands to, as importer-relative specifiers, for dependency
+/// discovery. Empty when there are none or the call is refused (the
+/// transform reports that error).
 pub fn template_import_specifiers(
     source: &str,
     file_path: &str,
     config: &PledgeConfig,
 ) -> Vec<String> {
-    if !source.contains("import(`") && !source.contains("import (`") {
-        return Vec::new();
+    let mut specifiers = Vec::new();
+    if super::glob::is_used(source)
+        && let Ok(Some(code)) = pre_pass(source, file_path, |program, src| {
+            super::glob::apply(program, src, file_path, config)
+        })
+    {
+        specifiers.extend(crate::import_scan::dependencies(
+            &code,
+            Path::new(file_path),
+            ModuleKind::from_path(Path::new(file_path)),
+        ));
+    }
+    if !has_computed_import(source) {
+        return specifiers;
     }
     let rewritten = pre_pass(source, file_path, |program, src| {
         super::dynamic_import_vars::apply(
@@ -134,10 +151,10 @@ pub fn template_import_specifiers(
             &config.build.dynamic_import_globs,
         )
     });
-    match rewritten {
-        Ok(Some(code)) => detect_dynamic_imports(&code),
-        _ => Vec::new(),
+    if let Ok(Some(code)) = rewritten {
+        specifiers.extend(detect_dynamic_imports(&code));
     }
+    specifiers
 }
 
 /// Inputs a module's transform reads besides its own source: the CSS of
@@ -161,7 +178,17 @@ pub fn derived_inputs(source: &str, file_path: &str, config: &PledgeConfig) -> V
         }
         return out;
     }
-    if !source.contains("with") && !source.contains("import(`") && !source.contains("import (`") {
+    if super::glob::is_used(source)
+        && let Ok(Some(code)) = pre_pass(source, file_path, |program, src| {
+            super::glob::apply(program, src, file_path, config)
+        })
+    {
+        // A file added to the folder changes the map.
+        let mut out = derived_inputs(&code, file_path, config);
+        out.extend_from_slice(code.as_bytes());
+        return out;
+    }
+    if !source.contains("with") && !has_computed_import(source) {
         return Vec::new();
     }
     let attrs = pre_pass(source, file_path, |program, src| {
@@ -223,7 +250,7 @@ pub(super) fn transform_js(
     })?;
     let source = rewritten.as_deref().unwrap_or(source);
     let rewritten = pre_pass(source, file_path, |program, src| {
-        if src.contains("import(`") || src.contains("import (`") {
+        if has_computed_import(src) {
             super::dynamic_import_vars::apply(
                 program,
                 src,
@@ -231,6 +258,14 @@ pub(super) fn transform_js(
                 &config.root,
                 &config.build.dynamic_import_globs,
             )
+        } else {
+            Ok(None)
+        }
+    })?;
+    let source = rewritten.as_deref().unwrap_or(source);
+    let rewritten = pre_pass(source, file_path, |program, src| {
+        if super::glob::is_used(src) {
+            super::glob::apply(program, src, file_path, config)
         } else {
             Ok(None)
         }
@@ -461,8 +496,6 @@ pub(super) fn transform_js(
     if config.build.env_inline {
         code = env::inline_process_env(&code, is_production, &config.env_prefix);
     }
-
-    code = env::expand_import_meta_glob(&code, file_path, config);
 
     if !config.define.is_empty() {
         code = env::apply_define(&code, &config.define);
