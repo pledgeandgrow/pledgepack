@@ -3,11 +3,11 @@
 //! Edits a source file on disk and expects the server to push an `update`
 //! message for that module over `/__pledge_hmr`.
 
+mod support;
+
 use futures_util::StreamExt;
-use pledgepack_core::BuildEngine;
 use pledgepack_core::config::{BuildMode, Framework, PledgeConfig};
 use std::path::Path;
-use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio_tungstenite::tungstenite::Message;
 
@@ -19,18 +19,12 @@ fn ensure_crypto_provider() {
     });
 }
 
-fn find_free_port() -> u16 {
-    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    listener.local_addr().unwrap().port()
-}
-
-fn config(root: &Path, port: u16, host: &str) -> PledgeConfig {
+fn config(root: &Path, host: &str) -> PledgeConfig {
     PledgeConfig {
         root: root.to_path_buf(),
         framework: Framework::Pledge,
         mode: BuildMode::Development,
         dev_server: pledgepack_core::config::DevServerConfig {
-            port,
             host: host.to_string(),
             hmr: true,
             ..Default::default()
@@ -45,24 +39,8 @@ fn config(root: &Path, port: u16, host: &str) -> PledgeConfig {
 
 async fn start_server(root: &Path, host: &str) -> (u16, tokio::task::JoinHandle<()>) {
     ensure_crypto_provider();
-    let port = find_free_port();
-    let cfg = config(root, port, host);
-    let engine = BuildEngine::new(Arc::new(cfg.clone()));
-    let handle = tokio::spawn(async move {
-        let _ = pledgepack_dev_server::serve(engine, &cfg).await;
-    });
-    // Wait until the port accepts connections.
-    let deadline = Instant::now() + Duration::from_secs(20);
-    while Instant::now() < deadline {
-        if tokio::net::TcpStream::connect(("127.0.0.1", port))
-            .await
-            .is_ok()
-        {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(100)).await;
-    }
-    (port, handle)
+    let cfg = config(root, host);
+    support::serve(cfg).await
 }
 
 /// Read WS messages until one parses as JSON with `type == wanted`.

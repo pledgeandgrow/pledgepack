@@ -5,11 +5,13 @@
 
 use std::net::TcpStream;
 use std::path::Path;
-use std::process::{Child, Command, Stdio};
+use std::process::{Child, Command};
 use std::time::{Duration, Instant};
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::stream::MaybeTlsStream;
 use tokio_tungstenite::tungstenite::{Message, WebSocket};
+
+include!("support/dev.rs");
 
 fn write(dir: &Path, rel: &str, body: &str) {
     let p = dir.join(rel);
@@ -23,14 +25,6 @@ impl Drop for Dev {
         let _ = self.0.kill();
         let _ = self.0.wait();
     }
-}
-
-fn free_port() -> u16 {
-    std::net::TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port()
 }
 
 type Ws = WebSocket<MaybeTlsStream<TcpStream>>;
@@ -104,30 +98,20 @@ fn live_diagnostics_report_and_clear_a_real_violation() {
     let clean = "export const total = 1;";
     write(dir, "lib/report.ts", clean);
 
-    let port = free_port();
-    let child = Command::new(env!("CARGO_BIN_EXE_pledge"))
-        .current_dir(dir)
-        .args([
-            "--policy",
-            ".pledge/build-policy.json",
-            "dev",
-            "--port",
-            &port.to_string(),
-            "--host",
-            "127.0.0.1",
-        ])
-        .env("NO_COLOR", "1")
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .expect("spawn pledge dev");
+    let (child, port) = spawn_server(
+        Command::new(env!("CARGO_BIN_EXE_pledge"))
+            .current_dir(dir)
+            .args([
+                "--policy",
+                ".pledge/build-policy.json",
+                "dev",
+                "--port",
+                "0",
+                "--host",
+                "127.0.0.1",
+            ]),
+    );
     let _dev = Dev(child);
-    let deadline = Instant::now() + Duration::from_secs(60);
-    while TcpStream::connect(("127.0.0.1", port)).is_err() {
-        assert!(Instant::now() < deadline, "pledge dev did not start");
-        std::thread::sleep(Duration::from_millis(100));
-    }
     let mut req = format!("ws://127.0.0.1:{port}/__pledge_hmr")
         .into_client_request()
         .unwrap();

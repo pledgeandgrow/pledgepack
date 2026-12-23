@@ -2,8 +2,9 @@
 //! `pledge:*` HMR messages, Fast Refresh registration, live diagnostics and
 //! schema header 3. Real server, real watcher, real WebSocket client.
 
+mod support;
+
 use futures_util::StreamExt;
-use pledgepack_core::BuildEngine;
 use pledgepack_core::config::{BuildMode, DevContract, Framework, PledgeConfig};
 use std::path::Path;
 use std::sync::{Arc, Mutex};
@@ -18,11 +19,6 @@ fn ensure_crypto_provider() {
     PROVIDER.get_or_init(|| {
         let _ = rustls::crypto::ring::default_provider().install_default();
     });
-}
-
-fn find_free_port() -> u16 {
-    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    listener.local_addr().unwrap().port()
 }
 
 /// Diagnostics follow the content of `lib/util.ts`: a `BAD` marker there is
@@ -67,14 +63,12 @@ fn project(root: &Path) {
 
 async fn start(root: &Path) -> (u16, tokio::task::JoinHandle<()>) {
     ensure_crypto_provider();
-    let port = find_free_port();
     let r = root.to_path_buf();
     let cfg = PledgeConfig {
         root: root.to_path_buf(),
         framework: Framework::Pledge,
         mode: BuildMode::Development,
         dev_server: pledgepack_core::config::DevServerConfig {
-            port,
             host: "127.0.0.1".to_string(),
             hmr: true,
             contract: Some(DevContract {
@@ -92,21 +86,7 @@ async fn start(root: &Path) -> (u16, tokio::task::JoinHandle<()>) {
         },
         ..Default::default()
     };
-    let engine = BuildEngine::new(Arc::new(cfg.clone()));
-    let handle = tokio::spawn(async move {
-        let _ = pledgepack_dev_server::serve(engine, &cfg).await;
-    });
-    let deadline = Instant::now() + Duration::from_secs(20);
-    while Instant::now() < deadline {
-        if tokio::net::TcpStream::connect(("127.0.0.1", port))
-            .await
-            .is_ok()
-        {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(100)).await;
-    }
-    (port, handle)
+    support::serve(cfg).await
 }
 
 /// Raw HTTP/1.1 GET with an explicit `Host` header; returns (status, head

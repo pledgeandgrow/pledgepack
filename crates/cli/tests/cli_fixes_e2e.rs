@@ -7,6 +7,8 @@ use std::path::Path;
 use std::process::{Command, Output, Stdio};
 use std::time::{Duration, Instant};
 
+include!("support/dev.rs");
+
 fn write(root: &Path, rel: &str, body: &str) {
     let p = root.join(rel);
     std::fs::create_dir_all(p.parent().unwrap()).unwrap();
@@ -317,28 +319,11 @@ fn preview_spa_fallback_headers_and_asset_404s() {
     write(r, "dist/app.js", "console.log(1)");
     write(r, "dist/app.js.map", "{}");
     write(r, "dist/.env", "SECRET=1");
-    let port = std::net::TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port();
-    let mut child = Command::new(env!("CARGO_BIN_EXE_pledge"))
-        .current_dir(r)
-        .args(["preview", "--out-dir", "dist", "--port", &port.to_string()])
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .unwrap();
-    let deadline = Instant::now() + Duration::from_secs(30);
-    while std::net::TcpStream::connect(("127.0.0.1", port)).is_err() {
-        if Instant::now() >= deadline {
-            let _ = child.kill();
-            let _ = child.wait();
-            panic!("preview did not start");
-        }
-        std::thread::sleep(Duration::from_millis(100));
-    }
+    let (mut child, port) = spawn_server(
+        Command::new(env!("CARGO_BIN_EXE_pledge"))
+            .current_dir(r)
+            .args(["preview", "--out-dir", "dist", "--port", "0"]),
+    );
     let route = http_get(port, "/about", "gzip");
     let missing = http_get(port, "/missing.js", "gzip");
     let map = http_get(port, "/app.js.map", "gzip").to_lowercase();
@@ -1056,21 +1041,12 @@ fn dev_get(port: u16, path: &str) -> (u16, String) {
 
 /// Run `pledge dev` in `root` until the returned guard drops.
 fn start_dev(root: &Path) -> (u16, impl Drop) {
-    let port = std::net::TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port();
-    let child = Command::new(env!("CARGO_BIN_EXE_pledge"))
-        .arg("--root")
-        .arg(root)
-        .args(["dev", "--port", &port.to_string(), "--host", "127.0.0.1"])
-        .env("NO_COLOR", "1")
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .expect("spawn pledge dev");
+    let (child, port) = spawn_server(
+        Command::new(env!("CARGO_BIN_EXE_pledge"))
+            .arg("--root")
+            .arg(root)
+            .args(["dev", "--port", "0", "--host", "127.0.0.1"]),
+    );
     struct Kill(std::process::Child);
     impl Drop for Kill {
         fn drop(&mut self) {
@@ -1079,11 +1055,6 @@ fn start_dev(root: &Path) -> (u16, impl Drop) {
         }
     }
     let guard = Kill(child);
-    let deadline = Instant::now() + Duration::from_secs(60);
-    while std::net::TcpStream::connect(("127.0.0.1", port)).is_err() {
-        assert!(Instant::now() < deadline, "pledge dev did not start");
-        std::thread::sleep(Duration::from_millis(100));
-    }
     (port, guard)
 }
 

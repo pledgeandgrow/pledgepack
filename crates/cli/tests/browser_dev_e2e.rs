@@ -13,8 +13,9 @@ mod skip;
 
 use serde_json::Value;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
-use std::time::{Duration, Instant};
+use std::process::{Child, Command};
+
+include!("support/dev.rs");
 
 fn write(root: &Path, rel: &str, body: &str) {
     let p = root.join(rel);
@@ -117,39 +118,19 @@ impl Drop for Dev {
     }
 }
 
-fn free_port() -> u16 {
-    std::net::TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port()
-}
-
 fn start_dev(dir: &Path) -> (Dev, u16) {
     start_dev_with(dir, &["--policy", ".pledge/build-policy.json"])
 }
 
 fn start_dev_with(dir: &Path, global: &[&str]) -> (Dev, u16) {
-    let port = free_port();
-    let child = Command::new(env!("CARGO_BIN_EXE_pledge"))
-        .current_dir(dir)
-        .args(global)
-        .args(["dev", "--port", &port.to_string(), "--host", "127.0.0.1"])
-        .env("NO_COLOR", "1")
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .expect("spawn pledge dev");
+    let (child, port) = spawn_server(
+        Command::new(env!("CARGO_BIN_EXE_pledge"))
+            .current_dir(dir)
+            .args(global)
+            .args(["dev", "--port", "0", "--host", "127.0.0.1"]),
+    );
     let dev = Dev(child);
-    let deadline = Instant::now() + Duration::from_secs(60);
-    while Instant::now() < deadline {
-        if std::net::TcpStream::connect(("127.0.0.1", port)).is_ok() {
-            return (dev, port);
-        }
-        std::thread::sleep(Duration::from_millis(100));
-    }
-    panic!("pledge dev did not start");
+    (dev, port)
 }
 
 fn browser(args: &[&str], env: &[(&str, &Path)]) -> Option<Value> {

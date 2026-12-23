@@ -10,6 +10,8 @@
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
+include!("support/dev.rs");
+
 fn write(root: &Path, rel: &str, body: &str) {
     let p = root.join(rel);
     std::fs::create_dir_all(p.parent().unwrap()).unwrap();
@@ -269,21 +271,12 @@ fn js_plugin_hooks_run_per_module_in_pledge_dev() {
     // resolveId + load serve the virtual module, the pre transform runs on
     // the source and the post transform on the compiled module.
     let tmp = two_plugin_project();
-    let port = std::net::TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port();
-    let mut child = Command::new(env!("CARGO_BIN_EXE_pledge"))
-        .arg("--root")
-        .arg(tmp.path())
-        .args(["dev", "--port", &port.to_string(), "--host", "127.0.0.1"])
-        .env("NO_COLOR", "1")
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .spawn()
-        .expect("spawn pledge dev");
+    let (mut child, port) = spawn_server(
+        Command::new(env!("CARGO_BIN_EXE_pledge"))
+            .arg("--root")
+            .arg(tmp.path())
+            .args(["dev", "--port", "0", "--host", "127.0.0.1"]),
+    );
     struct Kill<'a>(&'a mut std::process::Child);
     impl Drop for Kill<'_> {
         fn drop(&mut self) {
@@ -293,13 +286,6 @@ fn js_plugin_hooks_run_per_module_in_pledge_dev() {
     }
     let _guard = Kill(&mut child);
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
-    while std::net::TcpStream::connect(("127.0.0.1", port)).is_err() {
-        assert!(
-            std::time::Instant::now() < deadline,
-            "pledge dev did not start"
-        );
-        std::thread::sleep(std::time::Duration::from_millis(100));
-    }
 
     // The port accepts before the first request is always answered (seen
     // once on a macOS runner): retry while there is no response at all.

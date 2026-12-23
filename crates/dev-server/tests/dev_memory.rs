@@ -7,10 +7,10 @@
 //! after the first 100 edits (caches warm) and after all 1,000: it may not
 //! grow by more than `PLEDGE_DEV_MEMORY_GROWTH_MB` (default 48 MB).
 
+mod support;
+
 use futures_util::StreamExt;
-use pledgepack_core::BuildEngine;
 use pledgepack_core::config::{BuildMode, Framework, PledgeConfig};
-use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio_tungstenite::tungstenite::Message;
 
@@ -65,17 +65,11 @@ async fn dev_memory_stays_flat_over_1000_edits() {
     std::fs::write(src.join("index.ts"), &index).unwrap();
     let edited = src.join("m1.ts");
 
-    let port = std::net::TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port();
     let cfg = PledgeConfig {
         root: tmp.path().to_path_buf(),
         framework: Framework::Pledge,
         mode: BuildMode::Development,
         dev_server: pledgepack_core::config::DevServerConfig {
-            port,
             host: "127.0.0.1".into(),
             hmr: true,
             ..Default::default()
@@ -86,10 +80,7 @@ async fn dev_memory_stays_flat_over_1000_edits() {
         },
         ..Default::default()
     };
-    let engine = BuildEngine::new(Arc::new(cfg.clone()));
-    let server = tokio::spawn(async move {
-        let _ = pledgepack_dev_server::serve(engine, &cfg).await;
-    });
+    let (port, server) = support::serve(cfg).await;
     let client = reqwest::Client::new();
     let base = format!("http://127.0.0.1:{port}");
     let deadline = Instant::now() + Duration::from_secs(30);

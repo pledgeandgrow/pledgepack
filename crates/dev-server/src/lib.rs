@@ -1182,6 +1182,17 @@ fn apply_origin_guard(app: Router, config: &PledgeConfig) -> Router {
 /// The `engine` is used for on-demand module transforms. This function
 /// only returns when the server shuts down or fails to bind.
 pub async fn serve(engine: BuildEngine, config: &PledgeConfig) -> Result<()> {
+    serve_and_tell(engine, config, |_| {}).await
+}
+
+/// [`serve`], calling `listening` with the addresses it is bound to: with
+/// port 0 the system chooses one. For tests.
+#[doc(hidden)]
+pub async fn serve_and_tell(
+    engine: BuildEngine,
+    config: &PledgeConfig,
+    listening: impl FnOnce(&[std::net::SocketAddr]),
+) -> Result<()> {
     ensure_crypto_provider();
     let start = std::time::Instant::now();
     let port = config.dev_server.port;
@@ -1398,6 +1409,7 @@ pub async fn serve(engine: BuildEngine, config: &PledgeConfig) -> Result<()> {
         .iter()
         .filter_map(|l| l.local_addr().ok())
         .collect();
+    listening(&bound);
     let scheme = if config.https.is_some() {
         "https"
     } else {

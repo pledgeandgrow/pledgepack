@@ -1,10 +1,9 @@
 //! Serving policy e2e: JSON/manifest handling against a real dev server.
 
-use pledgepack_core::BuildEngine;
+mod support;
+
 use pledgepack_core::config::{BuildMode, Framework, PledgeConfig};
 use std::path::Path;
-use std::sync::Arc;
-use std::time::{Duration, Instant};
 
 fn ensure_crypto_provider() {
     use std::sync::OnceLock;
@@ -14,20 +13,13 @@ fn ensure_crypto_provider() {
     });
 }
 
-fn find_free_port() -> u16 {
-    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    listener.local_addr().unwrap().port()
-}
-
 async fn start(root: &Path) -> (u16, tokio::task::JoinHandle<()>) {
     ensure_crypto_provider();
-    let port = find_free_port();
     let cfg = PledgeConfig {
         root: root.to_path_buf(),
         framework: Framework::Pledge,
         mode: BuildMode::Development,
         dev_server: pledgepack_core::config::DevServerConfig {
-            port,
             host: "127.0.0.1".to_string(),
             hmr: false,
             ..Default::default()
@@ -38,21 +30,7 @@ async fn start(root: &Path) -> (u16, tokio::task::JoinHandle<()>) {
         },
         ..Default::default()
     };
-    let engine = BuildEngine::new(Arc::new(cfg.clone()));
-    let handle = tokio::spawn(async move {
-        let _ = pledgepack_dev_server::serve(engine, &cfg).await;
-    });
-    let deadline = Instant::now() + Duration::from_secs(20);
-    while Instant::now() < deadline {
-        if tokio::net::TcpStream::connect(("127.0.0.1", port))
-            .await
-            .is_ok()
-        {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(100)).await;
-    }
-    (port, handle)
+    support::serve(cfg).await
 }
 
 fn ctype(r: &reqwest::Response) -> String {

@@ -16,7 +16,8 @@
 //! they assert a looser `PLEDGE_DEV_COLD_START_MS` limit (default
 //! 10,000 ms) and print the measurement.
 
-use pledgepack_core::BuildEngine;
+mod support;
+
 use pledgepack_core::config::{BuildMode, Framework, PledgeConfig};
 use std::path::Path;
 use std::sync::Arc;
@@ -63,17 +64,11 @@ async fn dev_cold_start_for_1000_modules_is_under_the_threshold() {
     let _ = rustls::crypto::ring::default_provider().install_default();
     let tmp = tempfile::tempdir().unwrap();
     write_project(tmp.path());
-    let port = std::net::TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port();
     let cfg = PledgeConfig {
         root: tmp.path().to_path_buf(),
         framework: Framework::Pledge,
         mode: BuildMode::Development,
         dev_server: pledgepack_core::config::DevServerConfig {
-            port,
             host: "127.0.0.1".into(),
             hmr: true,
             ..Default::default()
@@ -86,10 +81,7 @@ async fn dev_cold_start_for_1000_modules_is_under_the_threshold() {
     };
 
     let started = Instant::now();
-    let engine = BuildEngine::new(Arc::new(cfg.clone()));
-    let server = tokio::spawn(async move {
-        let _ = pledgepack_dev_server::serve(engine, &cfg).await;
-    });
+    let (port, server) = support::serve(cfg).await;
     let client = reqwest::Client::new();
     let base = format!("http://127.0.0.1:{port}");
     // Wait until the port listens. Each probe gives up after 20 ms: on

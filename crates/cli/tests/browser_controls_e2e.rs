@@ -13,6 +13,8 @@ use std::path::Path;
 use std::process::{Command, Output, Stdio};
 use std::time::{Duration, Instant};
 
+include!("support/dev.rs");
+
 fn write(root: &Path, rel: &str, body: &str) {
     let p = root.join(rel);
     std::fs::create_dir_all(p.parent().unwrap()).unwrap();
@@ -415,36 +417,19 @@ fn dev_token_gate_denies_the_browser_without_the_token() {
 <script type="module" src="/src/index.ts"></script></body></html>"#,
     );
     write(dir, "src/index.ts", "(window as any).__ok = 1;\n");
-    let port = std::net::TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port();
     let token = "gate-token-5f1c2e9a";
-    let mut child = Command::new(env!("CARGO_BIN_EXE_pledge"))
-        .current_dir(dir)
-        .args(["dev", "--port", &port.to_string(), "--host", "127.0.0.1"])
-        .env("PLEDGEPACK_DEV_TOKEN", token)
-        .env("NO_COLOR", "1")
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .expect("spawn pledge dev");
+    let (child, port) = spawn_server(
+        Command::new(env!("CARGO_BIN_EXE_pledge"))
+            .current_dir(dir)
+            .args(["dev", "--port", "0", "--host", "127.0.0.1"])
+            .env("PLEDGEPACK_DEV_TOKEN", token),
+    );
     struct Kill(std::process::Child);
     impl Drop for Kill {
         fn drop(&mut self) {
             let _ = self.0.kill();
             let _ = self.0.wait();
         }
-    }
-    let deadline = Instant::now() + Duration::from_secs(60);
-    while std::net::TcpStream::connect(("127.0.0.1", port)).is_err() {
-        if let Ok(Some(status)) = child.try_wait() {
-            panic!("pledge dev exited: {status}");
-        }
-        assert!(Instant::now() < deadline, "pledge dev did not start");
-        std::thread::sleep(Duration::from_millis(100));
     }
     let _dev = Kill(child);
     let steps = dir.join("steps.mjs");

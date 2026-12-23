@@ -1,3 +1,5 @@
+mod support;
+
 use pledgepack_core::BuildEngine;
 use pledgepack_core::config::{BuildMode, Framework, PledgeConfig};
 use pledgepack_core::module::ModuleKind;
@@ -15,20 +17,13 @@ fn ensure_crypto_provider() {
     });
 }
 
-/// Helper: find an available port for testing
-fn find_free_port() -> u16 {
-    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    listener.local_addr().unwrap().port()
-}
-
 /// Helper: create a minimal PledgeConfig for testing
-fn make_test_config(root: &std::path::Path, port: u16) -> PledgeConfig {
+fn make_test_config(root: &std::path::Path) -> PledgeConfig {
     PledgeConfig {
         root: root.to_path_buf(),
         framework: Framework::Pledge,
         mode: BuildMode::Development,
         dev_server: pledgepack_core::config::DevServerConfig {
-            port,
             host: "127.0.0.1".to_string(),
             hmr: false,
             ..Default::default()
@@ -231,16 +226,13 @@ async fn test_goal3_router_endpoint_with_app_dir() {
     )
     .unwrap();
 
-    let port = find_free_port();
-    let mut config = make_test_config(tmp.path(), port);
+    let mut config = make_test_config(tmp.path());
     config.app_dir = Some("app".to_string());
 
-    let engine = BuildEngine::new(Arc::new(config.clone()));
     let config_clone = config.clone();
 
     // Start dev server in background
-    let server_handle =
-        tokio::spawn(async move { pledgepack_dev_server::serve(engine, &config_clone).await });
+    let (port, server_handle) = support::serve(config_clone).await;
 
     // Give server time to start
     tokio::time::sleep(std::time::Duration::from_millis(300)).await;
@@ -286,14 +278,11 @@ async fn test_goal3_router_endpoint_with_app_dir() {
 #[tokio::test]
 async fn test_goal3_router_endpoint_without_app_dir() {
     let tmp = TempDir::new().unwrap();
-    let port = find_free_port();
-    let config = make_test_config(tmp.path(), port);
+    let config = make_test_config(tmp.path());
 
-    let engine = BuildEngine::new(Arc::new(config.clone()));
     let config_clone = config.clone();
 
-    let server_handle =
-        tokio::spawn(async move { pledgepack_dev_server::serve(engine, &config_clone).await });
+    let (port, server_handle) = support::serve(config_clone).await;
 
     tokio::time::sleep(std::time::Duration::from_millis(300)).await;
 
@@ -341,15 +330,12 @@ export default function App() {
     )
     .unwrap();
 
-    let port = find_free_port();
-    let config = make_test_config(tmp.path(), port);
+    let config = make_test_config(tmp.path());
 
-    let engine = BuildEngine::new(Arc::new(config.clone()));
     let config_clone = config.clone();
 
     // Start dev server
-    let server_handle =
-        tokio::spawn(async move { pledgepack_dev_server::serve(engine, &config_clone).await });
+    let (port, server_handle) = support::serve(config_clone).await;
 
     // Give server time to start
     tokio::time::sleep(std::time::Duration::from_millis(300)).await;
@@ -434,15 +420,12 @@ async fn test_goal61_dev_server_serves_index_html() {
     )
     .unwrap();
 
-    let port = find_free_port();
-    let mut config = make_test_config(tmp.path(), port);
+    let mut config = make_test_config(tmp.path());
     config.app_dir = Some("app".to_string());
 
-    let engine = BuildEngine::new(Arc::new(config.clone()));
     let config_clone = config.clone();
 
-    let server_handle =
-        tokio::spawn(async move { pledgepack_dev_server::serve(engine, &config_clone).await });
+    let (port, server_handle) = support::serve(config_clone).await;
 
     tokio::time::sleep(std::time::Duration::from_millis(300)).await;
 
@@ -626,8 +609,7 @@ export const config = {
     )
     .unwrap();
 
-    let port = find_free_port();
-    let config = make_test_config(tmp.path(), port);
+    let config = make_test_config(tmp.path());
 
     // Transform the middleware module
     let mw_source = fs::read_to_string(tmp.path().join("middleware.ts")).unwrap();
@@ -759,8 +741,7 @@ async fn test_goal68_layout_composition() {
     .unwrap();
 
     // Transform the layouts and page
-    let port = find_free_port();
-    let config = make_test_config(tmp.path(), port);
+    let config = make_test_config(tmp.path());
 
     // Root layout should be transformed correctly
     let root_src = fs::read_to_string(app_dir.join("layout.tsx")).unwrap();
@@ -846,8 +827,7 @@ export default function GlobalError({ error, reset }: { error: Error; reset: () 
     )
     .unwrap();
 
-    let port = find_free_port();
-    let config = make_test_config(tmp.path(), port);
+    let config = make_test_config(tmp.path());
 
     // Error boundary should be transformed with export preserved
     let error_src = fs::read_to_string(app_dir.join("error.tsx")).unwrap();
@@ -898,8 +878,7 @@ async fn test_goal70_debug_mode_source_maps() {
     .unwrap();
 
     // In dev mode, source_maps should be enabled by default
-    let port = find_free_port();
-    let mut config = make_test_config(tmp.path(), port);
+    let mut config = make_test_config(tmp.path());
     config.source_maps = true; // --debug implies source maps in dev mode
 
     let source = fs::read_to_string(src_dir.join("index.tsx")).unwrap();
@@ -934,21 +913,16 @@ async fn test_goal71_dev_server_startup_time() {
     )
     .unwrap();
 
-    let port = find_free_port();
-    let mut config = make_test_config(tmp.path(), port);
+    let mut config = make_test_config(tmp.path());
     config.app_dir = Some("app".to_string());
 
-    let engine = BuildEngine::new(Arc::new(config.clone()));
     let config_clone = config.clone();
 
     // Measure startup time
     let start = std::time::Instant::now();
 
-    let server_handle =
-        tokio::spawn(async move { pledgepack_dev_server::serve(engine, &config_clone).await });
-
-    // Give server time to start
-    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    // Returns once the server listens.
+    let (port, server_handle) = support::serve(config_clone).await;
 
     // Verify server is responding (first successful transform request)
     let url = format!("http://127.0.0.1:{}/app/page.tsx", port);
@@ -965,12 +939,11 @@ async fn test_goal71_dev_server_startup_time() {
     let response = response.unwrap();
     assert!(response.status().is_success());
 
-    // Startup + first transform should be under 500ms
-    // Note: includes 300ms sleep, so actual startup is elapsed - 300ms
+    // Startup + first transform
     let startup_ms = elapsed.as_millis();
     assert!(
         startup_ms < 1000,
-        "Dev server startup + first transform should be < 1000ms (including 300ms wait), got {}ms",
+        "Dev server startup + first transform should be < 1000ms, got {}ms",
         startup_ms
     );
 
@@ -1013,8 +986,7 @@ export default function Counter() {
     )
     .unwrap();
 
-    let port = find_free_port();
-    let config = make_test_config(tmp.path(), port);
+    let config = make_test_config(tmp.path());
 
     let source = fs::read_to_string(src_dir.join("page.tsx")).unwrap();
 
@@ -1129,15 +1101,12 @@ async fn test_goal74_dev_server_memory() {
     )
     .unwrap();
 
-    let port = find_free_port();
-    let mut config = make_test_config(tmp.path(), port);
+    let mut config = make_test_config(tmp.path());
     config.app_dir = Some("app".to_string());
 
-    let engine = BuildEngine::new(Arc::new(config.clone()));
     let config_clone = config.clone();
 
-    let server_handle =
-        tokio::spawn(async move { pledgepack_dev_server::serve(engine, &config_clone).await });
+    let (port, server_handle) = support::serve(config_clone).await;
 
     tokio::time::sleep(std::time::Duration::from_millis(300)).await;
 
@@ -1181,8 +1150,7 @@ async fn test_goal75_cache_hit_rate() {
     )
     .unwrap();
 
-    let port = find_free_port();
-    let config = make_test_config(tmp.path(), port);
+    let config = make_test_config(tmp.path());
 
     let source = fs::read_to_string(src_dir.join("index.tsx")).unwrap();
 
@@ -1210,19 +1178,16 @@ async fn test_goal75_cache_hit_rate() {
     );
 
     // Verify dev server module_cache provides cache hits
-    let port2 = find_free_port();
-    let mut config2 = make_test_config(tmp.path(), port2);
+    let mut config2 = make_test_config(tmp.path());
     config2.app_dir = Some("src".to_string());
 
-    let engine = BuildEngine::new(Arc::new(config2.clone()));
     let config_clone = config2.clone();
 
-    let server_handle =
-        tokio::spawn(async move { pledgepack_dev_server::serve(engine, &config_clone).await });
+    let (port, server_handle) = support::serve(config_clone).await;
 
     tokio::time::sleep(std::time::Duration::from_millis(300)).await;
 
-    let url = format!("http://127.0.0.1:{}/src/index.tsx", port2);
+    let url = format!("http://127.0.0.1:{}/src/index.tsx", port);
     ensure_crypto_provider();
     let client = reqwest::Client::new();
 
@@ -1266,8 +1231,7 @@ async fn test_goal76_hmr_propagation_time() {
     )
     .unwrap();
 
-    let port = find_free_port();
-    let mut config = make_test_config(tmp.path(), port);
+    let mut config = make_test_config(tmp.path());
     config.app_dir = Some("app".to_string());
     config.dev_server.hmr = true;
 
@@ -1321,16 +1285,13 @@ async fn test_goal77_large_project_handling() {
         .unwrap();
     }
 
-    let port = find_free_port();
-    let mut config = make_test_config(tmp.path(), port);
+    let mut config = make_test_config(tmp.path());
     config.app_dir = Some("app".to_string());
 
-    let engine = BuildEngine::new(Arc::new(config.clone()));
     let config_clone = config.clone();
 
     let start = std::time::Instant::now();
-    let server_handle =
-        tokio::spawn(async move { pledgepack_dev_server::serve(engine, &config_clone).await });
+    let (port, server_handle) = support::serve(config_clone).await;
 
     tokio::time::sleep(std::time::Duration::from_millis(500)).await;
     let startup_ms = start.elapsed().as_millis();
@@ -1360,7 +1321,7 @@ async fn test_goal77_large_project_handling() {
 #[tokio::test]
 async fn test_goal78_transform_speed_competitive() {
     let tmp = TempDir::new().unwrap();
-    let config = make_test_config(tmp.path(), find_free_port());
+    let config = make_test_config(tmp.path());
 
     // Create a realistic TSX component
     let source = r#"
@@ -1458,7 +1419,7 @@ export default function ItemList({ title, items }: Props) {
 #[tokio::test]
 async fn test_goal79_parallel_transform_concurrency() {
     let tmp = TempDir::new().unwrap();
-    let config = make_test_config(tmp.path(), find_free_port());
+    let config = make_test_config(tmp.path());
 
     // Create multiple sources to transform in parallel
     let sources: Vec<(String, String)> = (0..8)
@@ -1588,7 +1549,7 @@ async fn test_path_traversal_blocked() {
     let root = temp.path().to_path_buf();
 
     // Create a test app with the dev server router
-    let config = make_test_config(&root, find_free_port());
+    let config = make_test_config(&root);
     let app = pledgepack_dev_server::create_app(config);
 
     // Attempt path traversal via `../` in the URI.
@@ -1626,7 +1587,7 @@ async fn test_fs_handler_node_modules_bypass_blocked() {
     std::fs::write(outside.join("secret.txt"), "secret").unwrap();
 
     // Create a test app with the dev server router
-    let config = make_test_config(&root, find_free_port());
+    let config = make_test_config(&root);
     let app = pledgepack_dev_server::create_app(config);
 
     // Attempt to access a file via a path containing "node_modules" but
@@ -1676,7 +1637,7 @@ async fn test_id_handler_root_relative_traversal_blocked() {
     std::fs::create_dir_all(&outside_dir).unwrap();
     std::fs::write(outside_dir.join("secret.txt"), "top-secret-content").unwrap();
 
-    let config = make_test_config(&root, find_free_port());
+    let config = make_test_config(&root);
     let app = pledgepack_dev_server::create_app(config);
 
     let response = app
@@ -1715,7 +1676,7 @@ async fn test_id_handler_node_modules_traversal_blocked() {
     std::fs::create_dir_all(&outside_dir).unwrap();
     std::fs::write(outside_dir.join("secret.txt"), "top-secret-content").unwrap();
 
-    let config = make_test_config(&root, find_free_port());
+    let config = make_test_config(&root);
     let app = pledgepack_dev_server::create_app(config);
 
     // node_modules/../../id_handler_nm_secret/secret.txt escapes both
@@ -1754,7 +1715,7 @@ async fn test_id_handler_legitimate_root_relative_file_still_works() {
     let root = temp.path().to_path_buf();
     std::fs::write(root.join("safe.js"), "export default 1;").unwrap();
 
-    let config = make_test_config(&root, find_free_port());
+    let config = make_test_config(&root);
     let app = pledgepack_dev_server::create_app(config);
 
     let response = app
@@ -1807,7 +1768,7 @@ async fn test_secret_files_are_not_served() {
     fs::create_dir_all(root.join(".git")).unwrap();
     fs::write(root.join(".git/config"), "[core]").unwrap();
 
-    let config = make_test_config(&root, find_free_port());
+    let config = make_test_config(&root);
     let app = pledgepack_dev_server::create_app(config);
 
     for uri in [
@@ -1854,9 +1815,10 @@ async fn test_origin_and_host_validation() {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path().to_path_buf();
     fs::write(root.join("ok.js"), "export const a = 1;").unwrap();
-    let port = find_free_port();
-    let config = make_test_config(&root, port);
+    let config = make_test_config(&root);
     let app = pledgepack_dev_server::create_app(config);
+    // Nothing listens: the app is called directly.
+    let port = 5173;
     let host = format!("127.0.0.1:{port}");
 
     // Cross-site page talking to the HMR socket / any endpoint -> 403
@@ -1917,18 +1879,18 @@ async fn test_origin_and_host_validation() {
 #[tokio::test]
 async fn test_unexecutable_middleware_is_rejected() {
     let temp = tempfile::tempdir().unwrap();
-    let mut config = make_test_config(temp.path(), find_free_port());
+    let mut config = make_test_config(temp.path());
     config.dev_server.middleware = vec!["(req, res, next) => next()".to_string()];
     let err = pledgepack_dev_server::try_create_app(config)
         .unwrap_err()
         .to_string();
     assert!(err.contains("middleware"), "{err}");
 
-    let mut config = make_test_config(temp.path(), find_free_port());
+    let mut config = make_test_config(temp.path());
     config.dev_server.middleware = vec![r#"{"name":"rewrite","from":"/a","to":"/b"}"#.to_string()];
     assert!(pledgepack_dev_server::try_create_app(config).is_err());
 
-    let mut config = make_test_config(temp.path(), find_free_port());
+    let mut config = make_test_config(temp.path());
     config.dev_server.middleware =
         vec![r#"{"name":"headers","headers":{"x-foo":"bar"}}"#.to_string()];
     assert!(pledgepack_dev_server::try_create_app(config).is_ok());
@@ -1940,7 +1902,7 @@ async fn test_headers_middleware_is_executed() {
     use tower::ServiceExt;
     let temp = tempfile::tempdir().unwrap();
     fs::write(temp.path().join("ok.js"), "export const a = 1;").unwrap();
-    let mut config = make_test_config(temp.path(), find_free_port());
+    let mut config = make_test_config(temp.path());
     config.dev_server.middleware =
         vec![r#"{"name":"headers","headers":{"x-foo":"bar"}}"#.to_string()];
     let app = pledgepack_dev_server::try_create_app(config).unwrap();
@@ -1979,12 +1941,9 @@ async fn ssr_endpoint_transforms_project_files_for_node() {
     )
     .unwrap();
 
-    let port = find_free_port();
-    let config = make_test_config(tmp.path(), port);
-    let engine = BuildEngine::new(Arc::new(config.clone()));
+    let config = make_test_config(tmp.path());
     let config_clone = config.clone();
-    let server_handle =
-        tokio::spawn(async move { pledgepack_dev_server::serve(engine, &config_clone).await });
+    let (port, server_handle) = support::serve(config_clone).await;
     tokio::time::sleep(std::time::Duration::from_millis(300)).await;
     ensure_crypto_provider();
     let client = reqwest::Client::new();
