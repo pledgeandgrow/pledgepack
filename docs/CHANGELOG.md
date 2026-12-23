@@ -185,6 +185,13 @@ Development history of the Pledge build system enhancements.
   JavaScript files too.
 - `@import` in CSS finds stylesheets through an alias and through the `exports`
   of a package (first under `style`). A linked package can import its own.
+- **Exports passed on by an `index` file.** `import { Button } from
+  '@/components'` with `export { Button } from './Button'` in the index lost
+  `Button` from the build when it was reached through an alias, a
+  `tsconfig.json` path or a linked workspace package; the page then stopped
+  with "is not a function" or "is not a constructor". Such an index file now
+  keeps everything it passes on, so a build can get larger by what the app
+  does not use of it. A relative import still keeps only what is used.
 - A lazy part named by a template literal without expressions
   (`` import(`./part.js`) ``) is a file of its own, as with a string.
 - `import.meta["env"].X` is the same as `import.meta.env.X`.
