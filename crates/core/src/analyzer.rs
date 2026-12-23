@@ -883,10 +883,11 @@ fn bfs_path(adj: &HashMap<String, Vec<String>>, source: &str, target: &str) -> O
     }
 
     let mut visited = HashSet::new();
-    let mut queue: Vec<(String, Vec<String>)> =
-        vec![(source.to_string(), vec![source.to_string()])];
+    // First in, first out: the chain found first is the shortest.
+    let mut queue: std::collections::VecDeque<(String, Vec<String>)> =
+        [(source.to_string(), vec![source.to_string()])].into();
 
-    while let Some((node, path)) = queue.pop() {
+    while let Some((node, path)) = queue.pop_front() {
         if visited.contains(&node) {
             continue;
         }
@@ -902,7 +903,7 @@ fn bfs_path(adj: &HashMap<String, Vec<String>>, source: &str, target: &str) -> O
                 if !visited.contains(dep) {
                     let mut new_path = path.clone();
                     new_path.push(dep.clone());
-                    queue.push((dep.clone(), new_path));
+                    queue.push_back((dep.clone(), new_path));
                 }
             }
         }

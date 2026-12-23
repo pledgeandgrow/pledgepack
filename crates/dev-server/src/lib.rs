@@ -20,6 +20,27 @@ use pledgepack_core::module::ModuleKind;
 use pledgepack_core::transform as pledge_transform;
 use pledgepack_core::{BuildEngine, PledgeConfig, normalize_path};
 #[cfg(not(feature = "js-plugins"))]
+// Printing goes through `term`: no colour codes in files and pipes, no panic
+// when a pipe closes.
+#[allow(unused_macros)]
+macro_rules! println {
+    () => { pledgepack_core::term::out("\n") };
+    ($($t:tt)*) => { pledgepack_core::term::out(&(format!($($t)*) + "\n")) };
+}
+#[allow(unused_macros)]
+macro_rules! print {
+    ($($t:tt)*) => { pledgepack_core::term::out(&format!($($t)*)) };
+}
+#[allow(unused_macros)]
+macro_rules! eprintln {
+    () => { pledgepack_core::term::err("\n") };
+    ($($t:tt)*) => { pledgepack_core::term::err(&(format!($($t)*) + "\n")) };
+}
+#[allow(unused_macros)]
+macro_rules! eprint {
+    ($($t:tt)*) => { pledgepack_core::term::err(&format!($($t)*)) };
+}
+
 pub mod js_plugins_off;
 #[cfg(not(feature = "js-plugins"))]
 use js_plugins_off as pledgepack_js_plugin_host;
@@ -1598,18 +1619,27 @@ fn network_urls(
 /// Print the "Ready" banner plus the addresses that are really listening.
 fn announce_listening(scheme: &str, host: &str, bound: &[std::net::SocketAddr], elapsed_ms: u128) {
     println!("\n  \x1b[32mReady in {}ms\x1b[0m\n", elapsed_ms);
-    for addr in bound {
-        info!(
-            "Dev server running at {}",
-            url_for(scheme, addr.ip(), addr.port())
-        );
+    // PledgeStack drops lines of this form and prints its own address.
+    let mut own: Vec<String> = bound
+        .iter()
+        .map(|addr| match addr.ip() {
+            ip if ip.is_loopback() || ip.is_unspecified() => {
+                format!("{scheme}://localhost:{}", addr.port())
+            }
+            ip => url_for(scheme, ip, addr.port()),
+        })
+        .collect();
+    own.dedup();
+    for url in own {
+        println!("  \x1b[90m→\x1b[0m {url}/");
     }
     if bound.is_empty() {
-        info!("Dev server running on {host}");
+        println!("  \x1b[90m→\x1b[0m {scheme}://{host}/");
     }
     for url in network_urls(scheme, bound, local_ip_address::local_ip().ok()) {
-        info!("  → Network: {url}");
+        println!("  \x1b[90m→\x1b[0m {url}  \x1b[90m(on your network)\x1b[0m");
     }
+    println!();
 }
 
 /// Cookie name used to remember a validated dev-server access token (see

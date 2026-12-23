@@ -25,6 +25,27 @@ pub const PLEDGESTACK_MANIFEST_SCHEMA_VERSION: u32 = 2;
 /// build; also the dev `X-Pledgepack-Schema-Version` header with a v2 policy.
 pub const PLEDGESTACK_MANIFEST_SCHEMA_VERSION_V3: u32 = 3;
 
+// Printing goes through `term`: no colour codes in files and pipes, no panic
+// when a pipe closes.
+#[allow(unused_macros)]
+macro_rules! println {
+    () => { $crate::term::out("\n") };
+    ($($t:tt)*) => { $crate::term::out(&(format!($($t)*) + "\n")) };
+}
+#[allow(unused_macros)]
+macro_rules! print {
+    ($($t:tt)*) => { $crate::term::out(&format!($($t)*)) };
+}
+#[allow(unused_macros)]
+macro_rules! eprintln {
+    () => { $crate::term::err("\n") };
+    ($($t:tt)*) => { $crate::term::err(&(format!($($t)*) + "\n")) };
+}
+#[allow(unused_macros)]
+macro_rules! eprint {
+    ($($t:tt)*) => { $crate::term::err(&format!($($t)*)) };
+}
+
 pub mod a11y;
 pub mod advanced;
 pub mod analyzer;
@@ -106,6 +127,7 @@ pub mod svg;
 pub mod syntax_level;
 pub mod tailwind_v4;
 pub mod task_transform;
+pub mod term;
 pub mod transform;
 pub mod type_check;
 pub mod webhooks;

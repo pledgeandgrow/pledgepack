@@ -838,11 +838,13 @@ pub struct ResolveConfig {
 #[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase", default)]
 pub struct OptimizeConfig {
-    /// Enable minification (default: true in production)
+    /// Minify JavaScript and CSS (default: true in production)
     pub minify: Option<bool>,
-    /// Enable tree shaking (default: true in production)
+    /// Drop modules and exports nothing uses (default: true in production)
     pub tree_shake: Option<bool>,
-    /// Enable code splitting (default: true in production)
+    /// Split the output into vendor, shared and `import()` chunks (default:
+    /// true in production). `false` writes one file per entry, plus one for
+    /// what several entries share. Contract builds always split.
     pub split_chunks: Option<bool>,
     /// Keep `Function.prototype.name` and class `name` through mangling
     /// (default: false, like esbuild's `keepNames`). Turn on when code reads
@@ -1559,18 +1561,12 @@ impl PledgeConfig {
                 self.conditions = resolve.conditions.clone();
             }
         }
+        // `optimize.splitChunks: false` also keeps `import()` in one file.
         if let Some(ref opt) = self.optimize
-            && opt.minify.is_some()
+            && opt.split_chunks == Some(false)
         {
-            // minify is handled by Oxc in production — this flag controls whether to minify
-            // If explicitly set to false, disable minification by adjusting build config
-            if let Some(false) = opt.minify {
-                // Will be respected by transform.rs which checks is_production
-                // This is informational — actual minify control is via BuildMode
-            }
+            self.build.inline_dynamic_imports = true;
         }
-        // tree_shake and split_chunks are always enabled in production builds
-        // via the optimizer. These flags are informational.
         self.apply_security_preset();
     }
 
@@ -1862,7 +1858,12 @@ impl PledgeConfig {
     pub fn load_file_checked(
         path: &Path,
     ) -> anyhow::Result<(Self, Vec<crate::config_validate::ValidationError>)> {
-        let content = std::fs::read_to_string(path)?;
+        let content = std::fs::read_to_string(path).map_err(|e| match e.kind() {
+            std::io::ErrorKind::NotFound => {
+                anyhow::anyhow!("Config file not found: {}", crate::display_path(path))
+            }
+            _ => anyhow::anyhow!("Cannot read {}: {e}", crate::display_path(path)),
+        })?;
         let is_json = path.extension().is_some_and(|e| e == "json")
             || path
                 .file_name()

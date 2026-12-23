@@ -85,7 +85,7 @@ pub fn run_diagnostics(root: &Path, config: &crate::config::PledgeConfig) -> Dia
     checks.extend(check_security(root, config));
 
     // Toolchain checks (Windows linker shadowing, etc.)
-    checks.extend(check_toolchain());
+    checks.extend(check_toolchain(root));
 
     let passed = checks
         .iter()
@@ -136,13 +136,10 @@ fn check_config(root: &Path, config: &crate::config::PledgeConfig) -> Vec<Diagno
     } else if has_json_config {
         checks.push(DiagnosticCheck {
             category: DiagnosticCategory::Config,
-            status: DiagnosticStatus::Info,
+            status: DiagnosticStatus::Pass,
             name: "Config file".to_string(),
-            message: "JSON config found — consider using pledge.config.ts for TypeScript support"
-                .to_string(),
-            suggestion: Some(
-                "Rename to pledge.config.ts for autocompletion and type checking".to_string(),
-            ),
+            message: "JSON config found".to_string(),
+            suggestion: None,
         });
     } else {
         checks.push(DiagnosticCheck {
@@ -188,7 +185,7 @@ fn check_config(root: &Path, config: &crate::config::PledgeConfig) -> Vec<Diagno
     // Check HTML entry
     if !is_pledgestack {
         let html_path = config.html_entry.as_deref().unwrap_or("index.html");
-        if root.join(html_path).exists() {
+        if config.html_page().is_some() {
             checks.push(DiagnosticCheck {
                 category: DiagnosticCategory::Config,
                 status: DiagnosticStatus::Pass,
@@ -199,7 +196,7 @@ fn check_config(root: &Path, config: &crate::config::PledgeConfig) -> Vec<Diagno
         } else {
             checks.push(DiagnosticCheck {
                 category: DiagnosticCategory::Config,
-                status: DiagnosticStatus::Warn,
+                status: DiagnosticStatus::Info,
                 name: "HTML entry".to_string(),
                 message: "index.html not found — Pledgepack will generate a default one"
                     .to_string(),
@@ -723,8 +720,12 @@ fn check_project_structure(
 /// cryptic `link: extra operand ...` (the Unix link(1) tool, not the linker).
 /// Only relevant when rustc's host toolchain is the MSVC triple.
 #[cfg(windows)]
-fn check_toolchain() -> Vec<DiagnosticCheck> {
+fn check_toolchain(root: &Path) -> Vec<DiagnosticCheck> {
     let mut checks = Vec::new();
+    // Nobody links Rust in a project without any.
+    if !root.join("Cargo.toml").is_file() {
+        return checks;
+    }
 
     let host_is_msvc = std::process::Command::new("rustc")
         .arg("-vV")
@@ -765,7 +766,7 @@ fn check_toolchain() -> Vec<DiagnosticCheck> {
 }
 
 #[cfg(not(windows))]
-fn check_toolchain() -> Vec<DiagnosticCheck> {
+fn check_toolchain(_root: &Path) -> Vec<DiagnosticCheck> {
     Vec::new()
 }
 

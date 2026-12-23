@@ -40,6 +40,27 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use tracing_subscriber::EnvFilter;
 
+// Printing goes through `term`: no colour codes in files and pipes, no panic
+// when a pipe closes.
+#[allow(unused_macros)]
+macro_rules! println {
+    () => { pledgepack_core::term::out("\n") };
+    ($($t:tt)*) => { pledgepack_core::term::out(&(format!($($t)*) + "\n")) };
+}
+#[allow(unused_macros)]
+macro_rules! print {
+    ($($t:tt)*) => { pledgepack_core::term::out(&format!($($t)*)) };
+}
+#[allow(unused_macros)]
+macro_rules! eprintln {
+    () => { pledgepack_core::term::err("\n") };
+    ($($t:tt)*) => { pledgepack_core::term::err(&(format!($($t)*) + "\n")) };
+}
+#[allow(unused_macros)]
+macro_rules! eprint {
+    ($($t:tt)*) => { pledgepack_core::term::err(&format!($($t)*)) };
+}
+
 mod contract;
 mod contract_v3;
 mod crash;
@@ -400,9 +421,9 @@ enum Commands {
     /// (SECURITY-100 goal 10) — recomputes sha256 for every file and checks
     /// the Ed25519 signature against PLEDGE_DIST_TRUSTED_KEYS
     VerifyDist {
-        /// Output directory containing .pledge-manifest.json (default: dist)
-        #[arg(default_value = "dist")]
-        dir: std::path::PathBuf,
+        /// Output directory containing .pledge-manifest.json (default: the
+        /// configured output directory)
+        dir: Option<std::path::PathBuf>,
 
         /// Compare against a second build tree instead: exit 0 when both
         /// are byte-identical, else 1 listing the differing files
@@ -635,6 +656,11 @@ async fn serve_static(
     } else {
         bare_host.clone()
     };
+    let listener = tokio::net::TcpListener::bind((bare_host.as_str(), port))
+        .await
+        .map_err(|e| anyhow::anyhow!("Failed to bind {url_host}:{port}: {e}"))?;
+    // The real one: port 0 means "any free port".
+    let port = listener.local_addr().map_or(port, |a| a.port());
     match &serve_token {
         Some(tok) => println!(
             "\n  \x1b[36mpledgepack {command}\x1b[0m — serving {} on http://{url_host}:{port}?token={tok}\n  \x1b[33m(preview server — for build verification, not production exposure)\x1b[0m\n",
@@ -645,11 +671,82 @@ async fn serve_static(
             pledgepack_core::display_path(&out_dir),
         ),
     }
-    let listener = tokio::net::TcpListener::bind((bare_host.as_str(), port))
-        .await
-        .map_err(|e| anyhow::anyhow!("Failed to bind {url_host}:{port}: {e}"))?;
     axum::serve(listener, app).await?;
     Ok(())
+}
+
+/// Every file a build wrote for browsers: name, size, and size as servers
+/// send it (compressible files only). Largest first.
+fn output_files(out_dir: &std::path::Path) -> Vec<(String, u64, Option<u64>)> {
+    let mut out = Vec::new();
+    let mut folders = vec![out_dir.to_path_buf()];
+    while let Some(folder) = folders.pop() {
+        for entry in std::fs::read_dir(folder).into_iter().flatten().flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                folders.push(path);
+                continue;
+            }
+            let Ok(rel) = path.strip_prefix(out_dir) else {
+                continue;
+            };
+            let name = pledgepack_core::normalize_path(rel);
+            // Written for tools and servers, not for browsers.
+            if name.starts_with('.')
+                || name.starts_with('_') && !name.ends_with(".js")
+                || name == "manifest.json"
+                || [".map", ".gz", ".br"].iter().any(|e| name.ends_with(e))
+            {
+                continue;
+            }
+            let Ok(bytes) = entry.metadata().map(|m| m.len()) else {
+                continue;
+            };
+            let text = [".js", ".css", ".html", ".svg", ".json", ".txt", ".wasm"]
+                .iter()
+                .any(|e| name.ends_with(e));
+            let gzip = (text && bytes < 32 << 20)
+                .then(|| std::fs::read(&path).ok())
+                .flatten()
+                .map(|data| compression::gzip_bytes(&data).len() as u64);
+            out.push((name, bytes, gzip));
+        }
+    }
+    out.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    out
+}
+
+/// The size table after a build.
+fn print_output_files(config: &PledgeConfig, files: &[(String, u64, Option<u64>)]) {
+    const SHOWN: usize = 20;
+    let kb = |bytes: u64| format!("{:.2} kB", bytes as f64 / 1000.0);
+    let out_dir = config.root.join(&config.out_dir);
+    let folder =
+        pledgepack_core::display_path(out_dir.strip_prefix(&config.root).unwrap_or(&out_dir));
+    let width = files
+        .iter()
+        .take(SHOWN)
+        .map(|f| f.0.chars().count())
+        .max()
+        .unwrap_or(0);
+    for (name, bytes, gzip) in files.iter().take(SHOWN) {
+        let gzip = gzip
+            .map(|g| format!("  gzip {:>10}", kb(g)))
+            .unwrap_or_default();
+        println!(
+            "  \x1b[90m{folder}/\x1b[0m{name:<width$}  {:>11}\x1b[90m{gzip}\x1b[0m",
+            kb(*bytes)
+        );
+    }
+    if files.len() > SHOWN {
+        let rest: u64 = files[SHOWN..].iter().map(|f| f.1).sum();
+        println!(
+            "  \x1b[90m… and {} more files, {}\x1b[0m",
+            files.len() - SHOWN,
+            kb(rest)
+        );
+    }
+    println!();
 }
 
 /// The error for a side command that is not built into this binary
@@ -923,8 +1020,11 @@ async fn run(cli: Cli) -> Result<()> {
     // (SECURITY-100 goal 15).
     tracing_subscriber::fmt()
         .with_env_filter(
-            EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")),
+            // What matters is printed; `RUST_LOG=info` shows each step.
+            EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("warn")),
         )
+        .with_ansi(pledgepack_core::term::stderr_color())
+        .with_target(std::env::var_os("RUST_LOG").is_some())
         .with_writer(redact::RedactingMakeWriter)
         .init();
 
@@ -1187,14 +1287,9 @@ async fn run(cli: Cli) -> Result<()> {
                 }
             }
 
-            let protocol = if config.https.is_some() {
-                "https"
-            } else {
-                "http"
-            };
             println!(
-                "\n  \x1b[36mpledgepack\x1b[0m dev server starting...\n  \x1b[90m→\x1b[0m {}://{}:{}\n",
-                protocol, config.dev_server.host, config.dev_server.port
+                "\n  \x1b[36mpledgepack\x1b[0m {} dev server starting...",
+                env!("CARGO_PKG_VERSION")
             );
 
             let engine = BuildEngine::new(Arc::new(config.clone()));
@@ -1228,6 +1323,14 @@ async fn run(cli: Cli) -> Result<()> {
                 let out = out.into_std_path_buf();
                 // A `--out` given on the command line is relative to the cwd.
                 config.out_dir = std::path::absolute(&out).unwrap_or(out);
+            }
+            // Before the work, not after it. (A contract build never empties
+            // the whole folder and checks the part it does.)
+            if !policy.as_ref().is_some_and(|p| p.is_v2()) {
+                pledgepack_core::engine::ensure_safe_out_dir(
+                    &config.root.join(&config.out_dir),
+                    &config,
+                )?;
             }
             if watch {
                 return watch::run(&config);
@@ -1470,7 +1573,7 @@ async fn run(cli: Cli) -> Result<()> {
             // Run optimizer (tree shaking, code splitting, vendor/shared chunks)
             // Use optimize_with_config for manual_chunks and inline_dynamic_imports support
             let entry_ids = engine.entry_ids();
-            let mut optimizer = pledgepack_optimizer::Optimizer::new();
+            let mut optimizer = pledgepack_optimizer::Optimizer::for_config(&config);
             let chunks = {
                 let _phase = pledgepack_core::profile::phase("optimize");
                 let graph_guard = engine.graph();
@@ -1674,16 +1777,18 @@ async fn run(cli: Cli) -> Result<()> {
 
             // Check bundle size budgets (#102)
             if config.budgets.enabled {
-                let chunk_sizes: Vec<(String, usize)> = chunks
+                // The files browsers download, not the sources they came from.
+                let written: std::collections::BTreeMap<String, serde_json::Value> =
+                    std::fs::read(out_dir_full.join("manifest.json"))
+                        .ok()
+                        .and_then(|t| serde_json::from_slice(&t).ok())
+                        .unwrap_or_default();
+                let chunk_sizes: Vec<(String, usize)> = written
                     .iter()
-                    .map(|c| {
-                        let size: usize = c
-                            .modules
-                            .iter()
-                            .filter_map(|mid| engine.modules().get(mid))
-                            .map(|m| m.source.len())
-                            .sum();
-                        (c.id.clone(), size)
+                    .filter_map(|(id, entry)| {
+                        let file = entry.get("file")?.as_str()?;
+                        let size = std::fs::metadata(out_dir_full.join(file)).ok()?.len();
+                        Some((id.clone(), size as usize))
                     })
                     .collect();
                 let violations = pledgepack_core::budgets::check_budgets(
@@ -1999,7 +2104,12 @@ async fn run(cli: Cli) -> Result<()> {
                     result.modules_built, result.modules_cached, total_ms
                 );
             }
+            let output = output_files(&config.root.join(&config.out_dir));
+            print_output_files(&config, &output);
             json_out::set_data(serde_json::json!({
+                "output": output.iter().map(|(file, bytes, gzip)| serde_json::json!({
+                    "file": file, "bytes": bytes, "gzip": gzip,
+                })).collect::<Vec<_>>(),
                 "out_dir": pledgepack_core::display_path(&config.root.join(&config.out_dir)),
                 "manifest_schema_version": if pledgestack_mode { serde_json::json!(2) } else { serde_json::Value::Null },
                 "modules": result.modules_built,
@@ -3559,74 +3669,88 @@ async fn run(cli: Cli) -> Result<()> {
             let (_engine, analysis) = pledgepack_core::analyzer::build_and_analyze(&config).await?;
             let chains = pledgepack_core::analyzer::find_import_chains(&analysis, &module);
 
+            // Paths as the project writes them.
+            let root = pledgepack_core::normalize_path(&config.root) + "/";
+            let short = |path: &str| path.strip_prefix(&root).unwrap_or(path).to_string();
             if chains.is_empty() {
-                println!("  \x1b[33mModule '{}' not found in bundle\x1b[0m\n", module);
-            } else {
-                for (i, chain) in chains.iter().enumerate() {
-                    println!("  \x1b[90mChain #{}:\x1b[0m", i + 1);
-                    for (j, mod_name) in chain.iter().enumerate() {
-                        let prefix = if j == 0 {
-                            "  \x1b[36m→\x1b[0m "
-                        } else {
-                            "  \x1b[90m→\x1b[0m "
-                        };
-                        println!("{}{}", prefix, mod_name);
-                    }
-                    println!();
-                }
-                // Sizes of the matched module(s), labelled raw / minified / gzip.
-                let needle = module.to_lowercase();
-                for m in analysis
-                    .modules
+                let files: Vec<String> = analysis.modules.iter().map(|m| short(&m.path)).collect();
+                let stems: Vec<&str> = files
                     .iter()
-                    .filter(|m| m.path.to_lowercase().contains(&needle))
-                {
-                    println!(
-                        "  \x1b[90m{}\x1b[0m  {}",
-                        m.path,
-                        pledgepack_core::analyzer::format_module_sizes(m)
-                    );
+                    .filter_map(|f| f.rsplit('/').next()?.split('.').next())
+                    .collect();
+                let wanted = module.rsplit('/').next().unwrap_or(&module);
+                let wanted = wanted.split('.').next().unwrap_or(wanted);
+                let near = config_validate::find_closest_match(wanted, &stems)
+                    .and_then(|stem| {
+                        files.iter().find(|f| {
+                            f.rsplit('/').next().and_then(|n| n.split('.').next()) == Some(&stem)
+                        })
+                    })
+                    .map(|f| format!(" Did you mean {f}?"))
+                    .unwrap_or_default();
+                anyhow::bail!("'{module}' is not in the bundle.{near}");
+            }
+            for (i, chain) in chains.iter().enumerate() {
+                println!("  \x1b[90mChain #{}:\x1b[0m", i + 1);
+                for (j, mod_name) in chain.iter().enumerate() {
+                    let color = if j == 0 { 36 } else { 90 };
+                    println!("  \x1b[{color}m→\x1b[0m {}", short(mod_name));
                 }
+                println!();
+            }
+            // Sizes of the matched module(s), labelled raw / minified / gzip.
+            let needle = module.to_lowercase();
+            for m in analysis
+                .modules
+                .iter()
+                .filter(|m| m.path.to_lowercase().contains(&needle))
+            {
                 println!(
-                    "\n  \x1b[90mBundle: {}\x1b[0m\n",
-                    pledgepack_core::analyzer::format_size_summary(&analysis)
+                    "  \x1b[90m{}\x1b[0m  {}",
+                    short(&m.path),
+                    pledgepack_core::analyzer::format_module_sizes(m)
                 );
             }
+            println!(
+                "\n  \x1b[90mBundle: {}\x1b[0m\n",
+                pledgepack_core::analyzer::format_size_summary(&analysis)
+            );
         }
 
         Commands::Clean { deep } => {
             println!("\n  \x1b[36mpledgepack clean\x1b[0m — cleaning build artifacts...\n");
+            let root = config.root.clone();
+            let out_dir = root.join(&config.out_dir);
             let mut dirs_to_clean = vec![
-                ".pledge".to_string(),
-                ".pledge-cache".to_string(),
-                "node_modules/.pledge-cache".to_string(),
-                "dist".to_string(),
-                ".pledge/public".to_string(),
+                root.join(".pledge"),
+                root.join(".pledge-cache"),
+                root.join("node_modules/.pledge-cache"),
+                root.join(&config.cache.dir),
             ];
-            // Honour a custom outDir — `dist` is only the historical default.
-            let configured_out = config.out_dir.to_string_lossy().replace('\\', "/");
-            let configured_out = configured_out.trim_end_matches('/');
-            if !configured_out.is_empty()
-                && configured_out != "."
-                && !configured_out.starts_with("..")
-                && !dirs_to_clean.iter().any(|d| d == configured_out)
+            // `dist` only when a build of ours made it.
+            let dist = root.join("dist");
+            if dist
+                .join(pledgepack_core::security::DIST_MANIFEST_NAME)
+                .is_file()
             {
-                dirs_to_clean.push(configured_out.to_string());
+                dirs_to_clean.push(dist);
             }
-            for dir in &dirs_to_clean {
-                let path = std::path::Path::new(dir);
-                if path.exists() {
-                    println!("  \x1b[90mRemoving {}...\x1b[0m", dir);
-                    if let Err(e) = std::fs::remove_dir_all(path) {
-                        eprintln!("  \x1b[33m⚠\x1b[0m Failed to remove {}: {}", dir, e);
-                    }
-                }
+            // A build refuses such a folder too: it holds sources.
+            match pledgepack_core::engine::ensure_safe_out_dir(&out_dir, &config) {
+                Ok(()) => dirs_to_clean.push(out_dir),
+                Err(e) => eprintln!("  \x1b[33m⚠\x1b[0m {e}"),
             }
             if deep {
-                let cache = std::path::Path::new("node_modules/.cache");
-                if cache.exists() {
-                    println!("  \x1b[90mRemoving node_modules/.cache...\x1b[0m");
-                    let _ = std::fs::remove_dir_all(cache);
+                dirs_to_clean.push(root.join("node_modules/.cache"));
+            }
+            for dir in &dirs_to_clean {
+                if dir.is_dir() {
+                    let shown =
+                        pledgepack_core::display_path(dir.strip_prefix(&root).unwrap_or(dir));
+                    println!("  \x1b[90mRemoving {shown}...\x1b[0m");
+                    if let Err(e) = std::fs::remove_dir_all(dir) {
+                        eprintln!("  \x1b[33m⚠\x1b[0m Failed to remove {shown}: {e}");
+                    }
                 }
             }
             println!("\n  \x1b[32m✓\x1b[0m Done.\n");
@@ -3734,6 +3858,7 @@ async fn run(cli: Cli) -> Result<()> {
             dir,
             against: Some(other),
         } => {
+            let dir = dir.unwrap_or_else(|| config.root.join(&config.out_dir));
             let diff = contract::compare_trees(&dir, &other)?;
             json_out::set_data(serde_json::json!({
                 "identical": diff.is_empty(),
@@ -3763,6 +3888,7 @@ async fn run(cli: Cli) -> Result<()> {
         }
 
         Commands::VerifyDist { dir, against: None } => {
+            let dir = dir.unwrap_or_else(|| config.root.join(&config.out_dir));
             let report = pledgepack_core::security::verify_dist_manifest(&dir)?;
             json_out::set_data(serde_json::json!({
                 "manifest_found": !report.missing_manifest,

@@ -675,7 +675,7 @@
         },
         "minify": {
           "default": null,
-          "description": "Enable minification (default: true in production)",
+          "description": "Minify JavaScript and CSS (default: true in production)",
           "type": [
             "boolean",
             "null"
@@ -683,7 +683,7 @@
         },
         "splitChunks": {
           "default": null,
-          "description": "Enable code splitting (default: true in production)",
+          "description": "Split the output into vendor, shared and `import()` chunks (default:\ntrue in production). `false` writes one file per entry, plus one for\nwhat several entries share. Contract builds always split.",
           "type": [
             "boolean",
             "null"
@@ -691,7 +691,7 @@
         },
         "treeShake": {
           "default": null,
-          "description": "Enable tree shaking (default: true in production)",
+          "description": "Drop modules and exports nothing uses (default: true in production)",
           "type": [
             "boolean",
             "null"

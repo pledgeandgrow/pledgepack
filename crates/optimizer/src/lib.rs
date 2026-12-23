@@ -42,6 +42,10 @@ pub struct Optimizer {
     /// could not be tracked (namespace imports, `export *`, dynamic
     /// `import()`, unmatched edges, entry modules).
     export_opaque: HashSet<ModuleId>,
+    /// `optimize.treeShake`
+    tree_shaking: bool,
+    /// `optimize.splitChunks`
+    splitting: bool,
 }
 
 /// A group of modules emitted together as one output file.
@@ -90,6 +94,21 @@ impl Optimizer {
             stubbed: Vec::new(),
             used_exports: HashMap::new(),
             export_opaque: HashSet::new(),
+            tree_shaking: true,
+            splitting: true,
+        }
+    }
+
+    /// An optimizer that follows `optimize.treeShake` and
+    /// `optimize.splitChunks`.
+    pub fn for_config(config: &pledgepack_core::PledgeConfig) -> Self {
+        let set = |pick: fn(&pledgepack_core::config::OptimizeConfig) -> Option<bool>| {
+            config.optimize.as_ref().and_then(pick).unwrap_or(true)
+        };
+        Self {
+            tree_shaking: set(|o| o.tree_shake),
+            splitting: set(|o| o.split_chunks),
+            ..Self::new()
         }
     }
 
@@ -145,7 +164,13 @@ impl Optimizer {
         self.stubbed.sort_unstable();
         self.used_exports = demand.used_exports;
         self.export_opaque = demand.opaque;
-        let needed = demand.needed;
+        let needed = if self.tree_shaking {
+            demand.needed
+        } else {
+            self.stubbed.clear();
+            self.export_opaque = reachable.clone();
+            reachable
+        };
 
         // Phase 3: Code splitting — group modules into chunks
         self.split_chunks(entry_modules, &needed, all_modules, graph);
@@ -193,13 +218,23 @@ impl Optimizer {
         self.stubbed.sort_unstable();
         self.used_exports = demand.used_exports;
         self.export_opaque = demand.opaque;
-        let needed = demand.needed;
+        let needed = if self.tree_shaking {
+            demand.needed
+        } else {
+            self.stubbed.clear();
+            self.export_opaque = reachable.clone();
+            reachable
+        };
         drop(p);
 
         // Phase 3: Code splitting — group modules into chunks
         let p = pledgepack_core::profile::phase("opt_split");
         self.split_chunks(entry_modules, &needed, all_modules, graph);
         drop(p);
+
+        if !self.splitting {
+            self.merge_chunks();
+        }
 
         // Phase 3b: Apply manual chunks configuration
         if !build_config.manual_chunks.is_empty() {
@@ -434,6 +469,29 @@ impl Optimizer {
             self.chunks.push(Chunk {
                 id: "shared".to_string(),
                 modules: shared_modules,
+                chunk_type: ChunkType::Shared,
+            });
+        }
+    }
+
+    /// `optimize.splitChunks: false`: as few files as possible. A single
+    /// entry holds everything; several keep one chunk with what they share,
+    /// because a module must exist once.
+    fn merge_chunks(&mut self) {
+        let (entries, others): (Vec<Chunk>, Vec<Chunk>) = std::mem::take(&mut self.chunks)
+            .into_iter()
+            .partition(|c| c.chunk_type == ChunkType::Entry);
+        self.chunks = entries;
+        let rest: Vec<ModuleId> = others.into_iter().flat_map(|c| c.modules).collect();
+        if rest.is_empty() {
+            return;
+        }
+        if let [entry] = self.chunks.as_mut_slice() {
+            entry.modules.extend(rest);
+        } else {
+            self.chunks.push(Chunk {
+                id: "shared".to_string(),
+                modules: rest,
                 chunk_type: ChunkType::Shared,
             });
         }

@@ -4,9 +4,7 @@ Usage: pledgepack verify-dist [OPTIONS] [DIR]
 
 Arguments:
   [DIR]
-          Output directory containing .pledge-manifest.json (default: dist)
-          
-          [default: dist]
+          Output directory containing .pledge-manifest.json (default: the configured output directory)
 
 Options:
       --against <AGAINST>

@@ -52,6 +52,7 @@ fn compile(
     use lightningcss::stylesheet::{ParserOptions, PrinterOptions, StyleSheet};
 
     let is_css_module = always_scoped || is_css_module(file_path);
+    let minified = config.optimize.as_ref().and_then(|o| o.minify) != Some(false);
 
     let tw_v4 = crate::tailwind_v4::TailwindV4Theme::from_css(source);
     if source.contains("@import \"tailwindcss\"") || source.contains("@import 'tailwindcss'") {
@@ -141,7 +142,7 @@ fn compile(
     }
 
     let printer_options = PrinterOptions {
-        minify: is_production,
+        minify: is_production && minified,
         targets,
         ..Default::default()
     };

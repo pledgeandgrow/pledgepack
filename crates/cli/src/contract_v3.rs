@@ -253,7 +253,7 @@ pub fn explain(
         .with_bare_chunk_imports(policy.chunk_imports == ChunkImports::ImportMap);
     e.build_with_hooks(None)?;
     let entry_ids = e.entry_ids();
-    let mut optimizer = pledgepack_optimizer::Optimizer::new();
+    let mut optimizer = pledgepack_optimizer::Optimizer::for_config(config);
     {
         let g = e.graph();
         optimizer.optimize_with_config(&entry_ids, e.modules(), &g, &config.build)?;
@@ -381,7 +381,7 @@ pub fn build(b: V3Build<'_>) -> Result<V3Summary> {
         e.build_with_hooks(b.hooks)?;
         let entry_ids = e.entry_ids();
         let optimize_phase = pledgepack_core::profile::phase("tree_shake");
-        let mut optimizer = pledgepack_optimizer::Optimizer::new();
+        let mut optimizer = pledgepack_optimizer::Optimizer::for_config(config);
         {
             let g = e.graph();
             optimizer.optimize_with_config(&entry_ids, e.modules(), &g, &config.build)?;
@@ -899,7 +899,7 @@ fn build_server(
         .with_externals(spec);
     e.build_with_hooks(hooks)?;
     let entry_ids = e.entry_ids();
-    let mut optimizer = pledgepack_optimizer::Optimizer::new();
+    let mut optimizer = pledgepack_optimizer::Optimizer::for_config(config);
     {
         let g = e.graph();
         optimizer.optimize_with_config(&entry_ids, e.modules(), &g, &sc.build)?;

@@ -1212,3 +1212,241 @@ fn a_finished_stylesheet_is_what_builds_and_dev_use_and_a_new_one_is_noticed() {
         assert!(!body.contains("tailwindcss"), "{body}");
     }
 }
+
+/// What a terminal shows in colour is plain text in a file or a pipe, and the
+/// build says what it wrote without `INFO` lines around it.
+#[test]
+fn build_output_is_plain_text_with_the_files_it_wrote() {
+    let tmp = tempfile::tempdir().unwrap();
+    let r = tmp.path();
+    write(r, "pledge.json", r#"{"entry":["src/main.ts"]}"#);
+    write(r, "src/main.ts", "console.log('hello');\n");
+    let run = |color: Option<&str>| {
+        let mut c = Command::new(env!("CARGO_BIN_EXE_pledge"));
+        c.current_dir(r).arg("build").env_remove("RUST_LOG");
+        c.env_remove("NO_COLOR").env_remove("FORCE_COLOR");
+        if let Some(v) = color {
+            c.env("FORCE_COLOR", v);
+        }
+        let o = c.output().unwrap();
+        assert!(o.status.success());
+        (
+            String::from_utf8_lossy(&o.stdout).into_owned(),
+            String::from_utf8_lossy(&o.stderr).into_owned(),
+        )
+    };
+    let (out, err) = run(None);
+    assert!(!out.contains('\x1b') && !err.contains('\x1b'), "{out}{err}");
+    assert!(!err.contains("INFO"), "{err}");
+    let line = out
+        .lines()
+        .find(|l| l.contains(".pledge/entry-0."))
+        .unwrap_or_else(|| panic!("{out}"));
+    assert!(line.contains("kB") && line.contains("gzip"), "{line}");
+    assert!(run(Some("1")).0.contains("\x1b[32m"));
+}
+
+/// Mistakes on the command line are named, before any work is done.
+#[test]
+fn mistakes_are_named_before_the_work_starts() {
+    let tmp = tempfile::tempdir().unwrap();
+    let r = tmp.path();
+    write(r, "pledge.json", r#"{"entry":["src/main.ts"]}"#);
+    write(r, "src/main.ts", "import './button';\n");
+    write(r, "src/button.ts", "console.log(1);\n");
+    let run = |args: &[&str]| {
+        let o = Command::new(env!("CARGO_BIN_EXE_pledge"))
+            .current_dir(r)
+            .args(args)
+            .output()
+            .unwrap();
+        (
+            o.status.success(),
+            String::from_utf8_lossy(&o.stdout).into_owned() + &String::from_utf8_lossy(&o.stderr),
+        )
+    };
+    let (ok, out) = run(&["--config", "nope.json", "build"]);
+    assert!(
+        !ok && out.contains("Config file not found: nope.json"),
+        "{out}"
+    );
+    let (ok, out) = run(&["build", "--out-dir", "."]);
+    assert!(!ok && out.contains("project root"), "{out}");
+    assert!(!out.contains("building"), "{out}");
+    // `why` answers with the project's own paths, and fails when it cannot.
+    let (ok, out) = run(&["why", "button"]);
+    assert!(ok, "{out}");
+    assert!(out.lines().any(|l| l.trim() == "→ src/main.ts"), "{out}");
+    assert!(out.lines().any(|l| l.trim() == "→ src/button.ts"), "{out}");
+    let (ok, out) = run(&["why", "buton"]);
+    assert!(!ok && out.contains("Did you mean src/button.ts?"), "{out}");
+    // `verify-dist` looks where the build writes.
+    assert!(run(&["build"]).0);
+    let (ok, out) = run(&["verify-dist"]);
+    assert!(ok, "{out}");
+}
+
+/// `clean` works on the project it is told, and never on sources or on a
+/// `dist` some other tool made.
+#[test]
+fn clean_removes_only_what_builds_wrote() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (here, app) = (tmp.path().join("here"), tmp.path().join("app"));
+    write(&here, "dist/keep.txt", "mine");
+    write(&here, ".pledge/keep.txt", "mine");
+    write(
+        &app,
+        "pledge.json",
+        r#"{"entry":["src/main.ts"],"outDir":"out"}"#,
+    );
+    write(&app, "src/main.ts", "console.log(1);\n");
+    write(&app, "dist/keep.txt", "not a build");
+    let run = |args: &[&str]| {
+        let o = Command::new(env!("CARGO_BIN_EXE_pledge"))
+            .current_dir(&here)
+            .args(["--root", app.to_str().unwrap()])
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    };
+    run(&["build"]);
+    assert!(app.join("out/index.html").exists());
+    run(&["clean"]);
+    assert!(!app.join("out").exists());
+    assert!(here.join("dist/keep.txt").exists() && here.join(".pledge/keep.txt").exists());
+    assert!(app.join("dist/keep.txt").exists());
+    write(
+        &app,
+        "pledge.json",
+        r#"{"entry":["src/main.ts"],"outDir":"src"}"#,
+    );
+    run(&["clean"]);
+    assert!(app.join("src/main.ts").exists());
+}
+
+/// `optimize` is obeyed: readable CSS and JS, unused code kept, one file.
+#[test]
+fn optimize_switches_do_what_they_say() {
+    let tmp = tempfile::tempdir().unwrap();
+    let r = tmp.path();
+    write(
+        r,
+        "src/main.ts",
+        "import { used } from './lib';\nimport 'pkg';\nimport './a.css';\nused();\nimport('./lazy');\n",
+    );
+    write(
+        r,
+        "src/lib.ts",
+        "/* a note */\n/** @param none */\nexport function used() { console.log('used'); }\n/*! licence */\nconsole.log(2);\nexport function unused() { console.log('UNUSED'); }\n",
+    );
+    write(r, "src/lazy.ts", "console.log('LAZY');\n");
+    write(r, "src/a.css", "a {\n  color: red;\n}\n");
+    write(
+        r,
+        "node_modules/pkg/package.json",
+        r#"{"name":"pkg","main":"i.js"}"#,
+    );
+    write(r, "node_modules/pkg/i.js", "console.log('PKG');\n");
+    let run = |optimize: &str| {
+        write(
+            r,
+            "pledge.json",
+            &format!(r#"{{"entry":["src/main.ts"],"optimize":{optimize}}}"#),
+        );
+        let o = Command::new(env!("CARGO_BIN_EXE_pledge"))
+            .current_dir(r)
+            .arg("build")
+            .output()
+            .unwrap();
+        assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+        let read = |ext: &str| -> Vec<String> {
+            std::fs::read_dir(r.join(".pledge"))
+                .unwrap()
+                .flatten()
+                .filter(|e| {
+                    let n = e.file_name().to_string_lossy().into_owned();
+                    n.ends_with(ext) && !n.starts_with("__pp")
+                })
+                .map(|e| std::fs::read_to_string(e.path()).unwrap())
+                .collect()
+        };
+        (read(".js"), read(".css").concat())
+    };
+    let (js, css) = run("{}");
+    assert_eq!(js.len(), 3, "entry, vendor, lazy");
+    assert!(!js.concat().contains("UNUSED") && css.contains("a{color:"));
+    let all = js.concat();
+    assert!(!all.contains("a note") && !all.contains("@param"), "{all}");
+    assert!(all.contains("/*! licence */"), "{all}");
+    let (js, _) = run(r#"{"treeShake":false}"#);
+    assert!(js.concat().contains("UNUSED"));
+    let (js, _) = run(r#"{"splitChunks":false}"#);
+    assert_eq!(js.len(), 1);
+    assert!(js[0].contains("PKG") && js[0].contains("LAZY"));
+    let (js, css) = run(r#"{"minify":false}"#);
+    assert!(js.concat().contains("function used()"), "{js:?}");
+    assert!(css.contains("a {\n  color: red;\n}"), "{css}");
+}
+
+/// Budgets measure the files browsers download, not the sources.
+#[test]
+fn budgets_measure_the_written_files() {
+    let tmp = tempfile::tempdir().unwrap();
+    let r = tmp.path();
+    write(
+        r,
+        "pledge.json",
+        r#"{"entry":["src/main.ts"],"budgets":{"enabled":true,"entryBudgets":{"entry-0":4000}}}"#,
+    );
+    write(
+        r,
+        "src/main.ts",
+        &format!("/* {} */\nconsole.log(1);\n", "a long comment ".repeat(600)),
+    );
+    let run = || {
+        Command::new(env!("CARGO_BIN_EXE_pledge"))
+            .current_dir(r)
+            .arg("build")
+            .output()
+            .unwrap()
+    };
+    let o = run();
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    write(
+        r,
+        "src/main.ts",
+        &format!("console.log('{}');\n", "text ".repeat(1200)),
+    );
+    assert!(!run().status.success());
+}
+
+/// `preview --port 0` says which port it got.
+#[test]
+fn preview_prints_the_port_it_listens_on() {
+    use std::io::BufRead;
+    let tmp = tempfile::tempdir().unwrap();
+    let r = tmp.path();
+    write(r, "pledge.json", r#"{"entry":["src/main.ts"]}"#);
+    write(r, ".pledge/index.html", "<p>built</p>");
+    let mut child = Command::new(env!("CARGO_BIN_EXE_pledge"))
+        .current_dir(r)
+        .args(["preview", "--port", "0"])
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let line = std::io::BufReader::new(child.stdout.take().unwrap())
+        .lines()
+        .map_while(Result::ok)
+        .find(|l| l.contains("http://"))
+        .unwrap_or_default();
+    let port: u16 = line
+        .rsplit(':')
+        .next()
+        .and_then(|p| p.trim().trim_end_matches('/').parse().ok())
+        .unwrap_or(0);
+    let answers = port != 0 && std::net::TcpStream::connect(("127.0.0.1", port)).is_ok();
+    let _ = child.kill();
+    let _ = child.wait();
+    assert!(answers, "{line}");
+}

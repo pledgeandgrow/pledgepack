@@ -471,18 +471,22 @@ pub(super) fn transform_js(
         Some(ret) => (ret.scoping, ret.class_private_mappings),
         None => (None, None),
     };
+    let strip_legal = is_production && config.build.strip_legal_comments;
     let codegen_result = Codegen::new()
         .with_options(CodegenOptions {
             minify,
-            comments: if is_production && config.build.strip_legal_comments {
+            comments: oxc::codegen::CommentOptions {
+                // Notes to other developers are not for visitors to download.
+                normal: !minify,
                 // `/** @license */` is also a jsdoc comment.
-                oxc::codegen::CommentOptions {
-                    legal: oxc::codegen::LegalComment::None,
-                    jsdoc: false,
-                    ..Default::default()
-                }
-            } else {
-                oxc::codegen::CommentOptions::default()
+                jsdoc: !minify && !strip_legal,
+                legal: if strip_legal {
+                    oxc::codegen::LegalComment::None
+                } else {
+                    oxc::codegen::LegalComment::default()
+                },
+                // `#__PURE__` and friends have done their work by now.
+                annotation: !minify,
             },
             source_map_path: config
                 .source_maps

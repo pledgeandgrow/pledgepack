@@ -85,7 +85,7 @@ fn trim_runtime<'a>(chunks: impl Iterator<Item = &'a mut String>) {
 /// 9: imports are found by the parser; dev modules carry no Fast Refresh
 ///    stub; assets, CSS Modules and `import.meta.glob` compile differently
 ///    (ROADMAP-3).
-pub(crate) const TRANSFORM_REVISION: u32 = 10;
+pub(crate) const TRANSFORM_REVISION: u32 = 11;
 
 /// Maximum number of modules the engine will hold before bailing.
 /// Protects against unbounded memory growth on pathological builds.
@@ -5989,7 +5989,7 @@ fn write_output_file(path: &std::path::Path, content: &str) -> Result<()> {
 /// literal comparison yet get recursively deleted by `emit*`. Only checked
 /// when `out_dir` exists (nothing is deleted otherwise), so both sides can be
 /// canonicalized consistently.
-fn ensure_safe_out_dir(out_dir: &Path, config: &PledgeConfig) -> Result<()> {
+pub fn ensure_safe_out_dir(out_dir: &Path, config: &PledgeConfig) -> Result<()> {
     let root = &config.root;
     if !out_dir.exists() {
         return Ok(());

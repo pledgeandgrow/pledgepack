@@ -516,11 +516,15 @@ export interface OptimizeConfig {
 display names, error messages); costs some bytes.
    */
   "keepNames"?: boolean | null;
-  /** Enable minification (default: true in production) */
+  /** Minify JavaScript and CSS (default: true in production) */
   "minify"?: boolean | null;
-  /** Enable code splitting (default: true in production) */
+  /**
+   * Split the output into vendor, shared and `import()` chunks (default:
+true in production). `false` writes one file per entry, plus one for
+what several entries share. Contract builds always split.
+   */
   "splitChunks"?: boolean | null;
-  /** Enable tree shaking (default: true in production) */
+  /** Drop modules and exports nothing uses (default: true in production) */
   "treeShake"?: boolean | null;
 }
 
