@@ -192,6 +192,9 @@ Development history of the Pledge build system enhancements.
   with "is not a function" or "is not a constructor". Such an index file now
   keeps everything it passes on, so a build can get larger by what the app
   does not use of it. A relative import still keeps only what is used.
+  Importing two entry points of one package in the same file (`'pkg'` and
+  `'pkg/styles'`), `#name` imports from `package.json` and `/src/…` paths had
+  the same fault and are fixed too; in these cases the package is kept whole.
 - A lazy part named by a template literal without expressions
   (`` import(`./part.js`) ``) is a file of its own, as with a string.
 - `import.meta["env"].X` is the same as `import.meta.env.X`.
