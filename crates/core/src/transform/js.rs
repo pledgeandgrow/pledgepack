@@ -163,15 +163,15 @@ pub fn template_import_specifiers(
 /// when there is nothing to rewrite), so the module's cache key changes
 /// when any of them does.
 pub fn derived_inputs(source: &str, file_path: &str, config: &PledgeConfig) -> Vec<u8> {
-    // Goal 129: a stylesheet's output includes the files it `@import`s.
-    if file_path.ends_with(".css") {
-        if !source.contains("@import") {
-            return Vec::new();
-        }
-        let (_, read) = crate::postcss::bundle_css_imports(source, file_path, &config.root);
+    // Goal 129: a stylesheet's output includes the files it `@import`s,
+    // loads with Sass or composes classes from.
+    if [".css", ".scss", ".sass"]
+        .iter()
+        .any(|e| file_path.ends_with(e))
+    {
         let mut out = Vec::new();
-        for p in read {
-            out.extend_from_slice(p.to_string_lossy().as_bytes());
+        for p in super::css::stylesheet_inputs(source, file_path, config) {
+            out.extend_from_slice(crate::normalize_path(&p).as_bytes());
             out.push(0);
             out.extend_from_slice(&std::fs::read(&p).unwrap_or_default());
             out.push(0);

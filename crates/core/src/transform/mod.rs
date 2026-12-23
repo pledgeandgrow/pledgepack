@@ -24,7 +24,7 @@ use crate::config::PledgeConfig;
 use crate::module::ModuleKind;
 use anyhow::Result;
 
-pub use css::{css_module_js_body, scope_css_module_classes};
+pub use css::{css_module_js_body, scope_css_module_classes, stylesheet_inputs};
 pub use env::generate_env_dts;
 pub use js::detect_dynamic_imports_from_program;
 pub use js::{derived_inputs, effective_js_target, template_import_specifiers};

@@ -15,8 +15,6 @@ pub(super) fn transform_css(
     is_production: bool,
     config: &PledgeConfig,
 ) -> Result<TransformOutput> {
-    use lightningcss::stylesheet::{ParserOptions, PrinterOptions, StyleSheet};
-
     // `import css from './x.css?inline'`: the compiled text as a string.
     if let Some(file) = file_path.strip_suffix("?inline") {
         let compiled = transform_css(source, file, is_production, config)?;
@@ -35,7 +33,25 @@ pub(super) fn transform_css(
             content_hash: None,
         });
     }
-    let is_css_module = file_path.ends_with(".module.css");
+    let mut stack = vec![file_path.to_string()];
+    compile(source, file_path, is_production, config, &mut stack, false)
+}
+
+/// Compile one stylesheet. `composing` holds the files of a `composes` chain
+/// being followed; `always_scoped` treats the file as a CSS Module whatever
+/// its name.
+fn compile(
+    source: &str,
+    file_path: &str,
+    is_production: bool,
+    config: &PledgeConfig,
+    composing: &mut Vec<String>,
+    always_scoped: bool,
+) -> Result<TransformOutput> {
+    use lightningcss::css_modules::{Config, Pattern, Segment};
+    use lightningcss::stylesheet::{ParserOptions, PrinterOptions, StyleSheet};
+
+    let is_css_module = always_scoped || is_css_module(file_path);
 
     let tw_v4 = crate::tailwind_v4::TailwindV4Theme::from_css(source);
     if source.contains("@import \"tailwindcss\"") || source.contains("@import 'tailwindcss'") {
@@ -51,12 +67,27 @@ pub(super) fn transform_css(
     } else {
         let postcss_config = crate::postcss::PostCssConfig::from_file(&config.root);
         if let Some(ref pc) = postcss_config {
-            crate::postcss::process_css(source, file_path, pc, &config.root, is_production)
+            // Tailwind's own `@import`s are for its plugin, not for this.
+            let (inlined, _) = crate::postcss::bundle_css_imports(source, file_path, &config.root);
+            crate::postcss::process_css(&inlined, file_path, pc, &config.root, is_production)
         } else {
             let (inlined, _) = crate::postcss::bundle_css_imports(source, file_path, &config.root);
             process_postcss(&inlined, file_path)
         }
     };
+
+    if let Some(spec) = crate::postcss::missing_import(&processed_source, file_path) {
+        let at = source.find(&spec).unwrap_or(0);
+        return Err(crate::diagnostics::diagnostic_at(
+            &crate::diagnostics::display_file(file_path, &config.root),
+            source,
+            at,
+            spec.len(),
+            format!("Cannot find the stylesheet \"{spec}\""),
+            None,
+        )
+        .into());
+    }
 
     // Resolve browser targets from browserslist (package.json or .browserslistrc),
     // falling back to modern-browser defaults. Targets drive autoprefixing and
@@ -69,16 +100,36 @@ pub(super) fn transform_css(
         ..Default::default()
     };
 
-    let mut stylesheet =
-        StyleSheet::parse(&processed_source, ParserOptions::default()).map_err(|e| {
-            crate::diagnostics::css_error(
-                file_path,
-                &processed_source,
-                &config.root,
-                &e.kind.to_string(),
-                e.loc.as_ref().map(|l| (l.line, l.column)),
-            )
-        })?;
+    let parser_options = ParserOptions {
+        filename: file_path.to_string(),
+        css_modules: is_css_module.then(|| Config {
+            pattern: Pattern {
+                segments: [
+                    Segment::Literal("_".into()),
+                    Segment::Local,
+                    Segment::Literal(scope_suffix(file_path, &config.root).into()),
+                ]
+                .into_iter()
+                .collect(),
+            },
+            dashed_idents: false,
+            // Names other stylesheets refer to keep working.
+            grid: false,
+            container: false,
+            custom_idents: false,
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    let mut stylesheet = StyleSheet::parse(&processed_source, parser_options).map_err(|e| {
+        crate::diagnostics::css_error(
+            file_path,
+            &processed_source,
+            &config.root,
+            &e.kind.to_string(),
+            e.loc.as_ref().map(|l| (l.line, l.column)),
+        )
+    })?;
 
     if is_production {
         stylesheet
@@ -109,11 +160,20 @@ pub(super) fn transform_css(
         result.code
     };
 
-    let css_modules = if is_css_module {
-        let css_module_map = generate_css_module_map(&css_code, file_path);
-        Some(css_module_map)
-    } else {
-        None
+    let (css_code, css_modules) = match result.exports.filter(|_| is_css_module) {
+        Some(exports) => {
+            let scoped = finish_scoping(
+                css_code,
+                exports,
+                file_path,
+                is_production,
+                config,
+                composing,
+            )?;
+            // Before this file's own rules, which come last and win.
+            (scoped.composed + &scoped.css, Some(scoped.classes))
+        }
+        None => (css_code, is_css_module.then(Vec::new)),
     };
 
     let css_code = if config.css.dark_mode != "off" {
@@ -138,12 +198,6 @@ pub(super) fn transform_css(
         css_code
     };
 
-    let css_code = if is_css_module {
-        crate::css_advanced::strip_composes(&css_code)
-    } else {
-        css_code
-    };
-
     let source_map = if config.source_maps {
         Some(crate::css_features::generate_css_source_map(
             file_path, source, &css_code,
@@ -164,136 +218,192 @@ pub(super) fn transform_css(
     })
 }
 
-/// Generate CSS module class name mappings by hashing class names.
-/// Each class name gets a scoped name: `original` → `_original_hash6`.
-fn generate_css_module_map(css: &str, file_path: &str) -> Vec<(String, String)> {
-    let mut mappings = Vec::new();
-    let mut seen = std::collections::HashSet::new();
-    let chars: Vec<char> = css.chars().collect();
-    let mut i = 0;
+/// A CSS Module: its compiled text, class map and the text of the modules
+/// it composes from.
+struct Scoped {
+    css: String,
+    classes: Vec<(String, String)>,
+    composed: String,
+}
 
-    while i < chars.len() {
-        // Skip url() content
-        if i + 3 < chars.len() && chars[i..i + 3].iter().collect::<String>() == "url" {
-            while i < chars.len() && chars[i] != ')' {
-                i += 1;
-            }
-            if i < chars.len() {
-                i += 1;
-            }
+/// `_btn_1a2b3c`. The suffix comes from the file's place in the project, so
+/// it is the same on every machine.
+fn scope_suffix(file_path: &str, root: &std::path::Path) -> String {
+    let file = crate::normalize_path(std::path::Path::new(file_path));
+    let root = crate::normalize_path(root);
+    let canonical = root.trim_end_matches('/');
+    let rel = file.strip_prefix(canonical).unwrap_or(&file);
+    let hash = blake3::hash(rel.trim_start_matches('/').as_bytes());
+    format!("_{}", &hash.to_hex()[..6])
+}
+
+/// Names as Lightning CSS scoped them, with `composes` followed into other
+/// files.
+fn finish_scoping(
+    mut css: String,
+    exports: lightningcss::css_modules::CssModuleExports,
+    file_path: &str,
+    is_production: bool,
+    config: &PledgeConfig,
+    stack: &mut Vec<String>,
+) -> Result<Scoped> {
+    use lightningcss::css_modules::CssModuleReference as Ref;
+    let file = std::path::Path::new(file_path);
+    let mut exports: Vec<_> = exports.into_iter().collect();
+    exports.sort_by(|a, b| a.0.cmp(&b.0));
+    let mut classes = Vec::new();
+    let mut composed = String::new();
+    let mut others: std::collections::HashMap<String, Scoped> = Default::default();
+    for (name, export) in exports {
+        // `animation: spin` where `@keyframes spin` is in a global file.
+        if export.is_referenced
+            && ["keyframes ", ".", "#"]
+                .iter()
+                .all(|p| !css.contains(&format!("{p}{}", export.name)))
+        {
+            css = css.replace(&export.name, &name);
             continue;
         }
-
-        // Skip string literals (content: "...")
-        if chars[i] == '"' || chars[i] == '\'' {
-            let quote = chars[i];
-            i += 1;
-            while i < chars.len() && chars[i] != quote {
-                i += 1;
-            }
-            if i < chars.len() {
-                i += 1;
-            }
-            continue;
-        }
-
-        // Check for class selector: . preceded by selector boundary
-        if chars[i] == '.' {
-            let prev = if i > 0 { chars[i - 1] } else { '\n' };
-            let is_selector_start = prev == '{'
-                || prev == '}'
-                || prev == ','
-                || prev == ' '
-                || prev == '\n'
-                || prev == '\t'
-                || prev == '>'
-                || prev == '+'
-                || prev == '~'
-                || i == 0;
-
-            if is_selector_start {
-                let start = i + 1;
-                let mut end = start;
-                while end < chars.len() {
-                    let c = chars[end];
-                    // Handle escaped characters in class names: .\& or .\31 00.
-                    // A backslash escapes either a single character or up to 6
-                    // hex digits followed by an optional whitespace terminator.
-                    if c == '\\' && end + 1 < chars.len() {
-                        end += 1;
-                        let mut hex_digits = 0;
-                        while end < chars.len() && chars[end].is_ascii_hexdigit() && hex_digits < 6
-                        {
-                            end += 1;
-                            hex_digits += 1;
-                        }
-                        if hex_digits == 0 {
-                            // Single escaped character (e.g. \&, \:, \()
-                            end += 1;
-                        } else if end < chars.len() && chars[end].is_whitespace() {
-                            // Optional whitespace after a hex escape
-                            end += 1;
-                        }
-                        continue;
+        let mut names = vec![export.name];
+        for reference in export.composes {
+            match reference {
+                Ref::Local { name } | Ref::Global { name } => names.push(name),
+                Ref::Dependency {
+                    name: wanted,
+                    specifier,
+                } => {
+                    if !others.contains_key(&specifier) {
+                        let other =
+                            compile_composed(&specifier, file, is_production, config, stack)?;
+                        composed.push_str(&other.css);
+                        composed.push('\n');
+                        others.insert(specifier.clone(), other);
                     }
-                    if c == ':'
-                        || c == '['
-                        || c == '{'
-                        || c == ' '
-                        || c == '\n'
-                        || c == '\t'
-                        || c == '>'
-                        || c == '+'
-                        || c == '~'
-                        || c == ','
-                    {
-                        break;
-                    }
-                    end += 1;
+                    let found = others[&specifier]
+                        .classes
+                        .iter()
+                        .find(|(n, _)| *n == wanted)
+                        .map(|(_, scoped)| scoped.clone());
+                    names.push(found.ok_or_else(|| {
+                        anyhow::anyhow!(
+                            "{}: `.{name}` composes `{wanted}` from \"{specifier}\", which has no class `{wanted}`",
+                            crate::diagnostics::display_file(file_path, &config.root)
+                        )
+                    })?);
                 }
-                // A hex escape may leave a trailing whitespace terminator in the
-                // captured range — it isn't part of the class name.
-                let class_name: String = chars[start..end]
-                    .iter()
-                    .collect::<String>()
-                    .trim_end()
-                    .to_string();
-                // Validate: every char must be alphanumeric/-/_ or escaped
-                // (either a backslash itself or the char it escapes).
-                let mut escaped = false;
-                let is_valid_name = class_name.chars().all(|c| {
-                    if escaped {
-                        escaped = false;
-                        return true;
-                    }
-                    if c == '\\' {
-                        escaped = true;
-                        return true;
-                    }
-                    c.is_alphanumeric() || c == '-' || c == '_'
-                });
-                if !class_name.is_empty() && is_valid_name && !seen.contains(&class_name) {
-                    seen.insert(class_name.clone());
-                    let hash_input = format!("{}:{}", file_path, class_name);
-                    let hash = blake3::hash(hash_input.as_bytes());
-                    let hash_hex = &hash.to_hex()[..6];
-                    // Strip backslashes so the scoped name stays a bare identifier.
-                    let scoped_base: String = class_name
-                        .chars()
-                        .filter(|c| c.is_alphanumeric() || *c == '-' || *c == '_')
-                        .collect();
-                    let scoped = format!("_{}_{}", scoped_base, hash_hex);
-                    mappings.push((class_name, scoped));
-                }
-                i = end;
-                continue;
             }
         }
-
-        i += 1;
+        classes.push((name, names.join(" ")));
     }
+    Ok(Scoped {
+        css,
+        classes,
+        composed,
+    })
+}
 
-    mappings
+/// The file `composes: … from "specifier"` names.
+fn composed_file(
+    specifier: &str,
+    from: &std::path::Path,
+    root: &std::path::Path,
+) -> std::path::PathBuf {
+    match specifier.strip_prefix('/') {
+        Some(rest) => root.join(rest),
+        None => super::env::lexical_normalize(
+            &from
+                .parent()
+                .unwrap_or(std::path::Path::new("."))
+                .join(specifier),
+        ),
+    }
+}
+
+fn compile_composed(
+    specifier: &str,
+    from: &std::path::Path,
+    is_production: bool,
+    config: &PledgeConfig,
+    stack: &mut Vec<String>,
+) -> Result<Scoped> {
+    let file = composed_file(specifier, from, &config.root);
+    let shown = crate::diagnostics::display_file(&from.to_string_lossy(), &config.root);
+    let path = file.to_string_lossy().into_owned();
+    if stack.contains(&path) {
+        anyhow::bail!("{shown}: `composes` from \"{specifier}\" goes round in a circle");
+    }
+    let source = std::fs::read_to_string(&file).map_err(|e| {
+        anyhow::anyhow!("{shown}: cannot read \"{specifier}\" to compose from: {e}")
+    })?;
+    stack.push(path.clone());
+    let out = compile(&source, &path, is_production, config, stack, true)?;
+    stack.pop();
+    let (to, from) = (from.parent(), file.parent());
+    let place = |css: String| match (from, to) {
+        (Some(f), Some(t)) => crate::css_urls::rebase(&css, f, t),
+        _ => css,
+    };
+    Ok(Scoped {
+        css: place(out.code),
+        classes: out.css_modules.unwrap_or_default(),
+        composed: String::new(), // already in front of `css`
+    })
+}
+
+/// Every other file the output of a stylesheet depends on.
+pub fn stylesheet_inputs(
+    source: &str,
+    file_path: &str,
+    config: &PledgeConfig,
+) -> Vec<std::path::PathBuf> {
+    let mut found = Vec::new();
+    stylesheet_inputs_into(source, file_path, config, &mut found);
+    found
+}
+
+fn stylesheet_inputs_into(
+    source: &str,
+    file_path: &str,
+    config: &PledgeConfig,
+    found: &mut Vec<std::path::PathBuf>,
+) {
+    #[cfg(feature = "sass")]
+    if file_path.ends_with(".scss") || file_path.ends_with(".sass") {
+        if ["@use", "@import", "@forward"]
+            .iter()
+            .any(|k| source.contains(k))
+        {
+            let (_, read) = compile_sass(source, file_path, false, config);
+            found.extend(read);
+        }
+        return;
+    }
+    if source.contains("@import") {
+        let (_, read) = crate::postcss::bundle_css_imports(source, file_path, &config.root);
+        found.extend(read);
+    }
+    if is_css_module(file_path) && source.contains("composes") {
+        static FROM: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+        let from = FROM.get_or_init(|| {
+            regex::Regex::new(r#"composes\s*:[^;}]*\bfrom\s+["']([^"']+)["']"#).unwrap()
+        });
+        for found_at in from.captures_iter(source) {
+            let specifier = found_at[1].to_string();
+            let file = composed_file(&specifier, std::path::Path::new(file_path), &config.root);
+            if !found.contains(&file)
+                && let Ok(source) = std::fs::read_to_string(&file)
+            {
+                found.push(file.clone());
+                stylesheet_inputs_into(&source, &file.to_string_lossy(), config, found);
+            }
+        }
+    }
+}
+
+fn is_css_module(file_path: &str) -> bool {
+    [".module.css", ".module.scss", ".module.sass"]
+        .iter()
+        .any(|e| file_path.ends_with(e))
 }
 
 /// Rewrite the class selectors of a CSS Module to their scoped names
@@ -301,8 +411,15 @@ fn generate_css_module_map(css: &str, file_path: &str) -> Vec<(String, String)> 
 /// looked up in `map`, so `.btn` never rewrites the prefix of `.btn-primary`.
 /// Strings, `url(...)` and numbers (`1.5em`, `.5em`) are left alone.
 pub fn scope_css_module_classes(css: &str, map: &[(String, String)]) -> String {
-    let lookup: std::collections::HashMap<&str, &str> =
-        map.iter().map(|(o, s)| (o.as_str(), s.as_str())).collect();
+    // Compiled modules are scoped already; a `.btn` left in one is global.
+    let lookup: std::collections::HashMap<&str, &str> = map
+        .iter()
+        .map(|(o, s)| (o.as_str(), s.split(' ').next().unwrap_or(s)))
+        .filter(|(_, s)| !css.contains(s))
+        .collect();
+    if lookup.is_empty() {
+        return css.to_string();
+    }
     let bytes = css.as_bytes();
     let mut out = String::with_capacity(css.len() + map.len() * 8);
     let mut i = 0;
@@ -632,6 +749,93 @@ pub(super) fn transform_sass(
     transform_sass_with_grass(source, file_path, is_production, config)
 }
 
+/// Compile Sass and list the files it loads, relative to the stylesheet, the
+/// project and the packages around it.
+#[cfg(feature = "sass")]
+fn compile_sass(
+    source: &str,
+    file_path: &str,
+    is_production: bool,
+    config: &PledgeConfig,
+) -> (Result<String>, Vec<std::path::PathBuf>) {
+    use grass::{Fs, Options, OutputStyle};
+    use std::path::{Path, PathBuf};
+
+    /// Reads files and remembers which.
+    #[derive(Debug)]
+    struct Recorder(std::sync::Mutex<Vec<PathBuf>>);
+    impl Recorder {
+        /// `~pkg/x`, webpack's spelling of a package path.
+        fn real(path: &Path) -> PathBuf {
+            path.components()
+                .map(|c| {
+                    let c = c.as_os_str();
+                    match c.to_str().and_then(|s| s.strip_prefix('~')) {
+                        Some(rest) if !rest.is_empty() && !rest.contains('~') => rest.into(),
+                        _ => c.to_os_string(),
+                    }
+                })
+                .collect()
+        }
+        fn find(&self, path: &Path, is: fn(&Path) -> bool) -> Option<PathBuf> {
+            if is(path) {
+                return Some(path.to_path_buf());
+            }
+            Some(Self::real(path)).filter(|p| is(p))
+        }
+    }
+    impl Fs for Recorder {
+        fn is_dir(&self, path: &Path) -> bool {
+            self.find(path, Path::is_dir).is_some()
+        }
+        fn is_file(&self, path: &Path) -> bool {
+            self.find(path, Path::is_file).is_some()
+        }
+        fn read(&self, path: &Path) -> std::io::Result<Vec<u8>> {
+            let path = self
+                .find(path, Path::is_file)
+                .unwrap_or_else(|| path.to_path_buf());
+            if let Ok(mut seen) = self.0.lock()
+                && !seen.contains(&path)
+            {
+                seen.push(path.clone());
+            }
+            std::fs::read(path)
+        }
+    }
+
+    let recorder = Recorder(Default::default());
+    let dir = Path::new(file_path).parent().unwrap_or(&config.root);
+    let mut options = Options::default()
+        .style(if is_production {
+            OutputStyle::Compressed
+        } else {
+            OutputStyle::Expanded
+        })
+        .input_syntax(if file_path.ends_with(".sass") {
+            grass::InputSyntax::Sass
+        } else {
+            grass::InputSyntax::Scss
+        })
+        .fs(&recorder)
+        .load_path(dir);
+    for folder in dir.ancestors() {
+        let packages = folder.join("node_modules");
+        if packages.is_dir() {
+            options = options.load_path(packages);
+        }
+    }
+    options = options.load_path(&config.root);
+    let css = grass::from_string(source, &options).map_err(|e| {
+        anyhow::anyhow!(
+            "Sass compilation error in {}: {}",
+            crate::diagnostics::display_file(file_path, &config.root),
+            e
+        )
+    });
+    (css, recorder.0.into_inner().unwrap_or_default())
+}
+
 #[cfg(feature = "sass")]
 fn transform_sass_with_grass(
     source: &str,
@@ -639,49 +843,188 @@ fn transform_sass_with_grass(
     is_production: bool,
     config: &PledgeConfig,
 ) -> Result<TransformOutput> {
-    use grass::{Options, OutputStyle};
+    let css = compile_sass(source, file_path, is_production, config).0?;
+    // Prefixes, nesting, CSS Modules and the rest are those of plain CSS.
+    let mut out = transform_css(&css, file_path, is_production, config)?;
+    if config.source_maps && out.is_css {
+        out.source_map = Some(crate::css_features::generate_css_source_map(
+            file_path, source, &out.code,
+        ));
+    }
+    Ok(out)
+}
 
-    let is_indented = file_path.ends_with(".sass");
-    let style = if is_indented {
-        grass::InputSyntax::Sass
-    } else {
-        grass::InputSyntax::Scss
-    };
+#[cfg(test)]
+mod css_modules_tests {
+    use super::*;
+    use crate::config::PledgeConfig;
 
-    let output_style = if is_production {
-        OutputStyle::Compressed
-    } else {
-        OutputStyle::Expanded
-    };
+    fn project(files: &[(&str, &str)]) -> (tempfile::TempDir, PledgeConfig) {
+        let t = tempfile::tempdir().unwrap();
+        let root = t.path().canonicalize().unwrap();
+        for (f, text) in files {
+            let f = root.join(f);
+            std::fs::create_dir_all(f.parent().unwrap()).unwrap();
+            std::fs::write(f, text).unwrap();
+        }
+        let config = PledgeConfig {
+            root,
+            ..Default::default()
+        };
+        (t, config)
+    }
 
-    let options = Options::default().style(output_style).input_syntax(style);
+    fn run(
+        config: &PledgeConfig,
+        file: &str,
+    ) -> (String, std::collections::BTreeMap<String, String>) {
+        let path = config.root.join(file);
+        let source = std::fs::read_to_string(&path).unwrap();
+        let out = transform_css(&source, path.to_str().unwrap(), true, config).unwrap();
+        let map = out.css_modules.unwrap();
+        // What the emitters do with it changes nothing more.
+        assert_eq!(scope_css_module_classes(&out.code, &map), out.code);
+        (out.code, map.into_iter().collect())
+    }
 
-    let css = grass::from_string(source, &options)
-        .map_err(|e| anyhow::anyhow!("Sass compilation error in {}: {}", file_path, e))?;
+    #[test]
+    fn every_kind_of_selector_is_scoped() {
+        let (_t, config) = project(&[(
+            "a.module.css",
+            ".one.two:not(.three) > li.four { x: y }\n:global(.one) .five { a: b }\n.md\\:w { c: d }\n@media print { .six { background: url(./x.png) } }\n@keyframes in { from { opacity: 0 } }\n.six { animation: in 1s, spin 2s; content: \".one\" }",
+        )]);
+        let (css, map) = run(&config, "a.module.css");
+        for name in ["one", "two", "three", "four", "five", "six", "in", "md:w"] {
+            assert!(map.contains_key(name), "{name}: {map:?}");
+        }
+        assert!(!map.contains_key("spin"), "{map:?}");
+        assert!(
+            css.contains(&format!(
+                ".{}.{}:not(.{})",
+                map["one"], map["two"], map["three"]
+            )),
+            "{css}"
+        );
+        assert!(css.contains(&format!("li.{}", map["four"])), "{css}");
+        assert!(css.contains(&format!(".one .{}", map["five"])), "{css}");
+        assert!(css.contains(&format!("@keyframes {}", map["in"])), "{css}");
+        assert!(css.contains("spin") && !css.contains("_spin"), "{css}");
+        assert!(css.contains("\".one\""), "{css}");
+    }
 
-    let is_css_module = file_path.ends_with(".module.scss") || file_path.ends_with(".module.sass");
-    let css_modules = if is_css_module {
-        Some(generate_css_module_map(&css, file_path))
-    } else {
-        None
-    };
+    #[test]
+    fn composes_adds_the_other_classes_and_their_rules() {
+        let (_t, config) = project(&[
+            (
+                "a.module.css",
+                ".base { color: red }\n.btn { composes: base; composes: big from './ui/b.module.css'; composes: g from global; margin: 0 }",
+            ),
+            (
+                "ui/b.module.css",
+                ".huge { font-size: 9px }\n.big { composes: huge; background: url(./i.png) }",
+            ),
+            (
+                "bad.module.css",
+                ".x { composes: nope from './ui/b.module.css' }",
+            ),
+            (
+                "loop.module.css",
+                ".x { composes: y from './loop2.module.css' }",
+            ),
+            (
+                "loop2.module.css",
+                ".y { composes: x from './loop.module.css' }",
+            ),
+        ]);
+        let (css, map) = run(&config, "a.module.css");
+        let (_, other) = run(&config, "ui/b.module.css");
+        assert_eq!(
+            map["btn"].split(' ').collect::<Vec<_>>().len(),
+            5,
+            "{map:?}"
+        );
+        assert!(
+            map["btn"].contains(&map["base"]) && map["btn"].contains(&other["big"]),
+            "{map:?}"
+        );
+        assert!(map["btn"].ends_with(" g"), "{map:?}");
+        assert!(
+            css.contains("ui/i.png") && !css.contains("composes"),
+            "{css}"
+        );
+        assert!(
+            css.find("font-size").unwrap() < css.find("margin").unwrap(),
+            "{css}"
+        );
+        let failure = |file: &str| {
+            let path = config.root.join(file);
+            let source = std::fs::read_to_string(&path).unwrap();
+            transform_css(&source, path.to_str().unwrap(), true, &config)
+                .err()
+                .unwrap()
+                .to_string()
+        };
+        assert!(failure("bad.module.css").contains("has no class `nope`"));
+        assert!(failure("loop.module.css").contains("circle"));
+        // An edit of the composed file must not leave a stale result.
+        let source = std::fs::read_to_string(config.root.join("a.module.css")).unwrap();
+        let inputs = stylesheet_inputs(
+            &source,
+            config.root.join("a.module.css").to_str().unwrap(),
+            &config,
+        );
+        assert_eq!(inputs.len(), 1, "{inputs:?}");
+    }
 
-    let source_map = if config.source_maps {
-        Some(crate::css_features::generate_css_source_map(
-            file_path, source, &css,
-        ))
-    } else {
-        None
-    };
+    #[test]
+    fn class_names_do_not_depend_on_the_folder() {
+        let one = project(&[("s/a.module.css", ".a { x: y }")]);
+        let two = project(&[
+            ("s/a.module.css", ".a { x: y }"),
+            ("s/b.module.css", ".a { x: y }"),
+        ]);
+        assert_eq!(run(&one.1, "s/a.module.css"), run(&two.1, "s/a.module.css"));
+        assert_ne!(run(&two.1, "s/a.module.css"), run(&two.1, "s/b.module.css"));
+    }
 
-    Ok(TransformOutput {
-        code: css,
-        source_map,
-        css_modules,
-        is_css: true,
-        extracted_css: None,
-        is_worker: false,
-        dynamic_imports: Vec::new(),
-        content_hash: None,
-    })
+    #[test]
+    fn a_missing_import_is_an_error_with_its_place() {
+        let (_t, config) = project(&[]);
+        let file = config.root.join("a.css");
+        let e = transform_css(
+            "a { b: c }\n@import './nope.css';",
+            file.to_str().unwrap(),
+            true,
+            &config,
+        )
+        .err()
+        .unwrap()
+        .to_string();
+        assert!(e.contains("nope.css") && e.contains("a.css:2:"), "{e}");
+    }
+
+    #[cfg(feature = "sass")]
+    #[test]
+    fn sass_loads_files_and_gets_the_css_treatment() {
+        let (_t, config) = project(&[
+            (
+                "src/a.module.scss",
+                "@use './vars' as v;\n@import '~kit/theme';\n.a { color: v.$c; .b & { user-select: none } }",
+            ),
+            ("src/_vars.scss", "$c: rgb(1, 2, 3);"),
+            ("node_modules/kit/_theme.scss", ".kit { x: y }"),
+        ]);
+        let path = config.root.join("src/a.module.scss");
+        let path = path.to_str().unwrap();
+        let source = std::fs::read_to_string(path).unwrap();
+        let out = transform_sass(&source, path, true, &config).unwrap();
+        let map = out.css_modules.unwrap();
+        assert_eq!(map.len(), 3, "{map:?}");
+        assert!(
+            out.code.contains("#010203") && out.code.contains(&map[0].1),
+            "{}",
+            out.code
+        );
+        assert_eq!(stylesheet_inputs(&source, path, &config).len(), 2);
+    }
 }

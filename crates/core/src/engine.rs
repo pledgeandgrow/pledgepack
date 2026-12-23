@@ -85,7 +85,7 @@ fn trim_runtime<'a>(chunks: impl Iterator<Item = &'a mut String>) {
 /// 9: imports are found by the parser; dev modules carry no Fast Refresh
 ///    stub; assets, CSS Modules and `import.meta.glob` compile differently
 ///    (ROADMAP-3).
-pub(crate) const TRANSFORM_REVISION: u32 = 9;
+pub(crate) const TRANSFORM_REVISION: u32 = 10;
 
 /// Maximum number of modules the engine will hold before bailing.
 /// Protects against unbounded memory growth on pathological builds.
@@ -3862,7 +3862,7 @@ impl BuildEngine {
 
         Ok(RenderedChunk {
             content: chunk_content,
-            css: chunk_css,
+            css: crate::css_urls::hoist_imports(&chunk_css).into_owned(),
             map_sections,
             assets,
         })

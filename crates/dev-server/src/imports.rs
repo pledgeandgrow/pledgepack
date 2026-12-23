@@ -191,13 +191,11 @@ impl Imports {
         })
     }
 
-    /// Paths of the files a stylesheet `@import`s, nested ones included.
+    /// Paths of the files a stylesheet `@import`s, loads with Sass or composes
+    /// from, nested ones included.
     pub fn css_imports(&self, css: &str, file: &Path) -> Vec<String> {
-        if !css.contains("@import") {
-            return Vec::new();
-        }
         let file = file.to_string_lossy();
-        let (_, read) = pledgepack_core::postcss::bundle_css_imports(css, &file, &self.config.root);
+        let read = pledgepack_core::transform::stylesheet_inputs(css, &file, &self.config);
         read.iter()
             .map(|f| self.file_url(f).trim_start_matches('/').to_string())
             .collect()

@@ -3805,8 +3805,10 @@ async fn hmr_broadcast_loop(
             let mut lazy_pipeline = state.lazy_pipeline.write().await;
             lazy_pipeline.ensure_initialized();
             let kind = ModuleKind::from_extension(".css");
+            let file = state.config.root.join(update.path.trim_start_matches('/'));
+            let file = file.to_string_lossy();
             if let Ok(css_output) =
-                pledge_transform::transform(full_code, kind, &update.path, false, &state.config)
+                pledge_transform::transform(full_code, kind, &file, false, &state.config)
                 && let Some(ref css_module_map) = css_output.css_modules
             {
                 let map: serde_json::Map<String, serde_json::Value> = css_module_map

@@ -1637,3 +1637,44 @@ fn a_module_imported_statically_and_dynamically_runs() {
     assert!(out.contains("STATIC both ways"), "{out}");
     assert!(out.contains("DYNAMIC both ways"), "{out}");
 }
+
+/// Two CSS Modules, one composing from the other: the page gets both
+/// classes, both rules, and a class two files share stays apart.
+#[test]
+fn css_modules_compose_across_files_in_a_build() {
+    if !node_available() {
+        skip_e2e!("node not installed; skipping");
+        return;
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    scaffold(dir);
+    write(
+        dir,
+        "src/ui/base.module.css",
+        ".round { border-radius: 4px; background: url(./tile.png) }",
+    );
+    write(dir, "src/ui/tile.png", "tile");
+    write(
+        dir,
+        "src/a.module.css",
+        "@import 'https://fonts.test/a.css';\n.btn { composes: round from './ui/base.module.css'; color: red }",
+    );
+    write(dir, "src/plain.css", ".btn { color: blue }");
+    write(
+        dir,
+        "src/index.ts",
+        "import './plain.css';\nimport s from './a.module.css';\nconsole.log('CLASS', s.btn);\n",
+    );
+    let out = build_and_run(dir, "entry");
+    let line = out.lines().find(|l| l.contains("CLASS")).unwrap();
+    let names: Vec<&str> = line.split(' ').skip(1).collect();
+    assert_eq!(names.len(), 2, "{out}");
+    let css = built(dir, "css");
+    for name in names {
+        assert!(css.contains(&format!(".{name}")), "{name} not in {css}");
+    }
+    assert!(css.contains(".btn{color:"), "{css}");
+    assert!(css.starts_with("@import"), "imports come first: {css}");
+    assert!(assets(dir).iter().any(|n| n.starts_with("tile.")));
+}

@@ -59,6 +59,60 @@ pub fn rewrite(css: &str, mut f: impl FnMut(&str) -> Option<String>) -> String {
     out
 }
 
+/// Move `@charset` and the `@import`s left in a stylesheet to its top:
+/// browsers ignore them after the first rule, which is where joining files
+/// puts them.
+pub fn hoist_imports(css: &str) -> std::borrow::Cow<'_, str> {
+    if !css.contains("@import") && !css.contains("@charset") {
+        return css.into();
+    }
+    let b = css.as_bytes();
+    let (mut charset, mut imports, mut rest) = (None, Vec::new(), String::new());
+    let (mut i, mut copied) = (0, 0);
+    while i < b.len() {
+        match b[i] {
+            b'/' if b.get(i + 1) == Some(&b'*') => {
+                i = css[i + 2..].find("*/").map_or(b.len(), |p| i + p + 4);
+            }
+            q @ (b'"' | b'\'') => i = string_end(b, i, q),
+            b'@' if css[i..].starts_with("@import") || css[i..].starts_with("@charset") => {
+                let mut end = i + 1;
+                let mut depth = 0;
+                while end < b.len() && (depth > 0 || b[end] != b';') {
+                    match b[end] {
+                        q @ (b'"' | b'\'') => {
+                            end = string_end(b, end, q);
+                            continue;
+                        }
+                        b'(' => depth += 1,
+                        b')' => depth -= 1,
+                        _ => {}
+                    }
+                    end += 1;
+                }
+                let statement = &css[i..end];
+                if statement.starts_with("@charset") {
+                    charset.get_or_insert(statement);
+                } else if !imports.contains(&statement) {
+                    imports.push(statement);
+                }
+                rest.push_str(&css[copied..i]);
+                i = (end + 1).min(b.len());
+                copied = i;
+            }
+            _ => i += 1,
+        }
+    }
+    rest.push_str(&css[copied..]);
+    let mut out = String::with_capacity(css.len() + 2);
+    for statement in charset.into_iter().chain(imports) {
+        out.push_str(statement);
+        out.push_str(";\n");
+    }
+    out.push_str(&rest);
+    out.into()
+}
+
 fn contains_url(css: &str) -> bool {
     css.as_bytes()
         .windows(4)
