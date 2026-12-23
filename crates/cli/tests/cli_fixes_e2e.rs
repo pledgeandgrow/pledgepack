@@ -1517,8 +1517,16 @@ fn dev_server_and_a_taken_port() {
     let r = tmp.path();
     write(r, "pledge.json", r#"{"entry":["src/main.ts"]}"#);
     write(r, "src/main.ts", "console.log(1);\n");
-    // Whatever holds 3000 — this test or another program — it is taken now.
-    let _holder = std::net::TcpListener::bind(("127.0.0.1", 3000));
+    // Another test may have 3000 for a moment: wait until it is ours, so that
+    // it stays taken. A program that keeps it does as well.
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let _holder = loop {
+        let held = std::net::TcpListener::bind(("127.0.0.1", 3000));
+        if held.is_ok() || Instant::now() > deadline {
+            break held;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    };
     let mut child = Command::new(env!("CARGO_BIN_EXE_pledge"))
         .current_dir(r)
         .arg("dev")
@@ -1545,10 +1553,12 @@ fn dev_server_and_a_taken_port() {
         "{seen}"
     );
 
-    let o = pledge(r, &["dev", "--port", "3000"]);
+    let own = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let port = own.local_addr().unwrap().port();
+    let o = pledge(r, &["dev", "--port", &port.to_string()]);
     assert!(!o.status.success());
     assert!(
-        text(&o).contains("Port 3000 is already in use"),
+        text(&o).contains(&format!("Port {port} is already in use")),
         "{}",
         text(&o)
     );
