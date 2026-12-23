@@ -376,6 +376,85 @@ async fn a_file_outside_the_project_is_not_served_because_something_names_it() {
     server.abort();
 }
 
+/// A directory link, as pnpm makes them: a junction on Windows (no
+/// privilege needed), a symlink elsewhere.
+fn link_dir(target: &Path, link: &Path) {
+    std::fs::create_dir_all(link.parent().unwrap()).unwrap();
+    #[cfg(windows)]
+    {
+        let s = |p: &Path| p.to_string_lossy().replace('/', "\\");
+        let out = std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J", &s(link), &s(target)])
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+    }
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(target, link).unwrap();
+}
+
+/// A pnpm workspace: the ES packages the app finds at start-up are links to
+/// the store and to a neighbour, both outside the app.
+#[tokio::test]
+async fn packages_of_a_pnpm_workspace_are_served() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let app = root.join("app");
+    let store = "node_modules/.pnpm/esm@1.0.0/node_modules/esm";
+    let manifest = |name: &str| {
+        format!(r#"{{"name":"{name}","version":"1.0.0","type":"module","main":"index.js"}}"#)
+    };
+    write(
+        root,
+        &[
+            ("pnpm-workspace.yaml", "packages: ['app', 'ui']\n"),
+            ("package.json", r#"{"name":"root"}"#),
+            ("app/package.json", r#"{"name":"app"}"#),
+            (
+                "app/index.html",
+                r#"<script type="module" src="/src/index.ts"></script>"#,
+            ),
+            (
+                "app/src/index.ts",
+                "import { esm } from 'esm';\nimport { ui } from 'ui';\nconsole.log(esm, ui);\n",
+            ),
+            (&format!("{store}/package.json"), &manifest("esm")),
+            (
+                &format!("{store}/index.js"),
+                "export { esm } from './part.js';",
+            ),
+            (&format!("{store}/part.js"), "export const esm = 'esm';"),
+            ("ui/package.json", &manifest("ui")),
+            ("ui/index.js", "export { ui } from './part.js';"),
+            ("ui/part.js", "export const ui = 'ui';"),
+        ],
+    );
+    link_dir(&root.join(store), &app.join("node_modules/esm"));
+    link_dir(&root.join("ui"), &app.join("node_modules/ui"));
+    let (port, server) = start(&app).await;
+    // What a browser asks for, from the page's script on.
+    let mut queue = vec!["/src/index.ts".to_string()];
+    let mut seen = Vec::new();
+    while let Some(url) = queue.pop() {
+        if seen.contains(&url) {
+            continue;
+        }
+        let (status, _, code) = fetch(port, &url, &[("Sec-Fetch-Dest", "script")]).await;
+        assert_eq!(status, 200, "{url}: {code}");
+        let folder = &url[..url.rfind('/').unwrap()];
+        let found = code.split(['"', '\'']).filter(|s| s.ends_with(".js"));
+        queue.extend(found.filter_map(|s| match s.strip_prefix("./") {
+            Some(file) => Some(format!("{folder}/{file}")),
+            None => s.starts_with('/').then(|| s.to_string()),
+        }));
+        seen.push(url);
+    }
+    for file in ["esm/part.js", "ui/part.js"] {
+        assert!(seen.iter().any(|u| u.ends_with(file)), "{file}: {seen:?}");
+    }
+    server.abort();
+}
+
 #[tokio::test]
 async fn hot_reload_polyfill_keeps_source_maps_right() {
     let tmp = tempfile::tempdir().unwrap();

@@ -106,6 +106,10 @@ impl Imports {
                 if !found.is_empty() {
                     tracing::info!("Pre-bundled {} dependencies into .pledge-deps", found.len());
                 }
+                // An ES package is served from its own files.
+                for dep in &found {
+                    self.remember(&dep.source_path);
+                }
                 if let Ok(mut deps) = self.deps.write() {
                     deps.extend(found.into_iter().map(|d| (d.specifier, d.url)));
                 }
