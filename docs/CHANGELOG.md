@@ -185,7 +185,8 @@ Development history of the Pledge build system enhancements.
   JavaScript files too.
 - `@import` in CSS finds stylesheets through an alias and through the `exports`
   of a package (first under `style`). A linked package can import its own.
-- `export … from` between imports runs its file in the order written.
+- A lazy part named by a template literal without expressions
+  (`` import(`./part.js`) ``) is a file of its own, as with a string.
 - `import.meta["env"].X` is the same as `import.meta.env.X`.
 - Imported JSON and YAML files keep the order of their keys.
 - `optimize.treeShake`, `splitChunks` and `minify` do what they say.

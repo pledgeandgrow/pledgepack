@@ -1,4 +1,4 @@
-# PledgePack Roadmap 3: goals 201–309
+# PledgePack Roadmap 3: goals 201–310
 
 What was wrong or missing when the bundler was used by hand before 0.6.0,
 after [ROADMAP.md](ROADMAP.md) (1–100) and [ROADMAP-2.md](ROADMAP-2.md)
@@ -14,7 +14,7 @@ server, the dependency pre-bundler and the build, and running all three on
 small projects with ordinary and odd input. Most entries were found that way,
 not planned.
 
-Now (2026-12-23): 100 done, 9 open (283, 284, 303, 304, 305, 306, 307, 308, 309). The list stops at 109
+Now (2026-12-23): 100 done, 10 open (283, 284, 303, 304, 305, 306, 307, 308, 309, 310). The list stops at 110
 because that is how many separate problems were found and handled, not a
 round number.
 
@@ -148,7 +148,7 @@ Found by an independent review of the first 84 goals, or by looking for the same
 301. [x] **The dev server serves the workspace, not the disk.** Any path in an import or a `url()`, also one in a dependency, could be read through `/@fs/`. *Done when:* outside the project only files of the workspace and of linked packages are served. **Status:** `a_file_outside_the_project_is_not_served_because_something_names_it`.
 302. [x] **A file is only worked on as often as needed.** Every file was parsed up to three more times than needed, and the `.env` files were checked again for each of them. *Done when:* only files that need an extra pass or a constant get one. **Status:** `extra_parses_are_for_files_that_need_them`, `constants_are_looked_up_for_the_files_that_name_them`.
 
-## I. Found by the review, not finished (303–309)
+## I. Found by the review, not finished (303–310)
 
 303. [ ] **Addresses in a `?inline` stylesheet.** `import css from './a.css?inline'` keeps `url(./a.png)` as written, which means nothing in a string. *Done when:* the address of the copied file is in the string. **Status:** Not started (2026-12-23).
 304. [ ] **Globs in code written in the page.** `import.meta.glob('./src/*.js')` in an inline script of `index.html` finds nothing, with a warning. *Done when:* it starts at the page, as an `import` there does. **Status:** Not started (2026-12-23).
@@ -157,3 +157,4 @@ Found by an independent review of the first 84 goals, or by looking for the same
 307. [ ] **Every JSON key on `import * as`.** Keys such as `class` or `my-key` are on the default export only. *Done when:* the namespace has them, as with esbuild. **Status:** Not started (2026-12-23).
 308. [ ] **Pages in folders are built.** `admin/index.html` is only named (see goal 297). *Done when:* it is written to `admin/index.html` with its scripts. **Status:** Not started (2026-12-23).
 309. [ ] **Package styles between the app's own.** Package styles and shared styles are files of their own, so a package stylesheet imported between two of the app's comes after both. *Done when:* the file is split there, or the styles are joined, and the order is that of the imports. **Status:** Not started (2026-12-23).
+310. [ ] **`export … from` before a later `import`.** `export {b} from './b'; import './s'` runs `s` before `b`. Running `b` early is not enough: it broke barrels in an import cycle, for two reasons. The getters of the re-exports are still installed at the old place, and the body of a module folded into the barrel counts as the barrel's own code. *Done when:* the order is that of the file and `a_barrel_in_a_cycle_has_the_base_class_in_time` still passes. **Status:** Not started (2026-12-23).
