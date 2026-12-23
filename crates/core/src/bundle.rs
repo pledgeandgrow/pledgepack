@@ -992,13 +992,15 @@ where
         let text = match &res {
             SpecResolution::Module(key) => {
                 let key_text = js_str(key);
-                let value = if opts.common_js.is_some_and(|is| is(key)) {
+                // A top-level `await` is waited for, and makes the file an ES
+                // module also without an `import` or `export`.
+                let value = if opts.async_keys.is_some_and(|a| a.contains(key)) {
+                    Some(format!("__pp.reqa({key_text})"))
+                } else if opts.common_js.is_some_and(|is| is(key)) {
                     let node = u8::from(opts.node_interop);
                     Some(format!("__pp.ns({key_text},{node})"))
                 } else {
-                    // A top-level `await` is waited for.
-                    let waits = opts.async_keys.is_some_and(|a| a.contains(key));
-                    waits.then(|| format!("__pp.reqa({key_text})"))
+                    None
                 };
                 let loaded = if is_same_chunk(&spec, &res) {
                     let value = value.unwrap_or_else(|| format!("__pp.req({key_text})"));
@@ -1044,8 +1046,44 @@ where
         let nodes = semantic.nodes();
         let mut ref_edits: Vec<Edit> = Vec::new();
         let mut n = 0usize;
-        for stmt in &program.body {
+        // An `export … from` runs its module where it is written among the
+        // imports, which all run before the rest of the file.
+        let last_import = program.body.iter().rposition(|s| {
+            matches!(s, Statement::ImportDeclaration(d) if d.import_kind != ImportOrExportKind::Type)
+        });
+        let mut code_before = false;
+        for (at, stmt) in program.body.iter().enumerate() {
             let Statement::ImportDeclaration(d) = stmt else {
+                let source = match stmt {
+                    Statement::ExportAllDeclaration(d)
+                        if d.export_kind != ImportOrExportKind::Type =>
+                    {
+                        Some(&d.source)
+                    }
+                    Statement::ExportNamedDeclaration(d)
+                        if d.export_kind != ImportOrExportKind::Type =>
+                    {
+                        d.source.as_ref()
+                    }
+                    _ => None,
+                };
+                if let Some(source) = source
+                    && (code_before || last_import.is_some_and(|last| at < last))
+                {
+                    let key = match resolve(&source.value) {
+                        SpecResolution::Module(k) | SpecResolution::External(k) => k,
+                    };
+                    if is_async_key(&key) {
+                        let t = format!("__pp_i{n}");
+                        n += 1;
+                        import_starts.push(format!("var {t}=__pp.reqa({});", js_str(&key)));
+                        import_awaits.push(format!("await {t};"));
+                        awaits_import = true;
+                    } else {
+                        import_starts.push(format!("__pp.req({});", js_str(&key)));
+                    }
+                }
+                code_before |= source.is_none();
                 continue;
             };
             if d.import_kind == ImportOrExportKind::Type {
@@ -1272,7 +1310,12 @@ where
                     let text = if live.is_empty() {
                         // Every re-exported name is dead — still evaluate the
                         // target module (it may have side effects).
-                        format!("__pp.req({});", js_str(&key))
+                        if is_async_key(&key) {
+                            awaits_import = true;
+                            format!("await __pp.reqa({});", js_str(&key))
+                        } else {
+                            format!("__pp.req({});", js_str(&key))
+                        }
                     } else {
                         let tmp_name = format!("__pp_e{tmp}");
                         tmp += 1;
@@ -1737,6 +1780,36 @@ fn cjs_dead_export_statements(
     (!drop.is_empty()).then_some(drop)
 }
 
+/// The helpers `code` calls that `runtime` does not have. Empty for every
+/// build that works: the page would stop with "__pp.… is not a function".
+pub fn missing_helpers(code: &str, runtime: &str) -> Vec<&'static str> {
+    let mut missing: Vec<&'static str> = helpers_used(code)
+        .into_iter()
+        .filter(|h| !runtime.contains(&format!("P.{h}=function")))
+        .collect();
+    if missing.is_empty() {
+        return missing;
+    }
+    // Only calls count, not a text that mentions one.
+    #[derive(Default)]
+    struct Calls(std::collections::HashSet<String>);
+    impl<'a> Visit<'a> for Calls {
+        fn visit_static_member_expression(&mut self, it: &StaticMemberExpression<'a>) {
+            if matches!(&it.object, Expression::Identifier(o) if o.name == "__pp") {
+                self.0.insert(it.property.name.to_string());
+            }
+            oxc::ast_visit::walk::walk_static_member_expression(self, it);
+        }
+    }
+    let allocator = Allocator::default();
+    let ret = Parser::new(&allocator, code, SourceType::mjs()).parse();
+    let mut calls = Calls::default();
+    calls.visit_program(&ret.program);
+    missing.retain(|h| calls.0.contains(*h));
+    missing.sort_unstable();
+    missing
+}
+
 /// Goal 156: does lowering `code` need the interop helpers — a namespace
 /// import, or (in Node-interop mode) a default import?
 pub fn needs_interop_helpers(code: &str, node_interop: bool) -> bool {
@@ -2054,6 +2127,17 @@ mod tests {
     /// variant, parses, and production variants carry no unused paths:
     /// client chunks have no host-`require` fallback and builds without
     /// `import()` have no lazy loader.
+    #[test]
+    fn a_helper_the_runtime_lacks_is_noticed() {
+        let small = compact_runtime(&runtime_prelude_v3_with(false, false, false, false));
+        let code = "__pp.def(\"a\",function(){__pp.live(exports,\"x\",f);__pp.ns(\"b\",0);__pp.reqa(\"c\")});";
+        assert_eq!(missing_helpers(code, &small), ["ns", "reqa"]);
+        let full = compact_runtime(RUNTIME_PRELUDE_V3);
+        assert!(missing_helpers(code, &full).is_empty());
+        // A text about one is not a call.
+        assert!(missing_helpers("log(\"__pp.ns(1)\")", &small).is_empty());
+    }
+
     #[test]
     fn v3_runtime_is_under_1kb_brotli_without_unused_paths() {
         for server in [false, true] {

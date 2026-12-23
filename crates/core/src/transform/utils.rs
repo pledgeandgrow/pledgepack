@@ -137,10 +137,18 @@ pub(super) fn transform_worker_imports(
         ("?worker", "new Worker"),
         ("?sharedworker", "new SharedWorker"),
     ] {
-        let import_pattern = "from \"".to_string();
         let mut search_pos = 0;
-        while let Some(pos) = result[search_pos..].find(&import_pattern) {
+        while let Some(pos) = result[search_pos..].find("from") {
             let abs_pos = search_pos + pos;
+            // Minified code has no space there.
+            let import_pattern = match &result[abs_pos + 4..] {
+                r if r.starts_with(" \"") => "from \"",
+                r if r.starts_with('"') => "from\"",
+                _ => {
+                    search_pos = abs_pos + 4;
+                    continue;
+                }
+            };
             let after = &result[abs_pos + import_pattern.len()..];
             if let Some(end) = after.find('"') {
                 let specifier = &after[..end];
@@ -245,6 +253,24 @@ mod tests {
         let code = r#"const w = new Worker(new URL("../lib/w.js", import.meta.url));"#;
         let out = transform_worker_imports(code, "/proj/src/app/main.ts", root, "/");
         assert!(out.ends_with(r#"})("/src/lib/w.js"));"#), "{out}");
+    }
+
+    #[test]
+    fn worker_imports_are_found_in_minified_code() {
+        let root = Path::new("/proj");
+        for code in [
+            r#"import W from "./w.ts?worker";"#,
+            r#"import W from"./w.ts?worker";"#,
+        ] {
+            let out = transform_worker_imports(code, "/proj/src/app.ts", root, "/");
+            assert!(out.starts_with("const W = function(o)"), "{out}");
+            assert!(out.contains(r#"("/src/w.js")"#), "{out}");
+        }
+        let code = r#"import a from"./a";export*from"./b";"#;
+        assert_eq!(
+            transform_worker_imports(code, "/proj/src/app.ts", root, "/"),
+            code
+        );
     }
 
     #[test]

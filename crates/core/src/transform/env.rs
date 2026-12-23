@@ -216,6 +216,13 @@ impl<'a> ConstantInliner<'a, '_, '_> {
             Expression::StaticMemberExpression(m) if !m.optional => {
                 Some(format!("{}.{}", self.path(&m.object)?, m.property.name))
             }
+            // `import.meta["env"]`
+            Expression::ComputedMemberExpression(m) if !m.optional => match &m.expression {
+                Expression::StringLiteral(name) if !name.value.contains('.') => {
+                    Some(format!("{}.{}", self.path(&m.object)?, name.value))
+                }
+                _ => None,
+            },
             _ => None,
         }
     }
@@ -625,6 +632,11 @@ mod tests {
                 &c
             ),
             "f(\"3000\", \"a\\\"b\", false, true, undefined, \"3000\".length);"
+        );
+        // In brackets it is the same variable.
+        assert_eq!(
+            inlined("f(import.meta[\"env\"].DB_PASSWORD);", &c),
+            inlined("f(import.meta.env.DB_PASSWORD);", &c)
         );
         let whole = inlined("const { PLEDGE_N } = import.meta.env;", &c);
         assert!(

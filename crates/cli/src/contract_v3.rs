@@ -555,7 +555,11 @@ pub fn build(b: V3Build<'_>) -> Result<V3Summary> {
                     plan.chunks[c]
                         .modules
                         .iter()
-                        .filter(|m| keys.get(m).is_some_and(|k| k.ends_with(".css")))
+                        .filter(|m| {
+                            keys.get(m).is_some_and(|k| {
+                                [".css", ".scss", ".sass"].iter().any(|e| k.ends_with(e))
+                            })
+                        })
                         .filter_map(|m| rank.get(m))
                         .min()
                         .copied()

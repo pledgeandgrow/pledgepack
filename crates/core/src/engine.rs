@@ -86,7 +86,7 @@ fn trim_runtime<'a>(chunks: impl Iterator<Item = &'a mut String>) {
 ///    stub; assets, CSS Modules and `import.meta.glob` compile differently
 ///    (ROADMAP-3).
 /// 13: `define` and environment values go into the syntax tree.
-pub(crate) const TRANSFORM_REVISION: u32 = 14;
+pub(crate) const TRANSFORM_REVISION: u32 = 15;
 
 /// Maximum number of modules the engine will hold before bailing.
 /// Protects against unbounded memory growth on pathological builds.
@@ -362,6 +362,8 @@ struct HoistPlan {
 struct RenderedChunk {
     content: String,
     css: String,
+    /// The modules `css` comes from.
+    css_modules: Vec<ModuleId>,
     map_sections: Vec<(usize, String)>,
     /// Asset files written next to the chunk (v3 client emit, goal 111).
     assets: Vec<String>,
@@ -4025,14 +4027,22 @@ impl BuildEngine {
         // only emitted for modules proven side-effect-free, so skipping
         // the real body is unobservable, except for what it imports.
         let effects = chunk.export_demand.as_ref().map(|d| &d.effects);
+        // In the order written: the optimizer cannot place an alias.
+        let place = |stub: &ModuleId, id: &ModuleId| {
+            let imports = self.module_graph.modules.get(stub)?;
+            imports.dependencies.iter().position(|d| d == id)
+        };
         for &stub_id in &chunk.stubbed {
             let Some(key) = module_keys.get(&stub_id) else {
                 continue;
             };
-            let runs: String = effects
+            let mut run: Vec<ModuleId> = effects
                 .and_then(|e| e.get(&stub_id))
-                .into_iter()
-                .flatten()
+                .cloned()
+                .unwrap_or_default();
+            run.sort_by_key(|id| place(&stub_id, id).unwrap_or(usize::MAX));
+            let runs: String = run
+                .iter()
                 .filter_map(|id| module_keys.get(id))
                 .map(|k| format!("import {};\n", crate::bundle::js_str_pub(k)))
                 .collect();
@@ -4088,6 +4098,7 @@ impl BuildEngine {
         Ok(RenderedChunk {
             content: chunk_content,
             css: crate::css_urls::hoist_imports(&chunk_css).into_owned(),
+            css_modules: styles.iter().map(|(id, _)| *id).collect(),
             map_sections,
             assets,
         })
@@ -4165,6 +4176,7 @@ impl BuildEngine {
         };
 
         let mut css_files: Vec<String> = Vec::new();
+        let mut css_modules: HashMap<String, Vec<ModuleId>> = HashMap::new();
         let mut js_files: Vec<String> = Vec::new();
         let mut async_chunks: Vec<String> = Vec::new();
         let mut manifest_entries: std::collections::BTreeMap<String, ManifestEntry> =
@@ -4389,6 +4401,7 @@ impl BuildEngine {
                 let css_rel = crate::normalize_path_str(&css_filename);
                 std::fs::write(&css_path, &chunk_css)?;
                 css_files.push(css_rel.clone());
+                css_modules.insert(css_rel.clone(), rendered.css_modules);
                 if chunk.is_entry {
                     entry_css.insert(css_rel.clone(), chunk.id.clone());
                 }
@@ -4625,10 +4638,28 @@ impl BuildEngine {
                 .iter()
                 .filter(|(id, _)| on_page(id))
                 .collect();
-            let css_files: Vec<&String> = all_css_files
+            let mut css_files: Vec<&String> = all_css_files
                 .iter()
                 .filter(|css| entry_css.get(*css).is_none_or(|id| on_page(id)))
                 .collect();
+            // The styles of packages and those that several parts share are
+            // files of their own: each goes where the page first needs it.
+            if css_files.len() > 1 {
+                let roots: Vec<ModuleId> = chunks
+                    .iter()
+                    .filter(|c| c.is_entry && on_page(&c.id))
+                    .filter_map(|c| c.modules.first().copied())
+                    .collect();
+                let order = self.module_graph.evaluation_order(&roots);
+                css_files.sort_by_key(|css| {
+                    let modules = css_modules.get(*css).into_iter().flatten();
+                    modules
+                        .filter_map(|m| order.get(m))
+                        .min()
+                        .copied()
+                        .unwrap_or(usize::MAX)
+                });
+            }
             let css_links: String = css_files
                 .iter()
                 .map(|css| {
@@ -5001,7 +5032,13 @@ impl BuildEngine {
             self.cached_for(m).is_some_and(|c| {
                 !c.is_css && crate::bundle::needs_interop_helpers(&c.code, self.node_esm(&m.path))
             })
-        });
+        }) || self
+            // `import()` of a CommonJS module gives a namespace too.
+            .module_graph
+            .modules
+            .values()
+            .flat_map(|n| &n.dynamic_dependencies)
+            .any(|id| self.is_common_js(*id));
         let prelude = crate::bundle::compact_runtime(&crate::bundle::runtime_prelude_v3_with(
             server,
             lazy,
@@ -5075,6 +5112,14 @@ impl BuildEngine {
                 && let Some(m) = &result.lazy_map
             {
                 imports.push(m[sub.len() + 1..].to_string());
+            }
+            let missing = crate::bundle::missing_helpers(&rendered.content, &prelude);
+            if !missing.is_empty() {
+                anyhow::bail!(
+                    "{}: the module runtime lacks what this file calls ({}). This is a bug in pledgepack: please report it.",
+                    pc.name,
+                    missing.join(", ")
+                );
             }
             let bare = self.bare_chunk_imports && !server;
             let mut content = String::new();

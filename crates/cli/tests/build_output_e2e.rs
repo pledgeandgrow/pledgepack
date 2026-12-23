@@ -1734,10 +1734,17 @@ fn import_calls_give_a_namespace() {
     write(
         dir,
         "src/index.ts",
-        "import('cjs').then((m: any) => console.log('CJS', m.default.x, m.x));\nimport('@/part').then((m) => console.log(m.part));\nimport('./slow').then((m) => console.log(String(m.slow)));\n",
+        "import('cjs').then((m: any) => console.log('CJS', m.default.x, m.x));\nimport('@/part').then((m) => console.log(m.part));\nimport('./slow').then((m) => console.log(String(m.slow)));\nimport('./init').then(() => console.log((globalThis as any).ready));\nimport('./broken').then(() => console.log('LOST'), (e) => console.log(e.message));\n",
     );
+    // An `await` alone makes a file a module that has to be waited for.
+    write(
+        dir,
+        "src/init.ts",
+        "await new Promise((r) => setTimeout(r, 20));\n(globalThis as any).ready = 'READY';",
+    );
+    write(dir, "src/broken.ts", "await 0;\nthrow new Error('BROKEN');");
     let out = build_and_run(dir, "entry");
-    for said in ["CJS X X", "PART", "SLOW"] {
+    for said in ["CJS X X", "PART", "SLOW", "READY", "BROKEN"] {
         assert!(out.contains(said), "{said}: {out}");
     }
     let split = std::fs::read_dir(dir.join(".pledge"))
@@ -1796,6 +1803,165 @@ fn css_is_in_import_order() {
     let css = built(dir, "css");
     let at = |i: usize| css.find(&format!("order:{i}")).unwrap();
     assert!(at(0) < at(1) && at(1) < at(2), "{css}");
+}
+
+/// The styles of packages and those that parts share are files of their own:
+/// the page links them where it first needs them.
+#[test]
+fn stylesheets_are_linked_in_import_order() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    write(
+        dir,
+        "pledge.json",
+        r#"{"entry":["src/one.ts","src/two.ts"]}"#,
+    );
+    write(
+        dir,
+        "index.html",
+        "<script type=module src=/src/one.ts></script>",
+    );
+    write(
+        dir,
+        "two.html",
+        "<script type=module src=/src/two.ts></script>",
+    );
+    npm_pkg(
+        dir,
+        "boot",
+        r#"{"name":"boot","version":"1.0.0"}"#,
+        &[("b.css", ".boot{x:1}")],
+    );
+    write(
+        dir,
+        "src/one.ts",
+        "import 'boot/b.css';\nimport './base.css';\nimport './one.css';\nimport('./l1');\nimport('./l2');",
+    );
+    write(
+        dir,
+        "src/two.ts",
+        "import './base.css';\nimport './two.css';",
+    );
+    for n in ["1", "2"] {
+        write(
+            dir,
+            &format!("src/l{n}.ts"),
+            &format!("import './shared';\nimport './l{n}.css';\nexport const l = {n};"),
+        );
+    }
+    write(dir, "src/shared.ts", "import './button.css';\nexport {};");
+    for name in ["base", "one", "two", "l1", "l2", "button"] {
+        write(dir, &format!("src/{name}.css"), &format!(".{name}{{x:1}}"));
+    }
+    let out = pledge(dir, &["build", "-o", "out"]);
+    assert!(out.status.success(), "{}", text(&out));
+    let classes = |page: &str| -> String {
+        let html = std::fs::read_to_string(dir.join("out").join(page)).unwrap();
+        html.split("<link")
+            .filter(|l| l.contains("stylesheet"))
+            .map(|l| {
+                let href = l.split("href=").nth(1).unwrap().trim_start_matches('"');
+                let href = href.split(['"', ' ', '>']).next().unwrap();
+                std::fs::read_to_string(dir.join("out").join(href.trim_start_matches('/'))).unwrap()
+            })
+            .collect()
+    };
+    let in_order = |page: &str, names: &[&str]| {
+        let css = classes(page);
+        let at = names.iter().map(|n| css.find(&format!(".{n}{{")));
+        let at: Vec<usize> = at
+            .map(|a| a.unwrap_or_else(|| panic!("{names:?}: {css}")))
+            .collect();
+        assert!(at.is_sorted(), "{names:?}: {css}");
+    };
+    in_order("index.html", &["boot", "base", "one", "button", "l1"]);
+    in_order("index.html", &["button", "l2"]);
+    in_order("two.html", &["base", "two"]);
+}
+
+/// What a file runs by importing it runs in the order written, whatever the
+/// imports look like and whether or not the file has code of its own.
+#[test]
+fn imported_files_run_in_the_order_written() {
+    if !node_available() {
+        skip_e2e!("node not installed; skipping");
+        return;
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    write(
+        dir,
+        "pledge.json",
+        r#"{"entry":["src/index.ts"],"resolve":{"alias":{"@":"./src"}}}"#,
+    );
+    npm_pkg(
+        dir,
+        "pk",
+        r#"{"name":"pk","version":"1.0.0"}"#,
+        &[("c.js", "console.log('RUN c');")],
+    );
+    write(
+        dir,
+        "src/index.ts",
+        "import './setup';\nimport { f } from './mixed';\nconsole.log('RUN end', f);",
+    );
+    write(
+        dir,
+        "src/setup.ts",
+        "import '@/a';\nimport './b';\nimport 'pk/c';\nimport './d';",
+    );
+    for n in ["a", "b", "d", "h"] {
+        write(
+            dir,
+            &format!("src/{n}.ts"),
+            &format!("console.log('RUN {n}');"),
+        );
+    }
+    write(
+        dir,
+        "src/mixed.ts",
+        "export { f } from './f';\nexport * from './g';\nimport './h';\nconsole.log('RUN mixed');\nexport { i } from './i';",
+    );
+    for n in ["f", "g", "i"] {
+        write(
+            dir,
+            &format!("src/{n}.ts"),
+            &format!("console.log('RUN {n}');\nexport const {n} = '{n}';"),
+        );
+    }
+    let out = build_and_run(dir, "entry");
+    let ran: Vec<&str> = out.lines().filter_map(|l| l.strip_prefix("RUN ")).collect();
+    assert_eq!(
+        ran,
+        ["a", "b", "c", "d", "f", "g", "h", "i", "mixed", "end f"],
+        "{out}"
+    );
+}
+
+/// A package linked into `node_modules` from elsewhere brings its own files.
+#[test]
+fn a_linked_package_imports_its_own_stylesheets() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = &tmp.path().join("app");
+    write(
+        tmp.path(),
+        "kit/package.json",
+        r#"{"name":"kit","version":"1.0.0"}"#,
+    );
+    write(
+        tmp.path(),
+        "kit/css/all.css",
+        "@import '../base.css';\n.all{x:1}",
+    );
+    write(tmp.path(), "kit/base.css", ".base{x:1}");
+    scaffold(dir);
+    link_dir(&tmp.path().join("kit"), &dir.join("node_modules/kit"));
+    write(dir, "src/index.ts", "import './a.css';");
+    write(dir, "src/a.css", "@import 'kit/css/all.css';");
+    let out = pledge(dir, &["build"]);
+    assert!(out.status.success(), "{}", text(&out));
+    let css = built(dir, "css");
+    assert!(css.contains(".base") && css.contains(".all"), "{css}");
 }
 
 /// Two CSS Modules, one composing from the other: the page gets both

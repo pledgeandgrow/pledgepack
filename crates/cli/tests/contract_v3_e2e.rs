@@ -2367,6 +2367,46 @@ fn v3_lazy_exports_and_forwarded_effects_reach_the_browser() {
     }
 }
 
+/// `import()` of a CommonJS package and of a file without `import` or
+/// `export`, in an app that has no `import * as`: client and server.
+#[test]
+fn v3_import_calls_of_commonjs_have_the_helpers_they_call() {
+    let t = tempfile::tempdir().unwrap();
+    let dir = t.path();
+    app(dir);
+    write(dir, "lib/bare.ts", "(globalThis as any).__bare = 'bare';\n");
+    write(
+        dir,
+        ".pledge/gen/client/routes/orders.tsx",
+        "import('tiny').then((m: any) => (globalThis as any).__log.push('tiny ' + m.default.tiny().length));\nimport('../../../../lib/bare').then(() => (globalThis as any).__log.push((globalThis as any).__bare));\n",
+    );
+    write(
+        dir,
+        "app/api/orders/route.ts",
+        "export async function GET() { const m: any = await import('tiny'); await import('../../../lib/bare'); return m.default.tiny().slice(0, 5) + (globalThis as any).__bare; }\n",
+    );
+    let out = build(dir);
+    assert!(out.status.success(), "{}", text(&out));
+    let Some(log) = run_orders_route(dir) else {
+        skip_e2e!("node not installed; skipping the run");
+        return;
+    };
+    for said in ["tiny 1505", "bare"] {
+        assert!(log.iter().any(|l| l == said), "{said}: {log:?}");
+    }
+    write(
+        dir,
+        "server.mjs",
+        "const m = await import('./.pledge/server/api-api-orders.js');\nconsole.log(await m.GET());\n",
+    );
+    let o = Command::new("node")
+        .arg("server.mjs")
+        .current_dir(dir)
+        .output()
+        .unwrap();
+    assert!(text(&o).contains("tiny:bare"), "{}", text(&o));
+}
+
 /// Bytes of every client `.js` file and their concatenated text.
 fn client_js_bytes(dir: &Path) -> (u64, String) {
     let mut total = 0;

@@ -158,6 +158,37 @@ fn framework_flag_writes_manifest_v2_with_matching_sri() {
     assert!(html.contains("crossorigin=\"anonymous\""), "{html}");
 }
 
+/// Every chunk has the runtime helpers that the build's chunks call, also
+/// when only an `import()` of a CommonJS file needs one.
+#[test]
+fn the_runtime_has_every_helper_that_is_called() {
+    let t = tempfile::tempdir().unwrap();
+    app(t.path());
+    write(t.path(), "lib/old.js", "module.exports = { old: 1 };\n");
+    write(
+        t.path(),
+        "app/entry.client.tsx",
+        "import('../lib/old.js').then((m: any) => console.log(m.default.old));\n",
+    );
+    let out = pledge(t.path(), &["--framework", "pledgestack", "build"]);
+    assert!(out.status.success(), "{}", text(&out));
+    let mut called = 0;
+    for f in std::fs::read_dir(t.path().join("dist")).unwrap().flatten() {
+        if f.path().extension().is_none_or(|e| e != "js") {
+            continue;
+        }
+        let js = std::fs::read_to_string(f.path()).unwrap();
+        for call in js.split("__pp.").skip(1) {
+            let name = call.split(|c: char| !c.is_alphanumeric()).next().unwrap();
+            if call[name.len()..].starts_with('(') {
+                assert!(js.contains(&format!("P.{name}=function")), "{name}: {js}");
+                called += usize::from(name == "ns");
+            }
+        }
+    }
+    assert!(called > 0, "nothing called `__pp.ns`");
+}
+
 /// CONTRACT §4 / ROADMAP goal 31: an ungranted capability exits 3 and the
 /// diagnostics file names the module, capability and import chain.
 #[test]
