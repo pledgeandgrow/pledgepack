@@ -1,4 +1,4 @@
-# PledgePack Roadmap 3: goals 201–284
+# PledgePack Roadmap 3: goals 201–308
 
 What was wrong or missing when the bundler was used by hand before 0.6.0,
 after [ROADMAP.md](ROADMAP.md) (1–100) and [ROADMAP-2.md](ROADMAP-2.md)
@@ -14,7 +14,7 @@ server, the dependency pre-bundler and the build, and running all three on
 small projects with ordinary and odd input. Most entries were found that way,
 not planned.
 
-Now (2026-12-23): 82 done, 2 open (283, 284). The list stops at 84
+Now (2026-12-23): 100 done, 8 open (283, 284, 303, 304, 305, 306, 307, 308). The list stops at 108
 because that is how many separate problems were found and handled, not a
 round number.
 
@@ -124,3 +124,35 @@ round number.
 
 283. [ ] **Styles of lazy parts load with them.** Every page links the stylesheets of all lazy parts from the start. Nothing breaks, but a visitor downloads styles that may never be used. *Done when:* the stylesheet of a lazy part is requested when the part is, with its integrity value. **Status:** Not started (2026-12-23): it changes how lazy parts load, which is too much right before a release.
 284. [ ] **The older text-based helpers for workers use the parser.** Imports are found by the parser, but the address in `new Worker(new URL(…))` is still replaced by searching the compiled text. *Done when:* a string containing that text is not changed. **Status:** Not started (2026-12-23).
+
+## H. After the review (285–302)
+
+Found by an independent review of the first 84 goals, or by looking for the same mistakes afterwards.
+
+285. [x] **`import()` and globs keep every export.** A file that read one name with `import` and another with `import()` or `import.meta.glob` got `undefined` for the second. *Done when:* both names arrive, in plain and policy builds. **Status:** `an_import_call_may_read_every_export`, `import_calls_and_globs_ask_for_whole_modules`, `v3_lazy_exports_and_forwarded_effects_reach_the_browser`.
+286. [x] **Files that only import keep what they import.** A `polyfills.ts` or `index.ts` made of imports was dropped with the effects and stylesheets behind it. *Done when:* what it imports runs in order; `"sideEffects": false` still counts. **Status:** `files_that_only_import_keep_what_they_import`, `a_pure_module_with_effectful_imports_becomes_a_list_of_them`.
+287. [x] **CSS is in import order.** Plain builds wrote the stylesheets in reverse, so the wrong rule won. *Done when:* the file has the order of the imports, imported files first. **Status:** `css_is_in_import_order`.
+288. [x] **`@import` is read as CSS.** One in a comment stopped the build, one over two lines was missed. *Done when:* comments and strings are skipped. **Status:** `conditions_packages_and_remote_imports`.
+289. [x] **A remote `@import` keeps the conditions around it.** `@import './print.css' print` lost `print` for the remote stylesheets of `print.css`. *Done when:* the condition is on the import that moves to the top. **Status:** `a_remote_import_keeps_the_conditions_around_it`.
+290. [x] **Stylesheets that cannot be used are errors.** A file outside the project, or a missing `x.css` without `./`, stayed in the output as an import of nothing. *Done when:* a file of the workspace is inlined and anything else stops the build. **Status:** `an_import_from_outside_the_project_is_an_error_or_from_the_workspace`, `conditions_packages_and_remote_imports`.
+291. [x] **`image-set()` strings and `%20` in `url()`.** `image-set("./a.png" 1x)` and `url("a%20b.png")` kept the address of the source. *Done when:* both name the copy in the output. **Status:** `only_real_urls_are_rewritten`, `css_addresses_are_found_however_they_are_written`.
+292. [x] **`composes` through a class of the same file.** `.a` composing `.b` composing `.c` lacked `.c`. *Done when:* all three classes are on the element. **Status:** `composes_adds_the_other_classes_and_their_rules`.
+293. [x] **CSS Modules may have any class name.** A class called `window` or `document` broke the module in dev. *Done when:* only the exported name is that of the class. **Status:** `a_class_may_have_the_name_of_anything`.
+294. [x] **`import.meta.glob` is a value everywhere.** `() => import.meta.glob(…)` returned nothing. *Done when:* the map is in parentheses. **Status:** `the_map_is_a_value_wherever_the_call_stands`.
+295. [x] **`build --watch -o` stops.** The build's own output started the next build, forever. *Done when:* files in the output folder are not changes, however it is written. **Status:** `the_output_folder_of_an_option_is_not_a_change`.
+296. [x] **Workers follow `base`.** A site at `/app/` asked for `/src/w.js`. *Done when:* the address starts with `base`. **Status:** `worker_url_is_resolved_relative_to_importer_and_maps_ts_to_js`.
+297. [x] **Pages the build leaves out are named.** `admin/index.html` worked in dev and was missing from the output without a word. *Done when:* a warning names the file and how to include it. **Status:** `a_page_the_build_leaves_out_is_named`.
+298. [x] **JSON keeps its order.** `Object.keys` of an imported JSON or YAML file was sorted. *Done when:* it is that of the file. **Status:** `json_keeps_its_keys_in_order`.
+299. [x] **A parameter called `require`.** `function g(require) { return require('x') }` stopped the build. *Done when:* it is left alone. **Status:** `a_require_of_ones_own_need_not_resolve`.
+300. [x] **`import()` gives a namespace.** `(await import('react')).default` was `undefined` for CommonJS packages, a target with a top-level `await` was not waited for, and `import('@/page')` through an alias or package name was loaded with the page. *Done when:* all three do what they do elsewhere. **Status:** `import_calls_give_a_namespace`.
+301. [x] **The dev server serves the workspace, not the disk.** Any path in an import or a `url()`, also one in a dependency, could be read through `/@fs/`. *Done when:* outside the project only files of the workspace and of linked packages are served. **Status:** `a_file_outside_the_project_is_not_served_because_something_names_it`.
+302. [x] **Files are parsed once per step.** The transform parsed each file up to three times more than needed. *Done when:* only files that need an extra pass get one. **Status:** `extra_parses_are_for_files_that_need_them`.
+
+## I. Found by the review, not finished (303–308)
+
+303. [ ] **Addresses in a `?inline` stylesheet.** `import css from './a.css?inline'` keeps `url(./a.png)` as written, which means nothing in a string. *Done when:* the address of the copied file is in the string. **Status:** Not started (2026-12-23).
+304. [ ] **Globs in code written in the page.** `import.meta.glob('./src/*.js')` in an inline script of `index.html` finds nothing, with a warning. *Done when:* it starts at the page, as an `import` there does. **Status:** Not started (2026-12-23).
+305. [ ] **Reading a property counts as an effect.** A file that only has `export const v = o.x` is dropped when nobody reads `v`, also when `x` is a getter that does something. esbuild and Rollup keep it. *Done when:* the getter runs, and the size cost is known. **Status:** Not started (2026-12-23).
+306. [ ] **Top-level `this` in a module.** It is an object, not `undefined`. *Done when:* it is `undefined` in ES modules. **Status:** Not started (2026-12-23).
+307. [ ] **Every JSON key on `import * as`.** Keys such as `class` or `my-key` are on the default export only. *Done when:* the namespace has them, as with esbuild. **Status:** Not started (2026-12-23).
+308. [ ] **Pages in folders are built.** `admin/index.html` is only named (see goal 297). *Done when:* it is written to `admin/index.html` with its scripts. **Status:** Not started (2026-12-23).

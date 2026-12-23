@@ -398,6 +398,9 @@ pub struct BuildEngine {
     /// Module keys whose evaluation is asynchronous (goal 157), computed
     /// once per build on first emit; `None` until then.
     async_keys: Mutex<Option<Arc<HashSet<String>>>>,
+    /// The imports the graph walk found in modules still to be transformed,
+    /// so the transform does not parse them for these again.
+    scanned_imports: HashMap<ModuleId, Vec<String>>,
     /// Which modules that an `import()` loads are CommonJS.
     common_js: Mutex<HashMap<ModuleId, bool>>,
     /// Directory → is it under a `"type": "module"` package (goal 156).
@@ -492,6 +495,8 @@ pub struct BuildResult {
 /// single-threaded pool cannot be built.
 /// What the graph walk's scans found in one module (ROADMAP-2 goal 152).
 struct ScannedDeps {
+    /// How many of `specifiers` are written in the source as such.
+    written: usize,
     /// Import, template `import()`, `require` and `?worker` specifiers, in
     /// the order the serial walk pushed them.
     specifiers: Vec<String>,
@@ -514,6 +519,7 @@ fn scan_module_deps(
         &module.path,
         module.kind,
     ));
+    let written = specifiers.len();
     // Goal 161: files a template `import()` expands to.
     let file_path = module.path.to_string_lossy();
     specifiers.extend(crate::transform::template_import_specifiers(
@@ -532,6 +538,7 @@ fn scan_module_deps(
         is_production,
     );
     ScannedDeps {
+        written,
         specifiers,
         jsx_runtime,
     }
@@ -842,6 +849,7 @@ impl BuildEngine {
             post_transformed: HashSet::new(),
             async_keys: Mutex::new(None),
             common_js: Default::default(),
+            scanned_imports: HashMap::new(),
             esm_dirs: Mutex::new(HashMap::new()),
             pkg_dedupe: Mutex::new(PackageDedupe::default()),
             plugin_source_maps: HashMap::new(),
@@ -1268,6 +1276,8 @@ impl BuildEngine {
                 {
                     dep_specs.extend(cached_specs.by_ref().take(at - taken));
                     taken = at;
+                    self.scanned_imports
+                        .insert(module_id, deps.specifiers[..deps.written].to_vec());
                     for dep in deps.specifiers {
                         dep_specs.push((dep, module.path.clone()));
                     }
@@ -2374,6 +2384,7 @@ impl BuildEngine {
     ) -> Result<Vec<(ModuleId, CachedOutput)>> {
         let is_production = self.config.mode == crate::config::BuildMode::Production;
         let config = self.config.clone();
+        let scanned = std::mem::take(&mut self.scanned_imports);
 
         // Feature 120: Build concurrency control
         let parallelism = crate::advanced::determine_parallelism(config.build.parallel);
@@ -2390,8 +2401,9 @@ impl BuildEngine {
                 .par_iter()
                 .map(|(id, module)| {
                     let source_str = String::from_utf8_lossy(&module.source).to_string();
-                    let mut deps =
-                        crate::import_scan::dependencies(&source_str, &module.path, module.kind);
+                    let mut deps = scanned.get(id).cloned().unwrap_or_else(|| {
+                        crate::import_scan::dependencies(&source_str, &module.path, module.kind)
+                    });
 
                     let file_path = module.path.to_str().unwrap_or("");
                     let transform_output = crate::transform::transform(

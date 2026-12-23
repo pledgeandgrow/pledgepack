@@ -239,6 +239,10 @@ fn scope_suffix(file_path: &str, root: &std::path::Path) -> String {
     format!("_{}", &hash.to_hex()[..6])
 }
 
+/// A class as written, as scoped, and what it composes: a class of the same
+/// file (`true`) or a name to add as it is.
+type ScopedClass = (String, String, Vec<(bool, String)>);
+
 /// Names as Lightning CSS scoped them, with `composes` followed into other
 /// files.
 fn finish_scoping(
@@ -253,9 +257,7 @@ fn finish_scoping(
     let file = std::path::Path::new(file_path);
     let mut exports: Vec<_> = exports.into_iter().collect();
     exports.sort_by(|a, b| a.0.cmp(&b.0));
-    // Name in the file, scoped name, and the names it composes: `true` for
-    // a scoped name of this file.
-    let mut classes: Vec<(String, String, Vec<(bool, String)>)> = Vec::new();
+    let mut classes: Vec<ScopedClass> = Vec::new();
     let mut composed = String::new();
     let mut others: std::collections::HashMap<String, Scoped> = Default::default();
     for (name, export) in exports {
@@ -302,11 +304,7 @@ fn finish_scoping(
         classes.push((name, export.name, names));
     }
     // A class of this file brings along what it composes itself.
-    fn collect(
-        at: usize,
-        classes: &[(String, String, Vec<(bool, String)>)],
-        out: &mut Vec<String>,
-    ) {
+    fn collect(at: usize, classes: &[ScopedClass], out: &mut Vec<String>) {
         let (_, scoped, composed) = &classes[at];
         if out.contains(scoped) {
             return;

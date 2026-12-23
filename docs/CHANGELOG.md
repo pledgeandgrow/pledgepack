@@ -72,8 +72,10 @@ Development history of the Pledge build system enhancements.
   `public/` are written, under names that follow their content. `?raw`, `?url`
   and `?inline` work in dev and in builds.
 - **The page decides what is built.** Module scripts of `index.html` are the
-  entries, code written in the page is bundled, and further `*.html` pages are
-  built with their own scripts and styles.
+  entries, code written in the page is bundled, and further `*.html` pages next
+  to it or in `src/` are built with their own scripts and styles. A page in
+  another folder (`admin/index.html`) works in dev but is not built; the build
+  says so and how to include it.
 - **Variables in pages.** `%PLEDGE_TITLE%`, `%MODE%` and `%BASE_URL%` in HTML
   are filled in. Only public variables are.
 - **`pledgepack/client`** has the types of importable files,
@@ -87,6 +89,20 @@ Development history of the Pledge build system enhancements.
 
 ### Changed
 
+- **CSS is in the order you import it.** Production builds wrote the
+  stylesheets of an app in reverse, so of two rules for the same thing the
+  wrong one could win. Now imported files come first, then the file that
+  imports them, as in dev and in other bundlers. If you worked around the old
+  order, look at your styles once.
+- **Files that only import other files count.** A `polyfills.ts`, an
+  `index.ts` of re-exports or a file that only imports a stylesheet was
+  dropped together with what it imports. Builds can get larger by what was
+  missing. `"sideEffects": false` in a package still means what it says.
+- **The dev server serves the workspace only.** A path in an import or in a
+  `url()` can no longer make other files on the disk readable. Folders outside
+  the project's workspace can be listed in `PLEDGE_DEV_FS_ALLOW`.
+- `import()` of a package or through an alias is a file of its own; it was
+  loaded with the page.
 - **`module_graph.bin` is only read and written by the legacy engine.** The
   default engine never used it, yet every build loaded it, warned about it
   ("saved by another pledgepack version or config") and rewrote it.
@@ -94,7 +110,7 @@ Development history of the Pledge build system enhancements.
 - **CSS Modules follow the standard.** Ids, keyframes and every class of a
   compound selector are scoped, `composes` works across files, and the scoped
   names no longer depend on the project's folder. All scoped names change once.
-- A missing CSS `@import`, invalid YAML, a glob that cannot be worked out, a
+- A CSS `@import` that is missing or outside the workspace, invalid YAML, a glob that cannot be worked out, a
   decorator without `experimentalDecorators` and an `accessor` field stop the
   build with the file and line. They were dropped or shipped broken.
 - Budgets are compared with the files that are written. A build may cross a
@@ -144,10 +160,21 @@ Development history of the Pledge build system enhancements.
 - A module that is imported normally and with `import()`, or by two lazy
   parts, runs. So do string enums, `export default class {}` followed by other
   code, and files that start with `#!`.
+- A module that one file reads with `import`, and with `import()` or
+  `import.meta.glob` as well, has all its exports.
+- `(await import('react')).default` works for CommonJS packages, and `import()`
+  waits for a top-level `await`.
 - Sass finds partials and packages. CSS `@import` keeps `layer()`, `supports()`
-  and media conditions.
+  and media conditions, also around a remote stylesheet, and one in a comment
+  is a comment.
+- `composes` brings along what the composed class composes itself. CSS Modules
+  may have a class called `window` or `document` in dev.
+- Files named by the strings of `image-set()`, or with `%20`, are in the output.
+- Workers are found when the site has a `base`.
+- Imported JSON and YAML files keep the order of their keys.
 - `optimize.treeShake`, `splitChunks` and `minify` do what they say.
-- `build --watch` writes the new output and goes on after an error.
+- `build --watch` writes the new output and goes on after an error, also with
+  `-o`.
 - CSV and TSV values may hold separators and line breaks; TOML dates and YAML
   words such as `no` are text.
 - `analyze` ends in scripts, and `preview` serves a build made for a sub-folder.

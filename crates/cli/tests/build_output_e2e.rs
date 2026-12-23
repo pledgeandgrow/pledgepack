@@ -1747,6 +1747,30 @@ fn import_calls_give_a_namespace() {
     assert!(split, "`import('@/part')` is loaded with the page");
 }
 
+/// `image-set()` takes strings, and `%20` is a space.
+#[test]
+fn css_addresses_are_found_however_they_are_written() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    scaffold(dir);
+    write(dir, "src/index.ts", "import './a.css';");
+    write(
+        dir,
+        "src/a.css",
+        ".a { background: image-set('./one.png' 1x, './two.png' type('image/png') 2x) }\n.b { background: url('a%20b.png') }",
+    );
+    for name in ["one", "two", "a b"] {
+        write(dir, &format!("src/{name}.png"), name);
+    }
+    let out = pledge(dir, &["build"]);
+    assert!(out.status.success(), "{}", text(&out));
+    let css = built(dir, "css");
+    for name in ["one", "two", "a-b"] {
+        assert!(css.contains(&format!("./assets/{name}.")), "{name}: {css}");
+    }
+    assert!(!css.contains("\"./") && !css.contains("%20"), "{css}");
+}
+
 /// Stylesheets are in the order they are imported, those of an imported file
 /// first: the last rule wins, as in development.
 #[test]

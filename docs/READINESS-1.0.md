@@ -22,7 +22,7 @@ IDs: `R1-n` is ROADMAP.md, `R2-n` ROADMAP-2.md, `R3-n` ROADMAP-3.md, `S-n` SECUR
 |---|---|---|---|
 | ROADMAP.md | 93 | 7 | 0 |
 | ROADMAP-2.md | 80 | 18 | 2 |
-| ROADMAP-3.md (2026-12-23) | 82 | 0 | 2 |
+| ROADMAP-3.md (2026-12-23) | 100 | 0 | 8 |
 | SECURITY-100.md | 96 | 4 | 0 |
 | pledgejs ROADMAP.md (read-only snapshot) | 93 | 7 | 0 |
 | pledgejs ROADMAP-2.md (read-only snapshot) | 89 | 11 | 0 |
@@ -101,6 +101,12 @@ behaviour; each needs something this repository cannot do on its own.
 | R2-166 | No panics on any input | [~] | CLI fuzz job run | none |
 | R3-283 | Styles of lazy parts load with them | [ ] | time after 0.6.0 | none |
 | R3-284 | Worker addresses found by the parser | [ ] | time after 0.6.0 | none |
+| R3-303 | Addresses in a `?inline` stylesheet | [ ] | time after 0.6.0 | none |
+| R3-304 | Globs in code written in the page | [ ] | time after 0.6.0 | none |
+| R3-305 | Reading a property counts as an effect | [ ] | time after 0.6.0 | none |
+| R3-306 | Top-level `this` in a module | [ ] | time after 0.6.0 | none |
+| R3-307 | Every JSON key on `import * as` | [ ] | time after 0.6.0 | none |
+| R3-308 | Pages in folders are built | [ ] | time after 0.6.0 | none |
 
 ### Needs people
 
