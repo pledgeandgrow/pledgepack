@@ -83,7 +83,23 @@ pub(super) struct Constants<'c> {
 }
 
 impl<'c> Constants<'c> {
-    pub(super) fn new(config: &'c PledgeConfig, is_production: bool) -> Self {
+    /// The constants for `source`, or `None` when it names none of them. Most
+    /// files do not, and the `.env` files are looked at for every one that does.
+    pub(super) fn for_source(
+        source: &str,
+        config: &'c PledgeConfig,
+        is_production: bool,
+    ) -> Option<Self> {
+        let named = source.contains("process")
+            || source.contains("import.meta")
+            || config
+                .define
+                .keys()
+                .any(|k| source.contains(k.rsplit(['.', ' ']).next().unwrap_or(k)));
+        named.then(|| Self::new(config, is_production))
+    }
+
+    fn new(config: &'c PledgeConfig, is_production: bool) -> Self {
         let mode = if is_production {
             crate::config::BuildMode::Production
         } else {
@@ -103,16 +119,6 @@ impl<'c> Constants<'c> {
             server,
             process_env: !server || config.build.env_inline,
         }
-    }
-
-    /// Whether anything in `source` can be replaced.
-    pub(super) fn concern(&self, source: &str) -> bool {
-        source.contains("process")
-            || source.contains("import.meta")
-            || self
-                .define
-                .iter()
-                .any(|(k, _)| source.contains(k.rsplit(['.', ' ']).next().unwrap_or(k)))
     }
 }
 
@@ -528,6 +534,19 @@ mod tests {
                 .map(|(k, v)| (k.to_string(), v.to_string()))
                 .collect(),
             ..Default::default()
+        }
+    }
+
+    /// Looking up the constants checks files on disk: only for the modules
+    /// that name one.
+    #[test]
+    fn constants_are_looked_up_for_the_files_that_name_them() {
+        let dir = tempfile::tempdir().unwrap();
+        let c = config_in(dir.path(), &[("app.VERSION", "1")]);
+        let used = |s: &str| super::Constants::for_source(s, &c, true).is_some();
+        assert!(!used("import { h } from './h'; export const a = h(1);"));
+        for s in ["process.env.A", "import.meta.env.DEV", "app.VERSION"] {
+            assert!(used(s), "{s}");
         }
     }
 

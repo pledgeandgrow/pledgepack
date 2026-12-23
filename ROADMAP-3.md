@@ -146,7 +146,7 @@ Found by an independent review of the first 84 goals, or by looking for the same
 299. [x] **A parameter called `require`.** `function g(require) { return require('x') }` stopped the build. *Done when:* it is left alone. **Status:** `a_require_of_ones_own_need_not_resolve`.
 300. [x] **`import()` gives a namespace.** `(await import('react')).default` was `undefined` for CommonJS packages, a target with a top-level `await` was not waited for, and `import('@/page')` through an alias or package name was loaded with the page. *Done when:* all three do what they do elsewhere. **Status:** `import_calls_give_a_namespace`.
 301. [x] **The dev server serves the workspace, not the disk.** Any path in an import or a `url()`, also one in a dependency, could be read through `/@fs/`. *Done when:* outside the project only files of the workspace and of linked packages are served. **Status:** `a_file_outside_the_project_is_not_served_because_something_names_it`.
-302. [x] **Files are parsed once per step.** The transform parsed each file up to three times more than needed. *Done when:* only files that need an extra pass get one. **Status:** `extra_parses_are_for_files_that_need_them`.
+302. [x] **A file is only worked on as often as needed.** Every file was parsed up to three more times than needed, and the `.env` files were checked again for each of them. *Done when:* only files that need an extra pass or a constant get one. **Status:** `extra_parses_are_for_files_that_need_them`, `constants_are_looked_up_for_the_files_that_name_them`.
 
 ## I. Found by the review, not finished (303–308)
 

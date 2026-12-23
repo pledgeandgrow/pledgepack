@@ -445,8 +445,7 @@ pub(super) fn transform_js(
 
     // Before the minifier runs, so it can drop the branches that a known
     // value rules out. `define` first: it may name `process.env.NODE_ENV`.
-    let constants = env::Constants::new(config, is_production);
-    if constants.concern(source) {
+    if let Some(constants) = env::Constants::for_source(source, config, is_production) {
         env::inline_constants(
             &mut program,
             &allocator,
