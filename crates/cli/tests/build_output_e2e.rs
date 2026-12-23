@@ -1678,3 +1678,57 @@ fn css_modules_compose_across_files_in_a_build() {
     assert!(css.starts_with("@import"), "imports come first: {css}");
     assert!(assets(dir).iter().any(|n| n.starts_with("tile.")));
 }
+
+/// `new URL('./file', import.meta.url)`, and a site whose files are on a CDN
+/// or next to a page in an unknown folder.
+#[test]
+fn module_relative_files_and_every_kind_of_base() {
+    if !node_available() {
+        skip_e2e!("node not installed; skipping");
+        return;
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    write(dir, "src/data/map.bin", "bytes");
+    write(dir, "src/lazy.ts", "export default 'lazy part';");
+    write(
+        dir,
+        "src/location.ts",
+        "globalThis.location ??= { href: 'https://site.test/sub/page' } as any;",
+    );
+    write(
+        dir,
+        "src/index.ts",
+        "import './location';\nimport './main';\n",
+    );
+    write(
+        dir,
+        "src/main.ts",
+        "const u = new URL('./data/map.bin', import.meta.url);\nconsole.log('URL', u.href);\nimport('./lazy').then((m) => console.log('LAZY', m.default));\n",
+    );
+    for (base, page, url) in [
+        ("/", "/", "https://site.test/assets/map."),
+        ("./", "./", "https://site.test/sub/assets/map."),
+        (
+            "https://cdn.test/v1",
+            "https://cdn.test/v1/",
+            "https://cdn.test/v1/assets/map.",
+        ),
+    ] {
+        write(
+            dir,
+            "pledge.json",
+            &format!(r#"{{"entry":["src/index.ts"],"base":"{base}"}}"#),
+        );
+        let _ = std::fs::remove_dir_all(dir.join(".pledge"));
+        let out = build_and_run(dir, "entry");
+        assert!(out.contains(&format!("URL {url}")), "{base}: {out}");
+        assert!(out.contains("LAZY lazy part"), "{base}: {out}");
+        let html = std::fs::read_to_string(dir.join(".pledge/index.html")).unwrap();
+        assert!(
+            html.contains(&format!("src=\"{page}entry")),
+            "{base}: {html}"
+        );
+        assert!(html.contains("integrity="), "{base}: {html}");
+    }
+}

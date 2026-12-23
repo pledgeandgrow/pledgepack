@@ -10,6 +10,7 @@
 //   - data.rs   — MDX, GraphQL, YAML, CSV, TSV, TOML
 //   - utils.rs  — Source maps, Web Worker imports
 
+mod asset_refs;
 mod assets;
 mod css;
 mod data;

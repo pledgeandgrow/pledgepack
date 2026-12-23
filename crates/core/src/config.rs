@@ -1503,15 +1503,17 @@ impl Default for PledgeConfig {
 }
 
 impl PledgeConfig {
-    /// Get the normalized base path (always starts and ends with /).
-    /// e.g., "my-app" -> "/my-app/", "/" -> "/"
+    /// Get the normalized base path (always ends with /).
+    /// e.g., "my-app" -> "/my-app/", "/" -> "/". A CDN address and `./`
+    /// (assets next to the page) stay what they are.
     pub fn base_path(&self) -> String {
         let base = self.base.trim();
         if base.is_empty() || base == "/" {
             return "/".to_string();
         }
         let mut result = String::new();
-        if !base.starts_with('/') {
+        let elsewhere = ["./", "http://", "https://"];
+        if !base.starts_with('/') && base != "." && !elsewhere.iter().any(|p| base.starts_with(p)) {
             result.push('/');
         }
         result.push_str(base);
@@ -2437,6 +2439,17 @@ mod base_path_tests {
 
     #[test]
     #[allow(clippy::field_reassign_with_default)]
+    fn test_base_path_on_a_cdn_or_next_to_the_page() {
+        let mut config = PledgeConfig {
+            base: "https://cdn.test/app".into(),
+            ..Default::default()
+        };
+        assert_eq!(config.asset_url("a.js"), "https://cdn.test/app/a.js");
+        config.base = "./".into();
+        assert_eq!(config.asset_url("/a.js"), "./a.js");
+    }
+
+    #[test]
     fn test_base_path_normalized() {
         let mut config = PledgeConfig::default();
         config.base = "my-app".to_string();

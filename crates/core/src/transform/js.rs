@@ -128,11 +128,7 @@ pub fn template_import_specifiers(
     config: &PledgeConfig,
 ) -> Vec<String> {
     let mut specifiers = Vec::new();
-    if super::glob::is_used(source)
-        && let Ok(Some(code)) = pre_pass(source, file_path, |program, src| {
-            super::glob::apply(program, src, file_path, config)
-        })
-    {
+    if let Ok(Some(code)) = expand_file_references(source, file_path, config) {
         specifiers.extend(crate::import_scan::dependencies(
             &code,
             Path::new(file_path),
@@ -178,11 +174,7 @@ pub fn derived_inputs(source: &str, file_path: &str, config: &PledgeConfig) -> V
         }
         return out;
     }
-    if super::glob::is_used(source)
-        && let Ok(Some(code)) = pre_pass(source, file_path, |program, src| {
-            super::glob::apply(program, src, file_path, config)
-        })
-    {
+    if let Ok(Some(code)) = expand_file_references(source, file_path, config) {
         // A file added to the folder changes the map.
         let mut out = derived_inputs(&code, file_path, config);
         out.extend_from_slice(code.as_bytes());
@@ -213,6 +205,30 @@ pub fn derived_inputs(source: &str, file_path: &str, config: &PledgeConfig) -> V
         (true, None) => src.as_bytes().to_vec(),
         (false, None) => Vec::new(),
     }
+}
+
+/// Files named without an `import`: `import.meta.glob(…)` and
+/// `new URL('./file', import.meta.url)` become imports of them.
+fn expand_file_references(
+    source: &str,
+    file_path: &str,
+    config: &PledgeConfig,
+) -> Result<Option<String>> {
+    let globs = if super::glob::is_used(source) {
+        pre_pass(source, file_path, |program, src| {
+            super::glob::apply(program, src, file_path, config)
+        })?
+    } else {
+        None
+    };
+    let src = globs.as_deref().unwrap_or(source);
+    if !super::asset_refs::is_used(src) {
+        return Ok(globs);
+    }
+    let files = pre_pass(src, file_path, |program, src| {
+        Ok(super::asset_refs::apply(program, src, file_path))
+    })?;
+    Ok(files.or(globs))
 }
 
 /// Parse `source` and run a source-rewriting pass over it. A source that
@@ -263,13 +279,7 @@ pub(super) fn transform_js(
         }
     })?;
     let source = rewritten.as_deref().unwrap_or(source);
-    let rewritten = pre_pass(source, file_path, |program, src| {
-        if super::glob::is_used(src) {
-            super::glob::apply(program, src, file_path, config)
-        } else {
-            Ok(None)
-        }
-    })?;
+    let rewritten = expand_file_references(source, file_path, config)?;
     let source = rewritten.as_deref().unwrap_or(source);
     // CSS-in-JS extraction rewrites the *source* before the real parse so
     // TS stripping, env inlining and Fast Refresh still run on its result.

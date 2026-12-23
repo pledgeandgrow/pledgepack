@@ -250,6 +250,10 @@ fn shell_assets(html: &str, base: &str) -> Vec<(String, &'static str)> {
     let doc = scraper::Html::parse_document(html);
     let mut out = Vec::new();
     let strip = |u: &str| -> Option<String> {
+        // Files on a CDN `base` are this build's own.
+        if let Some(own) = u.strip_prefix(base).filter(|_| base.contains("://")) {
+            return Some(own.trim_start_matches('/').to_string());
+        }
         if u.starts_with("http:") || u.starts_with("https:") || u.starts_with("//") {
             return None;
         }
