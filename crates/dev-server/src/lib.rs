@@ -5191,7 +5191,7 @@ mod bind_and_banner_tests {
     #[test]
     fn json_specifiers_are_marked_as_module_imports() {
         let dir = tempfile::tempdir().unwrap();
-        for file in ["data.json", "a.ts", "b.tsx"] {
+        for file in ["data.json", "a.ts", "b.tsx", "m.ts"] {
             std::fs::write(dir.path().join(file), "1").unwrap();
         }
         let imports = imports::Imports::new(&PledgeConfig {
