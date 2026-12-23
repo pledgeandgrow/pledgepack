@@ -861,7 +861,8 @@ fn run_cssnano(css: &str) -> String {
 /// project without a PostCSS config shipped `@import "./reset.css"` pointing
 /// at a file the build never emitted. Rules:
 /// - only files of the project or its workspace are read, and stylesheets of
-///   packages (`@import "normalize.css"`, with or without a `~`);
+///   packages (`@import "normalize.css"`, with or without a `~`), with what
+///   those import themselves;
 /// - a media query, `layer(…)` and `supports(…)` become the at-rules that
 ///   mean the same around the file's content;
 /// - remote imports move to the top, where browsers accept them; anything
@@ -871,8 +872,26 @@ fn run_cssnano(css: &str) -> String {
 ///
 /// Returns the CSS and every file read, in order (for cache keys).
 pub fn bundle_css_imports(css: &str, file_path: &str, root: &Path) -> (String, Vec<PathBuf>) {
-    let inlined = inline_css_imports(css, file_path, root);
+    let inlined = inline_css_imports(css, file_path, root, &|_, _| None);
     (inlined.css, inlined.read)
+}
+
+/// How an `@import` finds what is not a file by that name: an alias, or a
+/// path that only the `exports` of a package know, first under `style`.
+pub fn stylesheet_resolver(
+    config: &crate::config::PledgeConfig,
+) -> impl Fn(&str, &Path) -> Option<PathBuf> + '_ {
+    let resolver = std::cell::OnceCell::new();
+    move |specifier, importer| {
+        let resolver = resolver.get_or_init(|| {
+            let mut config = config.clone();
+            config.conditions.insert(0, "style".to_string());
+            crate::engine::module_resolver(&config)
+        });
+        let found = resolver.resolve_fresh(specifier, importer).ok()?;
+        let is_css = found.extension().is_some_and(|e| e == "css");
+        is_css.then_some(found)
+    }
 }
 
 /// A stylesheet with its `@import`s in place.
@@ -891,9 +910,16 @@ pub struct ImportError {
     pub message: String,
 }
 
-/// [`bundle_css_imports`], and what went wrong.
-pub fn inline_css_imports(css: &str, file_path: &str, root: &Path) -> InlinedCss {
+/// [`bundle_css_imports`], and what went wrong. `resolve` is asked for what
+/// is not found by its name ([`stylesheet_resolver`]).
+pub fn inline_css_imports(
+    css: &str,
+    file_path: &str,
+    root: &Path,
+    resolve: &dyn Fn(&str, &Path) -> Option<PathBuf>,
+) -> InlinedCss {
     let mut inliner = Inliner {
+        resolve,
         root,
         canonical_root: std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf()),
         stack: std::fs::canonicalize(file_path).into_iter().collect(),
@@ -1043,6 +1069,7 @@ fn package_stylesheet(spec: &str, dir: &Path) -> Option<PathBuf> {
 }
 
 struct Inliner<'a> {
+    resolve: &'a dyn Fn(&str, &Path) -> Option<PathBuf>,
     root: &'a Path,
     canonical_root: PathBuf,
     stack: Vec<PathBuf>,
@@ -1108,26 +1135,39 @@ impl Inliner<'_> {
             Some(rest) => self.root.join(rest.trim_start_matches('/')),
             None => dir.join(path),
         };
-        if let Some(found) = joined.canonicalize().ok().filter(|c| c.is_file()) {
-            // Judged by its place, unless a package brought this stylesheet.
-            if found.starts_with(&self.canonical_root)
-                || crate::ecosystem::within_workspace(&found, self.root)
-                || found.components().any(|c| c.as_os_str() == "node_modules")
-            {
-                return Some(found);
-            }
-            self.fail(
-                file,
-                spec,
-                format!("The stylesheet \"{spec}\" is outside the project"),
-            );
-            return None;
-        }
-        if let Some(found) = package_stylesheet(path, dir) {
+        let bare = path.strip_prefix('~').unwrap_or(path);
+        let found = joined.canonicalize().ok().filter(|c| c.is_file());
+        // Tailwind compiles its own.
+        let tailwind = path.split('/').next() == Some("tailwindcss");
+        if found.is_none()
+            && let Some(found) = package_stylesheet(path, dir)
+        {
             return found.canonicalize().ok();
         }
-        // Tailwind compiles its own; `/x.css` may be in `public/`.
-        if path.starts_with('/') || path.split('/').next() == Some("tailwindcss") {
+        let found = found.or_else(|| {
+            let by_name = !tailwind && crate::import_scan::is_bare(bare);
+            by_name.then(|| (self.resolve)(bare, file)).flatten()
+        });
+        if let Some(found) = found {
+            if self.may_read(&found, file) {
+                return Some(found);
+            }
+            let warning = format!(
+                "{}: the stylesheet \"{spec}\" is outside the project and its workspace; the \
+                 @import stays as written and will not work. Copy the file into the project, or \
+                 make its folder part of the workspace.",
+                crate::diagnostics::display_file(&file.to_string_lossy(), self.root)
+            );
+            // A stylesheet is read several times in one build.
+            static SAID: std::sync::Mutex<std::collections::BTreeSet<String>> =
+                std::sync::Mutex::new(std::collections::BTreeSet::new());
+            if SAID.lock().is_ok_and(|mut s| s.insert(warning.clone())) {
+                tracing::warn!("{warning}");
+            }
+            return None;
+        }
+        // `/x.css` may be in `public/`.
+        if path.starts_with('/') || tailwind {
             return None;
         }
         if path.starts_with("./") || path.starts_with("../") || path.ends_with(".css") {
@@ -1139,6 +1179,22 @@ impl Inliner<'_> {
             );
         }
         None
+    }
+
+    /// Whether `file` may bring in `found`: judged by its place, unless a
+    /// package that may be read brings a file of its own.
+    fn may_read(&self, found: &Path, file: &Path) -> bool {
+        let package = |f: &Path| -> Option<PathBuf> {
+            let real = f.canonicalize().ok()?;
+            let mut above = real.ancestors().skip(1);
+            Some(above.find(|d| d.join("package.json").is_file())?.into())
+        };
+        found.starts_with(&self.canonical_root)
+            || found.components().any(|c| c.as_os_str() == "node_modules")
+            || crate::ecosystem::within_workspace(found, self.root)
+            || crate::is_publishable(found, self.root)
+            || package(file)
+                .is_some_and(|p| !self.canonical_root.starts_with(&p) && found.starts_with(p))
     }
 
     fn fail(&mut self, file: &Path, specifier: &str, message: String) {
@@ -1921,7 +1977,7 @@ mod bundle_imports_tests {
         assert!(out.starts_with("@charset"), "{out}");
         assert!(run("@import 'tailwindcss';\n").contains("@import 'tailwindcss'"));
         let error = |src: &str| {
-            let out = super::inline_css_imports(src, main.to_str().unwrap(), r);
+            let out = super::inline_css_imports(src, main.to_str().unwrap(), r, &|_, _| None);
             out.error.map(|e| e.specifier)
         };
         let missing = error("@import './a.css';\n@import './nope.css';");
@@ -1966,21 +2022,20 @@ mod bundle_imports_tests {
     }
 
     #[test]
-    fn an_import_from_outside_the_project_is_an_error_or_from_the_workspace() {
+    fn an_import_from_outside_the_project_needs_a_workspace() {
         let t = tempfile::tempdir().unwrap();
         let r = t.path();
         std::fs::create_dir_all(r.join("app")).unwrap();
         std::fs::write(r.join("ui.css"), ".ui{x:1}\n").unwrap();
         let main = r.join("app/main.css");
+        let src = "@import '../ui.css';";
         let run = || {
-            super::inline_css_imports(
-                "@import '../ui.css';",
-                main.to_str().unwrap(),
-                &r.join("app"),
-            )
+            let main = main.to_str().unwrap();
+            super::inline_css_imports(src, main, &r.join("app"), &|_, _| None)
         };
-        let message = run().error.unwrap().message;
-        assert!(message.contains("outside the project"), "{message}");
+        // Not read, and not a reason to stop: it was left there before, too.
+        let out = run();
+        assert!(out.error.is_none() && out.css == src, "{}", out.css);
         std::fs::write(r.join("package.json"), r#"{"workspaces":["app"]}"#).unwrap();
         let out = run();
         assert!(
@@ -1988,5 +2043,50 @@ mod bundle_imports_tests {
             "{}",
             out.css
         );
+    }
+
+    /// A path only the `exports` of a package know, one only for `style`, an
+    /// alias, and a missing one.
+    #[test]
+    fn installed_stylesheets_are_found_as_their_package_says() {
+        let t = tempfile::tempdir().unwrap();
+        let r = t.path();
+        for (f, text) in [
+            (
+                "node_modules/ui/package.json",
+                r#"{"name":"ui","exports":{".":{"style":"./dist/all.css","default":"./i.js"},"./styles":"./dist/s.css","./theme.css":"./dist/t.css"}}"#,
+            ),
+            ("node_modules/ui/i.js", ""),
+            ("node_modules/ui/dist/all.css", ".all{x:1}"),
+            ("node_modules/ui/dist/s.css", "@import './part.css';"),
+            ("node_modules/ui/dist/part.css", ".part{x:1}"),
+            ("node_modules/ui/dist/t.css", ".theme{x:1}"),
+            ("src/a.css", ".alias{x:1}"),
+        ] {
+            let f = r.join(f);
+            std::fs::create_dir_all(f.parent().unwrap()).unwrap();
+            std::fs::write(f, text).unwrap();
+        }
+        let config = crate::config::PledgeConfig {
+            root: r.to_path_buf(),
+            resolve_alias: vec![crate::config::PathAlias {
+                from: "@".into(),
+                to: "./src".into(),
+            }],
+            ..Default::default()
+        };
+        let main = r.join("src/main.css");
+        let resolve = super::stylesheet_resolver(&config);
+        let run = |src: &str| {
+            super::inline_css_imports(src, main.to_str().unwrap(), &config.root, &resolve)
+        };
+        let out =
+            run("@import 'ui';@import '~ui/styles';@import 'ui/theme.css';@import '@/a.css';");
+        assert!(out.error.is_none(), "{}", out.css);
+        for class in [".all", ".part", ".theme", ".alias"] {
+            assert!(out.css.contains(class), "{class}: {}", out.css);
+        }
+        assert!(run("@import 'ui/nope.css';").error.is_some());
+        assert!(run("@import '@/nope.css';").error.is_some());
     }
 }

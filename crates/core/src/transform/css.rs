@@ -64,7 +64,12 @@ fn compile(
         );
     }
     // Tailwind's own `@import`s stay for its plugin.
-    let inlined = crate::postcss::inline_css_imports(source, file_path, &config.root);
+    let inlined = crate::postcss::inline_css_imports(
+        source,
+        file_path,
+        &config.root,
+        &crate::postcss::stylesheet_resolver(config),
+    );
     if let Some(e) = inlined.error {
         let file = e.file.to_string_lossy();
         let own = (*file != *file_path).then(|| std::fs::read_to_string(&e.file).ok());
@@ -409,8 +414,9 @@ fn stylesheet_inputs_into(
         return;
     }
     if source.contains("@import") {
-        let (_, read) = crate::postcss::bundle_css_imports(source, file_path, &config.root);
-        found.extend(read);
+        let resolve = crate::postcss::stylesheet_resolver(config);
+        let inlined = crate::postcss::inline_css_imports(source, file_path, &config.root, &resolve);
+        found.extend(inlined.read);
     }
     if is_css_module(file_path) && source.contains("composes") {
         static FROM: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
