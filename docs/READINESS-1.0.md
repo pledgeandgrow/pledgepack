@@ -109,6 +109,7 @@ behaviour; each needs something this repository cannot do on its own.
 | R3-308 | Pages in folders are built | [ ] | time after 0.6.0 | none |
 | R3-309 | Package styles between the app's own | [ ] | time after 0.6.0 | none |
 | R3-310 | `export … from` before a later `import` | [ ] | time after 0.6.0 | none |
+| R3-311 | Only the used part of a package with two entry points | [ ] | time after 0.6.0 | none |
 
 ### Needs people
 

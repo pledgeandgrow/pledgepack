@@ -124,7 +124,7 @@ jobs:
           } >> "$GITHUB_ENV"
 
       - name: Test
-        run: cargo test --locked --workspace --all-targets --features pledgepack-cli/full
+        run: cargo test --locked --no-fail-fast --workspace --all-targets --features pledgepack-cli/full
 
       # ROADMAP goal 25: the side features (playground, visual regression,
       # i18n, test runner) are outside the default binary; test them with
@@ -579,7 +579,7 @@ jobs:
           cargo build --release --target wasm32-wasip2
 
       - name: Test
-        run: cargo test --workspace --all-targets
+        run: cargo test --workspace --all-targets --no-fail-fast
 
   # ── Fuzz target build smoke test ────────────────────────────────────────
   # ENFORCED (blocking): builds — does not run; a real fuzzing run is
@@ -942,7 +942,7 @@ jobs:
       - name: scripts/setup --check
         run: bash scripts/setup --check
       - name: Tests
-        run: cargo test --workspace --locked -j 2
+        run: cargo test --workspace --locked --no-fail-fast -j 2
 
   # ── Output metrics (ROADMAP-2 goals 120, 122, 124) ────────────────────
   # ENFORCED: server bundle size/module count per route and the server

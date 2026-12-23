@@ -9,8 +9,8 @@ use notify::{EventKind, RecursiveMode, Watcher, recommended_watcher};
 use pledgepack_core::PledgeConfig;
 use std::collections::BTreeSet;
 use std::path::{Component, Path, PathBuf};
-use std::sync::mpsc::{RecvTimeoutError, channel};
-use std::time::Duration;
+use std::sync::mpsc::{Receiver, RecvTimeoutError, channel};
+use std::time::{Duration, Instant};
 
 /// Editors write a file in several steps; wait for the last one.
 const QUIET: Duration = Duration::from_millis(100);
@@ -24,12 +24,33 @@ pub fn run(config: &PledgeConfig) -> Result<()> {
 
     build();
     println!("  \x1b[90mWatching for changes... (Ctrl+C to exit)\x1b[0m\n");
+    while let Some(changed) = next_changes(&rx, config) {
+        for path in changed {
+            println!("  \x1b[33mchanged:\x1b[0m {path}");
+        }
+        build();
+    }
+    Ok(())
+}
+
+/// Waits for changes to files a build reads, until none came for [`QUIET`];
+/// `None` when the watcher is gone. Only such changes prolong the wait: on
+/// Linux reading a file is an event too, and a server that keeps reading the
+/// output would put the next build off for ever.
+fn next_changes(
+    rx: &Receiver<notify::Result<notify::Event>>,
+    config: &PledgeConfig,
+) -> Option<BTreeSet<String>> {
     let mut changed = BTreeSet::new();
+    let mut last = Instant::now();
     loop {
         let event = if changed.is_empty() {
             rx.recv().map_err(|_| RecvTimeoutError::Disconnected)
         } else {
-            rx.recv_timeout(QUIET)
+            match QUIET.checked_sub(last.elapsed()) {
+                Some(left) => rx.recv_timeout(left),
+                None => return Some(changed),
+            }
         };
         match event {
             Ok(Ok(event)) => {
@@ -37,17 +58,15 @@ pub fn run(config: &PledgeConfig) -> Result<()> {
                     event.kind,
                     EventKind::Modify(_) | EventKind::Create(_) | EventKind::Remove(_)
                 ) {
-                    changed.extend(event.paths.iter().filter_map(|p| relevant(p, config)));
+                    for path in event.paths.iter().filter_map(|p| relevant(p, config)) {
+                        changed.insert(path);
+                        last = Instant::now();
+                    }
                 }
             }
             Ok(Err(e)) => tracing::warn!("Watch error: {e}"),
-            Err(RecvTimeoutError::Timeout) => {
-                for path in std::mem::take(&mut changed) {
-                    println!("  \x1b[33mchanged:\x1b[0m {path}");
-                }
-                build();
-            }
-            Err(RecvTimeoutError::Disconnected) => return Ok(()),
+            Err(RecvTimeoutError::Timeout) => return Some(changed),
+            Err(RecvTimeoutError::Disconnected) => return None,
         }
     }
 }
@@ -130,6 +149,45 @@ mod tests {
         ] {
             assert!(!ask(no), "{no}");
         }
+    }
+
+    #[test]
+    fn reading_the_output_does_not_put_off_a_build() {
+        use notify::event::{AccessKind, AccessMode, ModifyKind};
+        let root = std::env::temp_dir().join("reads");
+        let config = PledgeConfig {
+            root: root.clone(),
+            out_dir: "dist".into(),
+            ..Default::default()
+        };
+        let (tx, rx) = channel();
+        let event = |kind, p: &str| Ok(notify::Event::new(kind).add_path(root.join(p)));
+        tx.send(event(EventKind::Modify(ModifyKind::Any), "src/a.ts"))
+            .unwrap();
+        // What Linux reports while a server reads the output again and again.
+        let reads: Vec<_> = (0..150)
+            .map(|_| {
+                event(
+                    EventKind::Access(AccessKind::Open(AccessMode::Any)),
+                    "dist/index.js",
+                )
+            })
+            .collect();
+        let reader = std::thread::spawn(move || {
+            for read in reads {
+                std::thread::sleep(Duration::from_millis(20));
+                if tx.send(read).is_err() {
+                    break;
+                }
+            }
+        });
+        let start = Instant::now();
+        let changed = next_changes(&rx, &config).unwrap();
+        let waited = start.elapsed();
+        drop(rx);
+        reader.join().unwrap();
+        assert_eq!(changed.into_iter().collect::<Vec<_>>(), ["src/a.ts"]);
+        assert!(waited < Duration::from_secs(2), "waited {waited:?}");
     }
 
     #[test]
