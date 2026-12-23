@@ -2583,7 +2583,6 @@ mod base_path_tests {
     }
 
     #[test]
-    #[allow(clippy::field_reassign_with_default)]
     fn test_base_path_on_a_cdn_or_next_to_the_page() {
         let mut config = PledgeConfig {
             base: "https://cdn.test/app".into(),
@@ -2595,6 +2594,7 @@ mod base_path_tests {
     }
 
     #[test]
+    #[allow(clippy::field_reassign_with_default)]
     fn test_base_path_normalized() {
         let mut config = PledgeConfig::default();
         config.base = "my-app".to_string();
