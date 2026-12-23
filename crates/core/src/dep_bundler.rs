@@ -26,6 +26,8 @@ pub struct PreBundledDep {
     pub source_path: PathBuf,
     /// The pre-bundled ESM output path
     pub output_path: PathBuf,
+    /// Where the browser loads it from
+    pub url: String,
     /// Whether this was a CJS module that needed interop
     pub was_cjs: bool,
     /// Size of the pre-bundled output in bytes
@@ -244,7 +246,7 @@ impl DepBundler {
     fn pre_bundle_dep(
         &self,
         specifier: &str,
-        _root: &Path,
+        root: &Path,
         node_modules: &Path,
         deps_dir: &Path,
         resolver: &pledgepack_resolver::Resolver,
@@ -267,6 +269,20 @@ impl DepBundler {
             && (source.contains("module.exports")
                 || source.contains("exports.")
                 || source.contains("require("));
+
+        // An alias (`@/components/Button`) looks like a package but is the
+        // app's own file: the browser loads it from its own address, so it
+        // is transformed, hot-reloaded and exists once.
+        if !is_cjs && let Some(url) = project_file_url(&dep_path, root) {
+            return Ok(PreBundledDep {
+                specifier: specifier.to_string(),
+                output_path: dep_path.clone(),
+                source_path: dep_path,
+                url,
+                was_cjs: false,
+                size: source.len(),
+            });
+        }
 
         // CJS deps are bundled with every file they `require` into one ES
         // module over a shared registry (ROADMAP-2 goals 133/134: React,
@@ -296,6 +312,7 @@ impl DepBundler {
             specifier: specifier.to_string(),
             source_path: dep_path,
             output_path,
+            url: Self::dep_url(specifier),
             was_cjs,
             size,
         })
@@ -515,6 +532,20 @@ const DEP_RUNTIME: &str = concat!(
 /// Source of a file of a pre-bundled dependency. A package.json `browser`
 /// map entry set to `false` resolves to a virtual empty module that is not
 /// on disk (ROADMAP-2 goal 155).
+/// The address of a file of the project itself (`/components/Button.tsx`), or
+/// `None` for one outside `root` or inside a `node_modules`.
+pub fn project_file_url(file: &Path, root: &Path) -> Option<String> {
+    let real = |p: &Path| {
+        let p = p.canonicalize().unwrap_or_else(|_| p.to_path_buf());
+        crate::normalize_path(&p)
+    };
+    let (file, root) = (real(file), real(root));
+    let rel = file.strip_prefix(root.trim_end_matches('/'))?;
+    let inside =
+        rel.starts_with('/') && !rel.split('/').any(|s| matches!(s, "node_modules" | ".."));
+    inside.then(|| rel.to_string())
+}
+
 fn read_dep_source(file: &Path) -> Result<String> {
     if pledgepack_resolver::is_browser_disabled_module(file) {
         return Ok(String::new());
@@ -823,6 +854,38 @@ mod tests {
 
     /// BUGS-2026-12-17 pledgepack #34/#35: module kind and default export
     /// come from the syntax, not from substrings in comments or strings.
+    #[test]
+    fn an_alias_loads_the_project_file_and_a_package_its_bundle() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        for (file, source) in [
+            (
+                "app/page.tsx",
+                "import { b } from '@/components/Button'; import { p } from 'pkg';",
+            ),
+            ("components/Button.tsx", "export const b = 1;"),
+            ("node_modules/pkg/index.js", "export const p = 1;"),
+            ("node_modules/pkg/package.json", r#"{"main":"index.js"}"#),
+        ] {
+            let file = root.join(file);
+            std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+            std::fs::write(file, source).unwrap();
+        }
+        let config = PledgeConfig {
+            root: root.to_path_buf(),
+            resolve_alias: vec![crate::PathAlias {
+                from: "@/components".to_string(),
+                to: "./components".to_string(),
+            }],
+            ..Default::default()
+        };
+        let deps = DepBundler::new().pre_bundle(&config).unwrap();
+        let url = |s: &str| deps.iter().find(|d| d.specifier == s).map(|d| &*d.url);
+        assert_eq!(url("@/components/Button"), Some("/components/Button.tsx"));
+        assert_eq!(url("pkg"), Some("/node_modules/.pledge-deps/pkg.js"));
+        assert_eq!(project_file_url(&root.join("../x.ts"), root), None);
+    }
+
     #[test]
     fn esm_shape_reads_syntax_not_text() {
         let cjs = "// import thing from 'x' -- see docs; export default is not used\n\

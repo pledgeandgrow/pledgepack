@@ -586,12 +586,7 @@ fn prebundle_dependencies(config: &PledgeConfig) -> std::collections::HashMap<St
         Ok(deps) => {
             let map: std::collections::HashMap<String, String> = deps
                 .iter()
-                .map(|d| {
-                    (
-                        d.specifier.clone(),
-                        pledgepack_core::dep_bundler::DepBundler::dep_url(&d.specifier),
-                    )
-                })
+                .map(|d| (d.specifier.clone(), d.url.clone()))
                 .collect();
             if !map.is_empty() {
                 info!("Pre-bundled {} dependencies into .pledge-deps", map.len());
@@ -3620,9 +3615,12 @@ fn rewrite_imports(
                         if specifier.starts_with("./") || specifier.starts_with("../") {
                             let new_spec = add_js_extension(specifier, importer_dir.as_deref());
                             result.replace_range(abs_start..abs_end, &new_spec);
-                        } else if let Some(url) = prebundled_deps.get(specifier) {
-                            // Bare dynamic import of a pre-bundled dep.
-                            let url = url.clone();
+                        } else if let Some(url) = prebundled_deps
+                            .get(specifier)
+                            .cloned()
+                            .or_else(|| alias_url(specifier, aliases, root))
+                        {
+                            // Bare dynamic import of a pre-bundled dep, or an alias.
                             result.replace_range(abs_start..abs_end, &url);
                         }
                     }
@@ -3642,9 +3640,13 @@ fn rewrite_imports(
                     result.replace_range(abs_start..abs_end, &new_spec);
                     // Advance past the rewritten specifier
                     search_from = abs_end + 1;
-                } else if let Some(url) = prebundled_deps.get(specifier) {
-                    // Bare import of a pre-bundled dep → its .pledge-deps URL.
-                    let url = url.clone();
+                } else if let Some(url) = prebundled_deps
+                    .get(specifier)
+                    .cloned()
+                    .or_else(|| alias_url(specifier, aliases, root))
+                {
+                    // Bare import of a pre-bundled dep → its .pledge-deps URL,
+                    // an aliased one → the file it stands for.
                     let abs_end = after_pattern + end;
                     result.replace_range(after_pattern..abs_end, &url);
                     search_from = after_pattern + url.len() + 1;
@@ -3658,38 +3660,54 @@ fn rewrite_imports(
         }
     }
 
-    // Rewrite resolve aliases (e.g., "@/components" → "/src/components")
-    for alias in aliases {
-        let from_with_slash = format!("{}/", alias.from);
-        let from_exact = alias.from.as_str();
-        for pattern in [
-            "from \"",
-            "from '",
-            "import \"",
-            "import '",
-            "import(",
-            "export * from \"",
-            "export * from '",
-        ] {
-            // Match alias as exact or prefix
-            let alias_prefixes = [from_exact, &from_with_slash];
-            for &alias_prefix in &alias_prefixes {
-                let search = format!("{}{}", pattern, alias_prefix);
-                let mut search_from = 0;
-                while let Some(pos) = result[search_from..].find(&search) {
-                    let pos = search_from + pos;
-                    // Replace the alias with the target path
-                    let replacement = format!("{}{}", pattern, alias.to);
-                    result
-                        .replace_range(pos..pos + pattern.len() + alias_prefix.len(), &replacement);
-                    // Advance past the replacement to avoid infinite loops
-                    search_from = pos + replacement.len();
-                }
-            }
-        }
-    }
-
     result
+}
+
+/// The address an aliased specifier (`@/components/Button`) stands for:
+/// `/components/Button.tsx`. The most specific alias wins, and an alias only
+/// matches whole path segments (`@` is not the start of `@scope/pkg`). `to` may
+/// be absolute, or relative to the project root with or without a leading `/`.
+fn alias_url(
+    specifier: &str,
+    aliases: &[pledgepack_core::PathAlias],
+    root: &std::path::Path,
+) -> Option<String> {
+    let (alias, rest) = aliases
+        .iter()
+        .filter_map(|a| {
+            let rest = specifier.strip_prefix(a.from.trim_end_matches('/'))?;
+            (rest.is_empty() || rest.starts_with('/')).then_some((a, rest))
+        })
+        .max_by_key(|(a, _)| a.from.len())?;
+    let within = |to: &std::path::Path, root: &std::path::Path| {
+        let (to, root) = (
+            pledgepack_core::normalize_path(to),
+            pledgepack_core::normalize_path(root),
+        );
+        to.strip_prefix(root.trim_end_matches('/'))
+            .filter(|r| r.is_empty() || r.starts_with('/'))
+            .map(str::to_string)
+    };
+    let target = std::path::Path::new(&alias.to);
+    let to = match within(target, root) {
+        Some(to) => to,
+        // The same folder under another spelling (macOS `/var` → `/private/var`).
+        None => match (
+            target.is_absolute(),
+            target.canonicalize(),
+            root.canonicalize(),
+        ) {
+            (true, Ok(target), Ok(root)) if within(&target, &root).is_some() => {
+                within(&target, &root)?
+            }
+            // A folder outside the project has no address here.
+            _ if alias.to.contains(':') => return None,
+            _ => pledgepack_core::normalize_path_str(alias.to.trim_start_matches("./")),
+        },
+    };
+    let path = format!("{}{rest}", to.trim_matches('/'));
+    let url = add_js_extension(path.trim_start_matches('/'), Some(root));
+    Some(format!("/{url}"))
 }
 
 /// Add a JS extension to a relative specifier if it doesn't have one.
@@ -5557,6 +5575,51 @@ mod review_regression_tests {
         // `search_from = after_pattern + 1` used to land mid-character.
         let imports = extract_imports("const m = await import(\u{e9}\u{e9}); import x from 'a';");
         assert!(imports.contains(&"a".to_string()));
+    }
+
+    #[test]
+    fn rewrite_imports_points_aliases_at_the_files_they_stand_for() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        for file in [
+            "components/Button.tsx",
+            "components/ui/index.ts",
+            "lib/a.ts",
+        ] {
+            let file = root.join(file);
+            std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+            std::fs::write(file, "export {}").unwrap();
+        }
+        let alias = |from: &str, to: String| pledgepack_core::PathAlias {
+            from: from.to_string(),
+            to,
+        };
+        let absolute = root.join("components").to_string_lossy().into_owned();
+        let aliases = [
+            alias("@", "./".to_string()),
+            alias("@/components", absolute),
+            alias("~", "/lib".to_string()),
+        ];
+        let rewrite =
+            |code: &str| rewrite_imports(code, "app/page.tsx", &aliases, &Default::default(), root);
+        for (from, to) in [
+            ("@/components/Button", "/components/Button.tsx"),
+            ("@/components/ui", "/components/ui/index.ts"),
+            ("@/lib/a", "/lib/a.ts"),
+            ("~/a", "/lib/a.ts"),
+            // Packages whose name begins like an alias stay packages.
+            ("@scope/pkg", "@scope/pkg"),
+            ("~other", "~other"),
+        ] {
+            assert_eq!(
+                rewrite(&format!("import {{ x }} from \"{from}\";")),
+                format!("import {{ x }} from \"{to}\";")
+            );
+            assert_eq!(
+                rewrite(&format!("import('{from}')")),
+                format!("import('{to}')")
+            );
+        }
     }
 
     #[test]

@@ -63,6 +63,12 @@ Development history of the Pledge build system enhancements.
 
 ### Fixed
 
+- **Import aliases in the dev server.** `@/components/Button` is served as the
+  file it stands for (`/components/Button.tsx`), so it is transformed, hot
+  reloaded and loaded once. It was treated like an npm package, which answered
+  with an untransformed file and stopped the page's scripts. Alias targets may
+  be absolute, the most specific alias wins, and `@` no longer matches
+  `@scope/pkg`.
 - `sourcemap: "hidden"` writes the `.map` files without a
   `sourceMappingURL` comment (the maps were missing before).
 - `.env` files accept `export KEY=â€¦`, inline `# comments`, and single-quoted
