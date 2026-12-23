@@ -18,7 +18,7 @@ use futures_util::{SinkExt, StreamExt};
 use pledgepack_core::diagnostics as pledge_diagnostics;
 use pledgepack_core::module::ModuleKind;
 use pledgepack_core::transform as pledge_transform;
-use pledgepack_core::{BuildEngine, PledgeConfig, normalize_path, normalize_path_str};
+use pledgepack_core::{BuildEngine, PledgeConfig, normalize_path};
 #[cfg(not(feature = "js-plugins"))]
 pub mod js_plugins_off;
 #[cfg(not(feature = "js-plugins"))]
@@ -27,7 +27,7 @@ use js_plugins_off as pledgepack_js_plugin_host;
 use js_plugins_off::JsPluginHost;
 #[cfg(feature = "js-plugins")]
 use pledgepack_js_plugin_host::JsPluginHost;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 use tokio::sync::{RwLock, mpsc};
@@ -38,6 +38,7 @@ pub use plugin_hooks::PluginHookService;
 mod dev_cache;
 mod fs_guard;
 mod hmr_diff;
+mod imports;
 mod lazy_pipeline;
 mod middleware;
 mod origin_guard;
@@ -65,14 +66,12 @@ pub mod fuzzing {
             root: root.to_path_buf(),
             ..Default::default()
         };
-        crate::generate_import_map(&config, &Default::default())
+        crate::imports::Imports::new(&config).import_map()
     }
 }
 
 /// Maximum number of entries in the transformed-module cache before eviction.
 const MAX_MODULE_CACHE_SIZE: usize = 1000;
-/// Maximum number of entries in the HMR import graph before eviction.
-const MAX_IMPORT_GRAPH_SIZE: usize = 1000;
 /// Maximum response body size for files served by the dev server (100 MB).
 const MAX_RESPONSE_SIZE: usize = 100 * 1024 * 1024;
 
@@ -473,7 +472,7 @@ pub struct DevServerState {
     /// dropped rather than buffering module updates without limit.
     pub hmr_clients: RwLock<Vec<mpsc::Sender<HmrUpdate>>>,
     /// Import graph: module path → set of modules that import it (dependents)
-    pub import_graph: RwLock<std::collections::HashMap<String, Vec<String>>>,
+    pub import_graph: RwLock<imports::ImportGraph>,
     /// Lazy-initialized transform pipeline (cold boot optimization)
     pub lazy_pipeline: RwLock<lazy_pipeline::LazyPipeline>,
     /// Module cache: path → last transformed output (for HMR diff computation)
@@ -491,12 +490,13 @@ pub struct DevServerState {
     pub plugin_hooks: Option<Arc<PluginHookService>>,
     /// Persistent transform cache (goal 136).
     pub dev_cache: dev_cache::DevCache,
-    /// Pre-bundled dependencies: bare specifier → served URL
-    /// (`/node_modules/.pledge-deps/<file>.js`), produced by
-    /// [`pledgepack_core::dep_bundler::DepBundler::pre_bundle`] at server
-    /// boot — Vite-style dep pre-bundling so CJS deps are served locally
-    /// instead of via a CDN and bare imports get stable dep URLs.
-    pub prebundled_deps: std::sync::Arc<std::collections::HashMap<String, String>>,
+    /// Component edits keep the page's state (React Refresh).
+    pub fast_refresh: bool,
+    /// Where each import points (aliases, packages, pre-bundles).
+    pub imports: imports::Imports,
+    /// Pages render an import map; listing every package costs a directory
+    /// walk, so it is made once.
+    pub import_map: std::sync::OnceLock<String>,
     /// ROADMAP-2 goal 141 (CONTRACT-V3 §6): `node_modules/…` files a served
     /// module imports. With a v2 policy only these, the import map's
     /// targets and the pre-bundles are served from `node_modules`.
@@ -506,6 +506,19 @@ pub struct DevServerState {
 }
 
 impl DevServerState {
+    fn import_map(&self) -> &str {
+        self.import_map.get_or_init(|| self.imports.import_map())
+    }
+
+    /// Whether a served module imports `file`, so it may be served although
+    /// it is outside the project or not of a servable type.
+    fn is_imported_file(&self, request_path: &str, file: &std::path::Path) -> bool {
+        fs_guard::resolve_imported(&self.config.root, request_path, file, |f| {
+            self.imports.is_imported(f)
+        })
+        .is_some()
+    }
+
     /// Goal 141: remember the `node_modules` files `imports` (specifiers of
     /// the served module `path`) point at.
     fn record_node_modules_imports(&self, path: &str, imports: &[String]) {
@@ -551,8 +564,7 @@ impl DevServerState {
         }
         self.import_map_targets
             .get_or_init(|| {
-                let json = generate_import_map(&self.config, &self.prebundled_deps)
-                    .replace("\\u003c", "<");
+                let json = self.import_map().replace("\\u003c", "<");
                 let mut out = std::collections::HashSet::new();
                 fn walk(v: &serde_json::Value, out: &mut std::collections::HashSet<String>) {
                     match v {
@@ -569,34 +581,6 @@ impl DevServerState {
                 out
             })
             .contains(key)
-    }
-}
-
-/// Run dependency pre-bundling for dev-server startup: scans the project's
-/// bare imports, resolves them through `pledgepack-resolver`, wraps CJS deps
-/// in an ESM interop module and emits ESM re-export shims, all under
-/// `node_modules/.pledge-deps/`. Returns specifier → URL for rewriting;
-/// a pre-bundle failure is non-fatal (the import map still resolves deps).
-fn prebundle_dependencies(config: &PledgeConfig) -> std::collections::HashMap<String, String> {
-    if !config.root.join("node_modules").is_dir() {
-        return std::collections::HashMap::new();
-    }
-    let mut bundler = pledgepack_core::dep_bundler::DepBundler::new();
-    match bundler.pre_bundle(config) {
-        Ok(deps) => {
-            let map: std::collections::HashMap<String, String> = deps
-                .iter()
-                .map(|d| (d.specifier.clone(), d.url.clone()))
-                .collect();
-            if !map.is_empty() {
-                info!("Pre-bundled {} dependencies into .pledge-deps", map.len());
-            }
-            map
-        }
-        Err(e) => {
-            warn!("Dependency pre-bundling failed, serving deps per-file: {e}");
-            std::collections::HashMap::new()
-        }
     }
 }
 
@@ -817,14 +801,14 @@ pub fn try_create_app_with_plugin_hooks(
 
     let entries = detect_entries(&config);
     let entry_routes = entries.clone();
-    let prebundled_deps = prebundle_dependencies(&config);
+    let imports = imports::Imports::new(&config);
 
     let state = Arc::new(DevServerState {
         engine: RwLock::new(engine),
         config: config.clone().into(),
         hmr_tx,
         hmr_clients: RwLock::new(Vec::new()),
-        import_graph: RwLock::new(std::collections::HashMap::new()),
+        import_graph: Default::default(),
         lazy_pipeline: RwLock::new(lazy_pipeline::LazyPipeline::new()),
         module_cache: RwLock::new(std::collections::HashMap::new()),
         import_patterns: RwLock::new(std::collections::HashMap::new()),
@@ -832,7 +816,9 @@ pub fn try_create_app_with_plugin_hooks(
         entries: RwLock::new(entries),
         plugin_hooks,
         dev_cache: dev_cache::DevCache::for_config(&config),
-        prebundled_deps: std::sync::Arc::new(prebundled_deps),
+        imports,
+        fast_refresh: pledgepack_core::refresh::enabled(&config),
+        import_map: Default::default(),
         node_modules_imported: Default::default(),
         import_map_targets: Default::default(),
     });
@@ -933,10 +919,6 @@ fn apply_dev_guard_stack(
         let mut csp = pledgepack_core::security::CspGenerator::new();
         csp.add_script_src("'unsafe-inline'");
         csp.add_script_src("'unsafe-eval'");
-        // CJS-only deps (react, react-dom, …) fall back to the esm.sh CDN in
-        // the generated import map when no .pledge-deps pre-bundle exists —
-        // the policy must allow those module fetches or the page can't load.
-        csp.add_script_src("https://esm.sh");
         csp.add_style_src("'unsafe-inline'");
         csp.generate()
     };
@@ -1294,14 +1276,14 @@ pub async fn serve(engine: BuildEngine, config: &PledgeConfig) -> Result<()> {
     // resolved once, CJS deps get an ESM interop wrapper, and all bundled
     // deps are served from node_modules/.pledge-deps/ instead of being
     // re-resolved/transformed per request (or fetched from a CDN).
-    let prebundled_deps = prebundle_dependencies(config);
+    let imports = imports::Imports::new(config);
 
     let state = Arc::new(DevServerState {
         engine: RwLock::new(engine),
         config: config.clone().into(),
         hmr_tx,
         hmr_clients: RwLock::new(Vec::new()),
-        import_graph: RwLock::new(std::collections::HashMap::new()),
+        import_graph: Default::default(),
         lazy_pipeline: RwLock::new(lazy_pipeline::LazyPipeline::new()),
         module_cache: RwLock::new(std::collections::HashMap::new()),
         import_patterns: RwLock::new(std::collections::HashMap::new()),
@@ -1309,7 +1291,9 @@ pub async fn serve(engine: BuildEngine, config: &PledgeConfig) -> Result<()> {
         entries: RwLock::new(entries),
         plugin_hooks: serve_plugin_hooks,
         dev_cache: dev_cache::DevCache::for_config(config),
-        prebundled_deps: std::sync::Arc::new(prebundled_deps),
+        imports,
+        fast_refresh: pledgepack_core::refresh::enabled(config),
+        import_map: Default::default(),
         node_modules_imported: Default::default(),
         import_map_targets: Default::default(),
     });
@@ -1903,14 +1887,14 @@ async fn shell_preview_handler(State(state): State<Arc<DevServerState>>) -> Resp
             ),
         };
 
-    let import_map = generate_import_map(&state.config, &state.prebundled_deps);
+    let import_map = state.import_map();
 
     // Show the raw shell (without HMR script) for inspection
     let shell = shell_generator::generate_html_shell(
         &html_attrs,
         &head_content,
         "<!-- HMR script injected here -->",
-        &import_map,
+        import_map,
     );
 
     let escaped = shell
@@ -1955,6 +1939,9 @@ const HMR_CLIENT_JS: &str = include_str!("hmr_client.js");
 /// The tag injected into served HTML.
 const HMR_CLIENT_TAG: &str = r#"<script src="/__pledge_hmr_client.js"></script>"#;
 
+/// `import.meta.hot` of one module.
+const HOT_JS: &str = include_str!("hot.js");
+
 /// `GET /__pledge_hmr_client.js`.
 async fn hmr_client_handler() -> impl IntoResponse {
     (
@@ -1981,12 +1968,7 @@ fn inject_hmr_client(html: &mut String) {
 /// Refresh runtime first in `<head>` so it hooks React before React DOM
 /// loads.
 fn inject_refresh_runtime(html: &mut String, config: &PledgeConfig) {
-    if config
-        .dev_server
-        .contract
-        .as_ref()
-        .is_some_and(|c| c.fast_refresh)
-    {
+    if pledgepack_core::refresh::enabled(config) {
         // After the import map (which must precede every module script),
         // before everything else.
         if let Some(at) = html.find("type=\"importmap\"")
@@ -2010,8 +1992,15 @@ RefreshRuntime.injectIntoGlobalHook(window);
 window.$RefreshReg$ = () => {};
 window.$RefreshSig$ = () => (type) => type;
 let pending = null;
+const modules = {};
 window.__pledge_refresh = {
   register(type, id) { RefreshRuntime.register(type, id); },
+  has(path) { return path in modules; },
+  hooks(path, now) {
+    // State cannot be kept when the hooks it belongs to changed.
+    if (path in modules && modules[path] !== now) location.reload();
+    modules[path] = now;
+  },
   perform() {
     if (pending) return pending;
     pending = Promise.resolve().then(() => { pending = null; RefreshRuntime.performReactRefresh(); });
@@ -2021,13 +2010,8 @@ window.__pledge_refresh = {
 "#;
 
 async fn refresh_runtime_handler(State(state): State<Arc<DevServerState>>) -> Response {
-    let code = rewrite_imports(
-        REFRESH_RUNTIME_JS,
-        "__pledge_refresh_runtime.js",
-        &state.config.resolve_alias,
-        &state.prebundled_deps,
-        &state.config.root,
-    );
+    let file = state.config.root.join("__pledge_refresh_runtime.js");
+    let code = state.imports.rewrite(REFRESH_RUNTIME_JS, &file).code;
     (
         [
             (
@@ -2062,8 +2046,7 @@ fn generated_shell(state: &DevServerState) -> String {
                 "<title>PledgeStack</title>".to_string(),
             ),
         };
-    let import_map = generate_import_map(&state.config, &state.prebundled_deps);
-    shell_generator::generate_html_shell(&html_attrs, &head_content, "", &import_map)
+    shell_generator::generate_html_shell(&html_attrs, &head_content, "", state.import_map())
 }
 
 /// The HTML document served for `/` and for every client-side route — deep
@@ -2106,27 +2089,27 @@ fn shell_document(config: &PledgeConfig, generate: impl FnOnce() -> String) -> S
     generate()
 }
 
+/// Add the import map as the first thing in `<head>` (one after a module
+/// script started loading is ignored), unless the page has its own.
+fn inject_import_map(html: &mut String, import_map: &str) {
+    if html.contains("type=\"importmap\"") {
+        return;
+    }
+    let tag = format!("<script type=\"importmap\">\n{import_map}\n</script>\n");
+    if html.contains("</head>") {
+        *html = pledgepack_core::html_doc::inject_head_start(html, &tag);
+    } else if let Some(at) = html.find("<body") {
+        html.insert_str(at, &format!("{tag}\n"));
+    } else {
+        html.insert_str(0, &format!("{tag}\n"));
+    }
+}
+
 /// Serve the index.html shell
 async fn index_handler(State(state): State<Arc<DevServerState>>) -> impl IntoResponse {
     let mut html = shell_document(&state.config, || generated_shell(&state));
 
-    // Inject import map for bare specifiers (react, react-dom, etc.)
-    // Skip if HTML already contains an import map (e.g., from shell generator)
-    if !html.contains("type=\"importmap\"") {
-        let import_map = generate_import_map(&state.config, &state.prebundled_deps);
-        if !import_map.is_empty() {
-            let map_tag = format!("<script type=\"importmap\">\n{}\n</script>\n", import_map);
-            if html.contains("</head>") {
-                // First in <head>: an import map after a module script
-                // started loading is ignored by the browser.
-                html = pledgepack_core::html_doc::inject_head_start(&html, &map_tag);
-            } else if html.contains("<body") {
-                html = html.replace("<body", &format!("{}\n<body", map_tag));
-            } else {
-                html = format!("{}\n{}", map_tag, html);
-            }
-        }
-    }
+    inject_import_map(&mut html, state.import_map());
 
     inject_hmr_client(&mut html);
     inject_refresh_runtime(&mut html, &state.config);
@@ -2149,12 +2132,8 @@ async fn app_route_handler(
         .unwrap_or(false);
 
     if has_extension {
-        return module_handler(
-            State(state),
-            Path(path),
-            wants_module(query.as_deref(), &headers),
-        )
-        .await;
+        let request = ModuleRequest::new(query, &headers);
+        return module_handler(state, path, request).await;
     }
 
     // Non-asset path — serve the index.html shell for client-side routing
@@ -2162,372 +2141,13 @@ async fn app_route_handler(
     // `/` (including its root-index fallback).
     let mut html = shell_document(&state.config, || generated_shell(&state));
 
-    // Inject import map for bare specifiers (react, react-dom, etc.)
-    // Skip if HTML already contains an import map (e.g., from shell generator)
-    if !html.contains("type=\"importmap\"") {
-        let import_map = generate_import_map(&state.config, &state.prebundled_deps);
-        if !import_map.is_empty() {
-            let map_tag = format!("<script type=\"importmap\">\n{}\n</script>\n", import_map);
-            if html.contains("</head>") {
-                // First in <head>: an import map after a module script
-                // started loading is ignored by the browser.
-                html = pledgepack_core::html_doc::inject_head_start(&html, &map_tag);
-            } else if html.contains("<body") {
-                html = html.replace("<body", &format!("{}\n<body", map_tag));
-            } else {
-                html = format!("{}\n{}", map_tag, html);
-            }
-        }
-    }
+    inject_import_map(&mut html, state.import_map());
 
     // Inject HMR client script before </body>
     inject_hmr_client(&mut html);
     inject_refresh_runtime(&mut html, &state.config);
 
     Html(html).into_response()
-}
-
-/// Generate an import map for bare specifiers (react, vue, etc.)
-/// This allows the browser to resolve bare imports without a bundler.
-/// For CJS-only packages (no ESM), use esm.sh CDN.
-/// For ESM packages, serve locally from node_modules.
-fn generate_import_map(
-    config: &PledgeConfig,
-    prebundled_deps: &std::collections::HashMap<String, String>,
-) -> String {
-    let node_modules = config.root.join("node_modules");
-    let mut imports = serde_json::Map::new();
-
-    // Known CJS-only packages that need esm.sh CDN
-    let cjs_only_packages = ["react", "react-dom", "scheduler"];
-
-    if node_modules.is_dir()
-        && let Ok(entries) = std::fs::read_dir(&node_modules)
-    {
-        for entry in entries.flatten() {
-            let name = entry.file_name().to_string_lossy().to_string();
-            if name.starts_with('.') {
-                continue;
-            }
-            if name.starts_with('@') {
-                let scoped_dir = entry.path();
-                if scoped_dir.is_dir()
-                    && let Ok(scoped_entries) = std::fs::read_dir(&scoped_dir)
-                {
-                    for se in scoped_entries.flatten() {
-                        let sub_name = se.file_name().to_string_lossy().to_string();
-                        let pkg_name = format!("{}/{}", name, sub_name);
-                        let pkg_json = scoped_dir.join(&sub_name).join("package.json");
-                        if let Ok(content) = std::fs::read_to_string(&pkg_json)
-                            && let Ok(pkg) = serde_json::from_str::<serde_json::Value>(&content)
-                        {
-                            let has_esm = pkg.get("module").is_some()
-                                || pkg.get("type").and_then(|v| v.as_str()) == Some("module");
-                            if has_esm {
-                                let entry_field = pkg
-                                    .get("module")
-                                    .or_else(|| pkg.get("main"))
-                                    .and_then(|v| v.as_str())
-                                    .unwrap_or("index.js");
-                                imports.insert(
-                                    pkg_name,
-                                    serde_json::Value::String(normalize_path_str(&format!(
-                                        "/node_modules/{}/{}/{}",
-                                        name, sub_name, entry_field
-                                    ))),
-                                );
-                            } else {
-                                // CJS-only: use esm.sh
-                                imports.insert(
-                                    pkg_name.clone(),
-                                    serde_json::Value::String(format!(
-                                        "https://esm.sh/{}",
-                                        pkg_name
-                                    )),
-                                );
-                            }
-                        }
-                    }
-                }
-                continue;
-            }
-            let pkg_json = node_modules.join(&name).join("package.json");
-            if let Ok(content) = std::fs::read_to_string(&pkg_json)
-                && let Ok(pkg) = serde_json::from_str::<serde_json::Value>(&content)
-            {
-                let has_esm = pkg.get("module").is_some()
-                    || pkg.get("type").and_then(|v| v.as_str()) == Some("module");
-
-                // Check if exports has an "import" condition
-                let has_esm_export = pkg
-                    .get("exports")
-                    .and_then(|e| e.as_object())
-                    .and_then(|o| o.get("."))
-                    .and_then(|d| d.as_object())
-                    .map(|d| d.contains_key("import") || d.contains_key("browser"))
-                    .unwrap_or(false);
-
-                let is_cjs_only =
-                    cjs_only_packages.contains(&name.as_str()) || (!has_esm && !has_esm_export);
-
-                if is_cjs_only {
-                    // CJS-only: use esm.sh CDN for all entry points
-                    imports.insert(
-                        name.clone(),
-                        serde_json::Value::String(format!("https://esm.sh/{}", name)),
-                    );
-
-                    // Add exports map entries via esm.sh
-                    if let Some(exports) = pkg.get("exports")
-                        && let Some(obj) = exports.as_object()
-                    {
-                        for (export_key, _) in obj {
-                            if export_key == "." {
-                                continue;
-                            }
-                            let full_key =
-                                format!("{}/{}", name, export_key.trim_start_matches("./"));
-                            imports.insert(
-                                full_key,
-                                serde_json::Value::String(format!(
-                                    "https://esm.sh/{}/{}",
-                                    name,
-                                    export_key.trim_start_matches("./")
-                                )),
-                            );
-                        }
-                    }
-                } else {
-                    // ESM package: serve locally
-                    let entry_field = pkg
-                        .get("module")
-                        .or_else(|| pkg.get("main"))
-                        .and_then(|v| v.as_str())
-                        .unwrap_or("index.js");
-                    imports.insert(
-                        name.clone(),
-                        serde_json::Value::String(normalize_path_str(&format!(
-                            "/node_modules/{}/{}",
-                            name, entry_field
-                        ))),
-                    );
-
-                    // Add exports map entries — resolved through the shared
-                    // package-map matcher (conditions, arrays, nesting),
-                    // not a hand-rolled condition pick.
-                    if let Some(exports) = pkg.get("exports")
-                        && let Some(obj) = exports.as_object()
-                    {
-                        let dev_conditions: Vec<String> =
-                            ["browser", "module", "import", "default"]
-                                .iter()
-                                .map(|s| s.to_string())
-                                .collect();
-                        for export_key in obj.keys() {
-                            if export_key == "." || export_key.contains('*') {
-                                continue;
-                            }
-                            let resolved = pledgepack_resolver::package_map::resolve_exports_entry(
-                                exports,
-                                export_key,
-                                &dev_conditions,
-                            );
-                            if let Some(resolved_path) = resolved {
-                                let full_key =
-                                    format!("{}/{}", name, export_key.trim_start_matches("./"));
-                                imports.insert(
-                                    full_key,
-                                    serde_json::Value::String(normalize_path_str(&format!(
-                                        "/node_modules/{}/{}",
-                                        name,
-                                        resolved_path.trim_start_matches("./")
-                                    ))),
-                                );
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    // Pre-bundled deps win over every other mapping: CJS deps get their
-    // .pledge-deps interop bundle instead of the esm.sh CDN fallback, and
-    // ESM deps get the stable shim URL.
-    for (spec, url) in prebundled_deps {
-        imports.insert(spec.clone(), serde_json::Value::String(url.clone()));
-    }
-
-    // Build scopes for multi-version deduplication.
-    // Scans nested node_modules for different versions of the same package
-    // and creates scoped import map entries so modules depending on different
-    // versions resolve correctly.
-    let scopes = build_import_map_scopes(&node_modules, &imports);
-
-    let json = if scopes.is_empty() {
-        serde_json::json!({ "imports": imports }).to_string()
-    } else {
-        serde_json::json!({ "imports": imports, "scopes": scopes }).to_string()
-    };
-    // The map is embedded inside a `<script type="importmap">` tag: a package
-    // name or package.json field containing `</script>` must not break out.
-    // `<` is valid JSON in escape form and decodes identically.
-    json.replace('<', "\\u003c")
-}
-
-/// Build scoped import map entries for packages with multiple versions.
-/// When a package has different versions in nested node_modules, we create
-/// a scope entry for each parent module path so the browser resolves the
-/// correct version.
-fn build_import_map_scopes(
-    root_node_modules: &std::path::Path,
-    _top_level_imports: &serde_json::Map<String, serde_json::Value>,
-) -> serde_json::Map<String, serde_json::Value> {
-    let mut scopes: serde_json::Map<String, serde_json::Value> = serde_json::Map::new();
-    let mut pkg_versions: HashMap<String, Vec<(String, String)>> = HashMap::new();
-
-    // Walk all nested node_modules directories to find version conflicts
-    fn scan_node_modules(
-        dir: &std::path::Path,
-        root: &std::path::Path,
-        pkg_versions: &mut HashMap<String, Vec<(String, String)>>,
-    ) {
-        if let Ok(entries) = std::fs::read_dir(dir) {
-            for entry in entries.flatten() {
-                let name = entry.file_name().to_string_lossy().to_string();
-                if name.starts_with('.') {
-                    continue;
-                }
-                if name.starts_with('@') {
-                    let scoped_dir = entry.path();
-                    if scoped_dir.is_dir()
-                        && let Ok(scoped_entries) = std::fs::read_dir(&scoped_dir)
-                    {
-                        for se in scoped_entries.flatten() {
-                            let sub_name = se.file_name().to_string_lossy().to_string();
-                            let pkg_name = format!("{}/{}", name, sub_name);
-                            let pkg_json = scoped_dir.join(&sub_name).join("package.json");
-                            if let Ok(content) = std::fs::read_to_string(&pkg_json)
-                                && let Ok(pkg) = serde_json::from_str::<serde_json::Value>(&content)
-                            {
-                                let version = pkg
-                                    .get("version")
-                                    .and_then(|v| v.as_str())
-                                    .unwrap_or("0.0.0");
-                                let rel_path = dir
-                                    .strip_prefix(root)
-                                    .unwrap_or(dir)
-                                    .to_string_lossy()
-                                    .to_string();
-                                pkg_versions
-                                    .entry(pkg_name)
-                                    .or_default()
-                                    .push((version.to_string(), rel_path));
-                            }
-                        }
-                    }
-                    continue;
-                }
-                let pkg_json = dir.join(&name).join("package.json");
-                if let Ok(content) = std::fs::read_to_string(&pkg_json)
-                    && let Ok(pkg) = serde_json::from_str::<serde_json::Value>(&content)
-                {
-                    let version = pkg
-                        .get("version")
-                        .and_then(|v| v.as_str())
-                        .unwrap_or("0.0.0");
-                    let rel_path = dir
-                        .strip_prefix(root)
-                        .unwrap_or(dir)
-                        .to_string_lossy()
-                        .to_string();
-                    pkg_versions
-                        .entry(name)
-                        .or_default()
-                        .push((version.to_string(), rel_path));
-                }
-            }
-        }
-
-        // Recurse into subdirectories that contain nested node_modules
-        if let Ok(entries) = std::fs::read_dir(dir) {
-            for entry in entries.flatten() {
-                let path = entry.path();
-                if path.is_dir()
-                    && path
-                        .file_name()
-                        .map(|n| n != "node_modules")
-                        .unwrap_or(true)
-                {
-                    let nested_nm = path.join("node_modules");
-                    if nested_nm.is_dir() {
-                        scan_node_modules(&nested_nm, root, pkg_versions);
-                    }
-                }
-            }
-        }
-    }
-
-    scan_node_modules(root_node_modules, root_node_modules, &mut pkg_versions);
-
-    // For packages with multiple versions, create scope entries
-    for (pkg_name, versions) in &pkg_versions {
-        let unique_versions: HashSet<&String> = versions.iter().map(|(v, _)| v).collect();
-        if unique_versions.len() <= 1 {
-            continue;
-        }
-
-        // Group by version, pick the first path for each version
-        let mut by_version: HashMap<&String, &String> = HashMap::new();
-        for (version, path) in versions {
-            by_version.entry(version).or_insert(path);
-        }
-
-        // For each version, create a scope that maps the package to the correct path
-        for parent_path in by_version.values() {
-            let scope_key = format!(
-                "/node_modules/{}/",
-                parent_path.trim_start_matches("node_modules/")
-            );
-            let scope_key = scope_key.replace("//", "/");
-
-            let scope_entry = scopes
-                .entry(scope_key.clone())
-                .or_insert_with(|| serde_json::Value::Object(serde_json::Map::new()));
-
-            if let Some(scope_obj) = scope_entry.as_object_mut() {
-                // Map this package to its nested version path
-                let nested_path = format!(
-                    "/node_modules/{}/{}/",
-                    parent_path.trim_start_matches("node_modules/"),
-                    pkg_name
-                );
-                let nested_path = nested_path.replace("//", "/");
-
-                // Try to get the entry field from the nested package.json
-                let nested_pkg_json = root_node_modules
-                    .join(parent_path.trim_start_matches("node_modules/"))
-                    .join(pkg_name)
-                    .join("package.json");
-
-                let entry_field = std::fs::read_to_string(&nested_pkg_json)
-                    .ok()
-                    .and_then(|c| serde_json::from_str::<serde_json::Value>(&c).ok())
-                    .and_then(|p| {
-                        p.get("module")
-                            .or_else(|| p.get("main"))
-                            .and_then(|v| v.as_str())
-                            .map(String::from)
-                    })
-                    .unwrap_or_else(|| "index.js".to_string());
-
-                let full_path = normalize_path_str(&format!("{}{}", nested_path, entry_field));
-                scope_obj.insert(pkg_name.clone(), serde_json::Value::String(full_path));
-            }
-        }
-    }
-
-    scopes
 }
 
 /// Error overlay endpoint — returns error info as JSON for programmatic access
@@ -2614,46 +2234,6 @@ fn wants_module(query: Option<&str>, headers: &HeaderMap) -> bool {
             .get("sec-fetch-dest")
             .and_then(|v| v.to_str().ok())
             .is_some_and(|v| v.eq_ignore_ascii_case("script"))
-}
-
-/// The dev-server JS module for a CSS Module: injects the scoped CSS and
-/// default-exports the class map. Scoping goes through the same helper as
-/// the production emit, so `.btn` leaves `.btn-primary` alone.
-fn css_module_dev_js(css_code: &str, css_module_map: &[(String, String)], path: &str) -> String {
-    let mut exports = String::new();
-    for (original, scoped) in css_module_map {
-        // JSON-quote both sides: class names like `my-class` are not
-        // valid bare identifiers.
-        exports.push_str(&format!(
-            "  {}: {},\n",
-            serde_json::to_string(original).unwrap_or_else(|_| "\"\"".to_string()),
-            serde_json::to_string(scoped).unwrap_or_else(|_| "\"\"".to_string())
-        ));
-    }
-    // Rewrite class names in CSS to scoped versions: whole class names
-    // only, so `.btn` leaves `.btn-primary` alone.
-    let scoped_css = pledgepack_core::transform::scope_css_module_classes(css_code, css_module_map);
-    let js_module = format!(
-        r#"const __css = {};
-const __styleId = '__pledge_style_' + {};
-let __existing = document.getElementById(__styleId);
-if (!__existing) {{
-  __existing = document.createElement('style');
-  __existing.id = __styleId;
-  document.head.appendChild(__existing);
-}}
-__existing.textContent = __css;
-export default {{}};
-export {{}};
-"#,
-        serde_json::to_string(&scoped_css).unwrap_or_else(|_| "\"\"".to_string()),
-        serde_json::to_string(&path).unwrap_or_else(|_| "\"\"".to_string())
-    );
-    // Replace the empty export with actual CSS module exports
-    js_module.replace(
-        "export default {};\nexport {};\n",
-        &format!("export default {{\n{}}};\n", exports),
-    )
 }
 
 /// Serve a transformed module on-demand
@@ -2752,10 +2332,103 @@ fn ssr_jsx_import_source(query: &str) -> Option<&str> {
     ok.then_some(value)
 }
 
+/// What a request for a file wants back.
+#[derive(Debug, Clone, Default)]
+struct ModuleRequest {
+    query: Option<String>,
+    /// An ES module import (see [`wants_module`]).
+    module: bool,
+    /// A `<link rel="stylesheet">`: the CSS itself.
+    stylesheet: bool,
+}
+
+impl ModuleRequest {
+    fn new(query: Option<String>, headers: &HeaderMap) -> Self {
+        let header = |name: &str| {
+            headers
+                .get(name)
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("")
+                .to_ascii_lowercase()
+        };
+        let module = wants_module(query.as_deref(), headers);
+        Self {
+            stylesheet: !module
+                && (header("sec-fetch-dest") == "style"
+                    || header("accept").starts_with("text/css")
+                    || imports::has_flag(query.as_deref(), "direct")),
+            module,
+            query,
+        }
+    }
+
+    fn flag(&self, name: &str) -> bool {
+        imports::has_flag(self.query.as_deref(), name)
+    }
+
+    /// The query asks for a module about the file (`?raw`, `?url`, …).
+    fn wants_value(&self) -> bool {
+        self.flag("raw") || self.flag("url") || self.flag("inline")
+    }
+}
+
+/// A response that must be asked for again on every load.
+fn fresh(content_type: &str, body: impl IntoResponse) -> Response {
+    let mut response = body.into_response();
+    let headers = response.headers_mut();
+    if let Ok(v) = HeaderValue::from_str(content_type) {
+        headers.insert(header::CONTENT_TYPE, v);
+    }
+    headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
+    response
+}
+
+const JS: &str = "application/javascript; charset=utf-8";
+
+/// `export default <value>;` for a string value.
+fn string_module(value: &str) -> Response {
+    let json = serde_json::to_string(value).unwrap_or_else(|_| "\"\"".to_string());
+    if json.len() > MAX_RESPONSE_SIZE {
+        return (StatusCode::PAYLOAD_TOO_LARGE, "Response too large").into_response();
+    }
+    fresh(JS, format!("export default {json};\n"))
+}
+
+/// A file as it is on disk.
+async fn file_response(file: &std::path::Path) -> Response {
+    match tokio::fs::read(file).await {
+        Ok(content) if content.len() > MAX_RESPONSE_SIZE => {
+            (StatusCode::PAYLOAD_TOO_LARGE, "Response too large").into_response()
+        }
+        Ok(content) => fresh(
+            &pledgepack_core::mime::content_type(&file.to_string_lossy()),
+            content,
+        ),
+        Err(_) => (StatusCode::INTERNAL_SERVER_ERROR, "Failed to read").into_response(),
+    }
+}
+
+/// The file a request path without its extension (or with a compiled one)
+/// means: `/src/utils` and `/src/utils.js` for `src/utils.ts`.
+fn source_for(path: &std::path::Path) -> Option<std::path::PathBuf> {
+    const EXTENSIONS: &[&str] = &[
+        "tsx", "ts", "jsx", "js", "mjs", "css", "json", "vue", "svelte",
+    ];
+    // `./user.service` is `user.service.ts`: append before replacing.
+    let appended = EXTENSIONS.iter().map(|ext| {
+        let mut name = path.as_os_str().to_os_string();
+        name.push(".");
+        name.push(ext);
+        std::path::PathBuf::from(name)
+    });
+    let replaced = EXTENSIONS.iter().map(|ext| path.with_extension(ext));
+    appended.chain(replaced).find(|p| p.is_file())
+}
+
 async fn module_handler(
-    State(state): State<Arc<DevServerState>>,
-    Path(path): Path<String>,
-    as_module: bool,
+    state: Arc<DevServerState>,
+    path: String,
+    request: ModuleRequest,
 ) -> Response {
     // First, try serving from the configured public directory (static assets)
     let public_dir = &state.config.dev_server.public_dir;
@@ -2770,19 +2443,10 @@ async fn module_handler(
     // Served as a static asset only from inside the public directory: a
     // `..` that stays in the project must not serve raw source as an asset.
     if is_path_within(&public_path, &public_root) && public_path.is_file() {
-        match fs_guard::resolve_servable(&state.config.root, &path, &public_path) {
-            Ok(canonical) => {
-                if let Ok(content) = tokio::fs::read(&canonical).await {
-                    if content.len() > MAX_RESPONSE_SIZE {
-                        return (StatusCode::PAYLOAD_TOO_LARGE, "Response too large")
-                            .into_response();
-                    }
-                    let content_type = guess_content_type(&path);
-                    return ([(header::CONTENT_TYPE, content_type)], content).into_response();
-                }
-            }
-            Err(d) => return denied_response(d),
-        }
+        return match fs_guard::resolve_servable(&state.config.root, &path, &public_path) {
+            Ok(canonical) => file_response(&canonical).await,
+            Err(d) => denied_response(d),
+        };
     }
 
     let full_path = state.config.root.join(&path);
@@ -2801,24 +2465,10 @@ async fn module_handler(
             .into_response();
     }
 
-    // If the exact file doesn't exist, try alternative extensions
-    // (e.g., /src/utils.js → /src/utils.ts, /src/index.js → /src/index.tsx)
     let full_path = if full_path.exists() {
         full_path
     } else {
-        // Try replacing .js extension with source extensions
-        let stem = full_path.with_extension("");
-        let mut found = None;
-        for ext in &[
-            "tsx", "ts", "jsx", "js", "mjs", "css", "json", "vue", "svelte",
-        ] {
-            let candidate = stem.with_extension(ext);
-            if candidate.exists() {
-                found = Some(candidate);
-                break;
-            }
-        }
-        match found {
+        match source_for(&full_path) {
             Some(p) => p,
             None => return (StatusCode::NOT_FOUND, "Module not found").into_response(),
         }
@@ -2831,32 +2481,71 @@ async fn module_handler(
     let is_json = full_path
         .extension()
         .is_some_and(|e| e.eq_ignore_ascii_case("json"));
-    let guarded = if is_json && as_module {
+    let guarded = if is_json && request.module {
         fs_guard::resolve_servable_module(&state.config.root, &path, &full_path)
     } else {
         fs_guard::resolve_servable(&state.config.root, &path, &full_path)
     };
-    if let Err(d) = guarded {
+    if let Err(d) = guarded
+        && !(request.module && state.is_imported_file(&path, &full_path))
+    {
         return denied_response(d);
     }
+    serve_file(state, path, full_path, request).await
+}
 
-    // A JSON file fetched as data (not imported as a module) is served as
-    // JSON, not wrapped into an ES module with the HMR polyfill.
-    if is_json && !as_module {
+/// Answer a request for `full_path`, a file that passed the guards and is
+/// served at `/<path>`.
+async fn serve_file(
+    state: Arc<DevServerState>,
+    path: String,
+    full_path: std::path::PathBuf,
+    request: ModuleRequest,
+) -> Response {
+    // Determine module kind from extension
+    let ext_str = full_path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|e| format!(".{}", e))
+        .unwrap_or_default();
+    let kind = ModuleKind::from_extension(&ext_str);
+    let is_script = pledgepack_core::import_scan::is_script(kind);
+    let is_style = matches!(kind, ModuleKind::Css | ModuleKind::Sass);
+
+    // `?url`: where the file is. `?raw`: its text, untouched.
+    if request.flag("url") {
+        return string_module(&format!("/{path}"));
+    }
+    if request.flag("raw") {
         return match tokio::fs::read(&full_path).await {
-            Ok(content) if content.len() > MAX_RESPONSE_SIZE => {
-                (StatusCode::PAYLOAD_TOO_LARGE, "Response too large").into_response()
-            }
-            Ok(content) => (
-                [
-                    (header::CONTENT_TYPE, "application/json; charset=utf-8"),
-                    (header::CACHE_CONTROL, "no-cache"),
-                ],
-                content,
-            )
-                .into_response(),
+            Ok(bytes) => string_module(&String::from_utf8_lossy(&bytes)),
             Err(_) => (StatusCode::INTERNAL_SERVER_ERROR, "Failed to read").into_response(),
         };
+    }
+    if !is_script && !is_style {
+        // Images, fonts, documents, data: the bytes, unless imported.
+        if !request.module && !request.wants_value() {
+            if kind == ModuleKind::Asset && matches!(ext_str.as_str(), ".html" | ".htm") {
+                return html_page(&state, &full_path).await;
+            }
+            return file_response(&full_path).await;
+        }
+        if matches!(kind, ModuleKind::Asset | ModuleKind::Unknown) && !request.flag("sprite") {
+            if !request.flag("inline") {
+                return string_module(&format!("/{path}"));
+            }
+            return match tokio::fs::read(&full_path).await {
+                Ok(bytes) => {
+                    use base64::Engine as _;
+                    string_module(&format!(
+                        "data:{};base64,{}",
+                        pledgepack_core::mime::guess(&path),
+                        base64::engine::general_purpose::STANDARD.encode(bytes)
+                    ))
+                }
+                Err(_) => (StatusCode::INTERNAL_SERVER_ERROR, "Failed to read").into_response(),
+            };
+        }
     }
 
     // Read source via Zig I/O
@@ -2881,18 +2570,20 @@ async fn module_handler(
     // wrapped or transformed again.
     if path.starts_with("node_modules/.pledge-deps/") {
         state.record_node_modules_imports(&path, &extract_imports(&source_str));
-        return (
-            [
-                (
-                    header::CONTENT_TYPE,
-                    "application/javascript; charset=utf-8",
-                ),
-                (header::CACHE_CONTROL, "no-cache"),
-            ],
-            source_str,
-        )
-            .into_response();
+        return fresh(JS, source_str);
     }
+
+    // A CommonJS file imported by name (`pkg/lib/x.cjs`, or the project's
+    // own): the browser has no `require`, so it is bundled like a CommonJS
+    // package, over the same registry (one React, however it is reached).
+    if kind == ModuleKind::JavaScript
+        && pledgepack_core::dep_bundler::is_commonjs(&source_str)
+        && let Some(code) = state.imports.bundle_commonjs(&path, &full_path)
+    {
+        return fresh(JS, code);
+    }
+
+    let in_node_modules = path.split('/').any(|s| s == "node_modules");
 
     // Plugin `load` (may replace the file's content) then the chained
     // `transform` hooks, exactly as the production build applies them - before
@@ -2901,7 +2592,7 @@ async fn module_handler(
     // dominate cold start). The plugin map traces the result back to the file.
     let mut plugin_map: Option<String> = None;
     let source_str = match state.plugin_hooks.as_ref() {
-        Some(hooks) if !path.starts_with("node_modules/") => {
+        Some(hooks) if !in_node_modules => {
             let id = normalize_path(&full_path);
             match run_plugin_module_hooks(hooks, &id, source_str).await {
                 Ok((code, map)) => {
@@ -2920,46 +2611,6 @@ async fn module_handler(
         }
         _ => source_str,
     };
-
-    // CJS → ESM conversion for node_modules files
-    // Browser can't use require()/module.exports, so wrap them in ESM
-    let (source_str, skip_transform) = if path.starts_with("node_modules/") {
-        let is_cjs = source_str.contains("module.exports")
-            || source_str.contains("require(")
-            || source_str.contains("exports.");
-
-        if is_cjs {
-            let specifier = path.strip_prefix("node_modules/").unwrap_or(&path);
-            let rewritten = rewrite_cjs_requires(&source_str, &path);
-            let wrapped =
-                pledgepack_core::dep_bundler::DepBundler::cjs_to_esm_wrapper(specifier, &rewritten);
-            (wrapped, true)
-        } else {
-            (source_str, false)
-        }
-    } else {
-        (source_str, false)
-    };
-
-    // For CJS-wrapped node_modules, skip Oxc transform and serve directly
-    if skip_transform {
-        let rewritten = rewrite_imports(
-            &source_str,
-            &path,
-            &state.config.resolve_alias,
-            &state.prebundled_deps,
-            &state.config.root,
-        );
-        return serve_js_module(&path, &rewritten, None, &state).await;
-    }
-
-    // Determine module kind from extension
-    let ext_str = full_path
-        .extension()
-        .and_then(|e| e.to_str())
-        .map(|e| format!(".{}", e))
-        .unwrap_or_default();
-    let kind = ModuleKind::from_extension(&ext_str);
 
     // Transform using Oxc (JSX → JS, TS type stripping) or Lightning CSS
     // Uses lazy pipeline initialization (feature 11: cold boot optimization)
@@ -2991,51 +2642,8 @@ async fn module_handler(
         match result {
             Ok(output) => output,
             Err(e) => {
-                // Send error to all HMR clients via WebSocket
                 let clean = project_relative(&state.config.root, &format!("{:#}", e));
-                let location = pledge_diagnostics::parse_location(&clean);
-                let rel_file = project_relative(&state.config.root, file_path);
-                let error_update = HmrUpdate {
-                    update_type: "error".to_string(),
-                    path: path.clone(),
-                    message: Some(clean.clone()),
-                    file: Some(rel_file.clone()),
-                    css: None,
-                    stack: Some(clean.clone()),
-                    line: location.map(|l| l.0 as u32),
-                    column: location.map(|l| l.1 as u32),
-                    deps: Vec::new(),
-                    full_reload: None,
-                    diff: None,
-                    full_code: None,
-                    module_map: None,
-                    raw: None,
-                };
-                let _ = state.hmr_tx.send(error_update);
-                if state.config.dev_server.contract.is_some() {
-                    let _ = state.hmr_tx.send(contract_error(
-                        &clean,
-                        file_path,
-                        &rel_file,
-                        location.map(|l| (l.0, l.1)),
-                    ));
-                }
-                // Also return an error response with proper content type
-                let error_body = transform_error_module(
-                    &path,
-                    &project_relative(&state.config.root, &e.to_string()),
-                );
-                return (
-                    [
-                        (
-                            header::CONTENT_TYPE,
-                            "application/javascript; charset=utf-8",
-                        ),
-                        (header::CACHE_CONTROL, "no-cache"),
-                    ],
-                    error_body,
-                )
-                    .into_response();
+                return module_error(&state, &path, file_path, &clean);
             }
         }
     };
@@ -3044,7 +2652,7 @@ async fn module_handler(
     // after the built-in transform, as in the production build (goal 68).
     let mut transform_output = transform_output;
     if let Some(hooks) = state.plugin_hooks.as_ref()
-        && !path.starts_with("node_modules/")
+        && !in_node_modules
         && !transform_output.is_css
     {
         let id = normalize_path(&full_path);
@@ -3087,118 +2695,67 @@ async fn module_handler(
         );
     }
 
-    // CSS files: serve as JS module with style injection for dev mode HMR
     if transform_output.is_css {
-        let css_code = &transform_output.code;
-
-        // CSS Modules: generate export object with scoped class names
-        if let Some(ref css_module_map) = transform_output.css_modules {
-            let js_module = css_module_dev_js(css_code, css_module_map, &path);
-            if js_module.len() > MAX_RESPONSE_SIZE {
-                return (StatusCode::PAYLOAD_TOO_LARGE, "Response too large").into_response();
-            }
-            return (
-                [
-                    (
-                        header::CONTENT_TYPE,
-                        "application/javascript; charset=utf-8",
-                    ),
-                    (header::CACHE_CONTROL, "no-cache"),
-                ],
-                js_module,
-            )
-                .into_response();
+        let css = state
+            .imports
+            .absolute_css_urls(&transform_output.code, &full_path);
+        // A stylesheet changes with the files it `@import`s.
+        let parts = state.imports.css_imports(&source_str, &full_path);
+        state.import_graph.write().await.set(&path, parts);
+        // Fonts and images of a package's stylesheet.
+        let mut urls = Vec::new();
+        pledgepack_core::css_urls::rewrite(&css, |u| {
+            urls.push(u.to_string());
+            None
+        });
+        state.record_node_modules_imports(&path, &urls);
+        let map = transform_output.css_modules.as_deref();
+        let css = match map {
+            Some(map) => pledgepack_core::transform::scope_css_module_classes(&css, map),
+            None => css,
+        };
+        if request.stylesheet {
+            return fresh("text/css; charset=utf-8", css);
         }
-
-        // Regular CSS: inject as JS module that creates a <style> tag
-        let js_module = format!(
-            r#"const __css = {};
-const __styleId = '__pledge_style_' + {};
-let __existing = document.getElementById(__styleId);
-if (!__existing) {{
-  __existing = document.createElement('style');
-  __existing.id = __styleId;
-  document.head.appendChild(__existing);
-}}
-__existing.textContent = __css;
-// HMR: update style tag on hot reload
-if (import.meta.hot) {{
-  import.meta.hot.accept();
-}}
-"#,
-            serde_json::to_string(css_code).unwrap_or_else(|_| "\"\"".to_string()),
-            serde_json::to_string(&path).unwrap_or_else(|_| "\"\"".to_string())
-        );
-
-        if js_module.len() > MAX_RESPONSE_SIZE {
+        if request.flag("inline") {
+            return string_module(&css);
+        }
+        let js = style_module(&css, map, &path);
+        if js.len() > MAX_RESPONSE_SIZE {
             return (StatusCode::PAYLOAD_TOO_LARGE, "Response too large").into_response();
         }
-
-        return (
-            [
-                (
-                    header::CONTENT_TYPE,
-                    "application/javascript; charset=utf-8",
-                ),
-                (header::CACHE_CONTROL, "no-cache"),
-            ],
-            js_module,
-        )
-            .into_response();
+        return fresh(JS, js);
     }
 
-    // Handle extracted CSS from SFCs (Vue/Svelte/Astro) — inject as style tag
-    if let Some(ref extracted_css) = transform_output.extracted_css {
-        let style_id = format!(
-            "__pledge_style_{}",
-            path.replace(|c: char| !c.is_alphanumeric(), "_")
-        );
-        let css_inject = format!(
-            r#"
-const __css = {};
-const __styleId = {};
-let __existing = document.getElementById(__styleId);
-if (!__existing) {{
-  __existing = document.createElement('style');
-  __existing.id = __styleId;
-  document.head.appendChild(__existing);
-}}
-__existing.textContent = __css;
-"#,
-            serde_json::to_string(extracted_css).unwrap_or_else(|_| "\"\"".to_string()),
-            serde_json::to_string(&style_id).unwrap_or_else(|_| "\"\"".to_string())
-        );
-        // Prepend CSS injection to the module code
-        let transformed = rewrite_imports(
-            &format!("{}\n{}", css_inject, transform_output.code),
-            &path,
-            &state.config.resolve_alias,
-            &state.prebundled_deps,
-            &state.config.root,
-        );
-        // Continue with normal JS module handling below using the combined code
-        let transform_output = pledgepack_core::transform::TransformOutput {
-            code: transformed,
-            source_map: None,
-            css_modules: None,
-            is_css: false,
-            extracted_css: None,
-            is_worker: false,
-            dynamic_imports: Vec::new(),
-            content_hash: None,
-        };
-        // Fall through to JS handling by re-running the logic below
-        return serve_js_module(&path, &transform_output.code, None, &state).await;
+    // A module that names its own file (`.wasm`) names it by its address.
+    let own = format!("/{}", pledgepack_core::normalize_path_str(file_path));
+    if kind == ModuleKind::Wasm {
+        transform_output.code = transform_output
+            .code
+            .replace(&own, &format!("/{path}"))
+            .replace(
+                &format!("{}.simd.wasm", own.trim_end_matches(".wasm")),
+                &format!("/{}.simd.wasm", path.trim_end_matches(".wasm")),
+            );
     }
 
     // JS/TS files: rewrite imports and add HMR boundary
-    let transformed = rewrite_imports(
-        &transform_output.code,
-        &path,
-        &state.config.resolve_alias,
-        &state.prebundled_deps,
-        &state.config.root,
-    );
+    let mut rewritten = state.imports.rewrite(&transform_output.code, &full_path);
+    if !in_node_modules
+        && let Some(hooks) = state.plugin_hooks.as_ref()
+        && let Err(e) = resolve_with_plugins(&state, hooks, &full_path, &mut rewritten).await
+    {
+        return plugin_hook_error_response(&state, &path, file_path, &e);
+    }
+    if let Some(import) = rewritten.missing.first() {
+        let message = state.imports.missing_error(import, &source_str, &full_path);
+        // A file that is not there breaks the page: show it on the page. A
+        // package may still come from the page's own import map.
+        if import.specifier.starts_with('.') {
+            return module_error(&state, &path, file_path, &message);
+        }
+        warn!("{message}");
+    }
     // Chain the plugins' map into the built-in transform's map so the browser
     // maps back to the file on disk, not the plugin's intermediate output.
     let source_map = match (
@@ -3212,7 +2769,129 @@ __existing.textContent = __css;
         (Some(outer), None) => Some(outer.to_string()),
         _ => None,
     };
-    serve_js_module(&path, &transformed, source_map.as_deref(), &state).await
+    serve_js_module(&path, &rewritten, source_map.as_deref(), &state).await
+}
+
+/// Imports a plugin's `resolveId` answers for: a virtual module is loaded
+/// through `/@id/`, a file from its own address.
+async fn resolve_with_plugins(
+    state: &DevServerState,
+    hooks: &PluginHookService,
+    file: &std::path::Path,
+    rewritten: &mut imports::Rewritten,
+) -> Result<()> {
+    let importer = normalize_path(file);
+    let mut found: HashMap<String, String> = HashMap::new();
+    for import in &rewritten.missing {
+        let spec = &import.specifier;
+        if found.contains_key(spec) {
+            continue;
+        }
+        if let Some(r) = hooks.resolve_id(spec, Some(&importer)).await?
+            && !r.external
+        {
+            found.insert(spec.clone(), state.imports.id_url(&r.id));
+        }
+    }
+    if !found.is_empty() {
+        rewritten
+            .missing
+            .retain(|i| !found.contains_key(&i.specifier));
+        rewritten.apply(&found);
+    }
+    Ok(())
+}
+
+/// A page of the project requested by its file name (`/about.html`).
+async fn html_page(state: &DevServerState, file: &std::path::Path) -> Response {
+    match tokio::fs::read_to_string(file).await {
+        Ok(mut html) => {
+            inject_import_map(&mut html, state.import_map());
+            inject_hmr_client(&mut html);
+            inject_refresh_runtime(&mut html, &state.config);
+            Html(html).into_response()
+        }
+        Err(_) => (StatusCode::INTERNAL_SERVER_ERROR, "Failed to read").into_response(),
+    }
+}
+
+/// Report a module that cannot be served: to connected pages (the overlay)
+/// and as a module that throws the message.
+fn module_error(
+    state: &Arc<DevServerState>,
+    path: &str,
+    file_path: &str,
+    message: &str,
+) -> Response {
+    let location = pledge_diagnostics::parse_location(message);
+    let rel_file = project_relative(&state.config.root, file_path);
+    let _ = state.hmr_tx.send(HmrUpdate {
+        update_type: "error".to_string(),
+        path: path.to_string(),
+        message: Some(message.to_string()),
+        file: Some(rel_file.clone()),
+        stack: Some(message.to_string()),
+        line: location.map(|l| l.0 as u32),
+        column: location.map(|l| l.1 as u32),
+        ..Default::default()
+    });
+    if state.config.dev_server.contract.is_some() {
+        let _ = state.hmr_tx.send(contract_error(
+            message,
+            file_path,
+            &rel_file,
+            location.map(|l| (l.0, l.1)),
+        ));
+    }
+    fresh(JS, transform_error_module(path, message))
+}
+
+/// The module for an imported stylesheet: puts it in the page (one `<style>`
+/// per file, replaced when the file changes) and, for a CSS Module, exports
+/// the class names.
+fn style_module(css: &str, classes: Option<&[(String, String)]>, path: &str) -> String {
+    let json = |s: &str| serde_json::to_string(s).unwrap_or_else(|_| "\"\"".to_string());
+    let mut js = format!(
+        r#"const __css = {};
+const __styleId = '__pledge_style_' + {};
+let __existing = document.getElementById(__styleId);
+if (!__existing) {{
+  __existing = document.createElement('style');
+  __existing.id = __styleId;
+  document.head.appendChild(__existing);
+}}
+__existing.textContent = __css;
+"#,
+        json(css),
+        json(path)
+    );
+    if let Some(classes) = classes {
+        let mut object = String::new();
+        for (original, scoped) in classes {
+            object.push_str(&format!("  {}: {},\n", json(original), json(scoped)));
+            // `import { btn } from './x.module.css'`, as in the build.
+            if pledgepack_core::is_valid_js_ident(original)
+                && !pledgepack_core::is_reserved_js_word(original)
+                && !original.starts_with("__")
+            {
+                js.push_str(&format!("export const {original} = {};\n", json(scoped)));
+            }
+        }
+        js.push_str(&format!(
+            "const __classes = {{\n{object}}};\n(window.__pledge_css_classes = window.__pledge_css_classes || {{}})[{}] = __classes;\nexport default __classes;\n",
+            json(path)
+        ));
+    }
+    js
+}
+
+/// [`style_module`] for a CSS Module whose class names are still the
+/// author's. Scoping goes through the same helper as the production emit, so
+/// `.btn` leaves `.btn-primary` alone.
+#[cfg(test)]
+fn css_module_dev_js(css: &str, classes: &[(String, String)], path: &str) -> String {
+    let css = pledgepack_core::transform::scope_css_module_classes(css, classes);
+    style_module(&css, Some(classes), path)
 }
 
 /// Run the plugin `load` hook (replacing `code` when a plugin provides the
@@ -3255,8 +2934,7 @@ async fn run_plugin_transform(
 }
 
 /// Respond to a failing plugin hook the same way a failing built-in
-/// transform does: push an error to connected HMR clients (overlay) and serve
-/// a module that throws with the message.
+/// transform does.
 fn plugin_hook_error_response(
     state: &Arc<DevServerState>,
     path: &str,
@@ -3264,142 +2942,50 @@ fn plugin_hook_error_response(
     e: &anyhow::Error,
 ) -> Response {
     let message = project_relative(&state.config.root, &format!("{e:#}"));
-    let location = pledge_diagnostics::parse_location(&message);
-    let rel_file = project_relative(&state.config.root, file_path);
-    let _ = state.hmr_tx.send(HmrUpdate {
-        update_type: "error".to_string(),
-        path: path.to_string(),
-        message: Some(message.clone()),
-        file: Some(rel_file.clone()),
-        css: None,
-        stack: Some(message.clone()),
-        line: location.map(|l| l.0 as u32),
-        column: location.map(|l| l.1 as u32),
-        deps: Vec::new(),
-        full_reload: None,
-        diff: None,
-        full_code: None,
-        module_map: None,
-        raw: None,
-    });
-    if state.config.dev_server.contract.is_some() {
-        let _ = state.hmr_tx.send(contract_error(
-            &message,
-            file_path,
-            &rel_file,
-            location.map(|l| (l.0, l.1)),
-        ));
-    }
-    (
-        [
-            (
-                header::CONTENT_TYPE,
-                "application/javascript; charset=utf-8",
-            ),
-            (header::CACHE_CONTROL, "no-cache"),
-        ],
-        transform_error_module(path, &message),
-    )
-        .into_response()
+    module_error(state, path, file_path, &message)
 }
 
 /// Serve a JS module with HMR polyfill, dependency tracking, and source maps
 async fn serve_js_module(
     path: &str,
-    transformed: &str,
+    module: &imports::Rewritten,
     source_map: Option<&str>,
     state: &Arc<DevServerState>,
 ) -> Response {
     // Track imports in the dependency graph for cascading HMR updates
-    // Bounded to MAX_IMPORT_GRAPH_SIZE entries — evicts an entry when full.
-    {
-        let imports = extract_imports(transformed);
-        state.record_node_modules_imports(path, &imports);
-        if !imports.is_empty() {
-            let mut graph = state.import_graph.write().await;
-            for dep in &imports {
-                let normalized = normalize_module_path(dep, path);
-                if !graph.contains_key(&normalized) && graph.len() >= MAX_IMPORT_GRAPH_SIZE {
-                    // Evict an entry to make room (approximate eviction —
-                    // HashMap keeps no insertion order)
-                    if let Some(evict_key) = graph.keys().next().cloned() {
-                        graph.remove(&evict_key);
-                    }
-                }
-                let dependents = graph.entry(normalized).or_default();
-                if !dependents.iter().any(|d| d == path) {
-                    dependents.push(path.to_string());
-                }
-            }
-        }
-    }
+    let transformed = module.code.as_str();
+    state.record_node_modules_imports(path, &module.imports);
+    let deps = module
+        .imports
+        .iter()
+        .map(|dep| {
+            let dep = normalize_module_path(dep, path);
+            dep.split(['?', '#']).next().unwrap_or(&dep).to_string()
+        })
+        .collect();
+    state.import_graph.write().await.set(path, deps);
 
-    // Inject import.meta.hot polyfill with accept(), dispose(), invalidate(), and data
-    let hmr_polyfill = format!(
-        r#"
-// Pledge HMR polyfill — import.meta.hot API
-if (!import.meta.hot) {{
-  const __pledge_hot_id = {};
-  const __pledge_hot_data = {{}};
-  const __pledge_hot_dispose_callbacks = [];
-  const __pledge_hot_accept_callbacks = [];
-  // Register callbacks globally so the HMR update handler can find them by module path
-  window.__pledge_hot_accept_callbacks = window.__pledge_hot_accept_callbacks || {{}};
-  window.__pledge_hot_accept_callbacks[__pledge_hot_id] = __pledge_hot_accept_callbacks;
-  window.__pledge_hot_dispose_callbacks = window.__pledge_hot_dispose_callbacks || {{}};
-  window.__pledge_hot_dispose_callbacks[__pledge_hot_id] = __pledge_hot_dispose_callbacks;
-  import.meta.hot = {{
-    data: __pledge_hot_data,
-    accept(cb) {{
-      if (typeof cb === 'function') __pledge_hot_accept_callbacks.push(cb);
-    }},
-    dispose(cb) {{
-      if (typeof cb === 'function') __pledge_hot_dispose_callbacks.push(cb);
-    }},
-    invalidate() {{
-      console.log('[pledge] HMR invalidate:', __pledge_hot_id);
-      window.__pledge_hmr_invalidate = true;
-      location.reload();
-    }},
-    __run_dispose() {{
-      __pledge_hot_dispose_callbacks.forEach(cb => {{
-        try {{ cb(__pledge_hot_data); }} catch(e) {{ console.error('[pledge] HMR dispose error:', e); }}
-      }});
-      __pledge_hot_dispose_callbacks.length = 0;
-    }},
-    __run_accept(newModule) {{
-      __pledge_hot_accept_callbacks.forEach(cb => {{
-        try {{ cb(newModule); }} catch(e) {{ console.error('[pledge] HMR accept error:', e); }}
-      }});
-    }}
-  }};
-}}
-"#,
-        serde_json::to_string(&path).unwrap_or_else(|_| "\"\"".to_string())
+    // `import.meta.hot`, defined ahead of the module's own code.
+    let hmr_polyfill = HOT_JS.replace(
+        "__PLEDGE_ID__",
+        &serde_json::to_string(&path).unwrap_or_else(|_| "\"\"".to_string()),
     );
 
-    // Add HMR boundary code for JS/TS files
-    let mut module_with_hmr = if path.ends_with(".tsx")
-        || path.ends_with(".jsx")
-        || path.ends_with(".ts")
-        || path.ends_with(".js")
+    // The code starts below the polyfill: so do the map's lines.
+    let source_map = source_map.map(|m| shift_source_map(m, hmr_polyfill.matches('\n').count()));
+
+    let mut module_with_hmr = format!("{hmr_polyfill}{transformed}");
+    if source_map.is_some()
+        && let Some(at) = module_with_hmr.rfind("//# sourceMappingURL=")
+        && !module_with_hmr[at..].trim_end().contains('\n')
     {
-        format!(
-            "{}\n{}\nif (import.meta.hot) {{\nimport.meta.hot.accept();\n}}",
-            hmr_polyfill, transformed
-        )
-    } else {
-        format!("{}\n{}", hmr_polyfill, transformed)
-    };
+        // The transform names a `.map` file only a build writes.
+        module_with_hmr.truncate(at);
+    }
 
     // CONTRACT-V3 §6 / goal 134: React Refresh registration for modules
     // that export only components.
-    if state
-        .config
-        .dev_server
-        .contract
-        .as_ref()
-        .is_some_and(|c| c.fast_refresh)
+    if state.fast_refresh
         && (path.ends_with(".tsx") || path.ends_with(".jsx"))
         && !path.contains("node_modules")
         && let Some(exports) = pledgepack_core::refresh::component_exports(transformed, "m.js")
@@ -3408,10 +2994,14 @@ if (!import.meta.hot) {{
             path.trim_start_matches('/'),
             &exports,
         ));
+        module_with_hmr.push_str(&pledgepack_core::refresh::hooks_code(
+            path.trim_start_matches('/'),
+            transformed,
+        ));
     }
 
     // Append sourceMappingURL comment for debuggable stack traces
-    if let Some(sm) = source_map
+    if let Some(sm) = &source_map
         && !sm.is_empty()
     {
         use base64::Engine;
@@ -3439,6 +3029,29 @@ if (!import.meta.hot) {{
         .into_response()
 }
 
+/// `map` for the same code moved down by `lines` lines.
+fn shift_source_map(map: &str, lines: usize) -> String {
+    let Ok(mut v) = serde_json::from_str::<serde_json::Value>(map) else {
+        return map.to_string();
+    };
+    if let Some(sections) = v.get_mut("sections").and_then(|s| s.as_array_mut()) {
+        for section in sections {
+            if let Some(line) = section.pointer_mut("/offset/line") {
+                *line = (line.as_u64().unwrap_or(0) + lines as u64).into();
+            }
+        }
+    } else if let Some(serde_json::Value::String(mappings)) = v.get_mut("mappings") {
+        mappings.insert_str(0, &";".repeat(lines));
+    }
+    // One file: name it as its neighbours see it, not by its place on disk.
+    if let Some(serde_json::Value::Array(sources)) = v.get_mut("sources")
+        && let [serde_json::Value::String(only)] = sources.as_mut_slice()
+    {
+        *only = only.rsplit(['/', '\\']).next().unwrap_or(only).to_string();
+    }
+    v.to_string()
+}
+
 /// Normalize a relative import specifier to an absolute module path
 fn normalize_module_path(specifier: &str, importer: &str) -> String {
     if specifier.starts_with('/') {
@@ -3463,294 +3076,6 @@ fn normalize_module_path(specifier: &str, importer: &str) -> String {
         return path_parts.join("/");
     }
     specifier.to_string()
-}
-
-/// Rewrite require() calls in CJS node_modules files to use the __pledge_require shim.
-/// The CJS→ESM wrapper provides a `require` function that returns the cached module.
-/// For relative requires like require("./cjs/react.development.js"), we need to resolve
-/// them to absolute paths so the browser can fetch them as ESM modules.
-fn rewrite_cjs_requires(source: &str, module_path: &str) -> String {
-    // Get the directory of the current module for resolving relative requires
-    let module_dir = module_path
-        .rsplit_once('/')
-        .map(|(dir, _)| dir)
-        .unwrap_or("");
-
-    // Replace require("./...") and require("./...") with resolved absolute paths
-    // The CJS wrapper already provides `require`, so we just need to make sure
-    // relative paths resolve correctly. We convert relative require paths to
-    // absolute paths from the server root.
-    let mut result = source.to_string();
-
-    // Pattern: require("./something") or require('../something')
-    // Replace with require("/node_modules/<pkg>/something")
-    while let Some(start) = result.find("require(\".") {
-        if let Some(end) = result[start..].find("\")") {
-            let quote_start = start + 8; // after require("
-            let quote_end = start + end; // position of closing "
-            let relative_path = &result[quote_start..quote_end];
-
-            // Resolve relative to module directory
-            let resolved = resolve_relative_require(module_dir, relative_path);
-
-            result = format!(
-                "{}require({}){}",
-                &result[..start],
-                serde_json::to_string(&resolved).unwrap_or_else(|_| "\"\"".to_string()),
-                &result[quote_end + 2..]
-            );
-        } else {
-            break;
-        }
-    }
-
-    // Also handle require('./...') with single quotes
-    while let Some(start) = result.find("require('.") {
-        if let Some(end) = result[start..].find("')") {
-            let quote_start = start + 8;
-            let quote_end = start + end;
-            let relative_path = &result[quote_start..quote_end];
-
-            let resolved = resolve_relative_require(module_dir, relative_path);
-
-            result = format!(
-                "{}require({}){}",
-                &result[..start],
-                serde_json::to_string(&resolved).unwrap_or_else(|_| "\"\"".to_string()),
-                &result[quote_end + 2..]
-            );
-        } else {
-            break;
-        }
-    }
-
-    result
-}
-
-/// Resolve a relative require() path to an absolute /node_modules/... path.
-/// Handles ./, ../, and multi-level ../../ paths correctly.
-fn resolve_relative_require(module_dir: &str, relative_path: &str) -> String {
-    if let Some(rest) = relative_path.strip_prefix("./") {
-        format!("/node_modules/{}/{}", module_dir, rest)
-    } else if let Some(rest) = relative_path.strip_prefix("../") {
-        // Count and strip all ../ segments
-        let mut dir = module_dir.to_string();
-        let mut rest = rest;
-        while rest.starts_with("../") {
-            dir = dir
-                .rsplit_once('/')
-                .map(|(d, _)| d)
-                .unwrap_or(&dir)
-                .to_string();
-            rest = &rest[3..];
-        }
-        // Handle remaining ../ (if rest is just "../foo" without another "../")
-        // Actually rest no longer starts with ../, so it's the final path
-        format!("/node_modules/{}/{}", dir, rest)
-    } else {
-        relative_path.to_string()
-    }
-}
-
-/// Rewrite import/export specifiers to browser-compatible URLs.
-/// Converts `./foo` → `./foo.js`, `../bar` → `../bar.js`, etc.
-/// Also rewrites resolve aliases (e.g., `@/components` → `/src/components`).
-/// Bare specifiers like `react` are left as-is (browser must resolve via import map).
-fn rewrite_imports(
-    code: &str,
-    current_module_path: &str,
-    aliases: &[pledgepack_core::PathAlias],
-    prebundled_deps: &std::collections::HashMap<String, String>,
-    root: &std::path::Path,
-) -> String {
-    // Directory of the importing module on disk, used to pick the real
-    // extension for extensionless specifiers (`./util` → `./util.ts` when
-    // `util.ts` exists, not a blanket `.tsx`).
-    let importer_dir = root
-        .join(current_module_path.trim_start_matches('/'))
-        .parent()
-        .map(|p| p.to_path_buf());
-    let mut result = code.to_string();
-
-    // Rewrite relative import/export specifiers to include .tsx extension
-    // This is a simple regex-like approach; Oxc could do this in AST but
-    // for dev server speed, string rewriting is sufficient.
-    for pattern in [
-        "from \"",
-        "from '",
-        "import \"",
-        "import '",
-        "import(",
-        "export * from \"",
-        "export * from '",
-    ] {
-        let mut search_from = 0;
-        while let Some(pos) = result[search_from..].find(pattern) {
-            let pos = search_from + pos;
-            let after_pattern = pos + pattern.len();
-            let rest = &result[after_pattern..];
-
-            // Find the closing quote
-            let closing_quote = if pattern.ends_with('"') {
-                '"'
-            } else if pattern.ends_with('\'') {
-                '\''
-            } else {
-                '('
-            }; // for "import("
-
-            if closing_quote == '(' {
-                // Dynamic import: find the string inside
-                // Only a string literal directly inside the parens counts:
-                // `import(name)` must not pick up an unrelated later string.
-                let trimmed = rest.trim_start();
-                if let Some(quote_char) = trimmed.chars().next().filter(|c| matches!(c, '"' | '\''))
-                {
-                    let spec_start = (rest.len() - trimmed.len()) + 1;
-                    let spec_rest = &rest[spec_start..];
-                    if let Some(end) = spec_rest.find(quote_char) {
-                        let specifier = &spec_rest[..end];
-                        let abs_start = after_pattern + spec_start;
-                        let abs_end = abs_start + end;
-                        if specifier.starts_with("./") || specifier.starts_with("../") {
-                            let new_spec = add_js_extension(specifier, importer_dir.as_deref());
-                            result.replace_range(abs_start..abs_end, &new_spec);
-                        } else if let Some(url) = prebundled_deps
-                            .get(specifier)
-                            .cloned()
-                            .or_else(|| alias_url(specifier, aliases, root))
-                        {
-                            // Bare dynamic import of a pre-bundled dep, or an alias.
-                            result.replace_range(abs_start..abs_end, &url);
-                        }
-                    }
-                }
-                // Resume right after the `(`: `+ 1` could land inside a
-                // multi-byte character and panic on the next slice.
-                search_from = after_pattern;
-                continue;
-            }
-
-            if let Some(end) = rest.find(closing_quote) {
-                let specifier = &rest[..end];
-                if specifier.starts_with("./") || specifier.starts_with("../") {
-                    let new_spec = add_js_extension(specifier, importer_dir.as_deref());
-                    let abs_start = after_pattern;
-                    let abs_end = abs_start + end;
-                    result.replace_range(abs_start..abs_end, &new_spec);
-                    // Advance past the rewritten specifier
-                    search_from = abs_end + 1;
-                } else if let Some(url) = prebundled_deps
-                    .get(specifier)
-                    .cloned()
-                    .or_else(|| alias_url(specifier, aliases, root))
-                {
-                    // Bare import of a pre-bundled dep → its .pledge-deps URL,
-                    // an aliased one → the file it stands for.
-                    let abs_end = after_pattern + end;
-                    result.replace_range(after_pattern..abs_end, &url);
-                    search_from = after_pattern + url.len() + 1;
-                } else {
-                    // Not a relative path, advance past it
-                    search_from = after_pattern + end + 1;
-                }
-            } else {
-                break;
-            }
-        }
-    }
-
-    result
-}
-
-/// The address an aliased specifier (`@/components/Button`) stands for:
-/// `/components/Button.tsx`. The most specific alias wins, and an alias only
-/// matches whole path segments (`@` is not the start of `@scope/pkg`). `to` may
-/// be absolute, or relative to the project root with or without a leading `/`.
-fn alias_url(
-    specifier: &str,
-    aliases: &[pledgepack_core::PathAlias],
-    root: &std::path::Path,
-) -> Option<String> {
-    let (alias, rest) = aliases
-        .iter()
-        .filter_map(|a| {
-            let rest = specifier.strip_prefix(a.from.trim_end_matches('/'))?;
-            (rest.is_empty() || rest.starts_with('/')).then_some((a, rest))
-        })
-        .max_by_key(|(a, _)| a.from.len())?;
-    let within = |to: &std::path::Path, root: &std::path::Path| {
-        let (to, root) = (
-            pledgepack_core::normalize_path(to),
-            pledgepack_core::normalize_path(root),
-        );
-        to.strip_prefix(root.trim_end_matches('/'))
-            .filter(|r| r.is_empty() || r.starts_with('/'))
-            .map(str::to_string)
-    };
-    let target = std::path::Path::new(&alias.to);
-    let to = match within(target, root) {
-        Some(to) => to,
-        // The same folder under another spelling (macOS `/var` → `/private/var`).
-        None => match (
-            target.is_absolute(),
-            target.canonicalize(),
-            root.canonicalize(),
-        ) {
-            (true, Ok(target), Ok(root)) if within(&target, &root).is_some() => {
-                within(&target, &root)?
-            }
-            // A folder outside the project has no address here.
-            _ if alias.to.contains(':') => return None,
-            _ => pledgepack_core::normalize_path_str(alias.to.trim_start_matches("./")),
-        },
-    };
-    let path = format!("{}{rest}", to.trim_matches('/'));
-    let url = add_js_extension(path.trim_start_matches('/'), Some(root));
-    Some(format!("/{url}"))
-}
-
-/// Add a JS extension to a relative specifier if it doesn't have one.
-/// When `importer_dir` is known, probe the filesystem for the real extension
-/// (`./util` next to `util.ts` → `./util.ts`, directory → `./dir/index.ts`);
-/// only fall back to `.tsx` when nothing on disk matches (virtual/plugin ids).
-fn add_js_extension(specifier: &str, importer_dir: Option<&std::path::Path>) -> String {
-    // Check if it already has a JS-compatible extension
-    let has_ext = specifier.ends_with(".js")
-        || specifier.ends_with(".jsx")
-        || specifier.ends_with(".ts")
-        || specifier.ends_with(".tsx")
-        || specifier.ends_with(".mjs")
-        || specifier.ends_with(".json")
-        || specifier.ends_with(".css");
-
-    if specifier.ends_with(".json") {
-        // A JSON specifier in import position is a module import: mark it so
-        // the server wraps it as a module (plain fetches get raw JSON).
-        format!("{specifier}?import")
-    } else if has_ext {
-        specifier.to_string()
-    } else if let Some(dir) = importer_dir {
-        let target = dir.join(specifier);
-        for ext in ["ts", "tsx", "js", "jsx", "mjs"] {
-            if target.with_extension(ext).is_file() {
-                return format!("{specifier}.{ext}");
-            }
-        }
-        // Directory import: `./components` → `./components/index.<ext>`
-        if target.is_dir() {
-            for ext in ["ts", "tsx", "js", "jsx", "mjs"] {
-                if target.join(format!("index.{ext}")).is_file() {
-                    return format!("{specifier}/index.{ext}");
-                }
-            }
-        }
-        format!("{specifier}.tsx")
-    } else {
-        // Use .tsx as default — the dev server module_handler tries
-        // alternative extensions (.tsx, .ts, .jsx, .js) when serving
-        format!("{}.tsx", specifier)
-    }
 }
 
 /// WebSocket endpoint for HMR updates
@@ -4423,28 +3748,11 @@ async fn entry_index_handler(state: Arc<DevServerState>, entry_name: String) -> 
                         format!("<title>Pledge — {}</title>", entry.name),
                     ),
                 };
-            let import_map = generate_import_map(&state.config, &state.prebundled_deps);
-            shell_generator::generate_html_shell(&html_attrs, &head_content, "", &import_map)
+            shell_generator::generate_html_shell(&html_attrs, &head_content, "", state.import_map())
         }
     };
 
-    // Inject HMR client script (same as index_handler)
-    // Inject import map (skip if already present from shell generator)
-    if !html.contains("type=\"importmap\"") {
-        let import_map = generate_import_map(&state.config, &state.prebundled_deps);
-        if !import_map.is_empty() {
-            let map_tag = format!("<script type=\"importmap\">\n{}\n</script>\n", import_map);
-            if html.contains("</head>") {
-                // First in <head>: an import map after a module script
-                // started loading is ignored by the browser.
-                html = pledgepack_core::html_doc::inject_head_start(&html, &map_tag);
-            } else if html.contains("<body") {
-                html = html.replace("<body", &format!("{}\n<body", map_tag));
-            } else {
-                html = format!("{}\n{}", map_tag, html);
-            }
-        }
-    }
+    inject_import_map(&mut html, state.import_map());
 
     inject_hmr_client(&mut html);
     inject_refresh_runtime(&mut html, &state.config);
@@ -4536,13 +3844,7 @@ async fn hmr_broadcast_loop(
 
         // Compute dependent modules that need cascading updates
         if update.update_type == "update" {
-            let graph = state.import_graph.read().await;
-            let mut deps = Vec::new();
-            let mut visited = std::collections::HashSet::new();
-            collect_dependents(&update.path, &graph, &mut deps, &mut visited);
-            if !deps.is_empty() {
-                update.deps = deps;
-            }
+            update.deps = state.import_graph.read().await.dependents(&update.path);
         }
 
         // Broadcast to all registered client channels. A client whose queue
@@ -4563,86 +3865,17 @@ async fn hmr_broadcast_loop(
 /// Updates queued per HMR client before it is considered stalled.
 const HMR_CLIENT_QUEUE: usize = 256;
 
-/// Extract import specifiers from JS/TS source code for on-demand optimization tracking
+/// Specifiers a script imports, sorted, each once.
 fn extract_imports(code: &str) -> Vec<String> {
-    let mut imports = Vec::new();
-    for pattern in ["from \"", "from '", "import \"", "import '", "import("] {
-        let mut search_from = 0;
-        while let Some(pos) = code[search_from..].find(pattern) {
-            let pos = search_from + pos;
-            let after_pattern = pos + pattern.len();
-            let rest = &code[after_pattern..];
-
-            let closing_quote = if pattern.ends_with('"') {
-                '"'
-            } else if pattern.ends_with('\'') {
-                '\''
-            } else {
-                '('
-            };
-
-            if closing_quote == '(' {
-                // Only a string literal directly inside the parens counts:
-                // `import(name)` must not pick up an unrelated later string.
-                let trimmed = rest.trim_start();
-                if let Some(quote_char) = trimmed.chars().next().filter(|c| matches!(c, '"' | '\''))
-                {
-                    let spec_start = (rest.len() - trimmed.len()) + 1;
-                    let spec_rest = &rest[spec_start..];
-                    if let Some(end) = spec_rest.find(quote_char) {
-                        let specifier = &spec_rest[..end];
-                        imports.push(specifier.to_string());
-                    }
-                }
-                // Resume right after the `(`: `+ 1` could land inside a
-                // multi-byte character and panic on the next slice.
-                search_from = after_pattern;
-                continue;
-            }
-
-            if let Some(end) = rest.find(closing_quote) {
-                let specifier = &rest[..end];
-                imports.push(specifier.to_string());
-                search_from = after_pattern + end + 1;
-            } else {
-                break;
-            }
-        }
-    }
+    let mut imports: Vec<String> =
+        pledgepack_core::import_scan::scan(code, std::path::Path::new("m.tsx"), ModuleKind::Tsx)
+            .unwrap_or_default()
+            .into_iter()
+            .map(|i| i.specifier)
+            .collect();
     imports.sort();
     imports.dedup();
     imports
-}
-
-/// Recursively collect all modules that depend on the given path (directly or transitively)
-fn collect_dependents(
-    path: &str,
-    graph: &std::collections::HashMap<String, Vec<String>>,
-    deps: &mut Vec<String>,
-    visited: &mut std::collections::HashSet<String>,
-) {
-    if visited.contains(path) {
-        return;
-    }
-    visited.insert(path.to_string());
-
-    // Try exact match and also try with common extensions
-    let candidates = [
-        path.to_string(),
-        format!("{}.js", path),
-        format!("{}.ts", path),
-        format!("{}.tsx", path),
-    ];
-    for candidate in &candidates {
-        if let Some(direct_deps) = graph.get(candidate) {
-            for dep in direct_deps {
-                if !deps.contains(dep) {
-                    deps.push(dep.clone());
-                }
-                collect_dependents(dep, graph, deps, visited);
-            }
-        }
-    }
 }
 
 /// Normalize a configured proxy prefix (`"/api"`, `"api/"`, `"/api/"`) to
@@ -5097,34 +4330,43 @@ async fn ws_proxy_handler(client_socket: axum::extract::ws::WebSocket, target_ur
 async fn virtual_fs_handler(
     State(state): State<Arc<DevServerState>>,
     Path(path): Path<String>,
+    axum::extract::RawQuery(query): axum::extract::RawQuery,
+    headers: HeaderMap,
 ) -> Response {
     // /@fs/ serves files from absolute paths on the filesystem, but only
-    // inside the allowed roots (project root + `PLEDGE_DEV_FS_ALLOW`), never
-    // secrets (deny-list), and only module/asset extensions. The guard
+    // inside the allowed roots (project root + `PLEDGE_DEV_FS_ALLOW`) or
+    // imported by a served module (a workspace package next to the app),
+    // never secrets (deny-list), and only module/asset extensions. The guard
     // canonicalizes (symlinks, case, 8.3 names) and rejects `::$DATA`
     // streams and trailing dots/spaces.
     let full_path = fs_path_from_request(&path);
     let canonical = match fs_guard::resolve_servable(&state.config.root, &path, &full_path) {
         Ok(c) => c,
-        Err(d) => return denied_response(d),
-    };
-
-    if let Ok(content) = tokio::fs::read(&canonical).await {
-        if content.len() > MAX_RESPONSE_SIZE {
-            return (StatusCode::PAYLOAD_TOO_LARGE, "Response too large").into_response();
+        Err(d) => {
+            if !state.is_imported_file(&path, &full_path) {
+                return denied_response(d);
+            }
+            match full_path.canonicalize() {
+                Ok(c) => c,
+                Err(_) => return denied_response(d),
+            }
         }
-        let content_type = guess_content_type(&canonical.to_string_lossy());
-        return (
-            [
-                (header::CONTENT_TYPE, content_type),
-                (header::CACHE_CONTROL, "no-cache"),
-            ],
-            content,
-        )
-            .into_response();
+    };
+    // Goal 141: the same rule as for `/node_modules/…`, whatever the route.
+    if let Some(url) = state.config.root.canonicalize().ok().and_then(|root| {
+        let rel = canonical.strip_prefix(&root).ok()?;
+        Some(normalize_path(rel))
+    }) && !state.node_modules_allowed(&url)
+        && !state.imports.is_imported(&canonical)
+    {
+        return denied_response(fs_guard::Denied::Forbidden);
     }
-
-    (StatusCode::NOT_FOUND, "Virtual file not found").into_response()
+    let request = ModuleRequest::new(query, &headers);
+    if request.module || request.stylesheet || request.wants_value() {
+        let full_path = std::path::PathBuf::from(pledgepack_core::display_path(&canonical));
+        return serve_file(state, format!("@fs/{path}"), full_path, request).await;
+    }
+    file_response(&canonical).await
 }
 
 /// Virtual ID handler — /@id/<id> serves modules by virtual identifier
@@ -5175,13 +4417,14 @@ async fn virtual_id_handler(
                         return (StatusCode::PAYLOAD_TOO_LARGE, "Response too large")
                             .into_response();
                     }
-                    let rewritten = rewrite_imports(
-                        &code,
-                        &path,
-                        &state.config.resolve_alias,
-                        &state.prebundled_deps,
-                        &state.config.root,
-                    );
+                    // A virtual module's imports resolve from the project root.
+                    let importer = state.config.root.join("__virtual__.js");
+                    let mut rewritten = state.imports.rewrite(&code, &importer);
+                    if let Err(e) =
+                        resolve_with_plugins(&state, hooks, &importer, &mut rewritten).await
+                    {
+                        return plugin_hook_error_response(&state, &path, &id, &e);
+                    }
                     return serve_js_module(&path, &rewritten, map.as_deref(), &state).await;
                 }
                 Ok(None) => {}
@@ -5190,90 +4433,40 @@ async fn virtual_id_handler(
         }
     }
 
-    // First try as a bare specifier in node_modules
-    let node_modules_path = state.config.root.join("node_modules").join(&path);
-    if node_modules_path.is_file()
-        && is_path_within(&node_modules_path, &state.config.root)
-        && let Ok(guarded) =
-            fs_guard::resolve_servable(&state.config.root, &path, &node_modules_path)
-        && let Ok(content) = tokio::fs::read(&guarded).await
-    {
-        if content.len() > MAX_RESPONSE_SIZE {
-            return (StatusCode::PAYLOAD_TOO_LARGE, "Response too large").into_response();
-        }
-        let content_type = guess_content_type(&path);
-        return (
-            [
-                (header::CONTENT_TYPE, content_type),
-                (header::CACHE_CONTROL, "no-cache"),
-            ],
-            content,
-        )
-            .into_response();
-    }
-
-    // Try as a path relative to project root
+    // A project file, by its path.
     let root_path = state.config.root.join(&path);
-    if root_path.exists()
-        && root_path.is_file()
+    if root_path.is_file()
         && is_path_within(&root_path, &state.config.root)
         && let Ok(guarded) = fs_guard::resolve_servable(&state.config.root, &path, &root_path)
-        && let Ok(content) = tokio::fs::read(&guarded).await
     {
-        if content.len() > MAX_RESPONSE_SIZE {
-            return (StatusCode::PAYLOAD_TOO_LARGE, "Response too large").into_response();
-        }
-        let content_type = guess_content_type(&path);
-        return (
-            [
-                (header::CONTENT_TYPE, content_type),
-                (header::CACHE_CONTROL, "no-cache"),
-            ],
-            content,
-        )
-            .into_response();
+        return file_response(&guarded).await;
     }
 
-    // Try resolving as a package with module/main field
-    let pkg_json = state
-        .config
-        .root
-        .join("node_modules")
-        .join(&path)
-        .join("package.json");
-    if pkg_json.exists()
-        && is_path_within(&pkg_json, &state.config.root)
-        && let Ok(content) = std::fs::read_to_string(&pkg_json)
-        && let Ok(pkg) = serde_json::from_str::<serde_json::Value>(&content)
+    // A package or a file of one: import maps point here for packages the
+    // start-up scan did not see. Pre-bundled now, then asked for at its own
+    // address, so the page has one copy. With a v2 policy only what a served
+    // module imports is pre-bundled.
+    if state.config.dev_server.contract.is_none()
+        && !path.starts_with('.')
+        && !path.contains("..")
+        && pledgepack_core::import_scan::is_bare(&path)
     {
-        let entry = pkg
-            .get("module")
-            .or_else(|| pkg.get("main"))
-            .and_then(|v| v.as_str())
-            .unwrap_or("index.js");
-        let entry_path = state
-            .config
-            .root
-            .join("node_modules")
-            .join(&path)
-            .join(entry);
-        if entry_path.is_file()
-            && is_path_within(&entry_path, &state.config.root)
-            && let Ok(guarded) = fs_guard::resolve_servable(&state.config.root, &path, &entry_path)
-            && let Ok(entry_content) = tokio::fs::read(&guarded).await
+        let importer = state.config.root.join("index.html");
+        let name = path.clone();
+        let st = state.clone();
+        let url = tokio::task::spawn_blocking(move || st.imports.package_url(&name, &importer))
+            .await
+            .ok()
+            .flatten();
+        if let Some(url) = url
+            && let Ok(location) = HeaderValue::from_str(&url)
         {
-            if entry_content.len() > MAX_RESPONSE_SIZE {
-                return (StatusCode::PAYLOAD_TOO_LARGE, "Response too large").into_response();
-            }
             return (
+                StatusCode::TEMPORARY_REDIRECT,
                 [
-                    (
-                        header::CONTENT_TYPE,
-                        "application/javascript; charset=utf-8",
-                    ),
-                    (header::CACHE_CONTROL, "no-cache"),
+                    (header::LOCATION, location),
+                    (header::CACHE_CONTROL, HeaderValue::from_static("no-cache")),
                 ],
-                entry_content,
             )
                 .into_response();
         }
@@ -5331,8 +4524,8 @@ async fn public_dir_handler(
                 (header::CONTENT_TYPE, content_type),
                 // Revalidate every time: an edited public file must show up
                 // on reload; the ETag keeps that a cheap 304.
-                (header::CACHE_CONTROL, "no-cache"),
-                (header::ETAG, etag.as_str()),
+                (header::CACHE_CONTROL, "no-cache".to_string()),
+                (header::ETAG, etag),
             ],
             content,
         )
@@ -5342,31 +4535,9 @@ async fn public_dir_handler(
     (StatusCode::NOT_FOUND, "Static asset not found").into_response()
 }
 
-/// Guess content type from file extension for static asset serving
-fn guess_content_type(path: &str) -> &'static str {
-    match path.rsplit('.').next().unwrap_or("") {
-        "html" => "text/html; charset=utf-8",
-        "js" | "mjs" => "application/javascript; charset=utf-8",
-        "css" => "text/css; charset=utf-8",
-        "json" => "application/json; charset=utf-8",
-        "png" => "image/png",
-        "jpg" | "jpeg" => "image/jpeg",
-        "gif" => "image/gif",
-        "svg" => "image/svg+xml",
-        "webp" => "image/webp",
-        "ico" => "image/x-icon",
-        "woff" => "font/woff",
-        "woff2" => "font/woff2",
-        "ttf" => "font/ttf",
-        "otf" => "font/otf",
-        "wasm" => "application/wasm",
-        "mp4" => "video/mp4",
-        "webm" => "video/webm",
-        "mp3" => "audio/mpeg",
-        "wav" => "audio/wav",
-        "pdf" => "application/pdf",
-        _ => "application/octet-stream",
-    }
+/// `Content-Type` of a static file, from its extension.
+fn guess_content_type(path: &str) -> String {
+    pledgepack_core::mime::content_type(path)
 }
 
 /// Open the default browser to the given URL.
@@ -5595,13 +4766,18 @@ mod review_regression_tests {
             to,
         };
         let absolute = root.join("components").to_string_lossy().into_owned();
-        let aliases = [
+        let aliases = vec![
             alias("@", "./".to_string()),
             alias("@/components", absolute),
             alias("~", "/lib".to_string()),
         ];
-        let rewrite =
-            |code: &str| rewrite_imports(code, "app/page.tsx", &aliases, &Default::default(), root);
+        let config = PledgeConfig {
+            root: root.to_path_buf(),
+            resolve_alias: aliases,
+            ..Default::default()
+        };
+        let imports = imports::Imports::new(&config);
+        let rewrite = |code: &str| imports.rewrite(code, &root.join("app/page.tsx")).code;
         for (from, to) in [
             ("@/components/Button", "/components/Button.tsx"),
             ("@/components/ui", "/components/ui/index.ts"),
@@ -5624,13 +4800,12 @@ mod review_regression_tests {
 
     #[test]
     fn rewrite_imports_survives_multibyte_char_after_dynamic_import_paren() {
-        let out = rewrite_imports(
-            "import(\u{6a21}\u{5757}); foo('./bar');",
-            "src/main.ts",
-            &[],
-            &std::collections::HashMap::new(),
-            std::path::Path::new("."),
-        );
+        let out = imports::Imports::new(&PledgeConfig::default())
+            .rewrite(
+                "import(\u{6a21}\u{5757}); foo('./bar');",
+                std::path::Path::new("src/main.ts"),
+            )
+            .code;
         // The unrelated string literal must not be treated as the import's
         // specifier.
         assert!(out.contains("foo('./bar')"), "got: {out}");
@@ -5855,9 +5030,22 @@ mod bind_and_banner_tests {
 
     #[test]
     fn json_specifiers_are_marked_as_module_imports() {
-        assert_eq!(add_js_extension("./data.json", None), "./data.json?import");
-        assert_eq!(add_js_extension("./a.ts", None), "./a.ts");
-        assert_eq!(add_js_extension("./a", None), "./a.tsx");
+        let dir = tempfile::tempdir().unwrap();
+        for file in ["data.json", "a.ts", "b.tsx"] {
+            std::fs::write(dir.path().join(file), "1").unwrap();
+        }
+        let imports = imports::Imports::new(&PledgeConfig {
+            root: dir.path().to_path_buf(),
+            ..Default::default()
+        });
+        let rewrite = |spec: &str| {
+            imports
+                .rewrite(&format!("import '{spec}'"), &dir.path().join("m.ts"))
+                .code
+        };
+        assert_eq!(rewrite("./data.json"), "import './data.json?import'");
+        assert_eq!(rewrite("./a.ts"), "import './a.ts'");
+        assert_eq!(rewrite("./b"), "import './b.tsx'");
     }
 }
 

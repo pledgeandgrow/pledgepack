@@ -129,3 +129,283 @@ async fn json_is_data_unless_imported_and_manifests_are_denied() {
 
     server.abort();
 }
+
+fn write(root: &Path, files: &[(&str, &str)]) {
+    for (name, body) in files {
+        let file = root.join(name);
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(file, body).unwrap();
+    }
+}
+
+/// `(status, content type, body)` of a GET with optional headers.
+async fn fetch(port: u16, path: &str, headers: &[(&str, &str)]) -> (u16, String, String) {
+    let client = reqwest::Client::new();
+    let mut request = client.get(format!("http://127.0.0.1:{port}{path}"));
+    for (k, v) in headers {
+        request = request.header(*k, *v);
+    }
+    let r = request.send().await.unwrap();
+    let (status, ctype) = (r.status().as_u16(), ctype(&r));
+    (status, ctype, r.text().await.unwrap())
+}
+
+#[tokio::test]
+async fn imports_become_addresses_only_where_they_are_imports() {
+    let tmp = tempfile::tempdir().unwrap();
+    write(
+        tmp.path(),
+        &[
+            (
+                "tsconfig.json",
+                r#"{"compilerOptions":{"paths":{"~/*":["./web/*"]}}}"#,
+            ),
+            (
+                "web/main.ts",
+                "import { a } from './a';\nimport b from '~/b';\nimport old from './a.js';\n\
+                 import { dep } from 'dep';\nimport { join } from 'dep/lib/join';\n\
+                 export const text = \"import x from './a'\";\n\
+                 // import y from 'not-installed'\nconsole.log(a, b, old, dep, join, text);\n",
+            ),
+            ("web/a.ts", "export const a = 1; export default 2;"),
+            ("web/b.ts", "export default 3;"),
+            (
+                "node_modules/dep/package.json",
+                r#"{"name":"dep","version":"1.0.0","main":"index.js"}"#,
+            ),
+            (
+                "node_modules/dep/index.js",
+                "exports.dep = require('./lib/join').join;",
+            ),
+            (
+                "node_modules/dep/lib/join.js",
+                "exports.join = function join() {};",
+            ),
+        ],
+    );
+    let (port, server) = start(tmp.path()).await;
+    let (status, _, code) = fetch(port, "/web/main.ts", &[]).await;
+    assert_eq!(status, 200);
+    assert!(
+        code.contains("\"./a.ts\"") || code.contains("'./a.ts'"),
+        "{code}"
+    );
+    // tsconfig `paths`, and `./a.js` written for `a.ts`: the same file has
+    // one address.
+    assert!(code.contains("/web/b.ts"), "{code}");
+    assert!(!code.contains("a.js\""), "{code}");
+    // Text that looks like an import stays as written.
+    assert!(code.contains("import x from './a'"), "{code}");
+    // Packages used outside `src`, `app`, `components`, `lib` are served
+    // from the project, not from a CDN.
+    assert!(!code.contains("esm.sh"));
+    let url = code
+        .split(['"', '\''])
+        .find(|s| s.starts_with("/node_modules/.pledge-deps/"))
+        .unwrap_or_else(|| panic!("dep not pre-bundled: {code}"));
+    let (status, _, dep) = fetch(port, url, &[]).await;
+    assert_eq!(status, 200);
+    assert!(dep.contains("export"), "{dep}");
+    server.abort();
+}
+
+#[tokio::test]
+async fn a_missing_import_says_where_and_what() {
+    let tmp = tempfile::tempdir().unwrap();
+    write(
+        tmp.path(),
+        &[
+            (
+                "src/main.ts",
+                "const a = 1;\nimport { b } from './buton';\nconsole.log(a, b);\n",
+            ),
+            ("src/button.ts", "export const b = 1;"),
+        ],
+    );
+    let (port, server) = start(tmp.path()).await;
+    let (status, ctype, code) = fetch(port, "/src/main.ts", &[]).await;
+    assert_eq!(status, 200);
+    assert!(ctype.contains("javascript"));
+    assert!(code.contains("Cannot resolve module: ./buton"), "{code}");
+    assert!(code.contains("src/main.ts:2:"), "{code}");
+    assert!(code.contains("./button"), "a suggestion: {code}");
+    server.abort();
+}
+
+#[tokio::test]
+async fn files_are_bytes_unless_a_module_asks_for_them() {
+    let tmp = tempfile::tempdir().unwrap();
+    write(
+        tmp.path(),
+        &[
+            (
+                "src/logo.svg",
+                "<svg xmlns=\"http://www.w3.org/2000/svg\"/>",
+            ),
+            ("src/note.txt", "hé"),
+            ("src/conf.yaml", "a: 1\n"),
+            (
+                "src/main.ts",
+                "import logo from './logo.svg';\nimport note from './note.txt?raw';\nimport conf from './conf.yaml';\nconsole.log(logo, note, conf);\n",
+            ),
+            (
+                "src/site.css",
+                "@import './part/more.css';\na { color: red }",
+            ),
+            ("src/part/more.css", "b { background: url(./dot.png) }"),
+            ("src/part/dot.png", "x"),
+        ],
+    );
+    let (port, server) = start(tmp.path()).await;
+
+    let (_, ctype, body) = fetch(port, "/src/logo.svg", &[]).await;
+    assert_eq!(ctype, "image/svg+xml");
+    assert!(body.starts_with("<svg"));
+    // Not importable until something imports it.
+    assert_eq!(fetch(port, "/src/conf.yaml?import", &[]).await.0, 403);
+
+    let (_, _, main) = fetch(port, "/src/main.ts", &[]).await;
+    for (url, want) in [
+        ("./logo.svg?import", "export default \"/src/logo.svg\""),
+        ("./note.txt?import&raw", "export default \"hé\""),
+        ("./conf.yaml?import", "export"),
+    ] {
+        assert!(main.contains(url), "{url}: {main}");
+        let (status, ctype, body) = fetch(port, &url.replace("./", "/src/"), &[]).await;
+        assert_eq!(status, 200, "{url}");
+        assert!(ctype.contains("javascript"), "{url}: {ctype}");
+        assert!(body.contains(want), "{url}: {body}");
+    }
+
+    // A stylesheet is CSS for <link>, a module for `import`; the parts it
+    // imports are inlined and their files keep their place.
+    let (_, ctype, css) = fetch(port, "/src/site.css", &[("Sec-Fetch-Dest", "style")]).await;
+    assert!(ctype.starts_with("text/css"), "{ctype}");
+    assert!(
+        css.contains("url(/src/part/dot.png)") || css.contains("url(\"/src/part/dot.png\")"),
+        "{css}"
+    );
+    let (_, ctype, js) = fetch(port, "/src/site.css", &[("Sec-Fetch-Dest", "script")]).await;
+    assert!(ctype.contains("javascript"));
+    assert!(js.contains("__pledge_style_"), "{js}");
+    server.abort();
+}
+
+#[tokio::test]
+async fn a_workspace_file_is_served_once_it_is_imported_and_secrets_never() {
+    let tmp = tempfile::tempdir().unwrap();
+    let app = tmp.path().join("app");
+    write(
+        tmp.path(),
+        &[
+            (
+                "app/src/main.ts",
+                "import { ui } from '../../ui/index';\nimport env from '../../ui/.env?raw';\nconsole.log(ui, env);\n",
+            ),
+            ("ui/index.ts", "export const ui: number = 1;"),
+            ("ui/other.ts", "export const other = 1;"),
+            ("ui/.env", "TOKEN=1"),
+        ],
+    );
+    let (port, server) = start(&app).await;
+    let (_, _, main) = fetch(port, "/src/main.ts", &[]).await;
+    let urls: Vec<&str> = main
+        .split(['"', '\''])
+        .filter(|s| s.starts_with("/@fs/"))
+        .collect();
+    let ui = urls
+        .iter()
+        .find(|u| u.ends_with("/ui/index.ts"))
+        .unwrap_or_else(|| panic!("{main}"));
+    let (status, _, code) = fetch(port, ui, &[("Sec-Fetch-Dest", "script")]).await;
+    assert_eq!(status, 200);
+    // Compiled, not raw TypeScript.
+    assert!(
+        code.contains("ui = 1") && !code.contains(": number"),
+        "{code}"
+    );
+    let other = ui.replace("index.ts", "other.ts");
+    assert_eq!(
+        fetch(port, &other, &[("Sec-Fetch-Dest", "script")]).await.0,
+        403
+    );
+    let env = ui.replace("index.ts", ".env?import&raw");
+    assert_eq!(fetch(port, &env, &[]).await.0, 403);
+    server.abort();
+}
+
+#[tokio::test]
+async fn hot_reload_polyfill_keeps_source_maps_right() {
+    let tmp = tempfile::tempdir().unwrap();
+    write(
+        tmp.path(),
+        &[(
+            "src/m.ts",
+            "type A = 1;\n\nexport function boom() {\n  throw new Error('x');\n}\n",
+        )],
+    );
+    let (port, server) = start(tmp.path()).await;
+    let (_, _, code) = fetch(port, "/src/m.ts", &[]).await;
+    if let Some((body, map)) = code.split_once("//# sourceMappingURL=data:application/json;base64,")
+    {
+        use base64::Engine as _;
+        let map = base64::engine::general_purpose::STANDARD
+            .decode(map.trim())
+            .unwrap();
+        let map: serde_json::Value = serde_json::from_slice(&map).unwrap();
+        // Lines before the module's first one map to nothing.
+        let own = body
+            .lines()
+            .position(|l| l.contains("function boom"))
+            .unwrap();
+        let mappings = map["mappings"].as_str().unwrap();
+        let first = mappings.split(';').position(|l| !l.is_empty()).unwrap();
+        assert_eq!(first, own, "{mappings}");
+    } else {
+        panic!("no source map: {code}");
+    }
+    server.abort();
+}
+
+#[tokio::test]
+async fn package_ids_are_pre_bundled_on_request() {
+    let tmp = tempfile::tempdir().unwrap();
+    write(
+        tmp.path(),
+        &[
+            (
+                "index.html",
+                "<!doctype html><html><head></head><body><script type=\"module\">import 'late'</script></body></html>",
+            ),
+            (
+                "about.html",
+                "<!doctype html><html><head></head><body>About</body></html>",
+            ),
+            ("src/index.ts", "export {}"),
+            (
+                "node_modules/late/package.json",
+                r#"{"name":"late","version":"1.0.0"}"#,
+            ),
+            (
+                "node_modules/late/index.js",
+                "module.exports = { ok: true };",
+            ),
+        ],
+    );
+    let (port, server) = start(tmp.path()).await;
+    let (_, _, page) = fetch(port, "/", &[]).await;
+    assert!(page.contains("\"late\""), "{page}");
+    assert!(!page.contains("esm.sh"), "{page}");
+    let (status, ctype, code) = fetch(port, "/@id/late", &[]).await;
+    assert_eq!(status, 200);
+    assert!(ctype.contains("javascript"));
+    assert!(code.contains("export default"), "{code}");
+    // Other pages of the project are pages too.
+    let (_, ctype, about) = fetch(port, "/about.html", &[]).await;
+    assert!(ctype.starts_with("text/html"));
+    assert!(
+        about.contains("importmap") && about.contains("__pledge_hmr_client.js"),
+        "{about}"
+    );
+    server.abort();
+}

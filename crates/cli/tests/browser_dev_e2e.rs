@@ -126,18 +126,15 @@ fn free_port() -> u16 {
 }
 
 fn start_dev(dir: &Path) -> (Dev, u16) {
+    start_dev_with(dir, &["--policy", ".pledge/build-policy.json"])
+}
+
+fn start_dev_with(dir: &Path, global: &[&str]) -> (Dev, u16) {
     let port = free_port();
     let child = Command::new(env!("CARGO_BIN_EXE_pledge"))
         .current_dir(dir)
-        .args([
-            "--policy",
-            ".pledge/build-policy.json",
-            "dev",
-            "--port",
-            &port.to_string(),
-            "--host",
-            "127.0.0.1",
-        ])
+        .args(global)
+        .args(["dev", "--port", &port.to_string(), "--host", "127.0.0.1"])
         .env("NO_COLOR", "1")
         .stdin(Stdio::null())
         .stdout(Stdio::null())
@@ -280,4 +277,115 @@ fn dev_page_hot_updates_under_trusted_types_without_violations() {
         .collect();
     assert!(others.is_empty(), "{r:#}");
     assert!(r["errors"].as_array().unwrap().is_empty(), "{r:#}");
+}
+
+/// A project with `react-refresh` installed gets Fast Refresh without a
+/// policy; a change of a component's hooks starts it afresh.
+#[test]
+fn fast_refresh_works_in_a_plain_react_project() {
+    let t = tempfile::tempdir().unwrap();
+    let dir = t.path();
+    if react_app(dir, "").is_none() {
+        return;
+    }
+    std::fs::remove_dir_all(dir.join(".pledge")).unwrap();
+    let (_dev, port) = start_dev_with(dir, &[]);
+    let Some(r) = run_edit(dir, port) else {
+        return;
+    };
+    assert!(r["errors"].as_array().unwrap().is_empty(), "{r:#}");
+    assert_eq!(r["steps"]["text"], "label-two 2", "state lost: {r:#}");
+    assert_eq!(r["steps"]["same_page"], true, "page reloaded: {r:#}");
+}
+
+const HOT_STEPS: &str = r#"import { readFileSync, writeFileSync } from 'node:fs';
+export default async (page, { until, sleep }) => {
+  const edit = (name, from, to) => {
+    const file = process.env.HOT_DIR + '/src/' + name;
+    writeFileSync(file, readFileSync(file, 'utf8').replace(from, to));
+  };
+  const out = {};
+  const marked = () => page.evaluate('window.__same_page === 1');
+  await page.evaluate('window.__same_page = 1');
+  await sleep(300);
+  const color = (sel) => `getComputedStyle(document.querySelector('${sel}')).color`;
+  edit('imported.css', 'rgb(1, 1, 1)', 'rgb(1, 1, 2)');
+  out.imported = await until(color('h1') + " === 'rgb(1, 1, 2)'", 8000);
+  edit('linked.css', 'rgb(2, 2, 2)', 'rgb(2, 2, 3)');
+  out.linked = await until(color('h2') + " === 'rgb(2, 2, 3)'", 8000);
+  edit('part.css', 'rgb(3, 3, 3)', 'rgb(3, 3, 4)');
+  out.part = await until(color('h3') + " === 'rgb(3, 3, 4)'", 8000);
+  edit('self.js', 'self-1', 'self-2');
+  out.self = await until("window.__self === 'self-2 after self-1'", 8000);
+  edit('dep.js', 'dep-1', 'dep-2');
+  out.dep = await until("window.__dep === 'dep-2'", 8000);
+  out.same_page = await marked();
+  edit('plain.js', 'plain-1', 'plain-2');
+  out.plain = await until("window.__plain === 'plain-2'", 8000);
+  out.reloaded = !(await marked());
+  return out;
+};
+"#;
+
+/// Edits in a project without a policy: stylesheets change in place however
+/// they were loaded, `import.meta.hot` handlers run, and a module nobody
+/// handles reloads the page.
+#[test]
+fn edits_reach_the_page_without_a_policy() {
+    let t = tempfile::tempdir().unwrap();
+    let dir = t.path();
+    write(dir, "pledge.json", r#"{"entry":["src/main.js"]}"#);
+    write(
+        dir,
+        "index.html",
+        "<!doctype html><html><head><link rel=\"stylesheet\" href=\"/src/linked.css\"></head><body><h1>1</h1><h2>2</h2><h3>3</h3><script type=\"module\" src=\"/src/main.js\"></script></body></html>",
+    );
+    write(dir, "src/linked.css", "h2 { color: rgb(2, 2, 2) }");
+    write(
+        dir,
+        "src/imported.css",
+        "@import './part.css';\nh1 { color: rgb(1, 1, 1) }",
+    );
+    write(dir, "src/part.css", "h3 { color: rgb(3, 3, 3) }");
+    write(
+        dir,
+        "src/self.js",
+        "export const v = 'self-1';\nwindow.__self = v + (import.meta.hot.data.last ? ' after ' + import.meta.hot.data.last : '');\nimport.meta.hot.dispose((d) => { d.last = v; });\nimport.meta.hot.accept();\n",
+    );
+    write(dir, "src/dep.js", "export const dep = 'dep-1';\n");
+    write(dir, "src/plain.js", "export const plain = 'plain-1';\n");
+    write(
+        dir,
+        "src/main.js",
+        "import './imported.css';\nimport './self.js';\nimport { dep } from './dep.js';\nimport { plain } from './plain.js';\nwindow.__dep = dep;\nwindow.__plain = plain;\nif (import.meta.hot) import.meta.hot.accept('./dep.js', (m) => { window.__dep = m.dep; });\nwindow.__ready = true;\n",
+    );
+    let (_dev, port) = start_dev_with(dir, &[]);
+    let steps = dir.join("steps.mjs");
+    std::fs::write(&steps, HOT_STEPS).unwrap();
+    let url = format!("http://127.0.0.1:{port}/");
+    let args = [
+        "--url",
+        &url,
+        "--until",
+        "window.__ready === true",
+        "--timeout",
+        "30000",
+        "--steps",
+        steps.to_str().unwrap(),
+    ];
+    let Some(r) = browser(&args, &[("HOT_DIR", dir)]) else {
+        return;
+    };
+    for step in [
+        "imported",
+        "linked",
+        "part",
+        "self",
+        "dep",
+        "same_page",
+        "plain",
+        "reloaded",
+    ] {
+        assert_eq!(r["steps"][step], true, "{step}: {r:#}");
+    }
 }

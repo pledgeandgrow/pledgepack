@@ -335,9 +335,61 @@ fn resolve_servable_with(
     Ok(canonical)
 }
 
+/// The real path of a file that a served module imports. It may be of any
+/// type and may lie outside the project (a workspace package), but secrets,
+/// dotfiles and lockfiles stay refused.
+pub fn resolve_imported(
+    root: &Path,
+    request_path: &str,
+    candidate: &Path,
+    is_imported: impl Fn(&Path) -> bool,
+) -> Option<PathBuf> {
+    if lexically_suspicious(request_path) {
+        return None;
+    }
+    let canonical = std::fs::canonicalize(candidate).ok()?;
+    if !canonical.is_file() || !is_imported(&canonical) {
+        return None;
+    }
+    // Judge the part below the folder shared with the project: a dotted
+    // folder above both (`~/.work/repo`) says nothing about the file.
+    let root = std::fs::canonicalize(root).ok()?;
+    let below = |p: &Path| -> PathBuf {
+        let shared = p
+            .components()
+            .zip(root.components())
+            .take_while(|(a, b)| a == b)
+            .count();
+        p.components().skip(shared).collect()
+    };
+    let refused = path_is_denied(&below(&canonical))
+        || path_is_denied(Path::new(candidate.file_name()?))
+        || is_lockfile(&canonical)
+        || is_lockfile(candidate);
+    (!refused).then_some(canonical)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_imported_file_is_servable_unless_it_is_a_secret() {
+        let dir = std::env::temp_dir().join(format!("pledge-fsg-imp-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let app = dir.join("app");
+        std::fs::create_dir_all(&app).unwrap();
+        for f in ["lib.ts", "data.yaml", ".env", "yarn.lock"] {
+            std::fs::write(dir.join(f), "x").unwrap();
+        }
+        let get = |f: &str, yes: bool| resolve_imported(&app, f, &dir.join(f), |_| yes);
+        assert!(get("lib.ts", true).is_some());
+        assert!(get("data.yaml", true).is_some());
+        assert!(get("lib.ts", false).is_none());
+        assert!(get(".env", true).is_none());
+        assert!(get("yarn.lock", true).is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn pledge_gen_is_servable_but_the_rest_of_dot_pledge_is_not() {

@@ -56,82 +56,8 @@ function __pledge_connect_ws() {
             return;
         }
         if (data.type === 'update') {
-            console.log('[pledge] HMR update:', data.path, data.deps && data.deps.length ? '(cascading to: ' + data.deps.join(', ') + ')' : '');
-            clearPledgeError();
-            // Reset reconnection delay on successful message
             __pledge_ws_current_delay = __pledge_ws_reconnect_delay;
-            if (data.path) {
-                // CSS Modules HMR: re-import to get updated class name mappings
-                if (data.path.endsWith('.module.css') && data.moduleMap) {
-                    import(data.path + '?t=' + Date.now()).then(() => {
-                        console.log('[pledge] CSS Module HMR:', data.path);
-                        window.dispatchEvent(new CustomEvent('pledge:hmr-success'));
-                    }).catch((err) => {
-                        console.error('[pledge] CSS Module HMR failed:', err);
-                        location.reload();
-                    });
-                } else if (data.path.endsWith('.css') || data.css) {
-                    // CSS HMR: inject <style> tag without page reload
-                    if (data.css) {
-                        updatePledgeCSS(data.path, data.css);
-                    } else {
-                        fetchPledgeCSS(data.path);
-                    }
-                } else {
-                    // Framework HMR: .vue and .svelte use dynamic import for component replacement
-                    if (data.path.endsWith('.vue') || data.path.endsWith('.svelte')) {
-                        import(data.path + '?t=' + Date.now()).then((newModule) => {
-                            console.log('[pledge] Framework HMR:', data.path);
-                            window.dispatchEvent(new CustomEvent('pledge:hmr-success'));
-                        }).catch((err) => {
-                            console.error('[pledge] Framework HMR failed:', err);
-                            location.reload();
-                        });
-                    } else {
-                        // JS HMR: check for accept callbacks (true HMR) before falling back to script tag reload
-                        if (window.__pledge_hot_accept_callbacks && window.__pledge_hot_accept_callbacks[data.path] && window.__pledge_hot_accept_callbacks[data.path].length > 0) {
-                            // Capture old callbacks before re-import (new module will overwrite the registry)
-                            const oldCallbacks = window.__pledge_hot_accept_callbacks[data.path].slice();
-                            import(data.path + '?t=' + Date.now()).then((newModule) => {
-                                console.log('[pledge] HMR accept:', data.path);
-                                oldCallbacks.forEach(cb => {
-                                    try { cb(newModule); } catch(e) { console.error('[pledge] HMR accept error:', e); }
-                                });
-                                window.dispatchEvent(new CustomEvent('pledge:hmr-success'));
-                            }).catch((err) => {
-                                console.error('[pledge] HMR accept failed, reloading:', err);
-                                location.reload();
-                            });
-                        } else {
-                            // No accept callback — reload the changed script tag
-                            const links = document.querySelectorAll('script[src="' + CSS.escape(data.path) + '"]');
-                            links.forEach(link => {
-                                const newLink = document.createElement('script');
-                                newLink.type = 'module';
-                                newLink.src = __pledge_script_url(data.path + '?t=' + Date.now());
-                                link.replaceWith(newLink);
-                            });
-                        }
-                    }
-                }
-                // Handle cascading updates for dependent modules
-                if (data.deps && data.deps.length > 0) {
-                    data.deps.forEach((depPath) => {
-                        console.log('[pledge] HMR cascade:', depPath);
-                        if (depPath.endsWith('.css')) {
-                            fetchPledgeCSS(depPath);
-                        } else {
-                            const depLinks = document.querySelectorAll('script[src="' + CSS.escape(depPath) + '"]');
-                            depLinks.forEach(link => {
-                                const newLink = document.createElement('script');
-                                newLink.type = 'module';
-                                newLink.src = __pledge_script_url(depPath + '?t=' + Date.now());
-                                link.replaceWith(newLink);
-                            });
-                        }
-                    });
-                }
-            }
+            __pledge_update(data);
         } else if (data.type === 'error') {
             showPledgeError(data.message, data.file, data.stack, data.line, data.column);
         } else if (data.type === 'connected') {
@@ -159,6 +85,125 @@ function __pledge_connect_ws() {
     ws.onerror = () => {
         // onclose will handle reconnection
     };
+}
+
+// The page's copy of a changed module, if it loaded it.
+function __pledge_loaded(path) {
+    return (window.__pledge_hmr_modules || {})[path];
+}
+
+// Import the new version of a module. Its old copy cleans up first and may
+// leave data for the new one (`import.meta.hot.dispose`).
+function __pledge_reimport(path) {
+    const old = __pledge_loaded(path);
+    const data = {};
+    (old ? old.dispose : []).forEach((cb) => {
+        try { cb(data); } catch (e) { console.error('[pledge] HMR dispose error:', e); }
+    });
+    (window.__pledge_hot_data = window.__pledge_hot_data || {})[path] = data;
+    return import('/' + path + '?import&t=' + Date.now());
+}
+
+function __pledge_reload(reason) {
+    console.log('[pledge] page reload:', reason);
+    location.reload();
+}
+
+// A changed stylesheet: its <link> or its <style> gets the new text; class
+// names that changed are only right after a reload. Returns whether the page
+// uses it.
+function __pledge_update_css(path, text) {
+    let used = false;
+    document.querySelectorAll('link[rel~="stylesheet"][href]').forEach((link) => {
+        const url = new URL(link.href, location.href);
+        if (url.origin !== location.origin || decodeURIComponent(url.pathname).slice(1) !== path) return;
+        used = true;
+        url.searchParams.set('t', Date.now());
+        // The old sheet stays until the new one is there: no unstyled flash.
+        const next = link.cloneNode();
+        next.href = url.pathname + url.search;
+        next.addEventListener('load', () => link.remove());
+        next.addEventListener('error', () => next.remove());
+        link.after(next);
+    });
+    if (document.getElementById('__pledge_style_' + path)) {
+        used = true;
+        const classes = () => JSON.stringify((window.__pledge_css_classes || {})[path]);
+        const before = classes();
+        import('/' + path + '?import&t=' + Date.now()).then(() => {
+            if (classes() !== before) return __pledge_reload(path + ' changed its class names');
+            console.log('[pledge] CSS HMR:', path);
+            window.dispatchEvent(new CustomEvent('pledge:hmr-success'));
+        }).catch((err) => console.error('[pledge] CSS HMR failed:', err));
+    } else if (!used && typeof text === 'string') {
+        // Styles the page got another way (inlined by the server).
+        updatePledgeCSS(path, text);
+        used = true;
+    }
+    return used;
+}
+
+const __pledge_is_css = (path) => /\.(css|scss|sass|less)$/.test(path);
+
+function __pledge_update(data) {
+    const path = String(data.path || '').replace(/^\/+/, '').split('?')[0];
+    if (!path) return;
+    const dependents = data.deps || [];
+    // A page showing a build error may have stopped half way: start over.
+    const broken = !!document.getElementById('__pledge_error_overlay');
+    if (__pledge_is_css(path)) {
+        clearPledgeError();
+        __pledge_update_css(path, data.css);
+        dependents.filter(__pledge_is_css).forEach((p) => __pledge_update_css(p));
+        return;
+    }
+    if (broken) return __pledge_reload('build error fixed');
+    if (/\.html?$/.test(path)) return __pledge_reload(path + ' changed');
+
+    const record = __pledge_loaded(path);
+    const users = dependents.filter(__pledge_loaded);
+    if (!record && !users.length) return; // not on this page
+    const failed = (err) => {
+        console.error('[pledge] HMR failed, reloading:', err);
+        location.reload();
+    };
+    const done = (what) => {
+        console.log('[pledge] ' + what + ':', path);
+        window.dispatchEvent(new CustomEvent('pledge:hmr-success'));
+    };
+    if (record && !record.declined) {
+        const refresh = window.__pledge_refresh;
+        if (refresh && refresh.has(path)) {
+            __pledge_reimport(path).then(() => refresh.perform()).then(() => done('Fast Refresh')).catch(failed);
+            return;
+        }
+        if (record.self) {
+            // The callbacks of the old copy: the new one registers its own.
+            const callbacks = ((window.__pledge_hot_accept_callbacks || {})[path] || []).slice();
+            __pledge_reimport(path).then((module) => {
+                callbacks.forEach((cb) => cb(module));
+                done('HMR accept');
+            }).catch(failed);
+            return;
+        }
+    }
+    // An importer that accepts this module: `hot.accept('./dep.js', cb)`.
+    const accepting = [];
+    users.forEach((user) => __pledge_loaded(user).deps.forEach((dep) => {
+        if (dep.paths.includes(path)) accepting.push(dep);
+    }));
+    if (accepting.length) {
+        __pledge_reimport(path).then((module) => {
+            accepting.forEach(({ list, paths, cb }) => {
+                if (cb) cb(list ? paths.map((p) => (p === path ? module : undefined)) : module);
+            });
+            done('HMR accept');
+        }).catch(failed);
+        return;
+    }
+    // Framework components (.vue, .svelte) and everything else nobody
+    // accepts: a page that shows the new code is a new page.
+    __pledge_reload(path + ' changed');
 }
 
 // CONTRACT-V3 §6 `pledge:update`: "refresh" re-imports the modules (their
@@ -201,9 +246,9 @@ function __pledge_contract_update(data) {
 
 __pledge_connect_ws();
 
-// CSS HMR: update or inject <style> tag
+// Put CSS text in the page: one <style> per file.
 function updatePledgeCSS(path, cssContent) {
-    let styleId = '__pledge_style_' + path.replace(/[^a-zA-Z0-9]/g, '_');
+    const styleId = '__pledge_style_' + path;
     let existing = document.getElementById(styleId);
     if (!existing) {
         existing = document.createElement('style');
@@ -212,17 +257,6 @@ function updatePledgeCSS(path, cssContent) {
     }
     existing.textContent = cssContent;
     console.log('[pledge] CSS HMR:', path);
-}
-
-// CSS HMR: fetch updated CSS and inject
-async function fetchPledgeCSS(path) {
-    try {
-        const res = await fetch(path + '?t=' + Date.now());
-        const css = await res.text();
-        updatePledgeCSS(path, css);
-    } catch(e) {
-        console.error('[pledge] CSS HMR fetch failed:', e);
-    }
 }
 
 // Pledge Error Overlay — built from DOM nodes (Trusted Types safe:
