@@ -1456,12 +1456,19 @@
       "description": "Build-time string encryption (#109)\nEncrypt sensitive strings in source at build time"
     },
     "entry": {
+      "anyOf": [
+        {
+          "type": "string"
+        },
+        {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        }
+      ],
       "default": [],
-      "description": "Entry points (e.g., [\"src/index.tsx\"])",
-      "items": {
-        "type": "string"
-      },
-      "type": "array"
+      "description": "Entry points (e.g., [\"src/index.tsx\"]); one may be written without the list"
     },
     "envDts": {
       "default": true,

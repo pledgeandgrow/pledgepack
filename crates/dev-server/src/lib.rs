@@ -19,7 +19,6 @@ use pledgepack_core::diagnostics as pledge_diagnostics;
 use pledgepack_core::module::ModuleKind;
 use pledgepack_core::transform as pledge_transform;
 use pledgepack_core::{BuildEngine, PledgeConfig, normalize_path};
-#[cfg(not(feature = "js-plugins"))]
 // Printing goes through `term`: no colour codes in files and pipes, no panic
 // when a pipe closes.
 #[allow(unused_macros)]
@@ -41,6 +40,7 @@ macro_rules! eprint {
     ($($t:tt)*) => { pledgepack_core::term::err(&format!($($t)*)) };
 }
 
+#[cfg(not(feature = "js-plugins"))]
 pub mod js_plugins_off;
 #[cfg(not(feature = "js-plugins"))]
 use js_plugins_off as pledgepack_js_plugin_host;
@@ -1368,22 +1368,7 @@ pub async fn serve(engine: BuildEngine, config: &PledgeConfig) -> Result<()> {
         let _ = load_dev_plugin_host(config);
     }
 
-    let addr = format!("{}:{}", host, port);
     let elapsed_ms = start.elapsed().as_millis();
-
-    // Auto-open browser if configured
-    if config.dev_server.open {
-        let protocol = if config.https.is_some() {
-            "https"
-        } else {
-            "http"
-        };
-        let url = format!("{}://{}", protocol, addr);
-        tokio::spawn(async move {
-            tokio::time::sleep(std::time::Duration::from_millis(500)).await;
-            open_browser(&url);
-        });
-    }
 
     // Unix domain socket support (Unix platforms only): when
     // `dev_server.unix_socket` is configured, listen on the socket path
@@ -1402,7 +1387,7 @@ pub async fn serve(engine: BuildEngine, config: &PledgeConfig) -> Result<()> {
 
     // Bind every listener up-front so the banner reports what is really
     // listening (`localhost` => both 127.0.0.1 and ::1).
-    let listeners = bind_listeners(&host, port).await?;
+    let listeners = bind_dev_port(&host, port, config.dev_server.any_port).await?;
     let bound: Vec<std::net::SocketAddr> = listeners
         .iter()
         .filter_map(|l| l.local_addr().ok())
@@ -1412,6 +1397,17 @@ pub async fn serve(engine: BuildEngine, config: &PledgeConfig) -> Result<()> {
     } else {
         "http"
     };
+
+    if config.dev_server.open {
+        // The port really bound, and a name a browser can open.
+        let port = bound.first().map_or(port, |a| a.port());
+        let name = if host == "0.0.0.0" || host == "::" || host == "[::]" {
+            "localhost"
+        } else {
+            host.as_str()
+        };
+        open_browser(&format!("{scheme}://{name}:{port}"));
+    }
 
     // HTTPS support
     if let Some(ref https_config) = config.https {
@@ -1517,6 +1513,38 @@ pub async fn serve(engine: BuildEngine, config: &PledgeConfig) -> Result<()> {
     Ok(())
 }
 
+/// [`bind_listeners`], moving on to the next free port when nobody chose
+/// this one.
+async fn bind_dev_port(
+    host: &str,
+    port: u16,
+    any_port: bool,
+) -> Result<Vec<tokio::net::TcpListener>> {
+    let taken = |e: &anyhow::Error| {
+        e.downcast_ref::<std::io::Error>()
+            .is_some_and(|e| e.kind() == std::io::ErrorKind::AddrInUse)
+    };
+    match bind_listeners(host, port).await {
+        Err(e) if taken(&e) && any_port => {
+            for next in (1..=20).filter_map(|n| port.checked_add(n)) {
+                match bind_listeners(host, next).await {
+                    Err(e) if taken(&e) => {}
+                    other => {
+                        println!("  \x1b[33mPort {port} is in use, trying {next}\x1b[0m");
+                        return other;
+                    }
+                }
+            }
+            anyhow::bail!("Ports {port} to {} are all in use", port.saturating_add(20))
+        }
+        Err(e) if taken(&e) => anyhow::bail!(
+            "Port {port} is already in use. Stop the program that uses it, or choose another \
+             port with --port"
+        ),
+        other => other,
+    }
+}
+
 /// Bind the dev server's TCP listener(s) for `host:port`.
 ///
 /// `localhost` is bound on BOTH loopback families (127.0.0.1 and ::1): binding
@@ -1529,7 +1557,9 @@ async fn bind_listeners(host: &str, port: u16) -> Result<Vec<tokio::net::TcpList
     if host.eq_ignore_ascii_case("localhost") {
         let v4 = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, port))
             .await
-            .map_err(|e| anyhow::anyhow!("Failed to bind 127.0.0.1:{port}: {e}"))?;
+            .map_err(|e| {
+                anyhow::Error::from(e).context(format!("Failed to bind 127.0.0.1:{port}"))
+            })?;
         // With port 0 the OS picks one: reuse it for the IPv6 twin.
         let v6_port = v4.local_addr().map(|a| a.port()).unwrap_or(port);
         let mut out = vec![v4];
@@ -1542,7 +1572,7 @@ async fn bind_listeners(host: &str, port: u16) -> Result<Vec<tokio::net::TcpList
     let bare = host.trim_start_matches('[').trim_end_matches(']');
     let listener = tokio::net::TcpListener::bind((bare, port))
         .await
-        .map_err(|e| anyhow::anyhow!("Failed to bind {host}:{port}: {e}"))?;
+        .map_err(|e| anyhow::Error::from(e).context(format!("Failed to bind {host}:{port}")))?;
     Ok(vec![listener])
 }
 

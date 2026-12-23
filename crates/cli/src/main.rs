@@ -302,7 +302,7 @@ enum Commands {
         #[arg(long)]
         manifest: Option<PathBuf>,
 
-        /// With --manifest: write the treemap HTML here instead of serving it
+        /// Write the report (HTML) here instead of serving it
         #[arg(long)]
         out: Option<PathBuf>,
     },
@@ -1202,6 +1202,7 @@ async fn run(cli: Cli) -> Result<()> {
         } => {
             if let Some(p) = port {
                 config.dev_server.port = p;
+                config.dev_server.any_port = false;
             }
             if let Some(h) = host {
                 config.dev_server.host = h;
@@ -2847,9 +2848,6 @@ async fn run(cli: Cli) -> Result<()> {
                 );
                 return Ok(());
             }
-            if out.is_some() {
-                anyhow::bail!("--out needs --manifest <path to manifest v3>");
-            }
             println!("\n  \x1b[36mpledgepack analyze\x1b[0m — analyzing bundle...\n");
 
             // Same build + analysis as `pledge why` (production, minified).
@@ -2872,16 +2870,35 @@ async fn run(cli: Cli) -> Result<()> {
                 pledgepack_core::analyzer::generate_analysis_html(&analysis)
             };
 
-            let port = port.unwrap_or(4200);
-
             println!(
-                "  \x1b[32m✓\x1b[0m {}",
+                "  \x1b[32m✓\x1b[0m {}\n",
                 pledgepack_core::analyzer::format_size_summary(&analysis)
             );
-            println!(
-                "\n  \x1b[90mAnalysis server: http://localhost:{}\x1b[0m\n",
-                port
-            );
+            let root = pledgepack_core::normalize_path(&config.root) + "/";
+            let mut largest: Vec<_> = analysis.modules.iter().collect();
+            largest.sort_by(|a, b| {
+                (b.transformed_size.cmp(&a.transformed_size)).then_with(|| a.path.cmp(&b.path))
+            });
+            for m in largest.iter().take(10) {
+                println!(
+                    "  {}  \x1b[90m{}\x1b[0m",
+                    m.path.strip_prefix(&root).unwrap_or(&m.path),
+                    pledgepack_core::analyzer::format_module_sizes(m)
+                );
+            }
+            if let Some(out) = out {
+                std::fs::write(&out, html_output)?;
+                println!(
+                    "\n  \x1b[32m✓\x1b[0m Report: {}\n",
+                    pledgepack_core::display_path(&out)
+                );
+                return Ok(());
+            }
+            // A script or CI job has nobody to open a page.
+            if port.is_none() && !std::io::IsTerminal::is_terminal(&std::io::stdout()) {
+                println!("\n  \x1b[90m--out <file> writes the full report as a page\x1b[0m\n");
+                return Ok(());
+            }
 
             let app = axum::Router::new().route(
                 "/",
@@ -2890,8 +2907,19 @@ async fn run(cli: Cli) -> Result<()> {
                 ),
             );
 
-            let addr = format!("127.0.0.1:{}", port);
-            let listener = tokio::net::TcpListener::bind(&addr).await?;
+            let listener = match (
+                tokio::net::TcpListener::bind(("127.0.0.1", port.unwrap_or(4200))).await,
+                port,
+            ) {
+                (Ok(listener), _) => listener,
+                // Nobody asked for 4200.
+                (Err(_), None) => tokio::net::TcpListener::bind(("127.0.0.1", 0)).await?,
+                (Err(e), Some(port)) => anyhow::bail!("Cannot listen on port {port}: {e}"),
+            };
+            println!(
+                "\n  \x1b[90mAnalysis server: http://localhost:{}\x1b[0m\n",
+                listener.local_addr()?.port()
+            );
             axum::serve(listener, app).await?;
         }
 

@@ -956,8 +956,10 @@ Exit non-zero on budget violations in CI */
 Encrypt sensitive strings in source at build time
    */
   "encrypt"?: EncryptConfig;
-  /** Entry points (e.g., ["src/index.tsx"]) */
-  "entry"?: string[];
+  /**
+   * Entry points (e.g., ["src/index.tsx"]); one may be written without the list
+   */
+  "entry"?: string | string[];
   /**
    * Whether to generate .d.ts for import.meta.env (default: true)
    * @default true

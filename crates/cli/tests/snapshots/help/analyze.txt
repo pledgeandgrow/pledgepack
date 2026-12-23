@@ -29,7 +29,7 @@ Options:
           - pledgestack: Run the PledgeStack adapter (route manifest v2, policy checks)
 
       --out <OUT>
-          With --manifest: write the treemap HTML here instead of serving it
+          Write the report (HTML) here instead of serving it
 
       --policy <POLICY>
           PledgeStack build policy (`.pledge/build-policy.json`). Enables the capability, secret, boundary, budget and CSP checks; violations exit with code 3 and are written to `.pledge/build-diagnostics.json`

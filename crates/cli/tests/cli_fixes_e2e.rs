@@ -1450,3 +1450,120 @@ fn preview_prints_the_port_it_listens_on() {
     let _ = child.wait();
     assert!(answers, "{line}");
 }
+
+/// A config file may be written the way people write them, and one that
+/// cannot be used says which setting and why.
+#[test]
+fn config_files_are_read_as_people_write_them() {
+    let tmp = tempfile::tempdir().unwrap();
+    let r = tmp.path();
+    write(r, "src/main.ts", "console.log(VERSION);\n");
+    let build = |name: &str, body: &str| {
+        for f in ["pledge.json", "pledge.config.ts"] {
+            let _ = std::fs::remove_file(r.join(f));
+        }
+        write(r, name, body);
+        let o = pledge(r, &["build"]);
+        (o.status.success(), text(&o))
+    };
+    let (ok, out) = build(
+        "pledge.json",
+        "{\n  // the page\n  \"entry\": \"src/main.ts\",\n  \"define\": { \"VERSION\": \"1\" },\n}\n",
+    );
+    assert!(ok, "{out}");
+    let (ok, out) = build(
+        "pledge.config.ts",
+        "import { defineConfig } from 'pledgepack';\nconst port = 3000 + 1;\nconst define = { VERSION: JSON.stringify('9.8') };\nexport default defineConfig({ entry: ['src/main.ts'], devServer: { port }, define });\n",
+    );
+    assert!(ok, "{out}");
+    let js = std::fs::read_dir(r.join(".pledge"))
+        .unwrap()
+        .flatten()
+        .find(|e| e.file_name().to_string_lossy().starts_with("entry-0."))
+        .unwrap();
+    assert!(std::fs::read_to_string(js.path()).unwrap().contains("9.8"));
+
+    let (ok, out) = build("pledge.json", r#"{"devServer":{"port":99999}}"#);
+    assert!(
+        !ok && out.contains("`devServer.port`") && out.contains("99999"),
+        "{out}"
+    );
+    let (ok, out) = build(
+        "pledge.config.ts",
+        "export default { devServer: { port: Number(process.env.PORT) } };\n",
+    );
+    assert!(
+        !ok && out.contains("`devServer.port` is `Number(…)`"),
+        "{out}"
+    );
+    let (ok, out) = build("pledge.config.ts", "export default {\n  entry: [,\n};\n");
+    assert!(!ok && out.contains("pledge.config.ts:3"), "{out}");
+}
+
+/// `analyze` in a script prints its answer and ends.
+#[test]
+fn analyze_ends_when_nobody_can_open_a_page() {
+    let tmp = tempfile::tempdir().unwrap();
+    let r = tmp.path();
+    write(r, "pledge.json", r#"{"entry":["src/main.ts"]}"#);
+    write(r, "src/main.ts", "console.log(1);\n");
+    let o = pledge(r, &["analyze"]);
+    assert!(
+        o.status.success() && text(&o).contains("  src/main.ts"),
+        "{}",
+        text(&o)
+    );
+    let o = pledge(r, &["analyze", "--out", "report.html"]);
+    assert!(o.status.success(), "{}", text(&o));
+    assert!(
+        std::fs::read_to_string(r.join("report.html"))
+            .unwrap()
+            .contains("src/main.ts")
+    );
+}
+
+/// Two projects can run at once: a port nobody chose moves on to the next
+/// free one, a chosen one that is taken is an error that says so.
+#[test]
+fn dev_server_and_a_taken_port() {
+    use std::io::BufRead;
+    let tmp = tempfile::tempdir().unwrap();
+    let r = tmp.path();
+    write(r, "pledge.json", r#"{"entry":["src/main.ts"]}"#);
+    write(r, "src/main.ts", "console.log(1);\n");
+    // Whatever holds 3000 — this test or another program — it is taken now.
+    let _holder = std::net::TcpListener::bind(("127.0.0.1", 3000));
+    let mut child = Command::new(env!("CARGO_BIN_EXE_pledge"))
+        .current_dir(r)
+        .arg("dev")
+        .env_remove("FORCE_COLOR")
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut seen = String::new();
+    for line in std::io::BufReader::new(child.stdout.take().unwrap())
+        .lines()
+        .map_while(Result::ok)
+    {
+        seen += &(line.clone() + "\n");
+        if line.contains("http://") {
+            break;
+        }
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+    assert!(seen.contains("Port 3000 is in use, trying 30"), "{seen}");
+    assert!(seen.contains("→ http://localhost:30"), "{seen}");
+    assert!(
+        !seen.contains("http://localhost:3000") && !seen.contains('\x1b'),
+        "{seen}"
+    );
+
+    let o = pledge(r, &["dev", "--port", "3000"]);
+    assert!(!o.status.success());
+    assert!(
+        text(&o).contains("Port 3000 is already in use"),
+        "{}",
+        text(&o)
+    );
+}

@@ -138,12 +138,29 @@ mod discover_tests {
     }
 }
 
+/// `"a"` or `["a", "b"]`.
+#[derive(JsonSchema)]
+#[schemars(untagged, inline)]
+#[allow(dead_code)]
+enum OneOrMany {
+    One(String),
+    Many(Vec<String>),
+}
+
+fn one_or_many<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<String>, D::Error> {
+    match serde_json::Value::deserialize(d)? {
+        serde_json::Value::String(one) => Ok(vec![one]),
+        many => serde_json::from_value(many).map_err(serde::de::Error::custom),
+    }
+}
+
 /// Top-level configuration for the Pledge bundler.
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase", default)]
 pub struct PledgeConfig {
-    /// Entry points (e.g., ["src/index.tsx"])
-    #[serde(default)]
+    /// Entry points (e.g., ["src/index.tsx"]); one may be written without the list
+    #[serde(default, deserialize_with = "one_or_many")]
+    #[schemars(with = "OneOrMany")]
     pub entry: Vec<String>,
 
     /// Output directory (default: ".pledge")
@@ -966,6 +983,10 @@ pub struct DevServerConfig {
     /// Port (default: 3000)
     #[serde(default = "default_dev_port")]
     pub port: u16,
+    /// Set when nobody chose the port: the next free one will do.
+    #[serde(skip)]
+    #[schemars(skip)]
+    pub any_port: bool,
     /// Host (default: "localhost")
     #[serde(default = "default_dev_host")]
     pub host: String,
@@ -1085,6 +1106,7 @@ impl Default for DevServerConfig {
     fn default() -> Self {
         Self {
             port: 3000,
+            any_port: false,
             host: "localhost".to_string(),
             hmr: true,
             open: false,
@@ -1849,7 +1871,11 @@ impl PledgeConfig {
     ) -> anyhow::Result<(Self, Vec<crate::config_validate::ValidationError>)> {
         match Self::find_config_file(root) {
             Some(path) => Self::load_file_checked(&path),
-            None => Ok((Self::default(), Vec::new())),
+            None => {
+                let mut config = Self::default();
+                config.dev_server.any_port = true;
+                Ok((config, Vec::new()))
+            }
         }
     }
 
@@ -1868,11 +1894,19 @@ impl PledgeConfig {
             || path
                 .file_name()
                 .is_some_and(|n| n.to_string_lossy().ends_with(".pledge.json"));
+        let content = content.trim_start_matches('\u{feff}').to_string();
+        let shown = path.file_name().map_or_else(
+            || crate::display_path(path),
+            |n| n.to_string_lossy().into_owned(),
+        );
         let config = if is_json {
-            serde_json::from_str::<PledgeConfig>(&content)
-                .map_err(|e| anyhow::anyhow!("Failed to parse {}: {}", path.display(), e))?
+            // Comments and trailing commas are welcome, as in tsconfig.json.
+            let value: serde_json::Value = json5::from_str(&content).map_err(|e| {
+                anyhow::anyhow!("Failed to parse {shown}: {}", e.to_string().trim())
+            })?;
+            Self::from_config_value(value, &shown)?
         } else {
-            Self::parse_ts_config(&content)?
+            Self::from_config_module(&content, &shown)?
         };
         let raw = Self::raw_config_value(&content, path);
         let issues = raw
@@ -1889,6 +1923,11 @@ impl PledgeConfig {
                 .any(|k| v.get(k).is_some())
         });
         config.entry_explicit = raw.as_ref().is_some_and(|v| v.get("entry").is_some());
+        config.dev_server.any_port = raw.as_ref().is_some_and(|v| {
+            ["devServer", "dev_server"]
+                .iter()
+                .all(|k| v.get(k).is_none_or(|d| d.get("port").is_none()))
+        });
         config.apply_security_preset();
         Ok((config, issues))
     }
@@ -1998,6 +2037,58 @@ impl PledgeConfig {
             .map(|n| n.to_string_lossy().to_string())
             .unwrap_or_else(|| "pledge.config.ts".to_string());
         crate::js_config::eval_config_module(content, &name).ok()
+    }
+
+    /// The config a value describes, or an error that names the setting that
+    /// does not fit.
+    fn from_config_value(value: serde_json::Value, file: &str) -> anyhow::Result<Self> {
+        let failure = |v: &serde_json::Value| {
+            serde_json::from_value::<PledgeConfig>(v.clone())
+                .err()
+                .map(|e| e.to_string())
+        };
+        let Some(why) = failure(&value) else {
+            return Ok(serde_json::from_value(value)?);
+        };
+        // Follow the one member that fails the same way on its own.
+        let mut path: Vec<String> = Vec::new();
+        let mut at = &value;
+        while let Some(map) = at.as_object() {
+            let found = map.iter().find(|(key, inner)| {
+                let mut alone = serde_json::json!({ key.as_str(): inner });
+                for outer in path.iter().rev() {
+                    alone = serde_json::json!({ outer.as_str(): alone });
+                }
+                failure(&alone).as_deref() == Some(why.as_str())
+            });
+            let Some((key, inner)) = found else { break };
+            path.push(key.clone());
+            at = inner;
+        }
+        if path.is_empty() {
+            anyhow::bail!("Failed to parse {file}: {why}");
+        }
+        anyhow::bail!("Failed to parse {file}: `{}`: {why}", path.join("."))
+    }
+
+    /// The config a `pledge.config.ts`/`.js` exports. The file is read, never
+    /// run.
+    fn from_config_module(content: &str, file: &str) -> anyhow::Result<Self> {
+        let value = match crate::js_config::eval_config_module(content, file) {
+            Ok(value) => value,
+            // A bare object, or an export this does not know.
+            Err(e) => {
+                return Self::parse_ts_config(content)
+                    .map_err(|_| anyhow::anyhow!("Failed to parse {file}: {e}"));
+            }
+        };
+        if let Some((at, text)) = crate::js_config::find_dynamic(&value, "") {
+            anyhow::bail!(
+                "Failed to parse {file}: `{at}` is `{text}`. pledgepack reads this file without \
+                 running it, so the value must be written out here"
+            );
+        }
+        Self::from_config_value(value, file)
     }
 
     /// Parse a TypeScript/JS config file by extracting the config object.

@@ -1148,7 +1148,7 @@ module.exports = {
   devServer: { port: 8081, host: '0.0.0.0', hot: false },
   resolve: { alias: { '@': path.resolve(__dirname, 'src') }, extensions: ['.js', '.jsx'] },
   devtool: false,
-  plugins: [new webpack.DefinePlugin({ VERSION: JSON.stringify('1'), DEBUG: true })],
+  plugins: [new webpack.DefinePlugin({ VERSION: JSON.stringify('1'), COMMIT: head(), DEBUG: true })],
 };"#,
             ),
             ("src/app.js", ""),
@@ -1162,8 +1162,9 @@ module.exports = {
         assert_eq!(c["resolveAlias"][0]["to"], json!("src"));
         assert_eq!(c["sourceMaps"], json!(false));
         assert_eq!(c["define"]["DEBUG"], json!("true"));
+        assert_eq!(c["define"]["VERSION"], json!("\"1\""));
         assert!(
-            r.warnings.iter().any(|w| w.contains("VERSION")),
+            r.warnings.iter().any(|w| w.contains("COMMIT")),
             "non-literal DefinePlugin value must be reported: {:?}",
             r.warnings
         );
