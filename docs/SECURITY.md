@@ -13,6 +13,8 @@ via `bin/postinstall.js`:
 - **SHA-256 sidecar — fail-closed.** Each archive has a `.sha256` published
   alongside it; the installer refuses to install when the checksum is
   missing or mismatched. `PLEDGE_SKIP_CHECKSUM=1` is an explicit opt-out.
+  A temporary server error is tried again (up to four times in all); a
+  mismatch never is.
 - **Sigstore/cosign keyless signature** — releases are signed by the
   release workflow's OIDC identity. When `cosign` is installed, the
   installer verifies `.sig` + `.pem`, pinning the signer to the repo's

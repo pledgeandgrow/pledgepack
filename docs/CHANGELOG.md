@@ -6,6 +6,15 @@ Development history of the Pledge build system enhancements.
 
 ## [Unreleased]
 
+### Fixed
+
+- **npm install gets over a busy server.** The postinstall tries each file up
+  to four times when the server answers with a temporary error (408, 429, 5xx)
+  or the connection breaks; one "504 Gateway Time-out" used to end the
+  install. If the server stays down it says to run the install again, and no
+  longer suggests turning off the checksum or signature check. A missing file
+  and a wrong checksum are still final.
+
 ## [0.6.0] - 2026-12-23
 
 ### Security

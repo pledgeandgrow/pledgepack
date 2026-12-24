@@ -114,7 +114,28 @@ const DOWNLOAD_TIMEOUT_MS = 120_000;
 // Integrity failures (checksum missing/mismatch, bad signature) are fatal:
 // they must not fall through to "try something else and exit 0".
 class IntegrityError extends Error {}
-class HttpError extends Error {}
+class HttpError extends Error {
+  constructor(status, statusText) {
+    super(`HTTP ${status} — ${statusText}`);
+    this.status = status;
+  }
+}
+
+// Waits before the second, third and fourth try of a download.
+const RETRY_DELAYS_MS = [1000, 3000, 8000];
+
+// Whether the same request may work a moment later: the server is busy or
+// failing, or the connection broke. Not for a clear answer (404, 403), a name
+// or host that is not there (offline), or a try that used up the full time.
+function isTemporary(err) {
+  if (err instanceof IntegrityError) return false;
+  if (err instanceof HttpError) return err.status === 408 || err.status === 429 || err.status >= 500;
+  return err.name !== 'TimeoutError' && !['ENOTFOUND', 'ECONNREFUSED'].includes(err.cause?.code);
+}
+
+// Said instead of naming a switch that turns a check off: the file is
+// published, it just could not be read now.
+const TRY_AGAIN = 'The server did not answer properly, so nothing was installed. Please run the install again in a few minutes.';
 
 // Proxy configured for this install (npm exposes its own proxy settings to
 // lifecycle scripts as npm_config_*; plain env vars are the usual fallback).
@@ -132,7 +153,7 @@ function configuredProxy() {
 }
 
 // Node's built-in fetch ignores HTTP(S)_PROXY, so behind a proxy (or when fetch
-// fails for any other network reason) retry once through curl, which honours
+// fails for any other network reason) try through curl, which honours
 // the proxy configuration. Returns a Buffer or null.
 function curlGet(url) {
   // HTTPS only — a plain-http mirror would let a network attacker swap both
@@ -160,6 +181,19 @@ function assertHttps(url, what) {
 }
 
 async function httpGet(url) {
+  for (let attempt = 0; ; attempt++) {
+    try {
+      return await httpGetOnce(url);
+    } catch (err) {
+      if (attempt >= RETRY_DELAYS_MS.length || !isTemporary(err)) throw err;
+      const wait = RETRY_DELAYS_MS[attempt];
+      console.warn(`  \x1b[33mpledge\x1b[0m: ${err.message} — trying again in ${wait / 1000} s`);
+      await new Promise((done) => setTimeout(done, wait));
+    }
+  }
+}
+
+async function httpGetOnce(url) {
   assertHttps(url, 'Download URL');
   try {
     const res = await fetch(url, {
@@ -168,11 +202,11 @@ async function httpGet(url) {
     });
     if (res.url) assertHttps(res.url, 'Redirected download URL');
     if (!res.ok) {
-      throw new HttpError(`HTTP ${res.status} — ${res.statusText}`);
+      throw new HttpError(res.status, res.statusText);
     }
     return Buffer.from(await res.arrayBuffer());
   } catch (err) {
-    // A real HTTP answer (404, 403...) is final; only transport failures retry.
+    // An HTTP answer is not a matter of the proxy; only transport failures go through curl.
     if (err instanceof HttpError || err instanceof IntegrityError) throw err;
     const viaCurl = curlGet(url);
     if (viaCurl) return viaCurl;
@@ -191,12 +225,13 @@ const archivePath = join(destDir, packageName);
 // request (see PR-100 goal 26). Set
 // PLEDGE_SKIP_CHECKSUM=1 to explicitly opt out (e.g. an internal mirror that
 // doesn't publish .sha256 sidecars) instead of silently degrading.
-async function verifyChecksum(buffer, expectedChecksum) {
+async function verifyChecksum(buffer, expectedChecksum, temporary) {
   if (!expectedChecksum) {
     if (process.env.PLEDGE_SKIP_CHECKSUM === '1') {
       console.warn('  \x1b[33mpledge\x1b[0m: No checksum available — skipping verification (PLEDGE_SKIP_CHECKSUM=1).');
       return;
     }
+    if (temporary) throw new IntegrityError(`The checksum could not be fetched. ${TRY_AGAIN}`);
     throw new IntegrityError(
       'No checksum available for this binary — refusing to install unverified. ' +
         'Set PLEDGE_SKIP_CHECKSUM=1 to install anyway.',
@@ -264,13 +299,15 @@ async function verifyCosignSignature(archivePath, downloadUrl) {
   const sigPath = archivePath + '.sig';
   const certPath = archivePath + '.pem';
   let sigOk = true;
+  let temporary = false;
   for (const [url, dest] of [
     [downloadUrl + '.sig', sigPath],
     [downloadUrl + '.pem', certPath],
   ]) {
     try {
       writeFileSync(dest, await httpGet(url));
-    } catch {
+    } catch (e) {
+      temporary = isTemporary(e);
       sigOk = false;
       break;
     }
@@ -278,6 +315,7 @@ async function verifyCosignSignature(archivePath, downloadUrl) {
 
   if (!sigOk) {
     if (!unsignedAllowed()) {
+      if (temporary) throw new IntegrityError(`The signature could not be fetched. ${TRY_AGAIN}`);
       throw new IntegrityError(
         'No .sig/.pem could be fetched for this release — refusing to install. ' +
           'Set PLEDGE_ALLOW_UNSIGNED=1 to install a release published without signatures.',
@@ -336,13 +374,15 @@ async function downloadAndExtract() {
     // Verify checksum (the .sha256 sidecar published alongside the release)
     const checksumUrl = downloadUrl + '.sha256';
     let expectedChecksum = null;
+    let temporary = false;
     try {
       expectedChecksum = (await httpGet(checksumUrl)).toString('utf8').trim().split(/\s+/)[0];
     } catch (e) {
+      temporary = isTemporary(e);
       console.warn('  \x1b[33mpledge\x1b[0m: Could not fetch checksum: ' + e.message);
     }
 
-    await verifyChecksum(buffer, expectedChecksum);
+    await verifyChecksum(buffer, expectedChecksum, temporary);
     if (expectedChecksum) {
       console.log('  \x1b[32m✓\x1b[0m Checksum verified.');
     }
@@ -354,8 +394,9 @@ async function downloadAndExtract() {
     // `pledge update` checks the inclusion with the binary it replaces.
     try {
       writeFileSync(archivePath + '.sigstore.json', await httpGet(downloadUrl + '.sigstore.json'));
-    } catch {
+    } catch (e) {
       if (!unsignedAllowed()) {
+        if (isTemporary(e)) throw new IntegrityError(`The transparency-log bundle could not be fetched. ${TRY_AGAIN}`);
         throw new IntegrityError(
           'No .sigstore.json transparency-log bundle could be fetched for this release — refusing to install. ' +
             'Set PLEDGE_ALLOW_UNSIGNED=1 to install a release published without one.',

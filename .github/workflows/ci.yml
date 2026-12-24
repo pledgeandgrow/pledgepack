@@ -663,6 +663,9 @@ jobs:
       - name: Verify platform-support lists agree
         run: node scripts/check-platform-lists.js
 
+      - name: Installer against busy, broken and missing servers
+        run: node --test scripts/test-postinstall.mjs
+
       - name: npm pack (dry-run)
         run: npm pack --dry-run
 
