@@ -6,8 +6,18 @@ Development history of the Pledge build system enhancements.
 
 ## [Unreleased]
 
+## [0.6.1] - 2026-12-25
+
+### Security
+
+- **wasmtime 48.0.12**, with the fixes of RUSTSEC-2026-0691, -0692 and -0693.
+  The released binary does not contain wasmtime.
+
 ### Fixed
 
+- **A rare crash at start on Windows (0xc0000409).** The value that protects the
+  stack in native code was set by the first build engine, while another thread
+  could already be running that code. It is now set before the program starts.
 - **npm install gets over a busy server.** The postinstall tries each file up
   to four times when the server answers with a temporary error (408, 429, 5xx)
   or the connection breaks; one "504 Gateway Time-out" used to end the

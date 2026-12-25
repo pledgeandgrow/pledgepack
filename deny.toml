@@ -27,24 +27,6 @@ ignore = [
     # decision: 2026-12-12 keep — no upgrade path; revisit when selectors moves.
     # review-by: 2027-06-12
     "RUSTSEC-2025-0057",
-    # wasmtime 48.0.11: RUSTSEC-2026-0691 (nested entry on an async fiber),
-    # RUSTSEC-2026-0692 (Winch table.copy/fill/init), RUSTSEC-2026-0693 (GC
-    # on another thread). Fixed in 48.0.12, published 2026-12-17: inside the
-    # 7-day minimum release age (scripts/check-dependency-age.sh).
-    # Not reachable: only pledgepack-wasm-plugin-host uses wasmtime, no crate
-    # depends on it (it is not in the shipped binary), and its engine uses
-    # Cranelift (not Winch), wasm_gc(false) and no async calls.
-    # decision: 2026-12-18 wait — update to 48.0.12 once it is 7 days old.
-    # review-by: 2026-12-25
-    "RUSTSEC-2026-0691",
-    # wasmtime 48.0.11: same reasoning as RUSTSEC-2026-0691 above.
-    # decision: 2026-12-18 wait — update to 48.0.12 once it is 7 days old.
-    # review-by: 2026-12-25
-    "RUSTSEC-2026-0692",
-    # wasmtime 48.0.11: same reasoning as RUSTSEC-2026-0691 above.
-    # decision: 2026-12-18 wait — update to 48.0.12 once it is 7 days old.
-    # review-by: 2026-12-25
-    "RUSTSEC-2026-0693",
 ]
 
 [licenses]

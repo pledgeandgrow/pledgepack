@@ -20,9 +20,9 @@ in CI when it is stale.
 | Workspace crates | 13 |
 | Workspace dependencies (`[workspace.dependencies]`) | 68 |
 | Rust source files under `crates/` | 186 |
-| Non-blank Rust lines under `crates/` | 129887 |
+| Non-blank Rust lines under `crates/` | 129884 |
 | `#[test]` / `#[tokio::test]` functions | 1564 |
-| Version | 0.6.0 |
+| Version | 0.6.1 |
 <!-- /generated:counts -->
 
 ## Binary size (2026-12-14, Windows x86_64)

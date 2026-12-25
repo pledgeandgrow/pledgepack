@@ -35,9 +35,8 @@ mod msvc_runtime_stubs {
 
     /// Stack canary guard value (Zig runtime expects this to exist as a symbol).
     ///
-    /// Initialized to a fallback constant so the symbol is always valid, but
-    /// `init_stack_canary()` should be called once at program startup to replace
-    /// it with a value derived from the current time and the symbol's own address
+    /// Initialized to a fallback constant so the symbol is always valid;
+    /// `SET_BEFORE_MAIN` replaces it with a value derived from the current time and the symbol's own address
     /// (for ASLR entropy). This makes the canary unpredictable to attackers,
     /// unlike a hardcoded constant.
     #[unsafe(no_mangle)]
@@ -45,10 +44,23 @@ mod msvc_runtime_stubs {
 
     static STACK_CHK_INIT: std::sync::Once = std::sync::Once::new();
 
-    /// Initialize the stack canary with a random value derived from the current
-    /// monotonic time and the static's own address (for ASLR-derived entropy).
-    /// Should be called once at program startup; subsequent calls are no-ops.
-    /// If never called, the fallback constant `0xdeadbeef_cafebabe` is used.
+    /// The C runtime calls the functions in `.CRT$XCU` before `main`, on the
+    /// only thread there is. The canary must not change later: a thread that is
+    /// inside a stack-protected Zig function at that moment fails its check and
+    /// takes the process down (0xc0000409). The first `BuildEngine` used to set
+    /// it, while others could already be at work.
+    #[used]
+    #[unsafe(link_section = ".CRT$XCU")]
+    static SET_BEFORE_MAIN: extern "C" fn() = {
+        extern "C" fn set() {
+            init_stack_canary();
+        }
+        set
+    };
+
+    /// Set the stack canary to a value derived from the current time and the
+    /// static's own address (for ASLR-derived entropy). Runs before `main`;
+    /// later calls are no-ops.
     pub fn init_stack_canary() {
         STACK_CHK_INIT.call_once(|| {
             let time_canary = std::time::SystemTime::now()
@@ -57,8 +69,8 @@ mod msvc_runtime_stubs {
                 .unwrap_or(0xdeadbeef_cafebabe);
             // XOR with the static's address for additional ASLR-derived entropy
             let addr = std::ptr::addr_of_mut!(__stack_chk_guard) as u64;
-            // SAFETY: this runs exactly once under STACK_CHK_INIT, and no stack-
-            // protected Zig code runs concurrently during early startup.
+            // SAFETY: this runs exactly once under STACK_CHK_INIT, from
+            // SET_BEFORE_MAIN, before any other thread exists.
             unsafe {
                 __stack_chk_guard = time_canary ^ addr;
             }

@@ -402,55 +402,55 @@ version = "0.3.0"
 criteria = "safe-to-deploy"
 
 [[exemptions.cranelift-assembler-x64]]
-version = "0.135.11"
+version = "0.135.12"
 criteria = "safe-to-deploy"
 
 [[exemptions.cranelift-assembler-x64-meta]]
-version = "0.135.11"
+version = "0.135.12"
 criteria = "safe-to-deploy"
 
 [[exemptions.cranelift-bforest]]
-version = "0.135.11"
+version = "0.135.12"
 criteria = "safe-to-deploy"
 
 [[exemptions.cranelift-bitset]]
-version = "0.135.11"
+version = "0.135.12"
 criteria = "safe-to-deploy"
 
 [[exemptions.cranelift-codegen]]
-version = "0.135.11"
+version = "0.135.12"
 criteria = "safe-to-deploy"
 
 [[exemptions.cranelift-codegen-meta]]
-version = "0.135.11"
+version = "0.135.12"
 criteria = "safe-to-deploy"
 
 [[exemptions.cranelift-codegen-shared]]
-version = "0.135.11"
+version = "0.135.12"
 criteria = "safe-to-deploy"
 
 [[exemptions.cranelift-control]]
-version = "0.135.11"
+version = "0.135.12"
 criteria = "safe-to-deploy"
 
 [[exemptions.cranelift-entity]]
-version = "0.135.11"
+version = "0.135.12"
 criteria = "safe-to-deploy"
 
 [[exemptions.cranelift-frontend]]
-version = "0.135.11"
+version = "0.135.12"
 criteria = "safe-to-deploy"
 
 [[exemptions.cranelift-isle]]
-version = "0.135.11"
+version = "0.135.12"
 criteria = "safe-to-deploy"
 
 [[exemptions.cranelift-native]]
-version = "0.135.11"
+version = "0.135.12"
 criteria = "safe-to-deploy"
 
 [[exemptions.cranelift-srcgen]]
-version = "0.135.11"
+version = "0.135.12"
 criteria = "safe-to-deploy"
 
 [[exemptions.crc32fast]]
@@ -1598,11 +1598,11 @@ version = "1.11.0"
 criteria = "safe-to-deploy"
 
 [[exemptions.pulley-interpreter]]
-version = "48.0.11"
+version = "48.0.12"
 criteria = "safe-to-deploy"
 
 [[exemptions.pulley-macros]]
-version = "48.0.11"
+version = "48.0.12"
 criteria = "safe-to-deploy"
 
 [[exemptions.pxfm]]
@@ -2354,63 +2354,63 @@ version = "0.254.2"
 criteria = "safe-to-deploy"
 
 [[exemptions.wasmtime]]
-version = "48.0.11"
+version = "48.0.12"
 criteria = "safe-to-deploy"
 
 [[exemptions.wasmtime-environ]]
-version = "48.0.11"
+version = "48.0.12"
 criteria = "safe-to-deploy"
 
 [[exemptions.wasmtime-internal-cache]]
-version = "48.0.11"
+version = "48.0.12"
 criteria = "safe-to-deploy"
 
 [[exemptions.wasmtime-internal-component-macro]]
-version = "48.0.11"
+version = "48.0.12"
 criteria = "safe-to-deploy"
 
 [[exemptions.wasmtime-internal-component-util]]
-version = "48.0.11"
+version = "48.0.12"
 criteria = "safe-to-deploy"
 
 [[exemptions.wasmtime-internal-core]]
-version = "48.0.11"
+version = "48.0.12"
 criteria = "safe-to-deploy"
 
 [[exemptions.wasmtime-internal-cranelift]]
-version = "48.0.11"
+version = "48.0.12"
 criteria = "safe-to-deploy"
 
 [[exemptions.wasmtime-internal-fiber]]
-version = "48.0.11"
+version = "48.0.12"
 criteria = "safe-to-deploy"
 
 [[exemptions.wasmtime-internal-jit-debug]]
-version = "48.0.11"
+version = "48.0.12"
 criteria = "safe-to-deploy"
 
 [[exemptions.wasmtime-internal-jit-icache-coherence]]
-version = "48.0.11"
+version = "48.0.12"
 criteria = "safe-to-deploy"
 
 [[exemptions.wasmtime-internal-unwinder]]
-version = "48.0.11"
+version = "48.0.12"
 criteria = "safe-to-deploy"
 
 [[exemptions.wasmtime-internal-versioned-export-macros]]
-version = "48.0.11"
+version = "48.0.12"
 criteria = "safe-to-deploy"
 
 [[exemptions.wasmtime-internal-wit-bindgen]]
-version = "48.0.11"
+version = "48.0.12"
 criteria = "safe-to-deploy"
 
 [[exemptions.wasmtime-wasi]]
-version = "48.0.11"
+version = "48.0.12"
 criteria = "safe-to-deploy"
 
 [[exemptions.wasmtime-wasi-io]]
-version = "48.0.11"
+version = "48.0.12"
 criteria = "safe-to-deploy"
 
 [[exemptions.wast]]
@@ -2446,15 +2446,15 @@ version = "0.1.12"
 criteria = "safe-to-deploy"
 
 [[exemptions.wiggle]]
-version = "48.0.11"
+version = "48.0.12"
 criteria = "safe-to-deploy"
 
 [[exemptions.wiggle-generate]]
-version = "48.0.11"
+version = "48.0.12"
 criteria = "safe-to-deploy"
 
 [[exemptions.wiggle-macro]]
-version = "48.0.11"
+version = "48.0.12"
 criteria = "safe-to-deploy"
 
 [[exemptions.winapi]]
@@ -2479,10 +2479,6 @@ criteria = "safe-to-deploy"
 
 [[exemptions.windows-sys]]
 version = "0.52.0"
-criteria = "safe-to-deploy"
-
-[[exemptions.windows-sys]]
-version = "0.59.0"
 criteria = "safe-to-deploy"
 
 [[exemptions.windows-sys]]

@@ -278,7 +278,7 @@ The Rust crates aren't published to crates.io (`publish = false`). npm is the on
 
 ## Status
 
-**0.6.0** implements contract v3 with PledgeStack (`CONTRACT-V3.md`, kept in the parent `pledgestack/` workspace; [docs/CONTRACT.md](docs/CONTRACT.md) is the v2 contract it extends). Contract v3 covers per-route and island entries, a manifest with sizes and preload order, server bundles, and the dev server with live diagnostics.
+**0.6.1** implements contract v3 with PledgeStack (`CONTRACT-V3.md`, kept in the parent `pledgestack/` workspace; [docs/CONTRACT.md](docs/CONTRACT.md) is the v2 contract it extends). Contract v3 covers per-route and island entries, a manifest with sizes and preload order, server bundles, and the dev server with live diagnostics.
 
 - [ROADMAP.md](ROADMAP.md), [ROADMAP-2.md](ROADMAP-2.md) and [ROADMAP-3.md](ROADMAP-3.md) list the goals. A goal is ticked only when a named test proves it.
 - [docs/STATUS.md](docs/STATUS.md) has generated counts and the known limitations.

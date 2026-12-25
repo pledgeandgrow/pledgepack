@@ -824,10 +824,6 @@ impl BuildEngine {
             ))
         };
 
-        // Initialize the stack canary with a random value before any Zig
-        // native code (which uses stack protection) runs.
-        pledgepack_native_sys::init_stack_canary();
-
         // Fingerprint the resolved env values: transformed output embeds
         // them verbatim, so a `.env` edit or secret rotation must invalidate
         // every transform-cache entry (memory, disk and remote).
