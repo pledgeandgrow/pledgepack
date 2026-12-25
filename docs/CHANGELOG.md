@@ -14,6 +14,11 @@ Development history of the Pledge build system enhancements.
   install. If the server stays down it says to run the install again, and no
   longer suggests turning off the checksum or signature check. A missing file
   and a wrong checksum are still final.
+- **`pledge dev` and `pledge build` start at once in a large repository.**
+  Both first listed the ignored files of the whole git repository, 12 seconds
+  in one with 33 packages, so that PledgeJS gave up waiting for the dev
+  server. Only the legacy engine (`PLEDGE_LEGACY_ENGINE`) used the answer; the
+  others no longer ask, and there it takes 0.2 seconds.
 
 ## [0.6.0] - 2026-12-23
 

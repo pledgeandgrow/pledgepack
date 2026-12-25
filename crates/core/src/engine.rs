@@ -765,12 +765,15 @@ impl BuildEngine {
                 None
             };
 
-        // Initialize git-based invalidator
-        let git_invalidator = pledgepack_cache::git_cache::GitCacheInvalidator::new(&config.root);
-
         // Task-graph engine: the default pipeline. `PLEDGE_LEGACY_ENGINE`
         // opts back into the manual function_cache/persistent/remote path.
         let legacy_engine = std::env::var_os("PLEDGE_LEGACY_ENGINE").is_some();
+
+        // Legacy engine only, like the graph below: git looks at the whole
+        // repository, which kept `pledge dev` from opening its port for 12 s
+        // in a monorepo.
+        let git_invalidator = legacy_engine
+            .then(|| pledgepack_cache::git_cache::GitCacheInvalidator::new(&config.root));
 
         // Try to load previous module graph from disk for incremental rebuilds.
         // Legacy engine only: task ids are content-addressed, so the task
@@ -850,7 +853,7 @@ impl BuildEngine {
             remote_cache,
             module_graph: SerializableModuleGraph::new(),
             previous_graph,
-            git_invalidator: Some(git_invalidator).filter(|g| g.is_available()),
+            git_invalidator: git_invalidator.filter(|g| g.is_available()),
             is_incremental,
             auto_entries: Vec::new(),
             entry_module_ids: Vec::new(),
@@ -6728,6 +6731,27 @@ mod tests {
         // conversion they can land inside a multibyte char.
         assert_eq!(extract_module_specifier("é import x from 'y'", 1), None);
         assert_eq!(extract_module_specifier("abc", 99), None);
+    }
+
+    /// Only the legacy engine reads git, which looks at the whole repository:
+    /// it delayed every build and dev start in a monorepo by seconds.
+    #[test]
+    fn the_default_engine_does_not_wait_for_git() {
+        let dir = tempfile::tempdir().unwrap();
+        let git = |args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .args(["-c", "user.name=t", "-c", "user.email=t@t"])
+                .args(["-c", "commit.gpgsign=false"])
+                .args(args)
+                .current_dir(dir.path())
+                .output();
+            assert!(out.expect("git available").status.success(), "{args:?}");
+        };
+        std::fs::write(dir.path().join("a.ts"), "export const a = 1;").unwrap();
+        git(&["init", "-q"]);
+        git(&["add", "."]);
+        git(&["commit", "-q", "-m", "init"]);
+        assert!(resolver_engine(dir.path()).git_invalidator.is_none());
     }
 
     fn resolver_engine(root: &Path) -> BuildEngine {

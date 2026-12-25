@@ -125,16 +125,17 @@ impl GitCacheInvalidator {
     /// (BUGS-2026-12-17 #10). When git cannot tell us, the worktree is
     /// treated as dirty to stay on the safe side.
     fn worktree_is_dirty(repo_root: &Path) -> bool {
-        // `normal` + `traditional` report an untracked or ignored directory
-        // as one entry (`?? gen/`, `!! node_modules/`), so the output stays
-        // small even with a large node_modules.
+        // `normal` + `matching` report an untracked or ignored directory as
+        // one entry (`?? gen/`, `!! node_modules/`) without reading what is
+        // in it: `traditional` walks every node_modules (12 s against 0.2 s
+        // in a monorepo).
         match Command::new("git")
             .args([
                 "status",
                 "--porcelain=v1",
                 "-z",
                 "--untracked-files=normal",
-                "--ignored=traditional",
+                "--ignored=matching",
             ])
             .current_dir(repo_root)
             .output()
