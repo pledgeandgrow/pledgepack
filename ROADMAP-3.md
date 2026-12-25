@@ -1,4 +1,4 @@
-# PledgePack Roadmap 3: goals 201–311
+# PledgePack Roadmap 3: goals 201–321
 
 What was wrong or missing when the bundler was used by hand before 0.6.0,
 after [ROADMAP.md](ROADMAP.md) (1–100) and [ROADMAP-2.md](ROADMAP-2.md)
@@ -14,9 +14,8 @@ server, the dependency pre-bundler and the build, and running all three on
 small projects with ordinary and odd input. Most entries were found that way,
 not planned.
 
-Now (2026-12-23): 100 done, 11 open (283, 284, 303, 304, 305, 306, 307, 308, 309, 310, 311). The list stops at 111
-because that is how many separate problems were found and handled, not a
-round number.
+Now (2026-12-23): 100 done, 21 open (283, 284, 303–321). Goals 201–311 are the problems found by use; 312–321
+are about speed and size (section J).
 
 ---
 
@@ -159,3 +158,30 @@ Found by an independent review of the first 84 goals, or by looking for the same
 309. [ ] **Package styles between the app's own.** Package styles and shared styles are files of their own, so a package stylesheet imported between two of the app's comes after both. *Done when:* the file is split there, or the styles are joined, and the order is that of the imports. **Status:** Not started (2026-12-23).
 310. [ ] **`export … from` before a later `import`.** `export {b} from './b'; import './s'` runs `s` before `b`. Running `b` early is not enough: it broke barrels in an import cycle, for two reasons. The getters of the re-exports are still installed at the old place, and the body of a module folded into the barrel counts as the barrel's own code. *Done when:* the order is that of the file, `a_barrel_in_a_cycle_has_the_base_class_in_time` still passes, and so does a barrel that also imports what it passes on (`export {Base} from './Base.js'; export {A} from './A.js'; import {A} from './A.js'`, which fails in 0.5.1 too). **Status:** Not started (2026-12-23).
 311. [ ] **Only the used part of a package with two entry points.** A file that imports `'pkg'` and `'pkg/styles'` keeps the whole package, because the package name fits two files (`match_dep` in `tree_shake.rs`). An alias to an `index` file keeps all of it for the same reason. *Done when:* each file keeps only the names imported from it, while an added `jsx-runtime` and files with another unmatched import still keep everything. **Status:** Not started (2026-12-23).
+
+## J. Faster builds, smaller output (312–321)
+
+Measured on 2026-12-25 with the released 0.6.0 and `bench/run.mjs` (3 runs, one
+Windows machine with 16 logical cores, other programs open; not a committed
+run):
+
+| 2,000 modules | Cold | Warm | JS | brotli |
+|---|---|---|---|---|
+| pledgepack 0.6.0 | 805 ms | 698 ms | 118.7 KB | 15.5 KB |
+| esbuild 0.28.1 | 220 ms | 304 ms | 113.4 KB | 13.7 KB |
+| Vite 6.4.6 | 2.91 s | 2.78 s | 118.6 KB | 14.5 KB |
+
+The committed run says 5.49 s cold and 30.6 KB; it is older than the work on
+speed and scope hoisting. One profiled cold build took 882 ms: module graph 292
+(reading 147, resolving 129), writing chunks 249, transforms 171, linking 49.
+
+312. [ ] **The published numbers are the current ones.** *Done when:* a run of 0.6.0 or later against esbuild, Vite, rolldown and rspack is committed with machine details, `docs/BENCHMARK.md` and the page in pledgejs show it, and the older run is marked as older. **Status:** Not started (2026-12-25).
+313. [ ] **An unchanged project builds in 200 ms.** With nothing changed the build still took 811 ms against 950 ms cold (medians of 5). *Done when:* 2,000 unchanged modules take at most 200 ms on the bench machine, the output is still checked against its recorded hashes, and a CI threshold keeps it. **Status:** Not started (2026-12-25).
+314. [ ] **One changed file costs one file.** A build after a change to one of 2,000 modules took 763–835 ms, as much as one without changes. *Done when:* it takes at most 300 ms, its output is byte for byte that of a cold build, and a test changes files at random to prove it. **Status:** Not started (2026-12-25).
+315. [ ] **Files are read and resolved on every core.** `build.parallel` 1, 4 and 8 gave 1651, 927 and 916 ms: nothing is gained after 4. Reading and resolving are the two largest parts of the graph (goal 152 in ROADMAP-2). *Done when:* 8 threads are at least 3 times as fast as one on the 10,000-module app (1.64 times in the committed table). **Status:** Not started (2026-12-25).
+316. [ ] **Folders are looked at once.** Resolving 2,000 modules took 129 ms. *Done when:* a lookup reads each folder once per build, a test counts the calls to the file system, and resolving takes at most half as long on the bench fixture. **Status:** Not started (2026-12-25).
+317. [ ] **Chunks are written while others are rendered.** Rendering took 165 ms and writing 80 ms of the profiled build. *Done when:* writing, hashing and compressing overlap with rendering, the output is the same, and `emit_chunks` takes at most 150 ms on the same fixture. **Status:** Not started (2026-12-25).
+318. [ ] **The runtime is in the output once.** Every chunk starts with a copy of the `__pp` runtime, the 1 KB ones too (seen in the bench output). *Done when:* chunks loaded by another chunk do not carry it, and each still works when loaded first where that is allowed. **Status:** Not started (2026-12-25).
+319. [ ] **Within 5% of esbuild's size.** Output is 13% larger after brotli at 2,000 modules and 58% at 300 (4.1 KB against 2.6 KB), where the runtime weighs most. *Done when:* a build of ES modules only needs no registry (goal 61 in ROADMAP), and the 2,000-module fixture is at most 5% and the 300-module one at most 15% larger than esbuild's. **Status:** Not started (2026-12-25).
+320. [ ] **Real apps are measured, not only the fixture.** The fixture has no JSX, no CSS and no packages (goal 125 in ROADMAP-2). *Done when:* the default and dashboard starters of PledgeJS and one large open-source app are in the harness, with build time, size and memory. **Status:** Not started (2026-12-25).
+321. [ ] **A slower build fails the checks.** *Done when:* CI builds the bench fixture with the last release and with the change on the same runner, and fails when the median of 5 is more than 15% slower or the output more than 2% larger. **Status:** Not started (2026-12-25).

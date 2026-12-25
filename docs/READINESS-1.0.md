@@ -22,7 +22,7 @@ IDs: `R1-n` is ROADMAP.md, `R2-n` ROADMAP-2.md, `R3-n` ROADMAP-3.md, `S-n` SECUR
 |---|---|---|---|
 | ROADMAP.md | 93 | 7 | 0 |
 | ROADMAP-2.md | 84 | 14 | 2 |
-| ROADMAP-3.md (2026-12-26) | 100 | 0 | 11 |
+| ROADMAP-3.md (2026-12-25) | 100 | 0 | 21 |
 | SECURITY-100.md | 96 | 4 | 0 |
 | pledgejs ROADMAP.md (read-only snapshot) | 94 | 6 | 0 |
 | pledgejs ROADMAP-2.md (read-only snapshot) | 89 | 11 | 0 |
@@ -107,6 +107,16 @@ behaviour; each needs something this repository cannot do on its own.
 | R3-309 | Package styles between the app's own | [ ] | time after 0.6.0 | none |
 | R3-310 | `export … from` before a later `import` | [ ] | time after 0.6.0 | none |
 | R3-311 | Only the used part of a package with two entry points | [ ] | time after 0.6.0 | none |
+| R3-312 | The published numbers are the current ones | [ ] | time | none |
+| R3-313 | An unchanged project builds in 200 ms | [ ] | time | none |
+| R3-314 | One changed file costs one file | [ ] | time | none |
+| R3-315 | Files are read and resolved on every core | [ ] | time | none |
+| R3-316 | Folders are looked at once | [ ] | time | none |
+| R3-317 | Chunks are written while others are rendered | [ ] | time | none |
+| R3-318 | The runtime is in the output once | [ ] | time | none |
+| R3-319 | Within 5% of esbuild's size | [ ] | time | none |
+| R3-320 | Real apps are measured, not only the fixture | [ ] | time | none |
+| R3-321 | A slower build fails the checks | [ ] | time | none |
 
 ### Needs people
 
