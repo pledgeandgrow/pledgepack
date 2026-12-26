@@ -5,7 +5,7 @@
 ### PledgePack (Bundler / Build Tool)
 - **Role:** Framework-agnostic bundler, dev server, and build tool (like Turbopack/esbuild/SWC)
 - **Repository:** `https://github.com/pledgeandgrow/pledgepack`
-- **npm package:** `pledgepack` (repo version <!-- pkg-version -->`0.6.1`<!-- /pkg-version -->)
+- **npm package:** `pledgepack` (repo version <!-- pkg-version -->`0.6.2`<!-- /pkg-version -->)
 - **Binary:** Native Rust binary (`pledge.exe` / `pledge`) distributed via GitHub Releases + postinstall download
 - **Language:** Rust and Zig (Oxc parser, Lightning CSS; QuickJS for JS plugins and `pledgepack test` only in builds with the `js-plugins` / `extras` Cargo features, which the npm binary leaves out; the wasmtime WASM plugin host is a library crate the CLI does not load yet, see [PLUGINS.md](PLUGINS.md))
 - **CLI:** `pledgepack dev`, `pledgepack build`, `pledgepack serve`, `pledgepack preview`, `pledgepack test`, `pledgepack analyze`, `pledgepack init`, `pledgepack migrate`, `pledgepack doctor`, `pledgepack bench`, `pledgepack cache`, `pledgepack clean`, `pledgepack config`, `pledgepack update`, `pledgepack why`, `pledgepack schema`, `pledgepack generate-env-types`, `pledgepack completions`, `pledgepack manpages`, `pledgepack playground`, `pledgepack explain`, `pledgepack verify-dist`, `pledgepack env` (`audit`/`example`), `pledgepack hooks` (`install`/`run`), `pledgepack plugin` (`create`/`docs`/`install`/`keygen`/`list`/`lock`/`revoke`/`search`/`sign`)
@@ -31,7 +31,7 @@ User installs pledgestack (framework)
 ```json
 {
   "dependencies": {
-    "pledgepack": "^0.6.1"
+    "pledgepack": "^0.6.2"
   }
 }
 ```
@@ -312,7 +312,7 @@ pledgepack/
 ├── index.d.ts             # Generated config types (`npm run gen:types`, from `pledgepack schema`)
 ├── client.d.ts            # Types for client code
 ├── platforms.json         # Supported platforms and their release targets
-├── package.json           # name: "pledgepack", version: "0.6.1"
+├── package.json           # name: "pledgepack", version: "0.6.2"
 ├── README.md
 └── LICENSE
 ```
@@ -484,7 +484,7 @@ Inside each archive: a single binary named `pledge` (Unix) or `pledge.exe` (Wind
 - `crates/core/src/policy.rs` — Build policy, diagnostics and `PP-*` codes
 - `bin/pledge.js` — JS shim that resolves and spawns native binary
 - `bin/postinstall.js` — Downloads binary from GitHub Releases
-- `package.json` — npm package definition (version `0.6.1`)
+- `package.json` — npm package definition (version `0.6.2`)
 
 ### PledgeJS (pledgeandgrow/pledgejs repo)
 - `packages/cli/` — Main framework package (published as `pledgestack` on npm)

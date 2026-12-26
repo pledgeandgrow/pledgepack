@@ -22,7 +22,7 @@ in CI when it is stale.
 | Rust source files under `crates/` | 186 |
 | Non-blank Rust lines under `crates/` | 130059 |
 | `#[test]` / `#[tokio::test]` functions | 1567 |
-| Version | 0.6.1 |
+| Version | 0.6.2 |
 <!-- /generated:counts -->
 
 ## Binary size (2026-12-14, Windows x86_64)
@@ -34,7 +34,7 @@ in CI when it is stale.
 
 ## Known limitations
 
-Each entry is current as of 0.6.1. When one is fixed, delete it here and
+Each entry is current as of 0.6.2. When one is fixed, delete it here and
 cite the fixing test in ROADMAP.md.
 
 - **Output format.** Production output is a module registry
@@ -51,7 +51,7 @@ cite the fixing test in ROADMAP.md.
   claim.
 - **The weekly comparison with esbuild has not been green yet.** Its only run
   (2026-12-21, PledgePack 0.5.0) found 16 of 212 packages that differ or fail.
-  Checked again on 2026-12-26: 10 were fixed by 0.6.1, 5 are fixed on `main`
+  Checked again on 2026-12-26: 10 were fixed by 0.6.1, 5 are fixed in 0.6.2
   (two of them in the comparison itself), and `formik` differs only in a
   shortened function name. The other 196 were not run again (ROADMAP-2 goal
   155).

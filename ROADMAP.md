@@ -13,7 +13,7 @@
 
 ## Current state (table measured 2026-12-11, Windows x86_64, cargo 1.97.0, zig 0.16.0)
 
-Released since: 0.5.0 (2026-12-17), 0.5.1, 0.6.0 and 0.6.1, all from `main`.
+Released since: 0.5.0 (2026-12-17), 0.5.1, 0.6.0, 0.6.1 and 0.6.2, all from `main`.
 The table describes the tree just before 0.5.0. "PR-100 #N" in code
 comments cites the retired production-readiness register (in git history,
 see commit `2fa4aa1` and earlier); current goal IDs are this file and

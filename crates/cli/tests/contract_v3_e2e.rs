@@ -206,7 +206,7 @@ fn v3_build_writes_manifest_v3_with_entries_preload_and_sizes() {
     let pledge_dir = dir.join(".pledge");
     assert_eq!(m["schema_version"], 3);
     assert_eq!(m["pledgepack_version"], env!("CARGO_PKG_VERSION"));
-    assert_eq!(env!("CARGO_PKG_VERSION"), "0.6.1");
+    assert_eq!(env!("CARGO_PKG_VERSION"), "0.6.2");
     assert!(
         m["frontend"].is_array() && m["api"].is_array(),
         "v1 fields kept"
