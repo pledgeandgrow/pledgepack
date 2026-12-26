@@ -20,6 +20,7 @@ use pledgepack_adapter_pledgestack::{
 };
 use pledgepack_core::PledgeConfig;
 use pledgepack_core::client_v3::{self, ChunkPlan, PlanInput};
+use pledgepack_core::compression::Compressor;
 use pledgepack_core::engine::{BuildEngine, ClientEmit, ExportDemand};
 use pledgepack_core::module::ModuleId;
 use pledgepack_core::plugin_hooks::PluginHooks;
@@ -139,14 +140,31 @@ struct FileInfo {
     brotli: u64,
 }
 
-fn file_info(out_dir: &Path, rel: &str, alg: &str) -> Result<FileInfo> {
-    let bytes = std::fs::read(out_dir.join(rel))?;
-    Ok(FileInfo {
-        integrity: pledgepack_core::security::generate_sri_hash_with(&bytes, alg),
-        bytes: bytes.len() as u64,
-        gzip: pledgepack_core::compression::gzip_bytes(&bytes).len() as u64,
-        brotli: pledgepack_core::compression::brotli_bytes(&bytes).len() as u64,
-    })
+/// The size facts of every one of `files` (relative to `out_dir`).
+fn file_infos(
+    out_dir: &Path,
+    files: &[String],
+    alg: &str,
+    compressor: &Compressor,
+) -> Result<BTreeMap<String, FileInfo>> {
+    let contents = files
+        .iter()
+        .map(|f| std::fs::read(out_dir.join(f)))
+        .collect::<std::io::Result<Vec<_>>>()?;
+    let copies = compressor.copies(&contents.iter().map(Vec::as_slice).collect::<Vec<_>>());
+    Ok(files
+        .iter()
+        .zip(contents.iter().zip(copies))
+        .map(|(f, (bytes, copies))| {
+            let info = FileInfo {
+                integrity: pledgepack_core::security::generate_sri_hash_with(bytes, alg),
+                bytes: bytes.len() as u64,
+                gzip: copies.gzip().len() as u64,
+                brotli: copies.brotli().len() as u64,
+            };
+            (f.clone(), info)
+        })
+        .collect())
 }
 
 fn canon(p: &Path) -> PathBuf {
@@ -355,6 +373,11 @@ pub fn build(b: V3Build<'_>) -> Result<V3Summary> {
     std::fs::create_dir_all(&out_dir)?;
     let out_dir = canon(&out_dir);
     let alg = policy.sri.as_str();
+    let cache_dir = if config.cache.dir.is_absolute() {
+        config.cache.dir.clone()
+    } else {
+        root.join(&config.cache.dir)
+    };
 
     let mut module_paths: Vec<PathBuf> = Vec::new();
     let mut diagnostics: Vec<Diagnostic> = Vec::new();
@@ -405,6 +428,19 @@ pub fn build(b: V3Build<'_>) -> Result<V3Summary> {
         }
         engine = Some(e);
     }
+    // Compressing takes longest of all, so it starts while the server
+    // bundles are built. A file changed after this is compressed again.
+    let compressor = Arc::new(if config.cache.enabled {
+        Compressor::with_cache(&cache_dir)
+    } else {
+        Compressor::default()
+    });
+    {
+        let (compressor, out_dir, files) = (compressor.clone(), out_dir.clone(), sent_files(&emit));
+        std::thread::spawn(move || {
+            let _ = file_infos(&out_dir, &files, "sha256", &compressor);
+        });
+    }
 
     // ── Server bundles (§2 `server`, §4 `server`) ────────────────────
     let server = match policy.server.as_ref().filter(|s| !s.entries.is_empty()) {
@@ -445,11 +481,6 @@ pub fn build(b: V3Build<'_>) -> Result<V3Summary> {
                 c.strip_prefix(&r).ok().map(|rel| root.join(rel))
             })
             .collect();
-        let cache_dir = if config.cache.dir.is_absolute() {
-            config.cache.dir.clone()
-        } else {
-            root.join(&config.cache.dir)
-        };
         diagnostics.extend(pledgepack_core::integrity::check_node_modules(
             root,
             &dirs,
@@ -478,13 +509,9 @@ pub fn build(b: V3Build<'_>) -> Result<V3Summary> {
     };
 
     // ── Sizes and integrity of every emitted chunk ───────────────────
-    let mut info: BTreeMap<String, FileInfo> = BTreeMap::new();
-    let mut all_files: Vec<String> = emit.chunks.iter().map(|c| c.file.clone()).collect();
-    all_files.extend(emit.chunks.iter().filter_map(|c| c.css.clone()));
-    all_files.extend(emit.lazy_map.clone());
-    for f in &all_files {
-        info.insert(f.clone(), file_info(&out_dir, f, alg)?);
-    }
+    let p_sizes = pledgepack_core::profile::phase("compress");
+    let info = file_infos(&out_dir, &sent_files(&emit), alg, &compressor)?;
+    drop(p_sizes);
     let chunk_of_file: HashMap<&str, usize> = emit
         .chunks
         .iter()
@@ -743,7 +770,8 @@ pub fn build(b: V3Build<'_>) -> Result<V3Summary> {
     }
 
     // ── .gz / .br siblings for every client file over 1 kB ───────────
-    compress_client_dir(&out_dir.join("client"))?;
+    compress_client_dir(&out_dir.join("client"), &compressor)?;
+    compressor.trim();
 
     // ── manifest v3 ──────────────────────────────────────────────────
     let (adapter, _) = discover_routes(root)?;
@@ -1069,9 +1097,16 @@ fn preload_for(
     out
 }
 
+/// Every script and stylesheet a page may load.
+fn sent_files(emit: &ClientEmit) -> Vec<String> {
+    let scripts = emit.chunks.iter().map(|c| c.file.clone());
+    let styles = emit.chunks.iter().filter_map(|c| c.css.clone());
+    scripts.chain(styles).chain(emit.lazy_map.clone()).collect()
+}
+
 /// Write `<name>.gz` and `<name>.br` next to every file in `dir` over
 /// [`COMPRESS_MIN_BYTES`] (reproducible: zero gzip mtime).
-pub fn compress_client_dir(dir: &Path) -> Result<usize> {
+pub fn compress_client_dir(dir: &Path, compressor: &Compressor) -> Result<usize> {
     let mut files = Vec::new();
     let mut stack = vec![dir.to_path_buf()];
     while let Some(d) = stack.pop() {
@@ -1089,21 +1124,27 @@ pub fn compress_client_dir(dir: &Path) -> Result<usize> {
         }
     }
     files.sort();
-    let mut n = 0;
+    let mut contents = Vec::new();
     for f in files {
         let bytes = std::fs::read(&f)?;
-        if bytes.len() <= COMPRESS_MIN_BYTES {
-            continue;
+        if bytes.len() > COMPRESS_MIN_BYTES {
+            contents.push((f, bytes));
         }
-        let mut gz = f.clone().into_os_string();
-        gz.push(".gz");
-        std::fs::write(gz, pledgepack_core::compression::gzip_bytes(&bytes))?;
-        let mut br = f.clone().into_os_string();
-        br.push(".br");
-        std::fs::write(br, pledgepack_core::compression::brotli_bytes(&bytes))?;
-        n += 1;
     }
-    Ok(n)
+    let copies = compressor.copies(
+        &contents
+            .iter()
+            .map(|(_, b)| b.as_slice())
+            .collect::<Vec<_>>(),
+    );
+    for ((f, _), copies) in contents.iter().zip(&copies) {
+        for (ext, copy) in [(".gz", copies.gzip()), (".br", copies.brotli())] {
+            let mut name = f.clone().into_os_string();
+            name.push(ext);
+            std::fs::write(name, copy)?;
+        }
+    }
+    Ok(contents.len())
 }
 
 /// ROADMAP-2 goal 172: every package in the build — bundled (from module
@@ -1349,11 +1390,17 @@ mod tests {
         let t = tempfile::tempdir().unwrap();
         std::fs::write(t.path().join("small.js"), "x".repeat(1024)).unwrap();
         std::fs::write(t.path().join("big.js"), "y".repeat(1025)).unwrap();
-        assert_eq!(compress_client_dir(t.path()).unwrap(), 1);
+        assert_eq!(
+            compress_client_dir(t.path(), &Compressor::default()).unwrap(),
+            1
+        );
         assert!(t.path().join("big.js.gz").exists() && t.path().join("big.js.br").exists());
         assert!(!t.path().join("small.js.gz").exists());
         // idempotent: siblings are never compressed again
-        assert_eq!(compress_client_dir(t.path()).unwrap(), 1);
+        assert_eq!(
+            compress_client_dir(t.path(), &Compressor::default()).unwrap(),
+            1
+        );
         assert!(!t.path().join("big.js.gz.gz").exists());
     }
 }

@@ -455,6 +455,12 @@ pub struct BuildEngine {
     /// aliases, `#imports`, relative/absolute paths, node_modules incl. pnpm,
     /// `exports` conditions, and workspace packages.
     resolver: pledgepack_resolver::Resolver,
+    /// What [`Self::fetch_ahead`] has done already, by module path.
+    fetched: DashMap<PathBuf, Fetched>,
+    transformed: DashMap<PathBuf, Transformed>,
+    /// Output files the secret scan found nothing in, with their hash: the
+    /// second scan of a build reads only what changed since the first.
+    clean_output: DashMap<PathBuf, blake3::Hash>,
 }
 
 #[derive(Debug, Clone)]
@@ -482,6 +488,20 @@ struct PackageDedupe {
     versions: std::collections::BTreeMap<String, std::collections::BTreeMap<String, PathBuf>>,
 }
 
+/// A module read, scanned and transformed ahead of the walk of the graph
+/// (see [`BuildEngine::fetch_ahead`]).
+struct Fetched {
+    source: Vec<u8>,
+    content_hash: u64,
+    /// Of the file's own bytes, for [`BuildEngine::dedupe_package_file`].
+    file_hash: blake3::Hash,
+    deps: Option<ScannedDeps>,
+}
+
+/// One finished transform: the output, its translation keys, and whether it
+/// came from the task cache.
+type Transformed = Result<(CachedOutput, Option<crate::i18n::TranslationCatalog>, bool)>;
+
 #[derive(Debug)]
 pub struct BuildResult {
     pub modules_built: usize,
@@ -506,19 +526,17 @@ struct ScannedDeps {
 /// The dependency specifiers of a module no cache knows. Reads only the
 /// module and the config, so the graph walk runs it in parallel.
 fn scan_module_deps(
-    module: &ResolvedModule,
+    source: &[u8],
+    path: &Path,
+    kind: ModuleKind,
     config: &PledgeConfig,
     is_production: bool,
 ) -> ScannedDeps {
     let mut specifiers = Vec::new();
-    let source_str = String::from_utf8_lossy(&module.source).to_string();
-    specifiers.extend(crate::import_scan::dependencies(
-        &source_str,
-        &module.path,
-        module.kind,
-    ));
+    let source_str = String::from_utf8_lossy(source);
+    specifiers.extend(crate::import_scan::dependencies(&source_str, path, kind));
     // Goal 161: files a template `import()` expands to.
-    let file_path = module.path.to_string_lossy();
+    let file_path = path.to_string_lossy();
     specifiers.extend(crate::transform::template_import_specifiers(
         &source_str,
         &file_path,
@@ -527,8 +545,8 @@ fn scan_module_deps(
     // The JSX transform will add a runtime import (`react/jsx-runtime`)
     // that is not in the source.
     let jsx_runtime = crate::transform::jsx_runtime_import(
-        module.kind,
-        &module.path.to_string_lossy(),
+        kind,
+        &file_path,
         &source_str,
         None,
         config,
@@ -538,6 +556,81 @@ fn scan_module_deps(
         specifiers,
         jsx_runtime,
     }
+}
+
+/// Transforms one module, or takes the result from the task cache.
+fn transform_via_task(
+    engine: &crate::task_transform::TaskTransformEngine,
+    config: &Arc<PledgeConfig>,
+    config_hash: u64,
+    is_production: bool,
+    source: &[u8],
+    path: &Path,
+    kind: ModuleKind,
+) -> Transformed {
+    let source = Arc::new(String::from_utf8_lossy(source).into_owned());
+    let file_path = Arc::new(path.to_str().unwrap_or("").to_string());
+    let parse_id =
+        crate::task_transform::TaskTransformEngine::parse_task_id(&source, kind, &file_path);
+    engine.register_parse_task(source.clone(), kind, file_path.clone());
+    let task = engine.register_transform_task_keyed(
+        source.clone(),
+        kind,
+        file_path.clone(),
+        is_production,
+        config.clone(),
+        config_hash,
+        parse_id,
+    );
+    // Memory-or-disk check BEFORE the read so build metrics distinguish real
+    // computes from task-cache hits.
+    let was_cached = engine.engine().is_cached(&task.id());
+    let task_output = engine.read_transform_blocking(task)?;
+    let task_output = Arc::try_unwrap(task_output).unwrap_or_else(|shared| (*shared).clone());
+
+    // i18n-aware bundling: transform locale imports (#106)
+    let code = if config.i18n.enabled {
+        crate::i18n::transform_i18n_imports(&task_output.code, &config.i18n)
+    } else {
+        task_output.code
+    };
+
+    // i18n key extraction (#13)
+    let mut catalog = None;
+    if config.i18n.enabled && config.i18n.extract {
+        let extraction = crate::i18n::extract_i18n_keys(&source, &file_path);
+        if !extraction.keys.is_empty() {
+            let mut found = crate::i18n::TranslationCatalog::default();
+            for key in extraction.keys {
+                found.keys.entry(key.key.clone()).or_default().push(key);
+            }
+            catalog = Some(found);
+        }
+    }
+
+    // Build-time string encryption (#109)
+    let code = if config.encrypt.enabled {
+        crate::encrypt::encrypt_strings(&code, &config.encrypt)
+            .map(|(c, _)| c)
+            .unwrap_or(code)
+    } else {
+        code
+    };
+
+    Ok((
+        CachedOutput {
+            code,
+            source_map: task_output.source_map,
+            deps: task_output.deps,
+            is_css: task_output.is_css,
+            css_modules: task_output.css_modules,
+            extracted_css: task_output.extracted_css,
+            is_worker: task_output.is_worker,
+            dynamic_imports: task_output.dynamic_imports,
+        },
+        catalog,
+        was_cached,
+    ))
 }
 
 /// A module's content hash: its bytes plus, for goals 160/161, the content
@@ -559,7 +652,33 @@ fn module_content_hash(source: &[u8], path: &Path, config: &PledgeConfig) -> u64
 /// Stack of the threads that parse and print modules.
 pub const DEEP_STACK_BYTES: usize = 64 << 20;
 
-fn build_transform_pool(parallelism: usize) -> Result<rayon::ThreadPool> {
+///
+/// One pool per size for the whole process: a build asks for it in each
+/// phase, and starting 16 threads each time took longer than some phases.
+fn build_transform_pool(parallelism: usize) -> Result<Arc<rayon::ThreadPool>> {
+    static POOLS: Mutex<Vec<(usize, Arc<rayon::ThreadPool>)>> = Mutex::new(Vec::new());
+    let mut pools = POOLS.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((_, pool)) = pools.iter().find(|(size, _)| *size == parallelism) {
+        return Ok(pool.clone());
+    }
+    let pool = Arc::new(new_transform_pool(parallelism)?);
+    pools.push((parallelism, pool.clone()));
+    Ok(pool)
+}
+
+/// Runs `work` where its parallel parts get the threads of a build
+/// (`parallel` as in the config).
+pub(crate) fn on_deep_threads<R: Send>(
+    parallel: Option<usize>,
+    work: impl FnOnce() -> R + Send,
+) -> R {
+    match build_transform_pool(crate::advanced::determine_parallelism(parallel)) {
+        Ok(pool) => pool.install(work),
+        Err(_) => work(),
+    }
+}
+
+fn new_transform_pool(parallelism: usize) -> Result<rayon::ThreadPool> {
     for threads in [parallelism, 4, 1] {
         // Parsing recurses: a long `a + b + …` needs more than the 2 MB a
         // thread gets by default.
@@ -863,6 +982,9 @@ impl BuildEngine {
             env_fingerprint,
             task_engine,
             resolver,
+            fetched: DashMap::new(),
+            transformed: DashMap::new(),
+            clean_output: DashMap::new(),
         }
     }
 
@@ -897,6 +1019,19 @@ impl BuildEngine {
     /// This is a synchronous function: the only reason [`build`](Self::build)
     /// is `async` is API compatibility; nothing in the pipeline awaits.
     pub fn build_with_hooks(&mut self, hooks: Option<&dyn PluginHooks>) -> Result<BuildResult> {
+        // A plugin may write files while the graph is walked.
+        if hooks.is_none() {
+            self.resolver.remember_folders();
+        }
+        let result = self.build_graph(hooks);
+        self.resolver.forget_folders();
+        self.clean_output.clear();
+        self.fetched.clear();
+        self.transformed.clear();
+        result
+    }
+
+    fn build_graph(&mut self, hooks: Option<&dyn PluginHooks>) -> Result<BuildResult> {
         *self.async_keys.lock().unwrap_or_else(|e| e.into_inner()) = None;
         self.common_js
             .lock()
@@ -1126,6 +1261,16 @@ impl BuildEngine {
         let walk_pool = build_transform_pool(crate::advanced::determine_parallelism(
             self.config.build.parallel,
         ))?;
+        // Goal 315: on a first build, everything one module needs is done in
+        // one go, on every core. The walk below then finds it ready, and
+        // still decides alone about order, ids and errors.
+        let ahead = runner.is_none()
+            && self.function_cache.is_empty()
+            && self.modules.len() == frontier.len();
+        if ahead && let Some(engine) = self.task_engine.clone() {
+            let _p_ahead = crate::profile::phase("graph_ahead");
+            self.fetch_ahead(&walk_pool, &engine);
+        }
 
         while !frontier.is_empty() {
             // Phase A: process this level's modules (sources already in
@@ -1259,7 +1404,21 @@ impl BuildEngine {
             let scanned: Vec<ScannedDeps> = walk_pool.install(|| {
                 to_scan
                     .par_iter()
-                    .map(|(_, m)| scan_module_deps(m, &self.config, is_production))
+                    .map(|(_, m)| {
+                        let ready = self
+                            .fetched
+                            .get_mut(&m.path)
+                            .and_then(|mut f| f.deps.take());
+                        ready.unwrap_or_else(|| {
+                            scan_module_deps(
+                                &m.source,
+                                &m.path,
+                                m.kind,
+                                &self.config,
+                                is_production,
+                            )
+                        })
+                    })
                     .collect()
             });
             if !to_scan.is_empty() {
@@ -1296,7 +1455,7 @@ impl BuildEngine {
             // its results are cached by (importer, specifier), so probe every
             // distinct new pair in parallel first. Failures are not cached
             // and are reported by the serial pass exactly as before.
-            {
+            if !ahead {
                 let mut seen: HashSet<(&str, &Path)> = HashSet::new();
                 let to_warm: Vec<(&str, &Path)> = dep_specs
                     .iter()
@@ -1372,6 +1531,10 @@ impl BuildEngine {
                 let mut loaded: HashMap<PathBuf, Vec<u8>> = HashMap::new();
                 let mut to_read: Vec<PathBuf> = Vec::new();
                 for path in &new_paths {
+                    if let Some(f) = &mut self.fetched.get_mut(path) {
+                        loaded.insert(path.clone(), std::mem::take(&mut f.source));
+                        continue;
+                    }
                     match self.plugin_load(path, runner)? {
                         Some(src) => {
                             loaded.insert(path.clone(), src);
@@ -1382,7 +1545,14 @@ impl BuildEngine {
                 let files: Vec<_> = to_read.iter().map(|p| crate::module::file_of(p)).collect();
                 let path_strs: Vec<&str> = files.iter().map(|p| p.to_str().unwrap_or("")).collect();
                 let _p_read = crate::profile::phase("graph_read");
-                let read = pledgepack_native_sys::read_files_batch(&path_strs);
+                // Not `read_files_batch`: on Windows that opens the files one
+                // after another, and opening is what takes the time there.
+                let read: Vec<Result<Vec<u8>>> = walk_pool.install(|| {
+                    path_strs
+                        .par_iter()
+                        .map(|p| pledgepack_native_sys::read_file(p))
+                        .collect()
+                });
                 drop(_p_read);
                 for (path, src) in to_read.iter().zip(read) {
                     let source =
@@ -1400,17 +1570,23 @@ impl BuildEngine {
                 // With plugins loaded, `transform` hooks may rewrite the
                 // source before it is hashed, so the hash is taken there.
                 let _p_hash = crate::profile::phase("graph_hash");
-                let hashes: Vec<Option<u64>> = if runner.is_none() {
-                    let config = &self.config;
-                    walk_pool.install(|| {
-                        batch
-                            .par_iter()
-                            .map(|(path, source)| Some(module_content_hash(source, path, config)))
-                            .collect()
-                    })
-                } else {
-                    vec![None; batch.len()]
-                };
+                let hashes: Vec<Option<u64>> =
+                    if runner.is_none() {
+                        let config = &self.config;
+                        walk_pool.install(|| {
+                            batch
+                                .par_iter()
+                                .map(|(path, source)| {
+                                    let ready = self.fetched.get(path).map(|f| f.content_hash);
+                                    Some(ready.unwrap_or_else(|| {
+                                        module_content_hash(source, path, config)
+                                    }))
+                                })
+                                .collect()
+                        })
+                    } else {
+                        vec![None; batch.len()]
+                    };
                 drop(_p_hash);
                 let _p_add = crate::profile::phase("graph_add");
                 for ((path, source), hash) in batch.into_iter().zip(hashes) {
@@ -1950,6 +2126,129 @@ impl BuildEngine {
         ))
     }
 
+    /// Reads, scans and transforms every module the entries reach, each as
+    /// soon as an import of it is seen. Reports nothing: a file it could not
+    /// read or resolve is simply not there for the walk, which then tries
+    /// itself and has the error message.
+    fn fetch_ahead(
+        &self,
+        pool: &rayon::ThreadPool,
+        engine: &crate::task_transform::TaskTransformEngine,
+    ) {
+        let config_hash = crate::task_transform::config_hash(&self.config);
+        let seen: DashMap<PathBuf, ()> = DashMap::new();
+        for module in self.modules.values() {
+            seen.insert(module.path.clone(), ());
+        }
+        let seen = &seen;
+        pool.scope(|scope| {
+            for module in self.modules.values() {
+                scope.spawn(move |scope| {
+                    let (path, source) = (&module.path, module.source.as_slice());
+                    let deps = self.look_ahead(scope, seen, engine, config_hash, path, source);
+                    self.fetched.insert(
+                        path.clone(),
+                        Fetched {
+                            source: Vec::new(),
+                            content_hash: module.content_hash,
+                            file_hash: blake3::hash(source),
+                            deps: Some(deps),
+                        },
+                    );
+                });
+            }
+        });
+    }
+
+    fn fetch<'s>(
+        &'s self,
+        scope: &rayon::Scope<'s>,
+        seen: &'s DashMap<PathBuf, ()>,
+        engine: &'s crate::task_transform::TaskTransformEngine,
+        config_hash: u64,
+        path: PathBuf,
+    ) {
+        let file = crate::module::file_of(&path);
+        let Some(Ok(source)) = file.to_str().map(pledgepack_native_sys::read_file) else {
+            return;
+        };
+        let file_hash = blake3::hash(&source);
+        let source = self.precompiled_css(&path).unwrap_or(source);
+        let content_hash = module_content_hash(&source, &path, &self.config);
+        let deps = self.look_ahead(scope, seen, engine, config_hash, &path, &source);
+        self.fetched.insert(
+            path,
+            Fetched {
+                source,
+                content_hash,
+                file_hash,
+                deps: Some(deps),
+            },
+        );
+    }
+
+    /// Runs `work` where its parallel parts get the build's threads, whose
+    /// stacks are deep enough to parse anything.
+    fn on_every_core<R: Send>(&self, work: impl FnOnce() -> R + Send) -> R {
+        on_deep_threads(self.config.build.parallel, work)
+    }
+
+    /// Starts on the modules `source` imports, then transforms it.
+    fn look_ahead<'s>(
+        &'s self,
+        scope: &rayon::Scope<'s>,
+        seen: &'s DashMap<PathBuf, ()>,
+        engine: &'s crate::task_transform::TaskTransformEngine,
+        config_hash: u64,
+        path: &PathBuf,
+        source: &[u8],
+    ) -> ScannedDeps {
+        let is_production = self.config.mode == crate::config::BuildMode::Production;
+        let kind = ModuleKind::from_path(path);
+        let deps = scan_module_deps(source, path, kind, &self.config, is_production);
+        for spec in deps.specifiers.iter().chain(&deps.jsx_runtime) {
+            let Some(target) = self.import_ahead(spec, path) else {
+                continue;
+            };
+            if seen.len() <= MAX_MODULES && seen.insert(target.clone(), ()).is_none() {
+                scope.spawn(move |scope| self.fetch(scope, seen, engine, config_hash, target));
+            }
+        }
+        let done = transform_via_task(
+            engine,
+            &self.config,
+            config_hash,
+            is_production,
+            source,
+            path,
+            kind,
+        );
+        self.transformed.insert(path.clone(), done);
+        deps
+    }
+
+    /// The file an import most likely ends at: as
+    /// [`resolve_hooked`](Self::resolve_hooked), without what depends on the
+    /// order of the modules.
+    fn import_ahead(&self, specifier: &str, importer: &PathBuf) -> Option<PathBuf> {
+        if crate::polyfills::is_node_builtin(specifier) {
+            return self
+                .resolver
+                .resolve_browser_builtin(specifier, importer)
+                .ok()?;
+        }
+        let file = self.resolve_file(specifier, Some(importer), false).ok()?;
+        if let Some(spec) = &self.externals
+            && let Some(name) = crate::client_v3::bare_package_name(specifier)
+        {
+            let dir = crate::client_v3::package_dir_of(&file);
+            if spec.is_external(&name, dir.as_deref()) {
+                return None;
+            }
+        }
+        Some(file)
+    }
+
     /// Resolve a module path and add it to the graph.
     /// `importer` is the path of the importing module (for relative resolution).
     fn resolve_and_add(
@@ -2238,11 +2537,24 @@ impl BuildEngine {
     /// module and a root-relative last resort for specifiers that are not
     /// module specifiers at all.
     fn resolve(&self, specifier: &str, importer: Option<&PathBuf>) -> Result<PathBuf> {
+        self.resolve_file(specifier, importer, true)
+    }
+
+    /// `one_copy` turns further copies of a package's file into the first
+    /// one, which depends on the order of the calls.
+    fn resolve_file(
+        &self,
+        specifier: &str,
+        importer: Option<&PathBuf>,
+        one_copy: bool,
+    ) -> Result<PathBuf> {
         // `./logo.svg?raw`: the module is about the file.
         if let Some((file, query)) = specifier.rsplit_once('?')
             && matches!(query, "raw" | "url" | "inline" | "no-inline" | "sprite")
         {
-            let mut path = self.resolve(file, importer)?.into_os_string();
+            let mut path = self
+                .resolve_file(file, importer, one_copy)?
+                .into_os_string();
             path.push("?");
             path.push(query);
             return Ok(PathBuf::from(path));
@@ -2273,7 +2585,8 @@ impl BuildEngine {
             .map(|p| p.as_path())
             .unwrap_or(self.config.root.as_path());
         match self.resolver.resolve(specifier, importer_path) {
-            Ok(path) => Ok(self.dedupe_package_file(path)),
+            Ok(path) if one_copy => Ok(self.dedupe_package_file(path)),
+            Ok(path) => Ok(path),
             Err(err) => {
                 // Last resort: a root-relative specifier that is not a module
                 // specifier (e.g. `import "src/util"` without an alias).
@@ -2328,7 +2641,8 @@ impl BuildEngine {
             .strip_prefix(&pkg_dir)
             .map(crate::normalize_path)
             .unwrap_or_default();
-        let hash = std::fs::read(&path).map(|b| blake3::hash(&b)).ok();
+        let ready = self.fetched.get(&path).map(|f| f.file_hash);
+        let hash = ready.or_else(|| std::fs::read(&path).map(|b| blake3::hash(&b)).ok());
         let canonical = match hash {
             Some(h) => {
                 let copies = d.copies.entry((name, version, rel)).or_default();
@@ -2516,91 +2830,27 @@ impl BuildEngine {
             anyhow::anyhow!("transform_modules_via_tasks requires the task engine to be enabled")
         })?;
 
-        let parallelism = crate::advanced::determine_parallelism(config.build.parallel);
-        let pool = build_transform_pool(parallelism)?;
-
-        type TaskResult = Result<(
-            ModuleId,
-            CachedOutput,
-            Option<crate::i18n::TranslationCatalog>,
-            bool,
-        )>;
-        let results: Vec<TaskResult> = pool.install(|| {
+        let config_hash = crate::task_transform::config_hash(&config);
+        let pool = build_transform_pool(crate::advanced::determine_parallelism(
+            config.build.parallel,
+        ))?;
+        let results: Vec<(ModuleId, Transformed)> = pool.install(|| {
             modules
                 .par_iter()
                 .map(|(id, module)| {
-                    let source_str = String::from_utf8_lossy(&module.source).to_string();
-                    let file_path = module.path.to_str().unwrap_or("").to_string();
-
-                    let source_arc = Arc::new(source_str.clone());
-                    let path_arc = Arc::new(file_path.clone());
-                    let parse_id = crate::task_transform::TaskTransformEngine::parse_task_id(
-                        &source_str,
-                        module.kind,
-                        &file_path,
-                    );
-                    engine.register_parse_task(source_arc.clone(), module.kind, path_arc.clone());
-                    let task = engine.register_transform_task(
-                        source_arc,
-                        module.kind,
-                        path_arc,
-                        is_production,
-                        config.clone(),
-                        parse_id,
-                    );
-                    // Memory-or-disk check BEFORE the read so build metrics
-                    // distinguish real computes from task-cache hits.
-                    let was_cached = engine.engine().is_cached(&task.id());
-                    let task_output = engine.read_transform_blocking(task)?;
-
-                    // i18n-aware bundling: transform locale imports (#106)
-                    let code = if config.i18n.enabled {
-                        crate::i18n::transform_i18n_imports(&task_output.code, &config.i18n)
-                    } else {
-                        task_output.code.clone()
-                    };
-
-                    // i18n key extraction (#13)
-                    let i18n_keys = if config.i18n.enabled && config.i18n.extract {
-                        let extraction = crate::i18n::extract_i18n_keys(&source_str, &file_path);
-                        if !extraction.keys.is_empty() {
-                            let mut catalog = crate::i18n::TranslationCatalog::default();
-                            for key in extraction.keys {
-                                let key_str = key.key.clone();
-                                catalog.keys.entry(key_str).or_default().push(key);
-                            }
-                            Some(catalog)
-                        } else {
-                            None
-                        }
-                    } else {
-                        None
-                    };
-
-                    // Build-time string encryption (#109)
-                    let code = if config.encrypt.enabled {
-                        crate::encrypt::encrypt_strings(&code, &config.encrypt)
-                            .map(|(c, _)| c)
-                            .unwrap_or(code)
-                    } else {
-                        code
-                    };
-
-                    Ok((
-                        *id,
-                        CachedOutput {
-                            code,
-                            source_map: task_output.source_map.clone(),
-                            deps: task_output.deps.clone(),
-                            is_css: task_output.is_css,
-                            css_modules: task_output.css_modules.clone(),
-                            extracted_css: task_output.extracted_css.clone(),
-                            is_worker: task_output.is_worker,
-                            dynamic_imports: task_output.dynamic_imports.clone(),
-                        },
-                        i18n_keys,
-                        was_cached,
-                    ))
+                    let ready = self.transformed.remove(&module.path);
+                    let done = ready.map(|(_, r)| r).unwrap_or_else(|| {
+                        transform_via_task(
+                            &engine,
+                            &config,
+                            config_hash,
+                            is_production,
+                            &module.source,
+                            &module.path,
+                            module.kind,
+                        )
+                    });
+                    (*id, done)
                 })
                 .collect()
         });
@@ -2608,8 +2858,8 @@ impl BuildEngine {
         let mut outputs = Vec::with_capacity(results.len());
         let mut cache_hits = 0usize;
         let mut errors = Vec::new();
-        for result in results {
-            let (id, output, i18n_keys, was_cached) = match result {
+        for (id, result) in results {
+            let (output, i18n_keys, was_cached) = match result {
                 Ok(r) => r,
                 Err(e) => {
                     errors.push(e);
@@ -3273,6 +3523,31 @@ impl BuildEngine {
             .collect();
         let mut inert: HashSet<ModuleId> = HashSet::new();
         let mut cands: HashMap<ModuleId, Cand> = HashMap::new();
+        // Each module is parsed once more for its facts; that depends on
+        // nothing else, so it uses every core.
+        let p_facts = crate::profile::phase("hoist_facts");
+        let mut all_facts: HashMap<ModuleId, crate::hoist::Facts> = self.on_every_core(|| {
+            use rayon::prelude::*;
+            chunk
+                .modules
+                .par_iter()
+                .filter_map(|id| {
+                    let module = self.modules.get(id)?;
+                    let cached = self.cached_for(module)?;
+                    if cached.is_css || names_its_file(module, &cached.code, assets_to) {
+                        return None;
+                    }
+                    let code = if cached.source_map.is_some() {
+                        strip_source_mapping_url(&cached.code)
+                    } else {
+                        cached.code.as_str()
+                    };
+                    Some((*id, crate::hoist::analyze(code)))
+                })
+                .collect()
+        });
+        drop(p_facts);
+        let p_plan = crate::profile::phase("hoist_plan");
         for &id in &chunk.modules {
             let Some(module) = self.modules.get(&id) else {
                 continue;
@@ -3284,12 +3559,9 @@ impl BuildEngine {
                 inert.insert(id);
                 continue;
             }
-            let code = if cached.source_map.is_some() {
-                strip_source_mapping_url(&cached.code)
-            } else {
-                cached.code.as_str()
+            let Some(facts) = all_facts.remove(&id) else {
+                continue;
             };
-            let facts = crate::hoist::analyze(code);
             let mut target =
                 |spec: &str| match self.resolve_memo(res_memo, spec, &module.path, runner) {
                     Ok(Resolution::File(p)) => self.path_to_id.get(&p).copied(),
@@ -3539,6 +3811,8 @@ impl BuildEngine {
             }
         };
 
+        drop(p_plan);
+        let _p_combine = crate::profile::phase("hoist_combine");
         // Minified builds give folded bindings short names; `keepNames`
         // keeps `fn.name` readable, so it keeps the `name$N` form.
         let opt = self.config.optimize.as_ref();
@@ -3553,10 +3827,12 @@ impl BuildEngine {
         }
         // Tree-shaken stubs of this chunk, by key: side-effect free with no
         // export anyone reads, so unread imports of them can go.
-        let pure: HashSet<String> = empty_stubs
-            .iter()
-            .filter_map(|id| module_keys.get(id).cloned())
-            .collect();
+        let pure: Arc<HashSet<String>> = Arc::new(
+            empty_stubs
+                .iter()
+                .filter_map(|id| module_keys.get(id).cloned())
+                .collect(),
+        );
         for (r, mut folded) in trees {
             folded.sort_unstable();
             let mut members: Vec<ModuleId> = vec![r];
@@ -3570,6 +3846,11 @@ impl BuildEngine {
             if codes.iter().any(Option::is_none) {
                 continue;
             }
+            // A module is a member of one tree, so its names can move there.
+            let mut names: HashMap<ModuleId, HashSet<String>> = members
+                .iter()
+                .filter_map(|id| Some((*id, std::mem::take(&mut cands.get_mut(id)?.facts.names))))
+                .collect();
             let hm: Vec<crate::hoist::Member> = members
                 .iter()
                 .zip(&codes)
@@ -3593,6 +3874,7 @@ impl BuildEngine {
                         inline,
                         keep: chunk.export_demand.as_ref().and_then(|d| d.keep_set(*id)),
                         pure: pure.clone(),
+                        names: names.remove(id).unwrap_or_default(),
                     }
                 })
                 .collect();
@@ -3962,6 +4244,7 @@ impl BuildEngine {
                     meta_env: Some(&meta_env),
                 };
                 if !folded {
+                    let p_lower = crate::profile::phase("chunk_lower");
                     let lowered = crate::bundle::lower_module_with(
                         code,
                         &mut resolve,
@@ -3974,6 +4257,8 @@ impl BuildEngine {
                         &lowered.body,
                         lowered.has_top_level_await,
                     );
+                    drop(p_lower);
+                    let _p_maps = crate::profile::phase("chunk_maps");
 
                     // The section offset is the line of the module's first
                     // *body* line — the `__pp.def(` wrapper occupies `line`.
@@ -4291,6 +4576,7 @@ impl BuildEngine {
         }
         drop(_p_render);
         let _p_write = crate::profile::phase("emit_write");
+        let p_trim = crate::profile::phase("write_trim");
         // Every chunk carries the runtime and whichever loads first installs
         // it, so it keeps the helpers any chunk of the build calls. Same line
         // count as the full runtime: source maps do not move.
@@ -4316,6 +4602,7 @@ impl BuildEngine {
             }
         }
 
+        drop(p_trim);
         // Emit each chunk as a single file of `__pp.def`-wrapped modules.
         let mut async_files: HashMap<usize, String> = HashMap::new();
         for (chunk_index, (chunk, rendered)) in chunks.iter().zip(rendered_all).enumerate() {
@@ -4370,7 +4657,10 @@ impl BuildEngine {
             let chunk_map = if code_rendered {
                 plugin_map.map(|m| relative_map_sources(&m, map_dir))
             } else {
-                merge_chunk_source_maps(&chunk_filename, &map_sections, Some(map_dir))
+                let _p = crate::profile::phase("write_maps");
+                self.on_every_core(|| {
+                    merge_chunk_source_maps(&chunk_filename, &map_sections, Some(map_dir))
+                })
             };
             let write_map = chunk_map.is_some();
 
@@ -4840,6 +5130,7 @@ impl BuildEngine {
             .map(|s| s.secret_scan)
             .unwrap_or(true)
         {
+            let _p = crate::profile::phase("secret_scan");
             self.scan_emitted_for_secrets(out_dir)?;
         }
 
@@ -5461,17 +5752,25 @@ impl BuildEngine {
             let Ok(bytes) = std::fs::read(f) else {
                 return Vec::new();
             };
+            let hash = blake3::hash(&bytes);
+            if self.clean_output.get(f).is_some_and(|clean| *clean == hash) {
+                return Vec::new();
+            }
             let content = String::from_utf8_lossy(&bytes);
             let name = f
                 .strip_prefix(out_dir)
                 .map(crate::normalize_path)
                 .unwrap_or_else(|_| f.to_string_lossy().to_string());
-            crate::security::scan_code_for_secrets_full(
+            let found = crate::security::scan_code_for_secrets_full(
                 &content,
                 &name,
                 &leaked_env,
                 &extra_patterns,
-            )
+            );
+            if found.is_empty() {
+                self.clean_output.insert(f.clone(), hash);
+            }
+            found
         };
         let parallelism = crate::advanced::determine_parallelism(self.config.build.parallel);
         let per_file: Vec<Vec<crate::security::SecretFinding>> =
@@ -6128,15 +6427,19 @@ fn merge_chunk_source_maps(
             Some(map.to_string())
         }
         _ => {
-            let sections: Vec<serde_json::Value> = parsed
-                .into_iter()
-                .map(|(line, map)| {
-                    serde_json::json!({ "offset": { "line": line, "column": 0 }, "map": map })
-                })
-                .collect();
-            Some(
-                serde_json::json!({ "version": 3, "file": file, "sections": sections }).to_string(),
-            )
+            // Each section is written on its own, so that uses every core.
+            let write = |(line, map): (usize, serde_json::Value)| {
+                serde_json::json!({ "offset": { "line": line, "column": 0 }, "map": map })
+                    .to_string()
+            };
+            let sections: Vec<String> = parsed.into_par_iter().map(write).collect();
+            let empty = "\"sections\":[]";
+            let whole = serde_json::json!({ "version": 3, "file": file, "sections": [] });
+            Some(whole.to_string().replacen(
+                empty,
+                &format!("\"sections\":[{}]", sections.join(",")),
+                1,
+            ))
         }
     }
 }

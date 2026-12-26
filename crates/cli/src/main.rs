@@ -1671,6 +1671,7 @@ async fn run(cli: Cli) -> Result<()> {
             let emit_ms = emit_start.elapsed().as_millis();
             pb.inc(1);
 
+            let _finish = pledgepack_core::profile::phase("finish");
             // Generate env type declarations if enabled
             if config.env_dts {
                 let env = EnvVars::load(&config.root, BuildMode::Production, &config.env_prefix);
@@ -2085,6 +2086,7 @@ async fn run(cli: Cli) -> Result<()> {
                 .map(|s| s.secret_scan)
                 .unwrap_or(true)
             {
+                let _p = pledgepack_core::profile::phase("finish_secret_scan");
                 engine.scan_emitted_for_secrets(&config.root.join(&config.out_dir))?;
             }
 
@@ -2133,7 +2135,10 @@ async fn run(cli: Cli) -> Result<()> {
                     result.modules_built, result.modules_cached, total_ms
                 );
             }
-            let output = output_files(&config.root.join(&config.out_dir));
+            let output = {
+                let _p = pledgepack_core::profile::phase("finish_sizes");
+                output_files(&config.root.join(&config.out_dir))
+            };
             print_output_files(&config, &output);
             json_out::set_data(serde_json::json!({
                 "output": output.iter().map(|(file, bytes, gzip)| serde_json::json!({

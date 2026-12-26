@@ -86,6 +86,56 @@ pub struct Resolver {
     /// times. Lives as long as [`Self::cache`], which already keeps the
     /// canonical results.
     canonical: Arc<DashMap<PathBuf, PathBuf>>,
+    /// Goal 316: the folders looked at while [`Self::remember_folders`] is on.
+    folders: Folders,
+}
+
+/// What the folders of a build hold. A folder is read once, instead of the
+/// file system being asked about every file name an import could mean and
+/// once more for the real path of the one that exists.
+#[derive(Default)]
+struct Folders {
+    on: std::sync::atomic::AtomicBool,
+    seen: DashMap<PathBuf, Option<Arc<Folder>>>,
+}
+
+struct Folder {
+    /// The folder without symbolic links.
+    real: PathBuf,
+    /// Name in lower case → the name on disk; `None` for what a listing
+    /// cannot answer (a symbolic link, two names that differ in case).
+    files: HashMap<String, Option<String>>,
+}
+
+/// What a folder listing says about a path.
+enum Listed {
+    File(PathBuf),
+    Absent,
+    /// Ask the file system.
+    Unknown,
+}
+
+impl Folder {
+    fn read(dir: &Path) -> Option<Self> {
+        let mut files = HashMap::new();
+        for entry in std::fs::read_dir(dir).ok()? {
+            let entry = entry.ok()?;
+            let kind = entry.file_type().ok()?;
+            if kind.is_dir() {
+                continue;
+            }
+            let name = entry.file_name().into_string().ok()?;
+            let value = kind.is_file().then(|| name.clone());
+            files
+                .entry(name.to_ascii_lowercase())
+                .and_modify(|v| *v = None)
+                .or_insert(value);
+        }
+        Some(Self {
+            real: dir.canonicalize().ok()?,
+            files,
+        })
+    }
 }
 
 /// The package a file belongs to and that package's `browser` object map.
@@ -420,6 +470,7 @@ impl Resolver {
             cache: Arc::new(DashMap::new()),
             browser_scopes: Arc::new(DashMap::new()),
             canonical: Arc::new(DashMap::new()),
+            folders: Folders::default(),
         }
     }
 
@@ -443,6 +494,7 @@ impl Resolver {
             cache: Arc::new(DashMap::new()),
             browser_scopes: Arc::new(DashMap::new()),
             canonical: Arc::new(DashMap::new()),
+            folders: Folders::default(),
         }
     }
 
@@ -469,6 +521,7 @@ impl Resolver {
             cache: Arc::new(DashMap::new()),
             browser_scopes: Arc::new(DashMap::new()),
             canonical: Arc::new(DashMap::new()),
+            folders: Folders::default(),
         }
     }
 
@@ -494,6 +547,7 @@ impl Resolver {
             cache: Arc::new(DashMap::new()),
             browser_scopes: Arc::new(DashMap::new()),
             canonical: Arc::new(DashMap::new()),
+            folders: Folders::default(),
         }
     }
 
@@ -779,6 +833,71 @@ impl Resolver {
         .into())
     }
 
+    /// From here to [`Self::forget_folders`] each folder is read once: files
+    /// made in the meantime may not be found. A build turns it on for its
+    /// walk of the module graph; a dev server, whose files change, does not.
+    pub fn remember_folders(&self) {
+        self.folders
+            .on
+            .store(true, std::sync::atomic::Ordering::Release);
+    }
+
+    /// Back to asking the file system each time.
+    pub fn forget_folders(&self) {
+        self.folders
+            .on
+            .store(false, std::sync::atomic::Ordering::Release);
+        self.folders.seen.clear();
+    }
+
+    /// How many folders are remembered.
+    pub fn folders_remembered(&self) -> usize {
+        self.folders.seen.len()
+    }
+
+    /// `path` as its folder's listing has it.
+    fn listed(&self, path: &Path) -> Listed {
+        if !self.folders.on.load(std::sync::atomic::Ordering::Acquire) {
+            return Listed::Unknown;
+        }
+        let (Some(dir), Some(name)) = (path.parent(), path.file_name().and_then(|n| n.to_str()))
+        else {
+            return Listed::Unknown;
+        };
+        // Names Windows reads in another way than they are written: a short
+        // name (`FOLDER~1`), a stream (`a:b`), a dot or space at the end. How
+        // letters outside ASCII change case is the file system's to say.
+        if !name.is_ascii() || name.contains(['~', ':']) || name.ends_with(['.', ' ']) {
+            return Listed::Unknown;
+        }
+        // Not `entry()`: that would hold the lock while the disk is read.
+        let known = self.folders.seen.get(dir).map(|f| f.clone());
+        let folder = known.unwrap_or_else(|| {
+            let folder = Folder::read(dir).map(Arc::new);
+            self.folders.seen.insert(dir.to_path_buf(), folder.clone());
+            folder
+        });
+        let Some(folder) = folder else {
+            return Listed::Unknown;
+        };
+        match folder.files.get(&name.to_ascii_lowercase()) {
+            None => Listed::Absent,
+            Some(Some(actual)) if actual == name => Listed::File(folder.real.join(name)),
+            // Another spelling: whether it is the same file, and the
+            // warning about it, are the slow path's.
+            Some(_) => Listed::Unknown,
+        }
+    }
+
+    /// The real path of `path` when it is a file.
+    fn file_at(&self, path: PathBuf) -> Option<PathBuf> {
+        match self.listed(&path) {
+            Listed::File(real) => Some(real),
+            Listed::Absent => None,
+            Listed::Unknown => path.is_file().then(|| self.canonicalize_or_warn(path)),
+        }
+    }
+
     /// [`canonicalize_or_warn_uncached`], memoized per path.
     fn canonicalize_or_warn(&self, path: PathBuf) -> PathBuf {
         if let Some(hit) = self.canonical.get(&path) {
@@ -819,8 +938,8 @@ impl Resolver {
     /// directories naming each other end.
     fn try_path(&self, path: &Path, follow: bool) -> Result<Option<PathBuf>> {
         // Try exact path
-        if path.is_file() {
-            return Ok(Some(self.canonicalize_or_warn(path.to_path_buf())));
+        if let Some(file) = self.file_at(path.to_path_buf()) {
+            return Ok(Some(file));
         }
 
         // Try appending each extension: `./foo.config` -> `foo.config.ts`.
@@ -833,9 +952,8 @@ impl Resolver {
             } else {
                 format!(".{ext}")
             });
-            let with_ext = PathBuf::from(s);
-            if with_ext.is_file() {
-                return Ok(Some(self.canonicalize_or_warn(with_ext)));
+            if let Some(file) = self.file_at(PathBuf::from(s)) {
+                return Ok(Some(file));
             }
         }
 
@@ -847,8 +965,8 @@ impl Resolver {
         {
             for ext in &self.extensions {
                 let with_ext = path.with_extension(ext.trim_start_matches('.'));
-                if with_ext.is_file() {
-                    return Ok(Some(self.canonicalize_or_warn(with_ext)));
+                if let Some(file) = self.file_at(with_ext) {
+                    return Ok(Some(file));
                 }
             }
         }
@@ -859,9 +977,8 @@ impl Resolver {
                 return Ok(Some(entry));
             }
             for ext in &self.extensions {
-                let index = path.join(format!("index{}", ext));
-                if index.is_file() {
-                    return Ok(Some(self.canonicalize_or_warn(index)));
+                if let Some(file) = self.file_at(path.join(format!("index{}", ext))) {
+                    return Ok(Some(file));
                 }
             }
         }
@@ -1920,6 +2037,81 @@ fn strip_comments_only(content: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn remembered_folders_give_the_same_answers_and_are_read_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        for file in [
+            "src/main.ts",
+            "src/a.ts",
+            "src/b.config.ts",
+            "src/Card.tsx",
+            "src/été.ts",
+            "src/lib/index.ts",
+            "src/pkg/package.json",
+            "src/pkg/entry.js",
+            "node_modules/dep/package.json",
+            "node_modules/dep/main.js",
+            "node_modules/dep/sub.js",
+        ] {
+            let path = root.join(file);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            let text = match file {
+                "src/pkg/package.json" => r#"{"main":"./entry.js"}"#,
+                "node_modules/dep/package.json" => r#"{"name":"dep","main":"main.js"}"#,
+                _ => "",
+            };
+            std::fs::write(path, text).unwrap();
+        }
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(root.join("src/a.ts"), root.join("src/link.ts")).unwrap();
+            std::os::unix::fs::symlink(root.join("src/lib"), root.join("src/linked")).unwrap();
+        }
+        let extensions = [".tsx", ".ts", ".js"].map(String::from).to_vec();
+        let make = || Resolver::new(root.clone(), extensions.clone(), vec![]);
+        let (slow, quick) = (make(), make());
+        quick.remember_folders();
+        let main = root.join("src/main.ts");
+        for spec in [
+            "./a",
+            "./a.ts",
+            "./a.js",
+            "../src/a",
+            "./b.config",
+            "./Card",
+            "./card",
+            "./été",
+            "./lib",
+            "./pkg",
+            "dep",
+            "dep/sub",
+            "dep/sub.js",
+            "./link",
+            "./linked",
+            "./missing",
+            "./a.ts/x",
+            "missing",
+        ] {
+            assert_eq!(
+                quick.resolve(spec, &main).ok(),
+                slow.resolve(spec, &main).ok(),
+                "{spec}"
+            );
+        }
+        let folders = quick.folders_remembered();
+        assert!((1..=12).contains(&folders), "{folders} folders");
+        quick.resolve("./a", &root.join("src/Card.tsx")).unwrap();
+        assert_eq!(quick.folders_remembered(), folders);
+        assert_eq!(slow.folders_remembered(), 0);
+
+        // A file made later is found as soon as folders are forgotten.
+        std::fs::write(root.join("src/later.ts"), "").unwrap();
+        assert!(quick.resolve("./later", &main).is_err());
+        quick.forget_folders();
+        assert!(quick.resolve("./later", &main).is_ok());
+    }
 
     #[test]
     fn tsconfig_paths_and_base_url_resolve_like_the_type_checker() {

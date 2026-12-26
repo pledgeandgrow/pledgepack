@@ -8,8 +8,11 @@
 // avoiding on-the-fly compression overhead.
 
 use anyhow::Result;
+use dashmap::DashMap;
+use rayon::prelude::*;
 use std::io::Write;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, OnceLock};
 use tracing::info;
 
 /// Compress all files in a directory using gzip (.gz) and/or Brotli (.br)
@@ -21,38 +24,33 @@ pub fn compress_directory(dir: &Path, gzip: bool, brotli: bool) -> Result<Compre
     // Collect all files that should be compressed
     collect_files(dir, &mut files_to_compress)?;
 
-    for file_path in &files_to_compress {
-        let original_size = std::fs::metadata(file_path)?.len() as usize;
-
-        if gzip {
-            let gz_path = format!("{}.gz", file_path.to_string_lossy());
-            match compress_gzip(file_path, &gz_path) {
-                Ok(gz_size) => {
-                    stats.files_compressed += 1;
-                    stats.original_bytes += original_size;
-                    stats.gzipped_bytes += gz_size;
-                }
-                Err(e) => {
-                    tracing::warn!("Failed to gzip {}: {}", crate::display_path(file_path), e);
-                }
-            }
+    // One task per copy (Brotli first, it takes longest), counted in order.
+    let copy = |file: &PathBuf, wanted: bool, ext: &str, make: fn(&Path, &str) -> Result<usize>| {
+        let made = wanted.then(|| make(file, &format!("{}.{ext}", file.to_string_lossy())))?;
+        made.map_err(|e| {
+            tracing::warn!("Failed to make {}.{ext}: {}", crate::display_path(file), e);
+        })
+        .ok()
+    };
+    let sizes: Vec<(u64, Option<usize>, Option<usize>)> = files_to_compress
+        .par_iter()
+        .with_max_len(1)
+        .map(|file| {
+            let bytes = std::fs::metadata(file)?.len();
+            let (br, gz) = rayon::join(
+                || copy(file, brotli, "br", compress_brotli),
+                || copy(file, gzip, "gz", compress_gzip),
+            );
+            Ok((bytes, gz, br))
+        })
+        .collect::<std::io::Result<_>>()?;
+    for (bytes, gz, br) in sizes {
+        if gz.is_some() || (!gzip && br.is_some()) {
+            stats.files_compressed += 1;
+            stats.original_bytes += bytes as usize;
         }
-
-        if brotli {
-            let br_path = format!("{}.br", file_path.to_string_lossy());
-            match compress_brotli(file_path, &br_path) {
-                Ok(br_size) => {
-                    if !gzip {
-                        stats.files_compressed += 1;
-                        stats.original_bytes += original_size;
-                    }
-                    stats.brotli_bytes += br_size;
-                }
-                Err(e) => {
-                    tracing::warn!("Failed to brotli {}: {}", crate::display_path(file_path), e);
-                }
-            }
-        }
+        stats.gzipped_bytes += gz.unwrap_or(0);
+        stats.brotli_bytes += br.unwrap_or(0);
     }
 
     info!(
@@ -185,9 +183,187 @@ pub fn brotli_bytes(data: &[u8]) -> Vec<u8> {
     out
 }
 
+/// Makes the `.gz` and `.br` copies of a build's files, each content once.
+///
+/// Brotli at full strength takes longer than the rest of a small build, and
+/// most of what a page loads (React, the framework) is the same in the next
+/// build. So the copies are kept in the build's cache, signed with the key of
+/// this machine like everything else there: a changed file is made again.
+#[derive(Default)]
+pub struct Compressor {
+    /// `<cache>/compressed` and the key its files are signed with.
+    kept: Option<(PathBuf, [u8; 32])>,
+    made: DashMap<blake3::Hash, Arc<Copies>>,
+}
+
+/// The compressed copies of one content.
+#[derive(Default)]
+pub struct Copies {
+    gzip: OnceLock<Vec<u8>>,
+    brotli: OnceLock<Vec<u8>>,
+}
+
+impl Copies {
+    pub fn gzip(&self) -> &[u8] {
+        self.gzip.get().map_or(&[], Vec::as_slice)
+    }
+    pub fn brotli(&self) -> &[u8] {
+        self.brotli.get().map_or(&[], Vec::as_slice)
+    }
+}
+
+impl Compressor {
+    /// Smaller contents take no time to compress and are not kept.
+    const KEEP_FROM_BYTES: usize = 4096;
+    /// Kept files; the oldest go first.
+    const KEEP_FILES: usize = 512;
+
+    /// Keeps the copies under `cache_dir` between builds.
+    pub fn with_cache(cache_dir: &Path) -> Self {
+        let dir = cache_dir.join("compressed");
+        let kept = std::fs::create_dir_all(&dir)
+            .is_ok()
+            .then(|| (dir, pledgepack_cache::local_integrity_key(cache_dir)));
+        Self {
+            kept,
+            made: DashMap::new(),
+        }
+    }
+
+    /// The copies of every one of `contents`, in order, made on all cores.
+    pub fn copies(&self, contents: &[&[u8]]) -> Vec<Arc<Copies>> {
+        let copies: Vec<(blake3::Hash, Arc<Copies>)> = contents
+            .iter()
+            .map(|data| {
+                let hash = blake3::hash(data);
+                (hash, self.made.entry(hash).or_default().clone())
+            })
+            .collect();
+        // Longest first, one task per copy: a task never waits for another
+        // that waits for it.
+        let mut tasks: Vec<(usize, bool)> = (0..contents.len())
+            .flat_map(|i| [(i, true), (i, false)])
+            .collect();
+        tasks.sort_by_key(|(i, brotli)| std::cmp::Reverse((*brotli, contents[*i].len())));
+        tasks
+            .into_par_iter()
+            .with_max_len(1)
+            .for_each(|(i, brotli)| {
+                let (hash, out) = &copies[i];
+                if brotli {
+                    out.brotli
+                        .get_or_init(|| self.kept_or(hash, "br", contents[i], brotli_bytes));
+                } else {
+                    out.gzip
+                        .get_or_init(|| self.kept_or(hash, "gz", contents[i], gzip_bytes));
+                }
+            });
+        copies.into_iter().map(|(_, c)| c).collect()
+    }
+
+    fn kept_or(
+        &self,
+        hash: &blake3::Hash,
+        kind: &str,
+        data: &[u8],
+        make: fn(&[u8]) -> Vec<u8>,
+    ) -> Vec<u8> {
+        let Some((dir, key)) = self
+            .kept
+            .as_ref()
+            .filter(|_| data.len() >= Self::KEEP_FROM_BYTES)
+        else {
+            return make(data);
+        };
+        let file = dir.join(format!("{}.{kind}", hash.to_hex()));
+        // Signed with the content: a file put under another name is refused.
+        let about = format!("{} {kind} {}\n", env!("CARGO_PKG_VERSION"), hash.to_hex());
+        if let Some(copy) = std::fs::read(&file).ok().and_then(|bytes| {
+            let payload = pledgepack_cache::verify_blob(key, &bytes)?;
+            payload.strip_prefix(about.as_bytes()).map(<[u8]>::to_vec)
+        }) {
+            return copy;
+        }
+        let copy = make(data);
+        let payload = [about.as_bytes(), &copy].concat();
+        let _ =
+            pledgepack_cache::atomic_write(&file, &pledgepack_cache::protect_blob(key, &payload));
+        copy
+    }
+
+    /// Removes the oldest kept files when there are too many.
+    pub fn trim(&self) {
+        let Some((dir, _)) = &self.kept else { return };
+        let mut files: Vec<(std::time::SystemTime, PathBuf)> = std::fs::read_dir(dir)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .filter_map(|e| Some((e.metadata().ok()?.modified().ok()?, e.path())))
+            .collect();
+        if files.len() > Self::KEEP_FILES {
+            files.sort();
+            for (_, old) in &files[..files.len() - Self::KEEP_FILES] {
+                let _ = std::fs::remove_file(old);
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod bytes_tests {
     use super::*;
+
+    #[test]
+    fn kept_copies_are_the_same_and_a_changed_one_is_made_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let big = b"export const x = 1;\n".repeat(500);
+        let other = b"export const y = 2;\n".repeat(500);
+        let make = |data: &[u8]| {
+            let c = Compressor::with_cache(dir.path()).copies(&[data, b"small", data]);
+            assert!(Arc::ptr_eq(&c[0], &c[2]), "one content is made once");
+            assert_eq!(c[1].brotli(), brotli_bytes(b"small"));
+            (c[0].gzip().to_vec(), c[0].brotli().to_vec())
+        };
+        let want = |data: &[u8]| (gzip_bytes(data), brotli_bytes(data));
+        assert_eq!(make(&big), want(&big));
+        assert_eq!(make(&big), want(&big));
+        assert_eq!(make(&other), want(&other));
+
+        let kept = dir.path().join("compressed");
+        let name = |data: &[u8]| kept.join(format!("{}.br", blake3::hash(data).to_hex()));
+        assert_eq!(std::fs::read_dir(&kept).unwrap().count(), 4);
+        // Changed, and a good copy of something else under this name.
+        let good = std::fs::read(name(&big)).unwrap();
+        let mut bad = good.clone();
+        *bad.last_mut().unwrap() ^= 1;
+        std::fs::write(name(&big), bad).unwrap();
+        assert_eq!(make(&big), want(&big));
+        std::fs::write(name(&big), std::fs::read(name(&other)).unwrap()).unwrap();
+        assert_eq!(make(&big), want(&big));
+        assert_eq!(std::fs::read(name(&big)).unwrap(), good, "written again");
+    }
+
+    #[test]
+    fn a_folder_is_compressed_like_its_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let data = b"body { color: red }\n".repeat(100);
+        std::fs::write(dir.path().join("a.css"), &data).unwrap();
+        std::fs::write(dir.path().join("photo.png"), &data).unwrap();
+        let stats = compress_directory(dir.path(), true, true).unwrap();
+        assert_eq!(
+            (stats.files_compressed, stats.original_bytes),
+            (1, data.len())
+        );
+        assert_eq!(
+            std::fs::read(dir.path().join("a.css.gz")).unwrap(),
+            gzip_bytes(&data)
+        );
+        assert_eq!(
+            std::fs::read(dir.path().join("a.css.br")).unwrap(),
+            brotli_bytes(&data)
+        );
+        assert!(!dir.path().join("photo.png.br").exists());
+    }
 
     #[test]
     fn gzip_and_brotli_bytes_round_trip_and_are_deterministic() {

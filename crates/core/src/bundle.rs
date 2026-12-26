@@ -582,7 +582,14 @@ fn vlq_decode(seg: &str) -> Option<Vec<i64>> {
     let mut out = Vec::new();
     let (mut val, mut shift) = (0i64, 0u32);
     for c in seg.bytes() {
-        let d = B64.iter().position(|&b| b == c)? as i64;
+        let d = match c {
+            b'A'..=b'Z' => c - b'A',
+            b'a'..=b'z' => c - b'a' + 26,
+            b'0'..=b'9' => c - b'0' + 52,
+            b'+' => 62,
+            b'/' => 63,
+            _ => return None,
+        } as i64;
         val |= (d & 31) << shift;
         if d & 32 != 0 {
             shift += 5;
@@ -618,13 +625,20 @@ fn vlq_encode(v: i64, out: &mut String) {
 struct Positions<'a> {
     text: &'a str,
     line_starts: Vec<usize>,
+    /// Then a column is a number of bytes. Counting instead takes as long
+    /// as the line, and a minified module is one line.
+    ascii: bool,
 }
 
 impl<'a> Positions<'a> {
     fn new(text: &'a str) -> Self {
         let mut line_starts = vec![0];
         line_starts.extend(text.match_indices('\n').map(|(i, _)| i + 1));
-        Positions { text, line_starts }
+        Positions {
+            text,
+            line_starts,
+            ascii: text.is_ascii(),
+        }
     }
 
     fn to_byte(&self, line: usize, col16: usize) -> Option<usize> {
@@ -633,6 +647,9 @@ impl<'a> Positions<'a> {
             .line_starts
             .get(line + 1)
             .map_or(self.text.len(), |e| e - 1);
+        if self.ascii {
+            return Some((start + col16).min(end));
+        }
         let mut units = 0;
         for (i, c) in self.text[start..end].char_indices() {
             if units >= col16 {
@@ -646,6 +663,9 @@ impl<'a> Positions<'a> {
     fn to_line_col(&self, byte: usize) -> (usize, usize) {
         let line = self.line_starts.partition_point(|&s| s <= byte) - 1;
         let start = self.line_starts[line];
+        if self.ascii {
+            return (line, byte.min(self.text.len()) - start);
+        }
         let col = self.text[start..byte.min(self.text.len())]
             .chars()
             .map(char::len_utf16)

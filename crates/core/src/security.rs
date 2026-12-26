@@ -1662,37 +1662,31 @@ pub fn scan_code_for_secrets_full(
         .collect();
     let line_of = |pos: usize| line_starts.partition_point(|&s| s <= pos);
 
-    let mut findings = Vec::new();
-
-    for re in extra_patterns {
-        for m in re.find_iter(code) {
-            let line = line_of(m.start());
-            let column = column_at(code, m.start());
-            findings.push(SecretFinding {
+    // One pass over the code per pattern: on every core when it is long.
+    let patterns: Vec<(&str, &regex::Regex)> = extra_patterns
+        .iter()
+        .map(|re| ("custom secret pattern", re))
+        .chain(PATTERNS.iter().map(|(kind, re)| (*kind, re)))
+        .collect();
+    let look = |(kind, re): &(&str, &regex::Regex)| -> Vec<SecretFinding> {
+        re.find_iter(code)
+            .map(|m| SecretFinding {
                 file: file.to_string(),
-                line,
-                column,
-                kind: "custom secret pattern".to_string(),
-                redacted: redact(m.as_str()),
-                hard: true,
-            });
-        }
-    }
-
-    for (kind, re) in PATTERNS.iter() {
-        for m in re.find_iter(code) {
-            let line = line_of(m.start());
-            let column = column_at(code, m.start());
-            findings.push(SecretFinding {
-                file: file.to_string(),
-                line,
-                column,
+                line: line_of(m.start()),
+                column: column_at(code, m.start()),
                 kind: kind.to_string(),
                 redacted: redact(m.as_str()),
                 hard: true,
-            });
-        }
-    }
+            })
+            .collect()
+    };
+    let mut findings: Vec<SecretFinding> = if code.len() < 64 * 1024 {
+        patterns.iter().flat_map(look).collect()
+    } else {
+        use rayon::prelude::*;
+        let found: Vec<Vec<SecretFinding>> = patterns.par_iter().map(look).collect();
+        found.into_iter().flatten().collect()
+    };
 
     for (name, value) in leaked_env {
         if value.len() < MIN_ENV_VALUE_LEN {
@@ -2135,15 +2129,25 @@ pub fn write_dist_manifest_with_seed(
     let mut files = std::collections::BTreeMap::new();
     let mut paths = Vec::new();
     collect_files(out_dir, &mut std::collections::HashSet::new(), &mut paths);
-    for path in paths {
-        let rel = path.strip_prefix(out_dir).unwrap_or(&path);
-        // Only the manifest itself is left out of its own hash list.
-        if rel == Path::new(DIST_MANIFEST_NAME) {
-            continue;
-        }
-        let content = std::fs::read(&path)?;
-        let rel_str = rel.to_string_lossy().replace('\\', "/");
-        files.insert(rel_str, hex::encode(sha2::Sha256::digest(&content)));
+    // Only the manifest itself is left out of its own hash list.
+    paths.retain(|p| p.strip_prefix(out_dir).unwrap_or(p) != Path::new(DIST_MANIFEST_NAME));
+    let hashed: Vec<std::io::Result<(String, String)>> = {
+        use rayon::prelude::*;
+        paths
+            .par_iter()
+            .map(|path| {
+                let rel = path.strip_prefix(out_dir).unwrap_or(path);
+                let content = std::fs::read(path)?;
+                Ok((
+                    rel.to_string_lossy().replace('\\', "/"),
+                    hex::encode(sha2::Sha256::digest(&content)),
+                ))
+            })
+            .collect()
+    };
+    for file in hashed {
+        let (name, hash) = file?;
+        files.insert(name, hash);
     }
 
     let mut manifest = DistManifest {

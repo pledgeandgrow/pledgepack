@@ -85,6 +85,8 @@ pub struct Facts {
     /// class values): when its body runs, relative to other modules,
     /// cannot be observed.
     pub inert: bool,
+    /// Every name the module declares (in any scope) or reads as a global.
+    pub names: HashSet<String>,
 }
 
 /// An expression whose evaluation reads no binding and calls nothing.
@@ -329,6 +331,7 @@ pub fn analyze(code: &str) -> Facts {
             _ => "uses CommonJS (`require`/`module`/`exports`)",
         });
     }
+    facts.names = scoping_names(semantic.scoping());
     facts
 }
 
@@ -348,7 +351,9 @@ pub struct Member<'a> {
     /// and no export anyone reads (tree-shaken stubs): an import of one
     /// that binds nothing still read is dropped instead of kept for its
     /// side effects, and a re-export of one that no one reads is dropped.
-    pub pure: HashSet<String>,
+    pub pure: std::sync::Arc<HashSet<String>>,
+    /// [`Facts::names`] of the code.
+    pub names: HashSet<String>,
 }
 
 /// Whether `res` names a record module listed in `pure`.
@@ -376,25 +381,14 @@ pub struct Combined {
     pub segments: Vec<Segment>,
 }
 
-/// Every name a member declares (in any scope) or reads as a global.
-fn names_of(code: &str) -> Result<HashSet<String>, String> {
-    let allocator = Allocator::default();
-    let ret = Parser::new(&allocator, code, SourceType::mjs()).parse();
-    if ret.panicked || ret.diagnostics.has_errors() {
-        return Err("member does not parse".into());
-    }
-    let semantic = oxc::semantic::SemanticBuilder::new()
-        .build(&ret.program)
-        .semantic;
-    let scoping = semantic.scoping();
-    let mut out: HashSet<String> = scoping.symbol_names().map(str::to_string).collect();
-    out.extend(
-        scoping
-            .root_unresolved_references()
-            .keys()
-            .map(|k| k.to_string()),
-    );
-    Ok(out)
+/// Every name a module declares (in any scope) or reads as a global.
+fn scoping_names(scoping: &oxc::semantic::Scoping) -> HashSet<String> {
+    let globals = scoping.root_unresolved_references().keys();
+    scoping
+        .symbol_names()
+        .map(str::to_string)
+        .chain(globals.map(|k| k.to_string()))
+        .collect()
 }
 
 /// Name a fresh binding, unused by every member: `base$N`, or with
@@ -613,10 +607,7 @@ pub fn combine(
     short_names: bool,
     resolve: &mut dyn FnMut(usize, &str) -> SpecResolution,
 ) -> Result<Combined, String> {
-    let mut used = HashSet::new();
-    for m in members {
-        used.extend(names_of(m.code)?);
-    }
+    let used = members.iter().flat_map(|m| &m.names).cloned().collect();
     let root_names = {
         let allocator = Allocator::default();
         let ret = Parser::new(&allocator, members[root].code, SourceType::mjs()).parse();
@@ -1186,60 +1177,64 @@ pub fn segment_maps(
     lowered: &crate::bundle::Lowered,
     maps: &[Option<(String, &str)>],
 ) -> Vec<(usize, String)> {
+    use rayon::prelude::*;
     let body = &lowered.body;
-    // Output offset of a combined-code offset (insertions at it included).
-    let translate = |o: u32| -> usize {
-        let mut d: i64 = 0;
-        for &(s, e, len) in &lowered.shifts {
-            if e > o {
-                break;
-            }
-            d += len as i64 - (e - s) as i64;
-        }
-        (o as i64 + d) as usize
-    };
-    let mut out = Vec::new();
-    for seg in &combined.segments {
-        let Some(Some((map, code))) = maps.get(seg.member) else {
-            continue;
-        };
-        let seg_text = &combined.code[seg.start as usize..seg.end as usize];
-        let renamed = crate::bundle::Lowered {
-            body: seg_text.to_string(),
-            is_esm: true,
-            lowered: true,
-            has_top_level_await: false,
-            shifts: seg.shifts.clone(),
-        };
-        let Some(m1) = crate::bundle::remap_source_map(map, code, &renamed) else {
-            continue;
-        };
-        let (os, oe) = (translate(seg.start), translate(seg.end));
-        if oe < os || oe > body.len() || !body.is_char_boundary(os) || !body.is_char_boundary(oe) {
-            continue;
-        }
-        if os > 0 && body.as_bytes()[os - 1] != b'\n' {
-            continue;
-        }
-        let rel: Vec<(u32, u32, u32)> = lowered
-            .shifts
-            .iter()
-            .filter(|&&(s, e, _)| s >= seg.start && e <= seg.end && !(s == e && s == seg.start))
-            .map(|&(s, e, len)| (s - seg.start, e - seg.start, len))
-            .collect();
-        let lowered_seg = crate::bundle::Lowered {
-            body: body[os..oe].to_string(),
-            is_esm: true,
-            lowered: true,
-            has_top_level_await: false,
-            shifts: rel,
-        };
-        let Some(m2) = crate::bundle::remap_source_map(&m1, seg_text, &lowered_seg) else {
-            continue;
-        };
-        out.push((body[..os].matches('\n').count(), m2));
+    // Edits ascend and do not overlap: sums of the length changes before
+    // each one give the output offset of a combined-code offset
+    // (insertions at it included).
+    let mut moved = Vec::with_capacity(lowered.shifts.len() + 1);
+    moved.push(0i64);
+    for &(s, e, len) in &lowered.shifts {
+        moved.push(moved[moved.len() - 1] + len as i64 - (e - s) as i64);
     }
-    out
+    let translate = |o: u32| -> usize {
+        let n = lowered.shifts.partition_point(|&(_, e, _)| e <= o);
+        (o as i64 + moved[n]) as usize
+    };
+    let mut lines = vec![0usize];
+    lines.extend(body.match_indices('\n').map(|(i, _)| i + 1));
+    combined
+        .segments
+        .par_iter()
+        .filter_map(|seg| {
+            let (map, code) = maps.get(seg.member)?.as_ref()?;
+            let seg_text = &combined.code[seg.start as usize..seg.end as usize];
+            let renamed = crate::bundle::Lowered {
+                body: seg_text.to_string(),
+                is_esm: true,
+                lowered: true,
+                has_top_level_await: false,
+                shifts: seg.shifts.clone(),
+            };
+            let m1 = crate::bundle::remap_source_map(map, code, &renamed)?;
+            let (os, oe) = (translate(seg.start), translate(seg.end));
+            if oe < os
+                || oe > body.len()
+                || !body.is_char_boundary(os)
+                || !body.is_char_boundary(oe)
+            {
+                return None;
+            }
+            // Only a segment at the start of a line has a section.
+            let line = lines.binary_search(&os).ok()?;
+            let from = lowered.shifts.partition_point(|&(s, _, _)| s < seg.start);
+            let rel: Vec<(u32, u32, u32)> = lowered.shifts[from..]
+                .iter()
+                .take_while(|&&(s, _, _)| s <= seg.end)
+                .filter(|&&(s, e, _)| e <= seg.end && !(s == e && s == seg.start))
+                .map(|&(s, e, len)| (s - seg.start, e - seg.start, len))
+                .collect();
+            let lowered_seg = crate::bundle::Lowered {
+                body: body[os..oe].to_string(),
+                is_esm: true,
+                lowered: true,
+                has_top_level_await: false,
+                shifts: rel,
+            };
+            let m2 = crate::bundle::remap_source_map(&m1, seg_text, &lowered_seg)?;
+            Some((line, m2))
+        })
+        .collect()
 }
 
 /// Top-level statements of a folded member that only dead exports need:
@@ -1442,7 +1437,8 @@ mod tests {
                 code,
                 inline: inline.iter().map(|(s, i)| (s.to_string(), *i)).collect(),
                 keep: None,
-                pure: HashSet::new(),
+                pure: Default::default(),
+                names: analyze(code).names,
             })
             .collect();
         combine(&members, root, false, &mut |_, s| {
@@ -1672,7 +1668,8 @@ mod tests {
                 code,
                 inline: inline.iter().map(|(s, i)| (s.to_string(), *i)).collect(),
                 keep: keep.map(|k| k.iter().map(|s| s.to_string()).collect()),
-                pure: ["./pure".to_string()].into_iter().collect(),
+                pure: std::sync::Arc::new(["./pure".to_string()].into_iter().collect()),
+                names: analyze(code).names,
             })
             .collect();
         combine(&members, 0, short, &mut |_, s| {

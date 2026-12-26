@@ -541,12 +541,38 @@ impl TaskTransformEngine {
         config: Arc<PledgeConfig>,
         parse_task_id: TaskId,
     ) -> Task<TransformTaskOutput> {
+        let hash = config_hash(&config);
+        self.register_transform_task_keyed(
+            source,
+            kind,
+            file_path,
+            is_production,
+            config,
+            hash,
+            parse_task_id,
+        )
+    }
+
+    /// [`Self::register_transform_task`] with the [`config_hash`] of `config`.
+    /// A build takes it once: the hash reads the `.env` files, so taking it
+    /// for each module read them thousands of times.
+    #[allow(clippy::too_many_arguments)]
+    pub fn register_transform_task_keyed(
+        &self,
+        source: Arc<String>,
+        kind: ModuleKind,
+        file_path: Arc<String>,
+        is_production: bool,
+        config: Arc<PledgeConfig>,
+        config_hash: u64,
+        parse_task_id: TaskId,
+    ) -> Task<TransformTaskOutput> {
         let task_id = Self::transform_task_id(
             &keyed_source(&source, &file_path, &config),
             kind,
             &file_path,
             is_production,
-            config_hash(&config),
+            config_hash,
         );
 
         let source_clone = source.clone();
@@ -1268,7 +1294,7 @@ fn keyed_source<'a>(
 ///
 /// This ensures that changing config options (e.g., production mode,
 /// framework) invalidates transform tasks.
-fn config_hash(config: &PledgeConfig) -> u64 {
+pub(crate) fn config_hash(config: &PledgeConfig) -> u64 {
     use std::hash::{Hash, Hasher};
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
     // Hash framework as a string (Framework doesn't impl Hash directly)

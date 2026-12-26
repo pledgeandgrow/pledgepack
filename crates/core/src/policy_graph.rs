@@ -904,18 +904,35 @@ pub fn analyze_with_aliases(
         .collect();
     let public_prefix = policy.secrets.public_env_prefix.as_str();
 
+    let facts_of = |path: &PathBuf| {
+        let source = std::fs::read_to_string(path).ok()?;
+        if source.len() > 8 * 1024 * 1024 {
+            return None; // generated blobs: not analysed
+        }
+        Some(match input.cache {
+            Some(c) => c.facts(&source, path),
+            None => std::sync::Arc::new(scan_source(&source, path)),
+        })
+    };
+    // Every file waiting is read and scanned at once, on all cores; the
+    // graph itself grows in the same order as one file at a time.
+    let mut ready = VecDeque::new();
     while let Some(i) = queue.pop_front() {
+        if ready.is_empty() {
+            use rayon::prelude::*;
+            let waiting: Vec<&PathBuf> = std::iter::once(&i)
+                .chain(&queue)
+                .map(|&i| &paths[i])
+                .collect();
+            // The build's own threads: their stacks are deep enough for any source.
+            ready.extend(crate::engine::on_deep_threads(None, || {
+                waiting.into_par_iter().map(facts_of).collect::<Vec<_>>()
+            }));
+        }
         let path = paths[i].clone();
         let owner = nodes[i].owner.clone();
-        let Ok(source) = std::fs::read_to_string(&path) else {
+        let Some(facts) = ready.pop_front().flatten() else {
             continue;
-        };
-        if source.len() > 8 * 1024 * 1024 {
-            continue; // generated blobs: not analysed
-        }
-        let facts = match input.cache {
-            Some(c) => c.facts(&source, &path),
-            None => std::sync::Arc::new(scan_source(&source, &path)),
         };
         if facts.uses_net_global {
             nodes[i].direct.insert("net", "fetch/WebSocket".into());
