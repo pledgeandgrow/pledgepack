@@ -1917,6 +1917,39 @@ pub fn compiler_options(root: &Path) -> serde_json::Map<String, serde_json::Valu
         .unwrap_or_default()
 }
 
+/// The project's `tsconfig.json` and `jsconfig.json`, with every file their
+/// `extends` name.
+pub fn tsconfig_files(root: &Path) -> Vec<PathBuf> {
+    let mut found: Vec<PathBuf> = ["tsconfig.json", "jsconfig.json"]
+        .iter()
+        .map(|name| root.join(name))
+        .filter(|file| file.is_file())
+        .collect();
+    let mut next = 0;
+    while let Some(file) = found.get(next).cloned() {
+        next += 1;
+        let extends = std::fs::read_to_string(&file)
+            .ok()
+            .map(|text| strip_json_comments(text.trim_start_matches('\u{feff}')))
+            .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok())
+            .and_then(|config| config.get("extends").cloned());
+        let parents = match extends {
+            Some(serde_json::Value::Array(many)) => many,
+            Some(one) => vec![one],
+            None => Vec::new(),
+        };
+        let dir = file.parent().unwrap_or(root);
+        for parent in parents.iter().filter_map(|p| p.as_str()) {
+            if let Some(parent) = resolve_tsconfig_extends(parent, dir, root)
+                && !found.contains(&parent)
+            {
+                found.push(parent);
+            }
+        }
+    }
+    found
+}
+
 /// Locate the file an `extends` entry names: a path relative to the
 /// declaring config (`./base`, `../tsconfig.base.json`), an absolute path, or
 /// a package in `node_modules` (`@tsconfig/strictest`,

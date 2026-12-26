@@ -132,6 +132,7 @@ pub mod task_transform;
 pub mod term;
 pub mod transform;
 pub mod type_check;
+pub mod unchanged;
 pub mod webhooks;
 
 pub use config::BuildConfig;

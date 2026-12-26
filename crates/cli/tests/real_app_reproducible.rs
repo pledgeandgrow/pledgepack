@@ -152,7 +152,7 @@ fn cold_warm_and_relocated_builds_of_a_real_shaped_app_are_identical() {
     // (tree, modules transformed, modules reused, wall time)
     let build = |d: &Path| {
         let t0 = std::time::Instant::now();
-        let out = pledge(d, &["--framework", "pledgestack", "build"]);
+        let out = pledge(d, &["--framework", "pledgestack", "build", "--force"]);
         let took = t0.elapsed();
         assert!(out.status.success(), "{}", text(&out));
         let (built, cached) = module_counts(&text(&out));
@@ -274,6 +274,7 @@ fn v3_client_and_server_output_of_a_real_shaped_app_is_identical() {
                 "build",
                 "--out-dir",
                 ".pledge",
+                "--force",
             ],
         );
         assert!(out.status.success(), "{}", text(&out));

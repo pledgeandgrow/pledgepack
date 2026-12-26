@@ -50,6 +50,10 @@ pub struct V3Summary {
     pub modules: usize,
     pub chunks: usize,
     pub warnings: Vec<Diagnostic>,
+    /// Every file that became a client or server module.
+    pub module_paths: Vec<PathBuf>,
+    /// Packages the server loads from `node_modules`.
+    pub externals: Vec<String>,
     /// Size and module count of each server entry (goal 122), when the
     /// policy has `server.entries`.
     pub server_report: Option<ServerReport>,
@@ -373,11 +377,7 @@ pub fn build(b: V3Build<'_>) -> Result<V3Summary> {
     std::fs::create_dir_all(&out_dir)?;
     let out_dir = canon(&out_dir);
     let alg = policy.sri.as_str();
-    let cache_dir = if config.cache.dir.is_absolute() {
-        config.cache.dir.clone()
-    } else {
-        root.join(&config.cache.dir)
-    };
+    let cache_dir = cache_dir_of(config);
 
     let mut module_paths: Vec<PathBuf> = Vec::new();
     let mut diagnostics: Vec<Diagnostic> = Vec::new();
@@ -470,24 +470,7 @@ pub fn build(b: V3Build<'_>) -> Result<V3Summary> {
     }
 
     // ── node_modules integrity (PP-INT-001, goal 171) ────────────────
-    if policy.integrity.node_modules != pledgepack_core::policy::IntegrityMode::Off {
-        let dirs: BTreeSet<PathBuf> = module_paths
-            .iter()
-            .filter_map(|p| pledgepack_core::client_v3::package_dir_of(p))
-            .filter_map(|d| {
-                // installed path relative to the project root, as the lockfile keys it
-                let c = canon(&d);
-                let r = canon(root);
-                c.strip_prefix(&r).ok().map(|rel| root.join(rel))
-            })
-            .collect();
-        diagnostics.extend(pledgepack_core::integrity::check_node_modules(
-            root,
-            &dirs,
-            policy.integrity.node_modules,
-            &cache_dir,
-        ));
-    }
+    diagnostics.extend(integrity_diagnostics(config, policy, &module_paths));
 
     // ── Install scripts and native code (goal 172) ───────────────────
     let _manifest_phase = pledgepack_core::profile::phase("manifest");
@@ -786,6 +769,10 @@ pub fn build(b: V3Build<'_>) -> Result<V3Summary> {
         capabilities_report: graph.capabilities_report.clone(),
     };
     let server_report = server.as_ref().map(|s| s.report.clone());
+    let externals = server
+        .as_ref()
+        .map(|s| s.externals.clone())
+        .unwrap_or_default();
     let v3 = ManifestV3Extras {
         entries: entries_v3,
         server: server.map(|s| ServerV3 {
@@ -820,6 +807,8 @@ pub fn build(b: V3Build<'_>) -> Result<V3Summary> {
         modules: module_paths.len(),
         chunks: emit.chunks.len(),
         warnings: file.diagnostics,
+        module_paths,
+        externals,
         server_report,
     })
 }
@@ -1095,6 +1084,40 @@ fn preload_for(
     }
     out.extend(own.iter().map(|&i| emit.chunks[i].file.clone()));
     out
+}
+
+/// PP-INT-001: installed packages whose content is not what the lockfile says.
+/// Also asked for a build that is skipped.
+pub fn integrity_diagnostics(
+    config: &PledgeConfig,
+    policy: &BuildPolicy,
+    module_paths: &[PathBuf],
+) -> Vec<Diagnostic> {
+    if policy.integrity.node_modules == pledgepack_core::policy::IntegrityMode::Off {
+        return Vec::new();
+    }
+    let root = &config.root;
+    let dirs: BTreeSet<PathBuf> = module_paths
+        .iter()
+        .filter_map(|p| pledgepack_core::client_v3::package_dir_of(p))
+        .filter_map(|d| {
+            // installed path relative to the project root, as the lockfile keys it
+            let c = canon(&d);
+            let r = canon(root);
+            c.strip_prefix(&r).ok().map(|rel| root.join(rel))
+        })
+        .collect();
+    pledgepack_core::integrity::check_node_modules(
+        root,
+        &dirs,
+        policy.integrity.node_modules,
+        &cache_dir_of(config),
+    )
+}
+
+fn cache_dir_of(config: &PledgeConfig) -> PathBuf {
+    // An absolute `cache.dir` replaces the root.
+    config.root.join(&config.cache.dir)
 }
 
 /// Every script and stylesheet a page may load.

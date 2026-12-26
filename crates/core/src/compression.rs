@@ -294,18 +294,7 @@ impl Compressor {
     /// Removes the oldest kept files when there are too many.
     pub fn trim(&self) {
         let Some((dir, _)) = &self.kept else { return };
-        let mut files: Vec<(std::time::SystemTime, PathBuf)> = std::fs::read_dir(dir)
-            .into_iter()
-            .flatten()
-            .flatten()
-            .filter_map(|e| Some((e.metadata().ok()?.modified().ok()?, e.path())))
-            .collect();
-        if files.len() > Self::KEEP_FILES {
-            files.sort();
-            for (_, old) in &files[..files.len() - Self::KEEP_FILES] {
-                let _ = std::fs::remove_file(old);
-            }
-        }
+        crate::unchanged::keep_newest(dir, Self::KEEP_FILES);
     }
 }
 

@@ -52,5 +52,8 @@ Options:
       --offline
           Make no network request: the remote cache and webhooks are off (also `build.offline` or `PLEDGE_OFFLINE=1`)
 
+      --force
+          Build even when nothing changed since the last build
+
   -h, --help
           Print help (see a summary with '-h')

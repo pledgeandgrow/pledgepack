@@ -229,6 +229,10 @@ enum Commands {
         /// (also `build.offline` or `PLEDGE_OFFLINE=1`)
         #[arg(long)]
         offline: bool,
+
+        /// Build even when nothing changed since the last build
+        #[arg(long)]
+        force: bool,
     },
 
     /// Preview a production build with compression
@@ -739,6 +743,76 @@ fn output_files(out_dir: &std::path::Path) -> Vec<(String, u64, Option<u64>)> {
     }
     out.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
     out
+}
+
+/// Stylesheets PledgeJS compiled for this build (`css.precompiledDir`).
+fn precompiled_styles(config: &PledgeConfig) -> Vec<PathBuf> {
+    let mut folders: Vec<PathBuf> = config
+        .css
+        .precompiled_dir
+        .iter()
+        .filter(|d| !d.is_empty())
+        .map(|d| config.root.join(d))
+        .collect();
+    let mut files = Vec::new();
+    while let Some(folder) = folders.pop() {
+        for entry in std::fs::read_dir(folder).into_iter().flatten().flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                folders.push(path);
+            } else {
+                files.push(path);
+            }
+        }
+    }
+    files.sort();
+    files
+}
+
+/// Ends a build that would give what is already there. `false` when what it
+/// said cannot be read: then it builds.
+fn report_unchanged(
+    config: &PledgeConfig,
+    built: &pledgepack_core::unchanged::Built,
+    start: std::time::Instant,
+) -> Result<bool> {
+    let mut data = built.report.clone();
+    if !data.is_object() {
+        return Ok(false);
+    }
+    let modules = built.modules.len();
+    let out_dir = config.root.join(&config.out_dir);
+    // Signed again: the key may be another one, and other tools may have
+    // added files to the folder.
+    if let Err(e) = pledgepack_core::security::write_dist_manifest(&out_dir, config, &[]) {
+        tracing::warn!("failed to write dist manifest: {}", e);
+    }
+    let ms = start.elapsed().as_millis() as u64;
+    println!(
+        "  \x1b[32m✓\x1b[0m Nothing changed: {modules} modules checked in {ms}ms, the output is \
+         up to date (`--force` builds anyway)\n"
+    );
+    data["duration_ms"] = ms.into();
+    if !data["modules_cached"].is_null() {
+        data["modules"] = 0.into();
+        data["modules_cached"] = modules.into();
+        let files: Option<Vec<(String, u64, Option<u64>)>> =
+            data["output"].as_array().map(|files| {
+                files
+                    .iter()
+                    .filter_map(|f| {
+                        Some((
+                            f["file"].as_str()?.to_string(),
+                            f["bytes"].as_u64()?,
+                            f["gzip"].as_u64(),
+                        ))
+                    })
+                    .collect()
+            });
+        print_output_files(config, &files.unwrap_or_default());
+    }
+    json_out::set_data(data);
+    Ok(true)
 }
 
 /// The size table after a build.
@@ -1335,6 +1409,7 @@ async fn run(cli: Cli) -> Result<()> {
             env,
             type_check,
             offline,
+            force,
         } => {
             // ROADMAP goal 40: offline builds; otherwise name every network
             // input the config declares.
@@ -1479,6 +1554,48 @@ async fn run(cli: Cli) -> Result<()> {
 
             println!("\n  \x1b[36mpledge\x1b[0m building for production...\n");
 
+            // ROADMAP-3 goal 313: nothing changed, nothing to do.
+            let contract_build = policy.as_ref().is_some_and(|p| p.is_v2());
+            let unchanged = if pledgestack_mode && !contract_build {
+                None
+            } else {
+                let _phase = pledgepack_core::profile::phase("look_for_changes");
+                let config_text = cli_config_path
+                    .clone()
+                    .or_else(|| PledgeConfig::find_config_file(&config.root))
+                    .and_then(|p| std::fs::read(p).ok())
+                    .unwrap_or_default();
+                let styles: Vec<u8> = precompiled_styles(&config)
+                    .iter()
+                    .flat_map(|p| {
+                        let name = pledgepack_core::normalize_path(p).into_bytes();
+                        [name, vec![0], std::fs::read(p).unwrap_or_default(), vec![0]].concat()
+                    })
+                    .collect();
+                let start = std::time::Instant::now();
+                let unchanged = pledgepack_core::unchanged::Unchanged::look(
+                    &config,
+                    &[
+                        policy_bytes.as_deref().unwrap_or_default(),
+                        &config_text,
+                        &styles,
+                        &[strict as u8, contract_build as u8, pledgestack_mode as u8],
+                    ],
+                );
+                if !force
+                    && let Some(built) = unchanged.as_ref().and_then(|u| u.same())
+                    // Installed packages are compared with the lockfile
+                    // every time.
+                    && policy.as_ref().is_none_or(|p| {
+                        contract_v3::integrity_diagnostics(&config, p, &built.modules).is_empty()
+                    })
+                    && report_unchanged(&config, built, start)?
+                {
+                    return Ok(());
+                }
+                unchanged
+            };
+
             // CONTRACT-V3: a schema_version 2 policy takes the client/server
             // build path (manifest v3, diagnostics v2). v1 stays as in 0.5.0.
             if let Some(pol) = policy.as_ref().filter(|p| p.is_v2()) {
@@ -1533,7 +1650,7 @@ async fn run(cli: Cli) -> Result<()> {
                     summary.modules,
                     start.elapsed().as_millis()
                 );
-                json_out::set_data(serde_json::json!({
+                let data = serde_json::json!({
                     "out_dir": pledgepack_core::display_path(&out_dir_full),
                     "manifest_schema_version": 3,
                     "modules": summary.modules,
@@ -1541,7 +1658,42 @@ async fn run(cli: Cli) -> Result<()> {
                     "duration_ms": start.elapsed().as_millis() as u64,
                     "warnings": serde_json::to_value(&summary.warnings)?,
                     "server": summary.server_report.as_ref().map(serde_json::to_value).transpose()?,
-                }));
+                });
+                json_out::set_data(data.clone());
+                if let Some(unchanged) = unchanged {
+                    let _phase = pledgepack_core::profile::phase("remember_build");
+                    // Warnings of the policy are in its diagnostics file and
+                    // printed again; anything else logged is not.
+                    if redact::warned() || !summary.warnings.is_empty() {
+                        unchanged.forget();
+                    } else {
+                        let entries = pol.entries.iter().map(|e| &e.file);
+                        let server = pol.server_entries().iter().map(|e| &e.file);
+                        let mut also: Vec<PathBuf> =
+                            entries.chain(server).map(|f| config.root.join(f)).collect();
+                        let packages = config.root.join("node_modules");
+                        also.extend(
+                            summary
+                                .externals
+                                .iter()
+                                .map(|name| packages.join(name).join("package.json"))
+                                .filter(|p| p.is_file()),
+                        );
+                        unchanged.remember(pledgepack_core::unchanged::Built {
+                            modules: summary.module_paths,
+                            also,
+                            owned: [out_dir_full.join("client"), out_dir_full.join("server")]
+                                .into_iter()
+                                .filter(|d| d.is_dir())
+                                .collect(),
+                            files: vec![
+                                out_dir_full.join("__pledge_ps_manifest.json"),
+                                config.root.join(".pledge/build-diagnostics.json"),
+                            ],
+                            report: data,
+                        });
+                    }
+                }
                 return Ok(());
             }
 
@@ -2140,7 +2292,7 @@ async fn run(cli: Cli) -> Result<()> {
                 output_files(&config.root.join(&config.out_dir))
             };
             print_output_files(&config, &output);
-            json_out::set_data(serde_json::json!({
+            let data = serde_json::json!({
                 "output": output.iter().map(|(file, bytes, gzip)| serde_json::json!({
                     "file": file, "bytes": bytes, "gzip": gzip,
                 })).collect::<Vec<_>>(),
@@ -2149,10 +2301,29 @@ async fn run(cli: Cli) -> Result<()> {
                 "modules": result.modules_built,
                 "modules_cached": result.modules_cached,
                 "duration_ms": total_ms as u64,
-            }));
+            });
+            json_out::set_data(data.clone());
             // ROADMAP-2 goal 127: identical copies are bundled once; a
             // package bundled in several versions is reported.
-            for (name, versions) in engine.duplicate_package_versions() {
+            let duplicates = engine.duplicate_package_versions();
+            if let Some(unchanged) = unchanged {
+                let _phase = pledgepack_core::profile::phase("remember_build");
+                if redact::warned() || !duplicates.is_empty() {
+                    unchanged.forget();
+                } else {
+                    unchanged.remember(pledgepack_core::unchanged::Built {
+                        modules: engine.modules().values().map(|m| m.path.clone()).collect(),
+                        also: Vec::new(),
+                        owned: vec![config.root.join(&config.out_dir)],
+                        files: Some(config.root.join("pledge-env.d.ts"))
+                            .filter(|p| config.env_dts && p.is_file())
+                            .into_iter()
+                            .collect(),
+                        report: data,
+                    });
+                }
+            }
+            for (name, versions) in duplicates {
                 let list = versions
                     .iter()
                     .map(|(v, dir)| {

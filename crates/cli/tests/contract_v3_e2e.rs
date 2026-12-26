@@ -853,7 +853,12 @@ fn v3_build_is_reproducible() {
     };
     assert!(build(dir).status.success());
     let a = snap(dir);
-    assert!(build(dir).status.success());
+    // Built again, not skipped.
+    assert!(
+        pledge(dir, &[BUILD, &["--force"]].concat())
+            .status
+            .success()
+    );
     let b = snap(dir);
     assert_eq!(a.keys().collect::<Vec<_>>(), b.keys().collect::<Vec<_>>());
     for (k, v) in &a {
@@ -2619,4 +2624,74 @@ fn output_gates_ci_job_runs_the_output_metric_tests() {
     ] {
         assert!(job.contains(needle), "output-gates job lacks {needle}");
     }
+}
+
+/// ROADMAP-3 goal 313, for the builds PledgeJS makes.
+#[test]
+fn v3_unchanged_build_is_skipped_and_a_changed_one_is_not() {
+    let t = tempfile::tempdir().unwrap();
+    let dir = t.path();
+    app(dir);
+    let skipped = |what: &str| {
+        let o = build(dir);
+        assert!(o.status.success(), "{what}: {}", text(&o));
+        text(&o).contains("Nothing changed")
+    };
+    let output = || {
+        let mut out = BTreeMap::new();
+        for part in ["client", "server"] {
+            let mut folders = vec![dir.join(".pledge").join(part)];
+            while let Some(folder) = folders.pop() {
+                for e in std::fs::read_dir(folder).unwrap().flatten() {
+                    match e.path().is_dir() {
+                        true => folders.push(e.path()),
+                        false => drop(out.insert(e.path(), std::fs::read(e.path()).unwrap())),
+                    }
+                }
+            }
+        }
+        let manifest = dir.join(".pledge/__pledge_ps_manifest.json");
+        out.insert(manifest.clone(), std::fs::read(manifest).unwrap());
+        out
+    };
+    let changed = |what: &str| {
+        assert!(!skipped(what), "{what}: the old build was kept");
+        let plain = output();
+        let forced = pledge(dir, &[BUILD, &["--force"]].concat());
+        assert!(forced.status.success(), "{}", text(&forced));
+        assert!(plain == output(), "{what}: differs from a forced build");
+        assert!(skipped(what), "{what}: not skipped after it");
+        assert!(plain == output(), "{what}: the skipped build differs");
+    };
+    assert!(!skipped("first"));
+    assert!(skipped("second"));
+
+    write(
+        dir,
+        "lib/fmt.ts",
+        "export const fmt = (n: number) => 'N=' + n;\n",
+    );
+    changed("a client module");
+    write(
+        dir,
+        "app/api/orders/route.ts",
+        "export function GET() { return new Response('[1]'); }\n",
+    );
+    changed("a server module");
+    let entry = ".pledge/gen/client/islands/OrdersTable.tsx";
+    let code = std::fs::read_to_string(dir.join(entry)).unwrap();
+    write(dir, entry, &code.replace("table:", "TABLE:"));
+    changed("a generated entry");
+    policy(
+        dir,
+        r#", "js_budgets": { "measure": "raw", "default": 900000 }"#,
+    );
+    changed("the policy");
+    std::fs::remove_dir_all(dir.join(".pledge/client")).unwrap();
+    changed("the client output");
+    write(dir, ".pledge/build-diagnostics.json", "{}");
+    changed("the diagnostics");
+    // PledgeJS adds files of its own beside the output.
+    write(dir, ".pledge/index.html", "<!doctype html>");
+    assert!(skipped("a page beside the output"));
 }

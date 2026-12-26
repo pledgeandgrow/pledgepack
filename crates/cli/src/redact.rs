@@ -73,12 +73,22 @@ pub struct RedactingMakeWriter;
 impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for RedactingMakeWriter {
     type Writer = RedactingWriter;
     fn make_writer(&'a self) -> Self::Writer {
+        WROTE.store(true, std::sync::atomic::Ordering::Relaxed);
         RedactingWriter {
             inner: std::io::stderr(),
             secrets: SECRET_VALUES.clone(),
             pending: Vec::new(),
         }
     }
+}
+
+/// Set once anything is logged; see [`warned`].
+static WROTE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Did this command log anything? A build that warned is not skipped the
+/// next time: the warning would not be seen again.
+pub fn warned() -> bool {
+    WROTE.load(std::sync::atomic::Ordering::Relaxed)
 }
 
 pub struct RedactingWriter {

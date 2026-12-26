@@ -6,6 +6,25 @@ Development history of the Pledge build system enhancements.
 
 ## [Unreleased]
 
+### Added
+
+- **A build that would change nothing is skipped.** When the settings, the
+  environment, every project file, the packages used and the output are what
+  they were, `build` checks them and stops. It compares contents, not only
+  times, and builds when in doubt. Builds with plugins, a webhook, a remote
+  cache, `typeCheck`, a11y checks or a warning always run. `--force` builds
+  anyway, and `cache.enabled: false` turns it off.
+
+### Changed
+
+- **Builds are faster.** Files are read, resolved and transformed on every core
+  while the module graph grows, folders are listed once per build, and combining
+  modules and their source maps no longer slows down with the square of their
+  number. The output is byte for byte the same.
+- **Files are compressed once, on every core.** A PledgeJS build compressed each
+  client file twice, one after the other, in every build. Copies of unchanged
+  files now come from the build cache, signed like the rest of it.
+
 ## [0.6.2] - 2026-12-26
 
 ### Fixed
