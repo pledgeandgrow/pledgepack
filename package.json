@@ -1,7 +1,7 @@
 {
   "name": "pledgepack",
   "version": "0.6.1",
-  "description": "The bundler that refuses to ship insecure code: the Rust+Zig build engine of PledgeStack, with policy-checked output (capabilities, secrets, CSP, SRI, JS budgets).",
+  "description": "The bundler that refuses to ship insecure code: the Rust+Zig build engine of PledgeJS, with policy-checked output (capabilities, secrets, CSP, SRI, JS budgets).",
   "type": "module",
   "main": "./index.js",
   "types": "./index.d.ts",
@@ -62,13 +62,6 @@
     "esbuild",
     "turbopack",
     "react",
-    "vue",
-    "svelte",
-    "solid",
-    "next",
-    "remix",
-    "astro",
-    "qwik",
     "pledge",
     "pledgepack"
   ],

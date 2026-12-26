@@ -50,7 +50,7 @@ sha256sum -c pledge-<target>.tar.gz.sha256
 cosign verify-blob \
   --signature pledge-<target>.tar.gz.sig \
   --certificate pledge-<target>.tar.gz.pem \
-  --certificate-identity-regexp '^https://github\.com/pledgeandgrow/pledgepack/\.github/workflows/release\.yml@refs/(tags|heads)/.+$' \
+  --certificate-identity-regexp '^https://github\.com/pledgeandgrow/pledgepack/\.github/workflows/release\.yml@refs/(tags/v[0-9][^/]*|heads/main)$' \
   --certificate-oidc-issuer https://token.actions.githubusercontent.com \
   pledge-<target>.tar.gz
 ```
@@ -170,7 +170,7 @@ before it is executed, and must be added to this table.
 
 ## 4. `pledge serve` / `pledge preview`
 
-The static server emits the same security headers as the PledgeStack Node
+The static server emits the same security headers as the PledgeJS Node
 server (`nosniff`, `X-Frame-Options: DENY`, `Permissions-Policy`, COOP,
 CORP, `Origin-Agent-Cluster`, `X-Permitted-Cross-Domain-Policies`,
 `Referrer-Policy`, `X-DNS-Prefetch-Control`, `X-XSS-Protection: 0`), 404s dot-paths except
@@ -201,7 +201,7 @@ territory (this server is plain HTTP).
   `require-trusted-types-for 'script'`; `security.reportUri` emits a
   `report-uri` directive — point it at an external collector, or at
   `POST /__pledge_csp_report` on `pledge dev` to see violations in the
-  dev log (the PledgeStack runtime collects at `/__pledge__/csp-report`).
+  dev log (the PledgeJS runtime collects at `/__pledge__/csp-report`).
 
 ### 5.1 Native code and the Zig toolchain (ROADMAP-2 goal 178)
 
@@ -273,7 +273,7 @@ generator by `ops_guide_lists_every_generated_header`.
 | Vercel | no | copy the headers into `vercel.json` `headers` |
 | nginx / Caddy / Apache | no | `add_header` / `header` / `Header set` per line of `_headers`, plus HSTS |
 | S3 + CloudFront | no | a CloudFront response-headers policy with the same values |
-| PledgeStack server | n/a | PledgeStack sets the CSP (nonce or hash mode) from the manifest; serve `dist/` through it |
+| PledgeJS server | n/a | PledgeJS sets the CSP (nonce or hash mode) from the manifest; serve `dist/` through it |
 
 **Always configure at the server or proxy** (a static file cannot):
 `Strict-Transport-Security` (HTTPS only), TLS settings, request size and
@@ -296,15 +296,15 @@ no "audited" claim until one does.
 | Server capabilities | dependency reaching `fs`/`net`/`process` | import graph | PP-CAP-001: packages get no capabilities by default |
 | End users | script injection through build output | HTML, generated JS | no inline scripts in forbid mode, SRI on every asset, CSP hashes, `js_str` escaping, Trusted Types-safe HMR client |
 | Build output | tampered artifact or cache entry | deploy pipeline, remote cache | signed `.pledge-manifest.json`, `verify-dist --against`, signed remote-cache entries |
-| Release binary | compromised release pipeline | npm/GitHub release | sha256 + cosign keyless signatures, SBOM, SLSA provenance (once released) |
+| Release binary | compromised release pipeline | npm/GitHub release | sha256 + cosign keyless signatures, SBOM, SLSA provenance (an `.intoto.bundle` per archive since 0.5.0) |
 | Dev server | other local users / web pages | HTTP, WebSocket | token gate, origin checks, `fs_guard` path containment, frame caps |
 
-Out of scope: runtime request handling, sessions, CSRF and SSR (PledgeStack,
+Out of scope: runtime request handling, sessions, CSRF and SSR (PledgeJS,
 CONTRACT §8); a compromised developer account or toolchain.
 
 ### 8.1 New surfaces (ROADMAP-2 goal 180)
 
-Server bundles, the dev server as PledgeStack's default, and island
+Server bundles, the dev server as PledgeJS's default, and island
 loading. Each threat names the test that fails if its mitigation breaks;
 `new_surface_threats_name_existing_tests` (in
 `crates/cli/tests/cli_help_docs.rs`) checks that every named test exists.

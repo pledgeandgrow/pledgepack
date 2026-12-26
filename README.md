@@ -9,7 +9,7 @@
 
 **The bundler that refuses to ship insecure code.**
 
-The Rust + Zig build engine of PledgeStack. It checks its own output against a security policy:<br>
+The Rust + Zig build engine of PledgeJS. It checks its own output against a security policy:<br>
 capabilities, secrets, the server/client boundary, CSP, SRI and per-route JS budgets.
 
 [![CI](https://github.com/pledgeandgrow/pledgepack/actions/workflows/ci.yml/badge.svg)](https://github.com/pledgeandgrow/pledgepack/actions/workflows/ci.yml)
@@ -58,11 +58,11 @@ Server code in a client chunk, an inline script the CSP forbids or a page over i
 PledgePack bundles and serves React and TypeScript apps. It does two jobs:
 
 - **Plain bundler.** `pledgepack dev` and `pledgepack build` handle TS/TSX, CSS, assets and code splitting for any React project.
-- **PledgeStack's build engine.** With `--framework pledgestack --policy <file>`, it reads a build policy from the [PledgeStack](https://github.com/pledgeandgrow/pledgejs) framework. It enforces the policy on the module graph, writes a route manifest (signed when you set a key) and fails with exit code 3 when the policy is broken.
+- **PledgeJS's build engine.** With `--framework pledgestack --policy <file>`, it reads a build policy from the [PledgeJS](https://github.com/pledgeandgrow/pledgejs) framework. It enforces the policy on the module graph, writes a route manifest (signed when you set a key) and fails with exit code 3 when the policy is broken.
 
 The second job is the reason it exists. A bundler already holds the whole module graph, so it is the one place that can prove a secret never reaches the browser, that a dependency never opens a socket it wasn't granted, and that a page stays inside its JavaScript budget.
 
-It's built on [Oxc](https://oxc.rs) for JS/TS, [Lightning CSS](https://lightningcss.dev) for styles, [Axum](https://github.com/tokio-rs/axum) for the dev server, and Zig behind a C ABI for hot-path file I/O, hashing and SIMD scanning.
+It's built on [Oxc](https://oxc.rs) for JS/TS, [Lightning CSS](https://lightningcss.dev) for styles, [Axum](https://github.com/tokio-rs/axum) for the dev server, and Zig behind a C ABI for file I/O, dependency graphs and SIMD scanning.
 
 > PledgePack makes **no speed claims**. The benchmark harness is in [`bench/`](bench/README.md), and dated results with machine details are committed under [`docs/benchmarks/`](docs/benchmarks/) ([ROADMAP](ROADMAP.md) goal 66). On that synthetic fixture pledgepack builds slower than esbuild and Vite. See [docs/BENCHMARK.md](docs/BENCHMARK.md).
 
@@ -76,11 +76,11 @@ Requires Node.js ≥ 18. The npm package is a launcher. `postinstall` downloads 
 
 Prebuilt binaries: Linux (x64, arm64; glibc), macOS (x64, arm64) and Windows (x64, arm64). On anything else, [build from source](#building-from-source).
 
-Most people don't install PledgePack directly. [PledgeStack](https://github.com/pledgeandgrow/pledgejs) depends on it and runs it for you.
+Most people don't install PledgePack directly. [PledgeJS](https://github.com/pledgeandgrow/pledgejs) depends on it and runs it for you.
 
 ### Optional features
 
-The prebuilt binary leaves out features most PledgeStack apps don't use, to keep it small. A project that needs one gets an error naming the feature.
+The prebuilt binary leaves out features most PledgeJS apps don't use, to keep it small. A project that needs one gets an error naming the feature.
 
 | Feature | Adds |
 |---|---|
@@ -102,12 +102,12 @@ This installs the binary as `pledge`. The npm launcher is what names it `pledgep
 ## Usage
 
 ```bash
-pledgepack dev                 # dev server with HMR and React Fast Refresh (port 3000)
+pledgepack dev                 # dev server with HMR and React Fast Refresh (port 3000, or the next free one)
 pledgepack build               # production build into .pledge/
 pledgepack preview             # check a build locally (not a production server)
 ```
 
-Pledgepack does not scaffold apps. For a new PledgeStack app, run
+Pledgepack does not scaffold apps. For a new PledgeJS app, run
 `npm create pledge-app@latest`.
 
 The module scripts of `index.html` are what gets built; `entry` in `pledge.json` or `pledge.config.ts` is only needed without a page. Files in `public/` are copied as they are.
@@ -122,9 +122,9 @@ const api = import.meta.env.PLEDGE_API   // from .env; only PLEDGE_ names reach 
 
 For the types, add `/// <reference types="pledgepack/client" />` to a `.d.ts` file. In HTML, `%PLEDGE_API%` is replaced.
 
-### As PledgeStack's build engine
+### As PledgeJS's build engine
 
-PledgeStack's `pledge build` writes a policy file and then runs:
+PledgeJS's `pledge build` writes a policy file and then runs:
 
 ```bash
 pledgepack --framework pledgestack --policy .pledge/build-policy.json build
@@ -171,7 +171,7 @@ import { defineConfig } from 'pledgepack';
 export default defineConfig({
   entry: ['src/index.tsx'],
   appDir: 'app',
-  sourceMaps: true,
+  sourceMaps: true,             // a production build writes none without this
   strict: true,                 // unknown or misspelled keys are errors
   build: { scopeHoist: true },  // the default; `false` keeps one record per module
   security: {
@@ -188,7 +188,7 @@ Keys are camelCase; a snake_case key such as `app_dir` is reported as unknown, w
 
 ## Policy checks
 
-When PledgeStack drives the build, each policy rule maps to a diagnostic code. Every code has its own page:
+When PledgeJS drives the build, each policy rule maps to a diagnostic code. Every code has its own page:
 
 | Code | Fails the build when… |
 |---|---|
@@ -200,9 +200,9 @@ When PledgeStack drives the build, each policy rule maps to a diagnostic code. E
 | [`PP-INT-001`](docs/diagnostics/PP-INT-001.md) | a `node_modules` package doesn't match its lockfile integrity (`integrity.node_modules`: `warn` or `error`) |
 | [`PP-ENT-001`](docs/diagnostics/PP-ENT-001.md) · [`PP-POL-001`](docs/diagnostics/PP-POL-001.md) | a build entry or the policy itself is invalid |
 
-Each diagnostic carries the file, line, column and a code frame. PledgeStack shows them in its CLI and its dev overlay, and the dev server reruns the checks on every save.
+Each diagnostic carries the file, line, column and a code frame. PledgeJS shows them in its CLI and its dev overlay, and the dev server reruns the checks on every save.
 
-To find out why something is in a bundle, ask: `pledgepack why <module>` shows the import chain, and `pledgepack explain <module>` shows which client chunk it lands in.
+To find out why something is in a bundle, ask: `pledgepack why <module>` shows the import chain, and `pledgepack explain <module>` shows which client chunk it lands in. `explain` reads the build policy, so pass `--policy <file>` with a version 2 policy.
 
 ## Architecture
 
@@ -212,13 +212,14 @@ flowchart LR
   subgraph Rust
     Core["core<br/>engine · Oxc · Lightning CSS · policy"]
     Core --- Res["resolver"]
-    Core --- Opt["optimizer"]
-    Core --- Cache["cache<br/>memory · disk · signed remote"]
+    CLI --> Opt["optimizer"]
+    Opt --> Core
+    Core --- Cache["cache<br/>memory · disk · optional remote"]
     Dev["dev-server<br/>Axum · HMR"] --> Core
     Plug["js-plugin-host (QuickJS)<br/>wasm-plugin-host"] --> Core
     Ad["adapter-pledgestack<br/>routes · manifest"] --> Core
   end
-  Core -- "C ABI" --> Zig["native-sys (Zig)<br/>file I/O · hashing · SIMD scan"]
+  Core -- "C ABI" --> Zig["native-sys (Zig)<br/>file I/O · graphs · SIMD scan"]
 ```
 
 ```
@@ -227,11 +228,11 @@ crates/
 ├── core/                  build engine, transforms, policy, diagnostics
 ├── resolver/              Node resolution: exports/imports, tsconfig paths, pnpm layouts
 ├── optimizer/             tree shaking, vendor and shared chunks
-├── cache/                 two-tier cache plus a signed, authenticated remote cache
+├── cache/                 memory and disk cache, plus a signed remote cache (feature `remote-cache`)
 ├── dev-server/            Axum dev server, HMR WebSocket, error overlay
-├── js-plugin-host/        Vite-style plugin hooks on embedded QuickJS
-├── wasm-plugin-host/      WASM component plugins (see wit/)
-├── adapter-pledgestack/   PledgeStack route discovery and manifest
+├── js-plugin-host/        Vite-style plugin hooks on embedded QuickJS (feature `js-plugins`)
+├── wasm-plugin-host/      WASM component plugins (see wit/); the CLI does not use it yet
+├── adapter-pledgestack/   PledgeJS route discovery and manifest
 ├── task-system/           incremental task graph (+ task-system-macros)
 └── extras/                optional side features, kept out of the core binary
 native-sys/                Zig hot paths behind a C ABI
@@ -246,7 +247,7 @@ Deep dive: [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)
 - The npm package is published with `--provenance`.
 - A build can be signed with Ed25519 and checked later with `pledgepack verify-dist`, which recomputes every file hash. `--against <dir>` compares two builds byte for byte.
 - Plugins are signed with Ed25519 (`pledgepack plugin keygen`, `plugin sign`).
-- Remote cache entries are Ed25519-signed and Bearer-authenticated over HTTPS. The cache turns itself off rather than use unverified entries.
+- Remote cache entries (feature `remote-cache`) are Ed25519-signed and Bearer-authenticated over HTTPS. The cache turns itself off rather than use unverified entries.
 - Dependencies are checked with `cargo deny` and `cargo audit`. Each accepted risk has a review-by date that a test enforces.
 
 Details: [docs/SECURITY.md](docs/SECURITY.md). To report a vulnerability, see [SECURITY.md](SECURITY.md).
@@ -263,7 +264,7 @@ cargo build --release               # → target/release/pledge
 cargo test --workspace
 ```
 
-To use a local build with PledgeStack, point the `PLEDGEPACK_BINARY` environment variable at `target/release/pledge`.
+To use a local build with PledgeJS, point the `PLEDGEPACK_BINARY` environment variable at `target/release/pledge`.
 
 The Rust crates aren't published to crates.io (`publish = false`). npm is the only distribution channel. Setup details, tests and the pull request checklist are in [CONTRIBUTING.md](CONTRIBUTING.md).
 
@@ -272,13 +273,13 @@ The Rust crates aren't published to crates.io (`publish = false`). npm is the on
 | | |
 |---|---|
 | **Use it** | [Diagnostics](docs/diagnostics/README.md) · [Exit codes](docs/EXIT-CODES.md) · [Plugins](docs/PLUGINS.md) · [CLI JSON output](docs/cli-json/README.md) |
-| **With PledgeStack** | [Contract](docs/CONTRACT.md) · [How the two connect](docs/CONNECTION.md) |
+| **With PledgeJS** | [Contract](docs/CONTRACT.md) · [How the two connect](docs/CONNECTION.md) |
 | **Understand it** | [Architecture](docs/ARCHITECTURE.md) · [Security](docs/SECURITY.md) · [Security register](docs/SECURITY-100.md) · [Benchmarks](docs/BENCHMARK.md) |
 | **Follow it** | [Status](docs/STATUS.md) · [Roadmap](ROADMAP.md) · [Roadmap 2](ROADMAP-2.md) · [Roadmap 3](ROADMAP-3.md) · [1.0 readiness](docs/READINESS-1.0.md) · [Changelog](docs/CHANGELOG.md) |
 
 ## Status
 
-**0.6.1** implements contract v3 with PledgeStack (`CONTRACT-V3.md`, kept in the parent `pledgestack/` workspace; [docs/CONTRACT.md](docs/CONTRACT.md) is the v2 contract it extends). Contract v3 covers per-route and island entries, a manifest with sizes and preload order, server bundles, and the dev server with live diagnostics.
+**0.6.1** implements contract v3 with PledgeJS (`CONTRACT-V3.md`, kept in the parent `pledgestack/` workspace; [docs/CONTRACT.md](docs/CONTRACT.md) is the v2 contract it extends). Contract v3 covers per-route and island entries, a manifest with sizes and preload order, server bundles, and the dev server with live diagnostics.
 
 - [ROADMAP.md](ROADMAP.md), [ROADMAP-2.md](ROADMAP-2.md) and [ROADMAP-3.md](ROADMAP-3.md) list the goals. A goal is ticked only when a named test proves it.
 - [docs/STATUS.md](docs/STATUS.md) has generated counts and the known limitations.

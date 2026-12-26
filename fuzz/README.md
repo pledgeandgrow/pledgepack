@@ -64,7 +64,7 @@ cargo +nightly fuzz run resolve_specifier artifacts/resolve_specifier/<crash-fil
   the migration static evaluator; same no-panic/must-terminate contract.
 - **`html_doc`** — the HTML tag scanner and injector: never panics, and
   injection always adds the tag.
-- **`build_policy`** — the PledgeStack build-policy parser.
+- **`build_policy`** — the PledgeJS build-policy parser.
 - **`env_file`** — the `.env` parser: never panics and always terminates
   (it found an expansion loop and a lone-quote panic).
 - **`fs_guard_path`** — the dev server's request-path guard: an allowed

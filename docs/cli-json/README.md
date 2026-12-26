@@ -25,8 +25,10 @@ change.
 - `<command>.schema.json` (spaces become `-`, as in
   `cache-stats.schema.json`): the `data` of a successful run.
 - Commands that serve until stopped (`dev`, `preview`, `serve`,
-  `analyze` without `--manifest`, `playground`) and watch
+  `analyze` when it serves its page, `playground`) and watch
   modes write the envelope when they exit.
+- `analyze` serves a page only without `--manifest` and `--out`, and then only
+  with `--port` or when its output is a terminal.
 - Commands whose schema is only `"type": "object"` return `{}` today.
   New fields are additive; a removed or renamed field raises
   `schema_version`.

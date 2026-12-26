@@ -5,12 +5,11 @@ honestly be marketed to security-sensitive users. Ordered by subsystem, not
 priority — each goal names the code it touches so a reviewer can verify it.
 
 This is the **sibling of `pledgejs/docs/SECURITY-100.md`** — the framework-side
-roadmap in the sibling repo. Goals marked `⇄ PJ-N` have a matching goal on the
-pledgejs side; the sync contract table lives at the bottom of that file.
+roadmap in the sibling repo.
 
 This document supersedes `PRODUCTION-READINESS-100.md` (deleted) for the
-security scope. Some code comments still reference that file's goal numbers —
-goal 96 below tracks repointing them.
+security scope. Code comments that cite its goal numbers now say `PR-100`
+(goal 96 below).
 
 **Already done** (sprints 1–3, verified in-tree): SHA-384 SRI on real tags,
 extended secret scanning (`.map`/escaped/`${VAR}` provenance), codegen escaping
@@ -25,7 +24,7 @@ Legend: `[ ]` open · `[~]` partial · `[x]` done.
 
 ## A. Output integrity & browser-side defenses
 
-1. [x] **CSP nonce mode.** Covered framework-side: the PledgeStack handler
+1. [x] **CSP nonce mode.** Covered framework-side: the PledgeJS handler
    generates a per-request nonce (`generateCspNonce`) and stamps it on every
    emitted `<script>` via `applyScriptSecurity`. Pledgepack's static output
    keeps hash-based CSP (nonces are meaningless without a per-request
@@ -219,9 +218,9 @@ feature; the default binary refuses a config that lists plugins.
     returns are dropped with a warning, build-hook returns error. Test:
     `oversized_hook_result_is_dropped`.
 36. [x] **Signature format versioning.** `PluginTrustSidecar` carries
-    `format_version` + `algorithm`; `check_format()` rejects anything but
-    `1`/`ed25519-blake3` and both hosts call it before trusting fields.
-    Legacy bare sidecars parse as v1. Tests:
+    `format_version` + `algorithm`; `check_format()` accepts only
+    format `1` (legacy) and `2` with `ed25519-blake3`, and both hosts call it
+    before trusting fields. Legacy bare sidecars parse as v1. Tests:
     `unknown_sidecar_format_version_is_refused`,
     `unknown_sidecar_algorithm_is_refused`, `versioned_sidecar_accepted`.
 37. [x] **`plugin sign` key management.** Keyring under `~/.pledge/keys`
@@ -238,7 +237,7 @@ feature; the default binary refuses a config that lists plugins.
     `trusted_keys` under verification warns too; the manifest's
     `pluginSecurity` block records the posture (goal 39). Test:
     `doctor_warns_when_plugin_signing_is_off_or_keyless`.
-39. [x] **Plugin provenance in manifest.** Manifest v2 records
+39. [x] **Plugin provenance in manifest.** The manifest records (since v2; now v3)
     `PluginProvenance` (name, version, blake3 source hash, signer identity
     + public key) per loaded plugin plus a `pluginSecurity` posture block —
     all inside the signed payload (v1 payloads unchanged for back-compat).
@@ -365,9 +364,9 @@ the items below hold for that crate, not for a shipped load path.
     project names that are absolute paths, drive letters, or contain `..`
     (`cli/main.rs:1932` uses the raw name as a `Path`); `sitemap.xml`/`robots`
     XML-escape emitted URLs (`advanced.rs:481` interpolates raw).
-    Done: tests `create_rejects_path_like_project_names`, `sitemap_escapes_hostile_page_names`.
-    Update (Unreleased): the `create` command was removed, and its name check
-    with it; scaffolding is `create-pledge-app`'s job.
+    Done: test `sitemap_escapes_hostile_page_names`.
+    Update: the `create` command was later removed, and its name check
+    and test with it; scaffolding is `create-pledge-app`'s job.
 68. [x] **i18n locale file containment.** Locale loading constrained to the
     locales dir; file format validated before codegen.
     Done: locale tags, contained `./` pattern. Test: `i18n_locale_files_are_contained_in_the_project`.
@@ -383,9 +382,9 @@ the items below hold for that crate, not for a shipped load path.
 
 71. [x] **Hydration serialization parity** — handed to pledgejs per CONTRACT §8. PledgePack emits no
     SSR/hydration data path: the React/Solid/Next/TanStack adapters were
-    removed (ROADMAP goals 21–23) and the PledgeStack adapter only writes
+    removed (ROADMAP goals 21–23) and the PledgeJS adapter only writes
     the route manifest through serde.
-72. [x] **PledgeStack API routes: request limits** — handed to pledgejs per CONTRACT §8
+72. [x] **PledgeJS API routes: request limits** — handed to pledgejs per CONTRACT §8
     (ROADMAP goal 75); pledgepack generates no server code.
 73. [x] **CSRF protection helper** — handed to pledgejs per CONTRACT §8 (ROADMAP goal 75).
 74. [x] **Session/auth helper hardening** — handed to pledgejs per CONTRACT §8 (ROADMAP goal 76).
@@ -441,14 +440,14 @@ the items below hold for that crate, not for a shipped load path.
 89. [x] **Binary hardening flags.** Release profile: `control-flow-guard`,
     stack protector, `strip` symbols, `panic=abort` evaluation — per-OS
     documented set.
-    Partial: CFG via release.yml, `strip = true` in the release profile
+    CFG via release.yml, `strip = true` in the release profile
     (`panic` stays `unwind`), `scripts/check-hardening.sh` in CI/release.
     Done: the v0.5.0 release run passed it on every natively built target;
     it now runs on the cross-built Linux ARM64 binary as well.
 90. [~] **OpenSSF Scorecard.** Scorecard workflow + badge; disclosure SLA in
     SECURITY.md.
-    Partial: `.github/workflows/scorecard.yml` (weekly, uploads the JSON
-    result as an artifact), disclosure SLA in docs/SECURITY.md. The
+    Partial: `.github/workflows/scorecard.yml` (weekly and on
+    every push to main; uploads the SARIF result as an artifact), disclosure SLA in docs/SECURITY.md. The
     repository is public; the workflow now uses `ossf/scorecard-action`
     (the gcr.io image refused the pull) and publishes the result.
     Remaining: a green run + badge.
@@ -460,7 +459,7 @@ the items below hold for that crate, not for a shipped load path.
     grants? — the one command a security user runs first.
     Done: tests `doctor_security_section_reports_http_cache_and_broad_grants`, `doctor_warns_when_plugin_signing_is_off_or_keyless`.
 92. [x] **Security scaffold command — dropped.** Decided 2026-12-11
-    (CONTRACT §8, ROADMAP goal 92): PledgeStack's `pledge doctor` covers
+    (CONTRACT §8, ROADMAP goal 92): PledgeJS's `pledge doctor` covers
     the first-run security setup, so pledgepack ships no `security init`
     subcommand. Proof: `docs_only_reference_real_commands` (no doc names a
     command that does not exist).

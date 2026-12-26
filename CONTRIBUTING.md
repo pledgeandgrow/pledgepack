@@ -8,7 +8,7 @@ Thank you for your interest in contributing to PledgePack! This document outline
 
 - [Rust](https://rustup.rs/) (edition 2024; `rust-toolchain.toml` pins 1.100.1, the MSRV is 1.95)
 - [Zig](https://ziglang.org/) (0.16.0+)
-- [Node.js](https://nodejs.org/) (>=18)
+- [Node.js](https://nodejs.org/) (>=20.19 for the tests and scripts; the npm package itself needs >=18)
 
 ### Setup
 
@@ -159,9 +159,9 @@ Use the following prefixes:
 We use [Conventional Commits](https://www.conventionalcommits.org/):
 
 ```
-feat: add support for Preact adapter
+feat: add support for import maps in preview
 fix: resolve import path edge case with trailing slash
-docs: update ARCHITECTURE.md with polyfills module
+docs: update ARCHITECTURE.md with the cache tiers
 refactor: simplify transform pipeline error handling
 test: add unit tests for CSS module hash generation
 chore: update oxc dependency to latest version
@@ -216,7 +216,7 @@ crates/
 ├── wasm-plugin-host/    # WASM plugin host (wasmtime, Component Model)
 ├── task-system/         # Parallel task execution engine
 ├── task-system-macros/  # #[task] proc macros for task-system
-├── adapter-pledgestack/ # PledgeStack adapter (route discovery + manifest)
+├── adapter-pledgestack/ # PledgeJS adapter (route discovery + manifest)
 └── extras/              # Optional side features (playground, visual regression, i18n, test runner); `--features extras`
 native-sys/              # Zig hot paths behind a C ABI, plus Rust FFI bindings
 wit/                     # WIT world for WASM plugins

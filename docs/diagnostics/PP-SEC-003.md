@@ -1,6 +1,6 @@
 # PP-SEC-003: A secret-looking token is in an emitted client file
 
-**Severity:** error
+**Severity:** error; warning for high-entropy strings in standard mode
 
 ## Cause
 

@@ -3,7 +3,7 @@
 > Created 2026-12-11. PledgePack had no roadmap file: the README pointed to a
 > missing `docs/ROADMAP.md`, and 41 files cite a missing
 > `PRODUCTION-READINESS-100.md`. This file replaces both. Direction:
-> PledgePack is the build engine of PledgeStack
+> PledgePack is the build engine of PledgeJS
 > (`VISION.md` in the pledgejs repository). Security goal register
 > (goal IDs cited in code): [docs/SECURITY-100.md](docs/SECURITY-100.md).
 > Next goals (101–200): [ROADMAP-2.md](ROADMAP-2.md).
@@ -11,9 +11,10 @@
 > Rule: a goal is `[x]` only when it is verified by a command or a named test
 > that runs in CI. Legend: `[ ]` open · `[~]` partial · `[x]` done.
 
-## Current state (verified 2026-12-11, Windows x86_64, cargo 1.97.0, zig 0.16.0)
+## Current state (table measured 2026-12-11, Windows x86_64, cargo 1.97.0, zig 0.16.0)
 
-Branch `vision-100`, version 0.5.0 (unpublished). "PR-100 #N" in code
+Released since: 0.5.0 (2026-12-17), 0.5.1, 0.6.0 and 0.6.1, all from `main`.
+The table describes the tree just before 0.5.0. "PR-100 #N" in code
 comments cites the retired production-readiness register (in git history,
 see commit `2fa4aa1` and earlier); current goal IDs are this file and
 [docs/SECURITY-100.md](docs/SECURITY-100.md).
@@ -24,15 +25,15 @@ see commit `2fa4aa1` and earlier); current goal IDs are this file and
 | `cargo test --workspace -j 2` | 1192 passed, 0 failed, 6 ignored (45 suites; the 31 WASM e2e tests run because the guests are built) |
 | `cargo clippy --workspace --all-targets -- -D warnings` | passes |
 | Debug `pledge.exe` | 91.3 MB (was 100.3 MB) |
-| pledgejs contract | v2: `--framework`/`--policy`, diagnostics + exit 3, manifest `schema_version` 2; golden files in `tests/fixtures/contract/` |
+| pledgejs contract | v3 since 0.5.0 (`tests/fixtures/contract-v3/`); v2 still works: `--framework`/`--policy`, diagnostics + exit 3, manifest `schema_version` 2; golden files in `tests/fixtures/contract/` |
 | Counts | generated in [docs/STATUS.md](docs/STATUS.md) |
 | Goals (recounted 2026-12-17) | 93 done, 7 partial, 0 open |
 
 Open problems that matter most: output is still the `__pp` module
 registry between chunks and for CommonJS; scope hoisting (61) is on by
 default within a chunk; benchmarks (66) are committed from local runs only,
-without rolldown and rspack; release-pipeline goals (79–90) need a real
-release to prove.
+without rolldown and rspack. Of the release-pipeline goals (79–90), 81, 84,
+88 and 90 are partial.
 
 ---
 
@@ -83,7 +84,7 @@ These are the PledgePack halves of PledgeStack's secure-core goals.
 35. [x] **CSP hash manifest.** Emit the hashes PledgeStack needs for a strict CSP. — `csp.script_hashes`/`csp.style_hashes` in manifest v2. Test: `inline_script_is_csp_001_and_styles_are_hashed`.
 36. [x] **Trusted-Types-compatible output.** The runtime and HMR client never assign raw strings to DOM sinks. — HMR client writes DOM only via textContent/createElement and the `pledge#hmr` policy; the `__pp` runtime uses no DOM sink. Tests: `hmr_client_is_external_and_trusted_types_safe`, `runtime_prelude_uses_no_dom_sinks`.
 37. [x] **SRI on by default** for every emitted script and stylesheet. — On by default (sha384, `crossorigin`). Test: `framework_flag_writes_manifest_v2_with_matching_sri`.
-38. [x] **Reproducible builds.** Same inputs give byte-identical output across machines and runs. *Done when:* CI builds twice on two OSes and compares hashes. — Same sources in two directories give byte-identical trees (`SOURCE_DATE_EPOCH` honoured, config hash machine-independent). Real-shaped apps too: out dir `.pledge/` with no build history in it, vendor modules in path order, aliases sorted, transform cache keyed on version/mode/env, so cold, warm-cache and relocated builds match. Tests: `reproducible_build_and_verify_dist_against`, `cold_warm_and_relocated_builds_of_a_real_shaped_app_are_identical`. Done: CI jobs `reproducible` (two builds each on Linux and Windows, `verify-dist --against`) and `reproducible-compare` (Linux against Windows) are blocking (`reproducible_jobs_build_twice_on_two_oses`); `cross-os-output` adds macOS (ROADMAP-2 goal 181). The jobs have not run yet: nothing in this repo has run on GitHub Actions.
+38. [x] **Reproducible builds.** Same inputs give byte-identical output across machines and runs. *Done when:* CI builds twice on two OSes and compares hashes. — Same sources in two directories give byte-identical trees (`SOURCE_DATE_EPOCH` honoured, config hash machine-independent). Real-shaped apps too: out dir `.pledge/` with no build history in it, vendor modules in path order, aliases sorted, transform cache keyed on version/mode/env, so cold, warm-cache and relocated builds match. Tests: `reproducible_build_and_verify_dist_against`, `cold_warm_and_relocated_builds_of_a_real_shaped_app_are_identical`. Done: CI jobs `reproducible` (two builds each on Linux and Windows, `verify-dist --against`) and `reproducible-compare` (Linux against Windows) are blocking (`reproducible_jobs_build_twice_on_two_oses`); `cross-os-output` adds macOS (ROADMAP-2 goal 181). The jobs passed on 4ab6cdf (2026-12-25).
 39. [x] **`verify` support.** A signed build manifest PledgeStack's `pledge verify` can check against a deployment. — `pledge verify-dist <dir> --against <dir2>` plus the signed `.pledge-manifest.json`. Tests: `reproducible_build_and_verify_dist_against`, `dist_manifest_signature_verifies`.
 40. [x] **Offline builds.** No network access during `build`; any fetch is a declared, cached input. — Done: a build's only network inputs are declared in config (remote cache, webhooks) and printed as `network input:` lines; `build --offline` / `build.offline` / `PLEDGE_OFFLINE=1` turns both off, and WASM plugins get no sockets (WASI default deny). Also fixed: the http remote cache crashed every `pledge build` (blocking reqwest on the tokio runtime) (`offline_build_makes_no_network_request`).
 41. [x] **Dependency capability report.** List which packages use fs, net, eval or child processes. — `capabilities_report` in manifest v2. Test: `granted_capabilities_pass_and_are_reported`.
@@ -120,7 +121,7 @@ These are the PledgePack halves of PledgeStack's secure-core goals.
 63. [x] **Chunking strategy.** Shared-chunk splitting for multi-island dashboard pages, with a JS budget report per route. — `v3_multi_island_dashboard_splits_shared_chunks_and_reports_route_js`: three islands on one page share chunk code emitted once, with per-route preload lists and `js_transfer` equal to the preloaded bytes.
 64. [x] **Per-route JS budget enforcement.** Fail or warn when a route exceeds its budget (PledgeStack islands). — PP-BUD-001 (error in strict, warning in standard). Test: `js_budget_is_error_in_strict_and_warning_in_standard`.
 65. [x] **CSS per route.** Only the CSS a route uses ships with it. — Done: each route's manifest entry lists only the stylesheets of the chunks it loads; a route never ships another route's rules (`v3_route_css_is_isolated_and_cascades_like_the_unbundled_sources`).
-66. [~] **Publish benchmarks.** Run `bench/run.mjs` against esbuild, rolldown, rspack and Vite in CI; commit results with machine details. — Partial: results for 300 and 2,000 modules against esbuild 0.28.1 and Vite 7.3.6, with machine details, are committed in `docs/benchmarks/bench-2026-12-13-windows.md` (pledgepack is slower and its output larger on this synthetic fixture: 2,000 modules cold 5.49 s vs esbuild 0.39 s and Vite 4.20 s; 30.6 KB brotli vs 13.7 KB and 14.5 KB). The weekly job `bench` in `.github/workflows/weekly.yml` runs all five tools (`weekly_differential_and_bench_jobs_exist`). Left: rolldown and rspack (not installed locally, no downloads allowed) and the job's first run.
+66. [~] **Publish benchmarks.** Run `bench/run.mjs` against esbuild, rolldown, rspack and Vite in CI; commit results with machine details. — Partial: results for 300 and 2,000 modules against esbuild 0.28.1 and Vite 7.3.6, with machine details, are committed in `docs/benchmarks/bench-2026-12-13-windows.md` (pledgepack is slower and its output larger on this synthetic fixture: 2,000 modules cold 5.49 s vs esbuild 0.39 s and Vite 4.20 s; 30.6 KB brotli vs 13.7 KB and 14.5 KB). The weekly job `bench` in `.github/workflows/weekly.yml` runs all five tools (`weekly_differential_and_bench_jobs_exist`). Its first run (2026-12-21, version 0.5.0, Linux) had all five: 2,000 modules cold in 91 ms (esbuild), 133 ms (rolldown), 317 ms (pledgepack and rspack) and 1.57 s (Vite); brotli 13.7, 9.9, 15.4, 16.5 and 14.5 KB. Left: commit those results under `docs/benchmarks/`.
 67. [x] **Dev server per-module plugin hooks** (LIMITATIONS: not run in dev today). — Done: `pledge dev` runs `resolveId`/`load`/`transform` of the real JS plugins per module (on a dedicated plugin thread), with the same ordering as the build (`js_plugin_hooks_run_per_module_in_pledge_dev`).
 68. [x] **`enforce: post` plugin ordering** (LIMITATIONS: transform runs before the TS transform). — Done: `enforce: 'post'` plugins' `transform` runs on the compiled JavaScript after the built-in transform, in build and dev; `pre`/default plugins still run on the source; any other value is an error (`enforce_post_transform_runs_after_the_builtin_transform`, `js_plugin_hooks_run_per_module_in_pledge_dev`).
 
@@ -148,9 +149,9 @@ These are the PledgePack halves of PledgeStack's secure-core goals.
 85. [x] **Deterministic plugin installs (#87).** — Installs pin exact versions and print a lockfile diff. Test: `plugin_install_pins_exact_versions_and_summarizes_lockfile`.
 86. [x] **Verified self-update (#88).** — `pledge update` sets `PLEDGE_REQUIRE_SIGNATURE=1`. Test: `self_update_requires_signatures`.
 87. [x] **Binary hardening flags (#89).** Control-flow guard, RELRO, PIE where the platform supports them. — CFG on Windows (`-C control-flow-guard` in release.yml); `scripts/check-hardening.sh` checks PIE/RELRO/BIND_NOW/NX (Linux), PIE (macOS), CFG/ASLR/NX (Windows) in CI. Run locally 2026-12-13: it refuses a Windows release binary built without the release workflow's flag (`missing GUARD_CF`, exit 1), the negative path. A local build with `-C control-flow-guard` for the positive path failed with the out-of-memory abort of ROADMAP-2 goal 150. Done 2026-12-17: the v0.5.0 release run passed the check on all five natively built targets (both Windows, both macOS, Linux x86-64). The cross-built Linux ARM64 binary skipped it; the step now runs for it too, since `readelf` reads ARM64 ELF on the x86-64 runner.
-88. [~] **OpenSSF Scorecard (#90).** — `.github/workflows/scorecard.yml` + disclosure SLA in docs/SECURITY.md. The repository is public now. The first scheduled run (2026-12-14) failed before scoring: the `gcr.io/openssf/scorecard` image refuses anonymous pulls ("requires billing"). The workflow now uses `ossf/scorecard-action` v2.6.0 (pinned to its commit), runs on every push to main as well, and publishes the result. Remaining: a green run and the README badge.
+88. [~] **OpenSSF Scorecard (#90).** — `.github/workflows/scorecard.yml` + disclosure SLA in docs/SECURITY.md. The repository is public now. The first scheduled run (2026-12-14) failed before scoring: the `gcr.io/openssf/scorecard` image refuses anonymous pulls ("requires billing"). The workflow now uses `ossf/scorecard-action` v2.6.0 (pinned to its commit), runs on every push to main as well, and publishes the result. It passed on 4ab6cdf (2026-12-25). Remaining: the README badge.
 89. [x] **Cosign signature required, not best-effort,** in `postinstall.js` once signatures are published. — Done 2026-12-17, as far as an npm install can go. Every release since 0.5.0 publishes `.sig`, `.pem` and `.sigstore.json`, so a missing one is now refused by default (`PLEDGE_ALLOW_UNSIGNED=1` opts out for a mirror of an older release); a signature that fails `cosign verify-blob` was already fatal. `cosign` itself stays optional: requiring it would break installs on most machines, which do not have it. Without it the install keeps the Sigstore bundle and `pledge update` verifies it. `PLEDGE_REQUIRE_SIGNATURE=1` (which `pledge update` sets) also requires `cosign`. Integrity failures now exit 1 cleanly instead of aborting Node on Windows. Checked against a local mirror with and without the bundle; test: `self_update_requires_signatures`.
-90. [~] **Release channels in step with PledgeStack.** `canary`, `stable`, `lts`, with a compatibility table. — The compatibility table is in docs/CONNECTION.md. Remaining: channels in practice (needs releases).
+90. [~] **Release channels in step with PledgeJS.** `canary`, `stable`, `lts`, with a compatibility table. — The compatibility table is in docs/CONNECTION.md. release.yml publishes a prerelease under its own npm tag and a normal version as `latest`. Remaining: channels in practice; every release so far is a normal one.
 
 ## I. Proof and operations (91–100) — SECURITY-100 section J
 

@@ -104,7 +104,7 @@ The cuts:
   and HDR — about a minute of compile for formats the pipeline skips.
 - Unused dependencies removed: `chrono` and `miette` from core; `serde`,
   `rayon`, `schemars` and `pledgepack-resolver` from the CLI; `oxc` from the
-  dev server; `serde` from the optimizer; `tracing` from the PledgeStack
+  dev server; `serde` from the optimizer; `tracing` from the PledgeJS
   adapter. `workspace_has_no_unused_dependencies` keeps them out.
 - The playground, visual-regression, i18n and test runner moved behind
   the `extras` feature (goal 25), so the default binary does not compile

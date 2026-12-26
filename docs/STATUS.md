@@ -2,7 +2,7 @@
 
 The one status page (ROADMAP goal 20). Goals and their proofs live in
 [../ROADMAP.md](../ROADMAP.md); the security register is
-[SECURITY-100.md](SECURITY-100.md); the PledgeStack contract is
+[SECURITY-100.md](SECURITY-100.md); the PledgeJS contract is
 [CONTRACT.md](CONTRACT.md). This page replaces the former `ANALYSIS.md` and
 `LIMITATIONS.md` (their unverified "Done" tables were dropped — ROADMAP
 goal 16) and the status notes that used to head `ARCHITECTURE.md`.
@@ -34,7 +34,7 @@ in CI when it is stale.
 
 ## Known limitations
 
-Each entry is current as of 0.5.0. When one is fixed, delete it here and
+Each entry is current as of 0.6.1. When one is fixed, delete it here and
 cite the fixing test in ROADMAP.md.
 
 - **Output format.** Production output is a module registry
@@ -43,27 +43,34 @@ cite the fixing test in ROADMAP.md.
   (on by default) folds the ES modules of a chunk into as few records as
   evaluation order allows; chunks, and CommonJS modules, still link
   through the registry (ROADMAP goal 61).
-- **Benchmarks are local runs only.** `bench/` holds the harness; results
+- **Published benchmarks are local runs.** `bench/` holds the harness; results
   from one Windows machine are committed under `docs/benchmarks/`, without
-  rolldown or rspack; the weekly `bench` job has not run yet (ROADMAP goal
-  66, partial). On those runs esbuild builds faster: PledgePack makes no
-  speed claim.
-- **JS plugin hooks.**
+  rolldown or rspack. The weekly job has run once with all five tools
+  (2026-12-21); its results are not committed yet (ROADMAP goal 66,
+  partial). In every run esbuild builds faster: PledgePack makes no speed
+  claim.
+- **Some npm packages build differently.** The first weekly comparison with
+  esbuild found 16 of 212 packages that differ or fail in PledgePack 0.5.0
+  and are not looked into yet (ROADMAP-2 goal 155).
+- **Optional features.** The npm binary has no Sass, image encoding, JS
+  plugins or remote cache. They need a build with the Cargo features `sass`,
+  `images`, `js-plugins` or `remote-cache`.
+- **JS plugin hooks** (feature `js-plugins`).
   - `enforce: "post"` transforms run on compiled JavaScript and are not
     cached; imports they add are not followed (goal 68).
   - QuickJS has no timers or I/O: an `async` hook waiting on anything but
     already-resolved promises is reported as "did not settle".
   - `generateBundle` receives `({}, {})`; the files are already on disk.
 - **WASM plugin host.** `WasmPluginHostBridge` serializes calls through one
-  `Mutex`; the CLI installs no `resolve-import` resolver, so plugins see
-  "unresolved".
-- **Frameworks.** PledgeStack is React-only. Vue, Svelte, Astro and Solid
+  `Mutex`. The CLI does not load WASM plugins: no other crate depends on
+  `crates/wasm-plugin-host`.
+- **Frameworks.** PledgeJS is React-only. Vue, Svelte, Astro and Solid
   sources are rejected with an "unsupported" error (ROADMAP goal 24); the
   React/Solid/Next/TanStack adapter crates were removed (goals 21–23).
 - **Dev server.** HMR WebSocket has no per-message-deflate (axum's upgrade
   API does not negotiate it).
-- **`pledgepack test --visual`** needs a local Chrome/Chromium/Edge
-  (`PLEDGE_CHROME`) and a server already running on `dev_server.port`.
+- **`pledgepack test --visual`** (feature `extras`) needs a local Chrome/Chromium/Edge
+  (`PLEDGE_CHROME`) and a server already running on `devServer.port`.
 - **Resolved paths** are canonicalized (verbatim `\\?\` prefix on Windows)
   inside the engine. Dev error messages (`pledge:error` and the legacy
   `error` update) give project-relative paths
@@ -76,7 +83,7 @@ cite the fixing test in ROADMAP.md.
 - **lightningcss 1.0.0-alpha.72**: no stable release exists. Built with
   `default-features = false`, which keeps `parcel_sourcemap` and its
   vulnerable `rkyv 0.7` (RUSTSEC-2026-0235) out of the tree. Re-reviewed
-  2026-12-11; next review date is the `review-by` marker in the workspace
+  2026-12-12; next review date is the `review-by` marker in the workspace
   `Cargo.toml`, enforced by `lightningcss_risk_review_is_not_overdue` and
   `scripts/check-stale-ignores.sh`.
 - Audit ignores (unmaintained crates, no CVE; each with a review-by date):

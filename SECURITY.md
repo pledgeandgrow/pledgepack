@@ -96,8 +96,9 @@ token from `PLEDGE_CACHE_AUTH_TOKEN`.
   cached under a MAC and labelled by source; the scanner reports degraded
   mode when offline).
 - The npm postinstall verifies a SHA-256 sidecar for the native binary
-  (missing/mismatch is fatal unless `PLEDGE_SKIP_CHECKSUM=1`) and verifies
-  the cosign `verify-blob` signature when cosign and the `.sig`/`.pem` are
-  present (`PLEDGE_REQUIRE_SIGNATURE=1` makes them mandatory). See
+  (missing/mismatch is fatal unless `PLEDGE_SKIP_CHECKSUM=1`). Missing
+  signature files are fatal too, unless `PLEDGE_ALLOW_UNSIGNED=1`. When
+  cosign is installed it verifies the `verify-blob` signature;
+  `PLEDGE_REQUIRE_SIGNATURE=1` makes a missing cosign an error. See
   `docs/SECURITY.md` §1.
 - GitHub Actions are pinned by commit SHA, not tags.

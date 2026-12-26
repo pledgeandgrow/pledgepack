@@ -27,6 +27,9 @@ $env:CARGO_TARGET_DIR = "target-bench"; $env:RUSTUP_TOOLCHAIN = "1.100.1-x86_64-
 cargo build --release -p pledgepack-cli
 ```
 
+The two scenarios below need features that the default build leaves out:
+add `--features full` to the build command for them.
+
 Results are written to `results/latest.md` and a timestamped `.json` + `.md`.
 
 ## Remote cache scenario

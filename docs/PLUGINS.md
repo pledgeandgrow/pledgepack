@@ -9,49 +9,50 @@ verified, not just claimed. See PR-100 goal 48.
 | | `wasm-plugin-host` | `js-plugin-host` |
 |---|---|---|
 | Runtime | `wasmtime` (WASM Component Model) | QuickJS (via `rquickjs`) |
-| Sandboxing | Yes — no filesystem/network by default, CPU fuel limit, memory cap, 64 MiB per-hook output cap | No OS sandbox; resource limits only (hook deadline, heap cap, output cap — ROADMAP-2 goal 173). Trust comes from signing (below) |
-| Plugin format | A compiled `.wasm` component implementing the `pledgepack-plugin` world | A `.js`/`.ts` file exporting a plugin object (Vite/Rollup-shaped) |
+| Sandboxing | Yes — no filesystem/network by default, CPU fuel limit, 128 MiB memory cap, 64 MiB per-hook output cap | No OS sandbox; resource limits only (30 s hook deadline, 512 MiB heap, 64 MiB output — ROADMAP-2 goal 173). Trust comes from signing (below) |
+| Plugin format | A compiled `.wasm` component implementing the `pledgepack-plugin` world | A `.js`/`.ts` file exporting a plugin object (Vite/Rollup-shaped). `import`/`export` syntax is stripped, but types are not: a `.ts` plugin must be valid JavaScript |
 | Loaded by the `pledge` CLI | No (library crate only, see below) | Yes, with the `js-plugins` feature |
 | Recommended for | New plugins, anything untrusted or third-party | Fast local iteration, porting an existing Vite/Rollup plugin |
 
-**What the `pledge` binary loads today: JS plugins only.** Paths listed in
-`plugins` are loaded by `js-plugin-host`, and only in a binary built with
-the `js-plugins` feature (`--features js-plugins` or `full`; the default npm
-binary leaves it out and names the feature in its error). The
-`pledgepack-wasm-plugin-host` crate is a library: no other workspace crate
+**What the `pledge` binary loads today: JS plugins only**, and only in a
+binary built with the `js-plugins` feature (`--features js-plugins` or
+`full`). The default npm binary leaves it out: `build` fails on a config that
+lists `plugins` and names the feature, `dev` skips plugins with a warning.
+
+- `pledgepack build` loads the paths listed in `plugins`.
+- `pledgepack dev` loads the `.js`, `.ts`, `.mjs` and `.cjs` files in
+  `<root>/plugins/`, sorted by name. It does not read `plugins` from the config.
+  If one fails the trust check, all of them are skipped with a warning.
+
+The `pledgepack-wasm-plugin-host` crate is a library: no other workspace crate
 depends on it, so the CLI does not load `.wasm` components. The WASM host
 is the long-term target (see "Which host should I target?" below), but a
 WASM plugin cannot be used from `pledgepack build` or `dev` yet.
 
-> **Update 2026-09-17:** `wasm-plugin-host` compiles and is fully green —
-> the `task_transform`/`ast_pool` wiring gap was closed, the WASI code was
-> migrated to the wasmtime-48 API, and the crate passes 40 unit + 20 e2e
-> tests on wasmtime 48.0.2 (sandboxed component instantiation verified). It
-> is no longer excluded from workspace builds. The earlier warning here —
-> that the crate didn't compile and "sandboxed" was only design intent — is
-> resolved; the RUSTSEC advisories on wasmtime 28.0.1 were cleared by the
-> same day's `75946ba` bump. Caveat that still applies: e2e coverage is a
-> single test plugin, so "sandboxed" is verified against the shipped WASI
-> restriction set, not yet adversarially probed.
+The WASM host is tested in its own crate only (62 unit and 32 end-to-end
+tests, wasmtime 48). The end-to-end tests run real guest components, including
+a plugin that never stops, one that imports an undeclared filesystem and one
+whose bytes were changed. It has had no outside security review.
 
 ## Hook reference
 
 | Hook | Signature | Ordering | Notes |
 |---|---|---|---|
-| `resolveId` | `(source, importer, isEntry, kind) -> id?` | Sequential, first non-null wins | JS host (`pledgepack build`): called as `(source, importer)`; may return a string, `{ id, external }`, or `false` (= external). A non-file id is a virtual module that `load` must provide. |
+| `resolveId` | `(source, importer, isEntry, kind) -> id?` | Sequential, first non-null wins | JS host: called as `(source, importer)`; may return a string, `{ id, external }`, or `false` (= external). A non-file id is a virtual module that `load` must provide. |
 | `load` | `(id) -> code?` | Sequential, first non-null wins | JS host: string or `{ code, map }`. Runs before the file is read. |
-| `transform` | `(code, id) -> code?` | Sequential chain — each plugin sees the previous plugin's output | JS host (`pledgepack build`): runs on the loaded source **before** the built-in TS/JSX/CSS transform (see below). |
+| `transform` | `(code, id) -> code?` | Sequential chain — each plugin sees the previous plugin's output | JS host: runs on the loaded source **before** the built-in TS/JSX/CSS transform (see below). |
 | `transformIndexHtml` | `(html, path) -> html?` | Sequential chain | JS host: called as `(html, "index.html")`; may return a string, a tag array, or `{ html, tags }`. Runs before `index.html` is written. |
 | `renderChunk` | `(code, filename, chunkType) -> code?` | Sequential chain | Runs after code splitting, **before** content hashing and writing, so file-name hashes reflect the final code. `chunkType` is `"entry"` or `"chunk"`. Added to the WIT contract in v0.1.2. |
 | `handleHotUpdate` | `(file, timestamp) -> moduleIds?` | Sequential, first non-null wins | Dev mode only. Returning `none` defers to the next plugin (or the host's default HMR resolution if none handle it); returning an *empty* `moduleIds` list means "I handled this, suppress HMR for it" — those are different outcomes, pick deliberately. Added to the WIT contract in v0.1.3 — previously absent from both hosts. |
 | `buildStart` | `()` | All plugins called; order not guaranteed | |
 | `buildEnd` | `()` | All plugins called; order not guaranteed | |
 | `generateBundle` | `()` | All plugins called; order not guaranteed | |
-| `configureServer` | `() -> middleware?` | All plugins called, results collected | Dev mode only. |
+| `configureServer` | `() -> middleware?` | All plugins called, results collected | Dev mode only. The dev server logs the returned middleware and does not run it. |
 
-**JS host per-module hooks in `pledgepack build`.** `resolveId`, `load`, `transform`,
+**JS host per-module hooks.** `resolveId`, `load`, `transform`,
 `renderChunk` and `transformIndexHtml` run in the production build through the core
-`PluginHooks` bridge, with the ordering above. Any exception or promise rejection
+`PluginHooks` bridge, with the ordering above; `resolveId`, `load` and `transform` also run
+per module in `pledgepack dev`, in the same order. Any exception or promise rejection
 aborts the build with a message of the form
 ``plugin '<name>' failed in `<hook>` hook for <file>: <message>``.
 `async` hooks are awaited (microtasks only). `transform` sees the *source* module text
@@ -78,8 +79,8 @@ listed in `pluginSecurity.trustedKeys` (default: `requireSigned: true`; set it t
 only for local development). `pledgepack plugin keygen` makes a key pair, `plugin sign`
 writes the sidecar and `plugin revoke` adds a key to the revocation list
 (`~/.pledge/keys/revoked`). `pledgepack plugin lock` pins the configured plugins by hash in
-`pledge-plugins.lock`; when that file exists, a build refuses a plugin that changed or is
-not listed. See [STATUS.md](STATUS.md#known-limitations).
+`pledge-plugins.lock`; when that file exists, `pledgepack build` refuses a plugin that
+changed or is not listed (`dev` does not read the lockfile). See [STATUS.md](STATUS.md#known-limitations).
 
 The signature covers everything the sidecar grants, not just the plugin bytes. Sidecars
 written by `pledgepack plugin sign` use `format_version: 2`: the Ed25519 signature is over a
@@ -95,7 +96,7 @@ a message to re-sign the plugin with `pledgepack plugin sign`.
 `enforce: "post"` (the default) to run after. This only affects `transform`'s
 position relative to the built-in transform pipeline — it doesn't reorder
 plugins relative to each other within the "pre" or "post" group.
-For **JS** plugins in `pledgepack build` the default is the other way round: a plugin
+For **JS** plugins the default is the other way round: a plugin
 without `enforce` (or with `enforce: "pre"`) has its `transform` run on the source,
 before the built-in transform, and `enforce: "post"` runs it on the compiled
 JavaScript after it. Any other value is a load error. Post transforms are not
@@ -108,7 +109,8 @@ you're loading several plugins at once:
   are loaded either.
 - `js-plugin-host`'s `load_plugins()` skips a plugin that fails to
   evaluate (logging a loud `error!`, not a `warn!`) and continues loading
-  the rest of the batch.
+  the rest of the batch. A failed trust check stops the call. `pledgepack build`
+  then refuses to run when fewer plugins loaded than were configured.
 
 Neither silently registers a broken plugin as loaded (see
 PR-100 goal 49) — but if you're loading plugins in
@@ -133,8 +135,7 @@ for your own build rather than trusting this document.
 
 PledgePack is consolidating on `wasm-plugin-host` (the WASM Component Model
 host) as the primary target, because:
-- It has stronger sandboxing by design (the wasmtime advisories noted above
-  were cleared by the wasmtime 48 upgrade).
+- It has stronger sandboxing by design.
 - It had full hook parity with `js-plugin-host` first, and both hosts'
   parity is now mechanically checked (see above) rather than hoped for.
 
@@ -149,10 +150,9 @@ changelog) will say so explicitly.
 `pledgepack_js_plugin_host::advanced::generate_wasm_skeleton()` generates a
 **signature scaffold**, not a working port — note this is a **library API
 only**: no `plugin migrate` subcommand is wired into the CLI yet, so call it
-from a Rust integration (or ask for one to be added). It detects which hooks
-your JS plugin declares and emits a matching Rust function signature per
-hook, each
-body a `todo!()`. It does not, and cannot in general, translate your JS
+from a Rust integration (or ask for one to be added). It looks for `transform`,
+`resolveId` and `load` in your JS plugin (no other hooks) and emits a matching
+Rust function signature for each, with a `todo!()` body. It does not, and cannot in general, translate your JS
 hook logic into Rust automatically — the generated file's own header
 comment says so, and every stub panics via `todo!()` rather than silently
 compiling as a no-op, specifically so an unfinished port fails loudly the

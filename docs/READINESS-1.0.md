@@ -21,17 +21,18 @@ IDs: `R1-n` is ROADMAP.md, `R2-n` ROADMAP-2.md, `R3-n` ROADMAP-3.md, `S-n` SECUR
 | Register | Done | Partial | Open |
 |---|---|---|---|
 | ROADMAP.md | 93 | 7 | 0 |
-| ROADMAP-2.md | 80 | 18 | 2 |
-| ROADMAP-3.md (2026-12-23) | 100 | 0 | 8 |
+| ROADMAP-2.md | 84 | 14 | 2 |
+| ROADMAP-3.md (2026-12-26) | 100 | 0 | 11 |
 | SECURITY-100.md | 96 | 4 | 0 |
-| pledgejs ROADMAP.md (read-only snapshot) | 93 | 7 | 0 |
+| pledgejs ROADMAP.md (read-only snapshot) | 94 | 6 | 0 |
 | pledgejs ROADMAP-2.md (read-only snapshot) | 89 | 11 | 0 |
 | pledgejs SECURITY-100.md (read-only snapshot) | 98 | 1 | 1 |
 
 A parallel branch (`roadmap-3-out`) worked on the output and performance
 goals (R1-61, R2-112, 119, 120, 122, 124, 128, 137, 148, 152, 163, 166,
 193). Their rows below were brought up to date with the registers on
-2026-12-15; R2-122, R2-124 and R2-193 are done and their rows are gone.
+2026-12-15; R2-120, R2-122, R2-124, R2-163, R2-166 and R2-193 are done and their
+rows are gone.
 
 ## 2. What blocks 1.0
 
@@ -39,12 +40,12 @@ Four kinds of work are left. None of them is a known defect in shipped
 behaviour; each needs something this repository cannot do on its own.
 
 1. **A release.** Provenance, SBOM, signatures, trusted publishing, channels
-   and the `pledge update` check can only be proven by publishing 0.5.0
-   (R2-189). Everything for it is in `release.yml`; it has never run for
-   real.
-2. **A first CI run.** Nothing in this repository has run on GitHub
-   Actions. Many goals are closed on a committed job plus a test that pins
-   it; their first run may still fail and reopen them.
+   and the `pledge update` check can only be proven by publishing. 0.5.0 to
+   0.6.1 are published; the checks that are still not recorded are in the
+   table below (R2-189).
+2. **Recorded CI runs.** Many goals are closed on a committed job plus a
+   test that pins it. A run that fails may reopen them. The goals below wait
+   for a green run that is recorded in the register.
 3. **pledgejs.** Some goals are done when a job runs in both repos.
 4. **People.** An external audit, review of the dependency baseline,
    branch-protection settings and the sign-off below.
@@ -62,16 +63,15 @@ behaviour; each needs something this repository cannot do on its own.
 | R2-197 | Deprecation process | [~] | a warning release before removals | accept that 0.5.0's removals (federation, graphql, `build --codegen`) ship without one; migrate rules exist for all three |
 | S-83 | crates.io trusted publishing | [~] | same as R1-81 | |
 
-### Needs a first CI run
+### Needs a recorded CI run
 
 | ID | Goal | State | Waits for | Decision needed |
 |---|---|---|---|---|
-| R1-66 | Publish benchmarks | [~] | weekly `bench` job (rolldown, rspack); local esbuild/Vite results are committed | none; the numbers show pledgepack slower and larger than esbuild on the synthetic fixture |
+| R1-66 | Publish benchmarks | [~] | committing the weekly job's results with rolldown and rspack (first run 2026-12-21) | none; the numbers show pledgepack slower and larger than esbuild on the synthetic fixture |
 | R1-84 | Minimum release age for dependencies | [~] | a pull request run (needs crates.io API) | none |
 | R2-150 | rustc crash on Windows | [~] | 20 consecutive Windows CI builds | none: cause found (commit limit), documented |
-| R2-155 | Differential testing vs esbuild | [~] | weekly `differential` job on the full corpus | none: the 8 pledgepack-only failures found locally were fixed 2026-12-14 and `triage.json` is empty |
-| R2-188 | MSRV policy | [~] | the `msrv` job (Rust 1.95 not installed locally) | none |
-| R1-88 | OpenSSF Scorecard | [~] | a green run of the new `ossf/scorecard-action` workflow, then the badge | none: the repository is public |
+| R2-155 | Differential testing vs esbuild | [~] | looking into 16 packages from the first weekly run (2026-12-21), then a green run | none |
+| R1-88 | OpenSSF Scorecard | [~] | the README badge; the workflow passes | none: the repository is public |
 | S-90 | OpenSSF Scorecard | [~] | same as R1-88 | |
 | S-86 | Minimum release-age policy | [~] | same as R1-84 | |
 
@@ -80,7 +80,7 @@ behaviour; each needs something this repository cannot do on its own.
 | ID | Goal | State | Waits for | Decision needed |
 |---|---|---|---|---|
 | R2-183 | `pledge verify` on a real app in CI | [~] | the same job in pledgejs's CI | none (requested in CONTRACT-NOTES) |
-| R2-185 | Dependency audits | [~] | review of 686 baseline exemptions; the `vet` job marked required | accept the baseline as reviewed, or review crate by crate; who reviews |
+| R2-185 | Dependency audits | [~] | review of 659 baseline exemptions; the `vet` job marked required | accept the baseline as reviewed, or review crate by crate; who reviews |
 | R2-196 | Contract v3 golden files in both CIs | [~] | pledgejs's matching job; both marked required | none (requested in CONTRACT-NOTES) |
 | R2-200 | This review | [~] | sign-off below; pledgejs goal 200 | sign-off |
 
@@ -91,14 +91,11 @@ behaviour; each needs something this repository cannot do on its own.
 | R1-61 | Scope-hoisted ESM output | [~] | design | `build.scopeHoist` is on by default and folds ES modules within a chunk (2,000-module fixture: 15.4 KB brotli, esbuild 13.7 KB); chunks and CommonJS still go through the `__pp` runtime: whether 1.0 needs runtime-free ESM between chunks |
 | R2-112 | Remove the dead path | [~] | a contract change dropping policy v1; a coverage job | agree in the contract to drop policy v1 / manifest v2 |
 | R2-119 | Fast server rebuilds in dev | [ ] | a dev-time server build and a contract consumer for it | whether pledgejs wants dev server bundles at all |
-| R2-120 | Node target versions | [~] | the `output-gates` job on Node 20 | none |
 | R2-125 | Measure against other bundlers | [~] | rolldown and two large npm apps; a regression threshold | which two apps |
 | R2-128 | Downlevel per browserslist | [~] | a run in the oldest target engine (none available locally) | oldest supported engine |
 | R2-137 | Dev cold start under 1 s | [~] | default rate limit | raise the default dev rate limit or not |
 | R2-148 | Binary under 20 MB | [~] | 15 MB more (default release binary is 35.0 MB; sass, images, JS plugins and remote cache are already optional) | what else leaves the default binary |
 | R2-152 | Parallel graph walk measured | [~] | scaling result (×1.64 at 8 threads) | accept the measured scaling |
-| R2-163 | Unicode and long file paths | [~] | cross-OS fixture run | none |
-| R2-166 | No panics on any input | [~] | CLI fuzz job run | none |
 | R3-283 | Styles of lazy parts load with them | [ ] | time after 0.6.0 | none |
 | R3-284 | Worker addresses found by the parser | [ ] | time after 0.6.0 | none |
 | R3-303 | Addresses in a `?inline` stylesheet | [ ] | time after 0.6.0 | none |
