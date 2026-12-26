@@ -141,7 +141,11 @@ globalThis.__PP_DIFF__ = record;
 `;
 }
 
-const DRIVER = (srcs) => `globalThis.window ??= globalThis;
+// Both bundles draw the same "random" numbers: redux puts some in its action
+// types, which would differ on every run.
+const DRIVER = (srcs) => `let seed = 1;
+Math.random = () => (seed = (seed * 48271) % 2147483647) / 2147483647;
+globalThis.window ??= globalThis;
 globalThis.self ??= globalThis;
 for (const s of ${JSON.stringify(srcs)}) await import(s);
 await new Promise((r) => setTimeout(r, 20));

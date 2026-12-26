@@ -8,7 +8,6 @@
 // avoiding on-the-fly compression overhead.
 
 use anyhow::Result;
-use std::fs::File;
 use std::io::Write;
 use std::path::Path;
 use tracing::info;
@@ -145,36 +144,18 @@ fn collect_files(dir: &Path, files: &mut Vec<std::path::PathBuf>) -> Result<()> 
     Ok(())
 }
 
-/// Compress a file using gzip (real flate2 implementation)
+/// Write the gzip copy of `input`: reproducible, like [`gzip_bytes`].
 fn compress_gzip(input: &Path, output: &str) -> Result<usize> {
-    use flate2::Compression;
-    use flate2::write::GzEncoder;
-    use std::io::BufReader;
-
-    let input_file = File::open(input)?;
-    let output_file = File::create(output)?;
-    let mut encoder = GzEncoder::new(output_file, Compression::default());
-    let mut reader = BufReader::new(input_file);
-    std::io::copy(&mut reader, &mut encoder)?;
-    let output_file = encoder.finish()?;
-    Ok(output_file.metadata()?.len() as usize)
+    write_copy(output, gzip_bytes(&std::fs::read(input)?))
 }
 
-/// Compress a file using Brotli (real brotli crate implementation)
+/// Write the Brotli copy of `input`.
 fn compress_brotli(input: &Path, output: &str) -> Result<usize> {
-    use brotli::CompressorReader;
-    use std::io::Read;
+    write_copy(output, brotli_bytes(&std::fs::read(input)?))
+}
 
-    let mut input_file = File::open(input)?;
-    let mut data = Vec::new();
-    input_file.read_to_end(&mut data)?;
-
-    let mut compressed = Vec::new();
-    let mut reader = CompressorReader::new(&data[..], 4096, 11, 22);
-    reader.read_to_end(&mut compressed)?;
-
-    let mut output_file = File::create(output)?;
-    output_file.write_all(&compressed)?;
+fn write_copy(output: &str, compressed: Vec<u8>) -> Result<usize> {
+    std::fs::write(output, &compressed)?;
     Ok(compressed.len())
 }
 

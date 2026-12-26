@@ -1,4 +1,15 @@
 {
   "about": "ROADMAP-2 goal 155: decisions on differences and pledgepack-only failures found by bench/differential/run.mjs. Each entry: decision (pledgepack-bug, expected-difference, esbuild-difference, harness-limit), note, date. --gate fails on any difference or pledgepack-only failure without an entry here. Remove an entry when the run shows `same` again.",
-  "packages": {}
+  "packages": {
+    "formik": {
+      "decision": "expected-difference",
+      "note": "displayName holds the name of a function, which each minifier shortens in its own way: FormikConnect(t) and FormikConnect(r).",
+      "date": "2026-12-26"
+    },
+    "js-tokens": {
+      "decision": "expected-difference",
+      "note": "The probe throws in both; the message names a variable that each minifier shortens in its own way: e.default and s.default.",
+      "date": "2026-12-26"
+    }
+  }
 }

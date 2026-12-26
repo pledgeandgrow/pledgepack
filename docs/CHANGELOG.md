@@ -6,6 +6,23 @@ Development history of the Pledge build system enhancements.
 
 ## [Unreleased]
 
+### Fixed
+
+- **Compressed copies are those of the final files.** With `compressGzip` or
+  `compressBrotli`, the `.gz` and `.br` files were made before the integrity
+  hashes, the CSP and the meta tags went into the pages, so a server that sent
+  them sent pages without these. `sw.js` had no compressed copy at all. They
+  are now made last. The `.gz` files are also the same on every build.
+- **A folder with its own `package.json` is read as Node reads it.**
+  `import 'dom-helpers/addClass'` was "Cannot resolve module" when the folder
+  holds only a `package.json` that names the file, so
+  `react-transition-group` did not build.
+- **ES modules no longer see `module` and `exports`.** `typeof exports` was
+  `object` in the bundle, so libraries that ask it took their CommonJS path
+  (`lodash-es` used Node's `Buffer`).
+- **The runtime's global `__pp` is no longer listed** among the properties of
+  `globalThis`, and cannot be replaced.
+
 ## [0.6.1] - 2026-12-25
 
 ### Security

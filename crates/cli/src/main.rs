@@ -1739,29 +1739,6 @@ async fn run(cli: Cli) -> Result<()> {
                 edge::generate_edge_bundle(target, &bundle_code, None, &out_dir)?;
             }
 
-            // Generate compressed output if configured
-            if config.compress_gzip || config.compress_brotli {
-                let compress_start = std::time::Instant::now();
-                let out_dir = config.root.join(&config.out_dir);
-                if out_dir.exists() {
-                    let stats = compression::compress_directory(
-                        &out_dir,
-                        config.compress_gzip,
-                        config.compress_brotli,
-                    )?;
-                    if stats.files_compressed > 0 {
-                        println!(
-                            "  \x1b[32m✓\x1b[0m Compressed {} files (gzip: {:.1}KB, brotli: {:.1}KB)",
-                            stats.files_compressed,
-                            stats.gzipped_bytes as f64 / 1024.0,
-                            stats.brotli_bytes as f64 / 1024.0,
-                        );
-                    }
-                }
-                let compress_ms = compress_start.elapsed().as_millis();
-                tracing::info!("Compression: {}ms", compress_ms);
-            }
-
             let total_ms = profile_start.elapsed().as_millis();
 
             // Output size, reported to the build webhook.
@@ -2022,6 +1999,30 @@ async fn run(cli: Cli) -> Result<()> {
                 if csp_done {
                     println!("  \x1b[32m✓ CSP\x1b[0m _headers file + <meta> fallback generated");
                 }
+            }
+
+            // Compressed copies, once no later step changes a file they copy
+            // (meta tags, sw.js, SRI and CSP all edit the output).
+            if config.compress_gzip || config.compress_brotli {
+                let compress_start = std::time::Instant::now();
+                let out_dir = config.root.join(&config.out_dir);
+                if out_dir.exists() {
+                    let stats = compression::compress_directory(
+                        &out_dir,
+                        config.compress_gzip,
+                        config.compress_brotli,
+                    )?;
+                    if stats.files_compressed > 0 {
+                        println!(
+                            "  \x1b[32m✓\x1b[0m Compressed {} files (gzip: {:.1}KB, brotli: {:.1}KB)",
+                            stats.files_compressed,
+                            stats.gzipped_bytes as f64 / 1024.0,
+                            stats.brotli_bytes as f64 / 1024.0,
+                        );
+                    }
+                }
+                let compress_ms = compress_start.elapsed().as_millis();
+                tracing::info!("Compression: {}ms", compress_ms);
             }
 
             // CONTRACT §4–§6: PledgeStack route manifest v2, JS budgets,

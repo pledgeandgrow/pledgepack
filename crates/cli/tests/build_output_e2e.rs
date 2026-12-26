@@ -2566,3 +2566,102 @@ fn code_written_in_the_page_is_built() {
         );
     }
 }
+
+/// The compressed copies are made last: a server that sends `index.html.br`
+/// sends the integrity hashes, the CSP and the meta tags of `index.html`.
+#[test]
+fn compressed_copies_match_the_final_files() {
+    let t = tempfile::tempdir().unwrap();
+    scaffold(t.path());
+    write(
+        t.path(),
+        "pledge.config.ts",
+        r#"export default {
+  entry: ['src/index.ts'],
+  outDir: '.pledge',
+  compressGzip: true,
+  compressBrotli: true,
+  security: { sri: true, csp: 'auto' },
+  sw: { caching: [{ pattern: '/api/', strategy: 'network-first' }] },
+};
+"#,
+    );
+    write(t.path(), "src/index.ts", "console.log('copies');\n");
+    let out = pledge(t.path(), &["build"]);
+    assert!(out.status.success(), "build failed:\n{}", text(&out));
+
+    let dir = t.path().join(".pledge");
+    let html = std::fs::read_to_string(dir.join("index.html")).unwrap();
+    assert!(html.contains("integrity=\"sha384-"), "{html}");
+    let mut names: Vec<String> = std::fs::read_dir(&dir)
+        .unwrap()
+        .flatten()
+        .filter(|e| {
+            e.path()
+                .extension()
+                .is_some_and(|x| x == "js" || x == "html")
+        })
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .collect();
+    names.sort();
+    assert!(names.contains(&String::from("sw.js")), "{names:?}");
+    for name in &names {
+        let data = std::fs::read(dir.join(name)).unwrap();
+        let copy = |ext: &str| std::fs::read(dir.join(format!("{name}.{ext}"))).unwrap_or_default();
+        assert!(
+            copy("gz") == pledgepack_core::compression::gzip_bytes(&data),
+            "{name}.gz is not a copy of {name}"
+        );
+        assert!(
+            copy("br") == pledgepack_core::compression::brotli_bytes(&data),
+            "{name}.br is not a copy of {name}"
+        );
+    }
+}
+
+/// ROADMAP-2 goal 155: what react-transition-group, lodash-es and core-js
+/// did differently from esbuild.
+#[test]
+fn packages_see_what_other_bundlers_show_them() {
+    if !node_available() {
+        skip_e2e!("node not on PATH — skipping");
+        return;
+    }
+    let t = tempfile::tempdir().unwrap();
+    let r = t.path();
+    scaffold(r);
+    npm_pkg(
+        r,
+        "dom",
+        r#"{"name":"dom","version":"1.0.0","main":"cjs/index.js"}"#,
+        &[
+            ("cjs/index.js", "exports.all = 1;\n"),
+            (
+                "addClass/package.json",
+                r#"{"main":"../cjs/addClass.js","module":"../esm/addClass.js"}"#,
+            ),
+            ("cjs/addClass.js", "exports.default = 'cjs';\n"),
+            ("esm/addClass.js", "export default 'esm';\n"),
+        ],
+    );
+    write(
+        r,
+        "src/detect.js",
+        "const e = typeof exports == 'object' && exports;\nexport const seen = [typeof module, e ? 'commonjs' : 'module'].join();\n",
+    );
+    write(
+        r,
+        "src/old.js",
+        "module.exports = typeof module + typeof exports;\n",
+    );
+    write(
+        r,
+        "src/index.ts",
+        "import addClass from 'dom/addClass';\nimport { seen } from './detect.js';\nimport old from './old.js';\nconsole.log('OUT', addClass, seen, old, Object.keys(globalThis).includes('__pp'));\n",
+    );
+    let run = build_and_run(r, "entry");
+    assert!(
+        run.contains("OUT esm undefined,module objectobject false"),
+        "{run}"
+    );
+}

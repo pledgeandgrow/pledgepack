@@ -790,6 +790,34 @@ impl Resolver {
     }
 
     fn try_resolve_path(&self, path: &Path) -> Result<Option<PathBuf>> {
+        self.try_path(path, true)
+    }
+
+    /// The file a directory's own `package.json` names (`browser` string,
+    /// `module`, `main`), as Node does for `./dir` and `pkg/dir` (dom-helpers:
+    /// `addClass/package.json` → `../esm/addClass.js`). `exports` counts only
+    /// for a package entered by its name.
+    fn directory_entry(&self, dir: &Path) -> Result<Option<PathBuf>> {
+        let Some(pkg) = std::fs::read_to_string(dir.join("package.json"))
+            .ok()
+            .and_then(|c| parse_package_json(&c).ok())
+        else {
+            return Ok(None);
+        };
+        let browser = (self.runtime == ResolveRuntime::Browser).then_some("browser");
+        for field in browser.into_iter().chain(["module", "main"]) {
+            if let Some(entry) = pkg.get(field).and_then(|v| v.as_str())
+                && let Some(file) = self.try_path(&dir.join(entry), false)?
+            {
+                return Ok(Some(file));
+            }
+        }
+        Ok(None)
+    }
+
+    /// `follow` reads a directory's `package.json`; once, so that two
+    /// directories naming each other end.
+    fn try_path(&self, path: &Path, follow: bool) -> Result<Option<PathBuf>> {
         // Try exact path
         if path.is_file() {
             return Ok(Some(self.canonicalize_or_warn(path.to_path_buf())));
@@ -825,8 +853,11 @@ impl Resolver {
             }
         }
 
-        // Try as directory with index file
+        // Try as directory: its package.json, then an index file
         if path.is_dir() {
+            if follow && let Some(entry) = self.directory_entry(path)? {
+                return Ok(Some(entry));
+            }
             for ext in &self.extensions {
                 let index = path.join(format!("index{}", ext));
                 if index.is_file() {
@@ -1949,6 +1980,42 @@ mod tests {
         let e = r.resolve("./gone", &root.join("src/main.ts")).unwrap_err();
         let e = e.downcast_ref::<NotFound>().expect("typed error");
         assert!(!e.to_string().contains(r"\\?\"), "{e}");
+    }
+
+    #[test]
+    fn a_directory_with_a_package_json_resolves_to_the_file_it_names() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let w = |p: &str, c: &str| write(&root.join(p), c);
+        w(
+            "node_modules/dom/package.json",
+            r#"{"main":"cjs/index.js"}"#,
+        );
+        w("node_modules/dom/cjs/index.js", "");
+        w(
+            "node_modules/dom/addClass/package.json",
+            r#"{"main":"../cjs/addClass.js","module":"../esm/addClass.js"}"#,
+        );
+        w("node_modules/dom/esm/addClass.js", "");
+        w("node_modules/dom/cjs/addClass.js", "");
+        w("src/part/package.json", r#"{"main":"lib/entry"}"#);
+        w("src/part/lib/entry.js", "");
+        w("src/part/index.js", "");
+        // Two directories that name each other, and one that names itself.
+        w("src/a/package.json", r#"{"main":"../b"}"#);
+        w("src/b/package.json", r#"{"main":"../a"}"#);
+        w("src/self/package.json", r#"{"main":"."}"#);
+        w("src/self/index.js", "");
+        let resolver = Resolver::new(root.to_path_buf(), vec![".js".into()], vec![]);
+        let importer = root.join("src/main.js");
+        let end = |s: &str| {
+            let p = resolver.resolve(s, &importer).unwrap();
+            p.to_string_lossy().replace('\\', "/")
+        };
+        assert!(end("dom/addClass").ends_with("dom/esm/addClass.js"));
+        assert!(end("./part").ends_with("src/part/lib/entry.js"));
+        assert!(end("./self").ends_with("src/self/index.js"));
+        assert!(resolver.resolve("./a", &importer).is_err());
     }
 
     #[test]

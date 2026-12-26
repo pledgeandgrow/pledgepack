@@ -86,7 +86,8 @@ fn trim_runtime<'a>(chunks: impl Iterator<Item = &'a mut String>) {
 ///    stub; assets, CSS Modules and `import.meta.glob` compile differently
 ///    (ROADMAP-3).
 /// 13: `define` and environment values go into the syntax tree.
-pub(crate) const TRANSFORM_REVISION: u32 = 15;
+/// 16: a directory's own package.json decides its file (cached module graphs).
+pub(crate) const TRANSFORM_REVISION: u32 = 16;
 
 /// Maximum number of modules the engine will hold before bailing.
 /// Protects against unbounded memory growth on pathological builds.

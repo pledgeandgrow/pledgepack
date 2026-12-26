@@ -20,8 +20,8 @@ in CI when it is stale.
 | Workspace crates | 13 |
 | Workspace dependencies (`[workspace.dependencies]`) | 68 |
 | Rust source files under `crates/` | 186 |
-| Non-blank Rust lines under `crates/` | 129884 |
-| `#[test]` / `#[tokio::test]` functions | 1564 |
+| Non-blank Rust lines under `crates/` | 130059 |
+| `#[test]` / `#[tokio::test]` functions | 1567 |
 | Version | 0.6.1 |
 <!-- /generated:counts -->
 
@@ -49,9 +49,12 @@ cite the fixing test in ROADMAP.md.
   (2026-12-21); its results are not committed yet (ROADMAP goal 66,
   partial). In every run esbuild builds faster: PledgePack makes no speed
   claim.
-- **Some npm packages build differently.** The first weekly comparison with
-  esbuild found 16 of 212 packages that differ or fail in PledgePack 0.5.0
-  and are not looked into yet (ROADMAP-2 goal 155).
+- **The weekly comparison with esbuild has not been green yet.** Its only run
+  (2026-12-21, PledgePack 0.5.0) found 16 of 212 packages that differ or fail.
+  Checked again on 2026-12-26: 10 were fixed by 0.6.1, 5 are fixed on `main`
+  (two of them in the comparison itself), and `formik` differs only in a
+  shortened function name. The other 196 were not run again (ROADMAP-2 goal
+  155).
 - **Optional features.** The npm binary has no Sass, image encoding, JS
   plugins or remote cache. They need a build with the Cargo features `sass`,
   `images`, `js-plugins` or `remote-cache`.

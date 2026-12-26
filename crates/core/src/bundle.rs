@@ -110,7 +110,7 @@ fn has_top_level_await(program: &Program) -> bool {
 pub const RUNTIME_PRELUDE: &str = concat!(
     "// pledgepack module runtime\n",
     "!(function(){\n",
-    "var P=globalThis.__pp||(globalThis.__pp={m:{},c:{},chunks:{}});\n",
+    "var P=globalThis.__pp||Object.defineProperty(globalThis,\"__pp\",{value:{m:{},c:{},chunks:{}}}).__pp;\n",
     "P.chunks=P.chunks||{};\n",
     "if(P.def)return;\n",
     "P.def=function(id,f){P.m[id]=f};\n",
@@ -166,7 +166,7 @@ pub const RUNTIME_PRELUDE: &str = concat!(
 pub const RUNTIME_PRELUDE_V3: &str = concat!(
     "// pledgepack module runtime\n",
     "!(function(){\n",
-    "var P=globalThis.__pp||(globalThis.__pp={m:{},c:{},chunks:{}});\n",
+    "var P=globalThis.__pp||Object.defineProperty(globalThis,\"__pp\",{value:{m:{},c:{},chunks:{}}}).__pp;\n",
     "P.chunks=P.chunks||{};\n",
     "if(P.def)return;\n",
     "P.def=function(id,f){P.m[id]=f};\n",
@@ -331,7 +331,7 @@ pub fn runtime_prelude_v3_with(
 /// client directory can be served under any prefix.
 pub fn lazy_map_code(map: &[(String, Vec<(String, String)>)]) -> String {
     let mut s = String::from(
-        "// pledgepack lazy-chunk map (integrity-checked loads)\nvar P=globalThis.__pp||(globalThis.__pp={m:{},c:{},chunks:{}});\nP.chunks=P.chunks||{};\nvar u=function(f){return new URL(f,import.meta.url).href};\n",
+        "// pledgepack lazy-chunk map (integrity-checked loads)\nvar P=globalThis.__pp||Object.defineProperty(globalThis,\"__pp\",{value:{m:{},c:{},chunks:{}}}).__pp;\nP.chunks=P.chunks||{};\nvar u=function(f){return new URL(f,import.meta.url).href};\n",
     );
     for (k, files) in map {
         let list: Vec<String> = files
@@ -1180,6 +1180,35 @@ where
                 | Statement::ExportDefaultDeclaration(_)
         )
     });
+    if has_module_syntax {
+        // An ES module has no `module` or `exports`. The wrapper function has
+        // both, so a library asking `typeof exports` took its CommonJS path
+        // (lodash-es picked Node's Buffer).
+        let nodes = semantic.nodes();
+        for name in ["module", "exports"] {
+            for &rid in semantic
+                .scoping()
+                .root_unresolved_references()
+                .get(name)
+                .into_iter()
+                .flatten()
+            {
+                let node_id = semantic.scoping().get_reference(rid).node_id();
+                if let oxc::ast::AstKind::UnaryExpression(u) = nodes.parent_kind(node_id)
+                    && u.operator == oxc::syntax::operator::UnaryOperator::Typeof
+                    && !expr_edits
+                        .iter()
+                        .any(|e| u.span.start < e.end && e.start < u.span.end)
+                {
+                    expr_edits.push(Edit {
+                        start: u.span.start,
+                        end: u.span.end,
+                        text: String::from("\"undefined\""),
+                    });
+                }
+            }
+        }
+    }
     if !has_module_syntax
         && let Some(keep) = keep_exports
         && let Some(spans) = cjs_dead_export_statements(&program, &semantic, keep)
@@ -1881,7 +1910,7 @@ pub fn js_str_pub(s: &str) -> String {
 /// loads for them (one URL, or a list).
 pub fn manifest_code(map: &[(String, Vec<String>)]) -> String {
     let mut s = String::from(
-        "// pledgepack async-chunk manifest\nglobalThis.__pp=globalThis.__pp||{m:{},c:{},chunks:{}};\n__pp.chunks=__pp.chunks||{};\n",
+        "// pledgepack async-chunk manifest\nglobalThis.__pp||Object.defineProperty(globalThis,\"__pp\",{value:{m:{},c:{},chunks:{}}});\n__pp.chunks=__pp.chunks||{};\n",
     );
     for (k, files) in map {
         let files: Vec<String> = files.iter().map(|f| js_str(f)).collect();
