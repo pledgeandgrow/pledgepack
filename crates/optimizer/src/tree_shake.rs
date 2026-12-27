@@ -22,6 +22,7 @@
 
 use crate::side_effects::{self, ModuleAnalysis};
 use pledgepack_core::module::{ModuleId, ModuleKind, ResolvedModule};
+use rayon::prelude::*;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
@@ -339,13 +340,12 @@ pub fn analyze_demand(
 
     // Classify each module's edges against its graph dependencies.
     let p = pledgepack_core::profile::phase("demand_edges");
-    let mut edges_of: HashMap<ModuleId, Vec<Edge>> = HashMap::new();
-    let mut unmatched: HashMap<ModuleId, Vec<ModuleId>> = HashMap::new();
-    for (&id, module) in modules {
-        if !reachable.contains(&id) {
-            continue;
-        }
-        let deps = graph.get_all_dependencies(id);
+    let with_deps: Vec<(ModuleId, &ResolvedModule, Vec<ModuleId>)> = modules
+        .iter()
+        .filter(|(id, _)| reachable.contains(id))
+        .map(|(&id, module)| (id, module, graph.get_all_dependencies(id)))
+        .collect();
+    let classify = |(id, module, deps): (ModuleId, &ResolvedModule, Vec<ModuleId>)| {
         let mut edges: Vec<Edge> = Vec::new();
         let mut covered: HashSet<ModuleId> = HashSet::new();
         if let Some(analysis) = analyses.get(&id) {
@@ -394,9 +394,11 @@ pub fn analyze_demand(
             }
         }
         let rest: Vec<ModuleId> = deps.into_iter().filter(|d| !covered.contains(d)).collect();
-        edges_of.insert(id, edges);
-        unmatched.insert(id, rest);
-    }
+        ((id, edges), (id, rest))
+    };
+    type PerModule<T> = HashMap<ModuleId, Vec<T>>;
+    let (edges_of, unmatched): (PerModule<Edge>, PerModule<ModuleId>) =
+        with_deps.into_par_iter().map(classify).unzip();
 
     // What each module runs by importing it, in order. The JSX runtime only
     // provides functions, and an `import()` runs nothing by itself.

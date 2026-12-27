@@ -1963,7 +1963,12 @@ impl BuildEngine {
                 _ => None,
             }
         };
-        let diags = crate::export_check::check_imports(&modules, &self.config.root, &mut resolve);
+        let diags = crate::export_check::check_imports(
+            &modules,
+            &self.config.root,
+            self.config.build.parallel,
+            &mut resolve,
+        );
         if diags.is_empty() {
             return Ok(());
         }
@@ -3997,14 +4002,16 @@ impl BuildEngine {
                 .is_some_and(|c| !c.is_css && c.code.contains("await"))
         });
         if any_await {
-            for (id, m) in &self.modules {
-                let Some(c) = self.cached_for(m) else {
-                    continue;
+            // Parsing needs nothing but the module, so it uses every core.
+            let scanned: Vec<_> = self.on_every_core(|| {
+                use rayon::prelude::*;
+                let scan = |(id, m)| {
+                    let c = self.cached_for(m).filter(|c| !c.is_css)?;
+                    Some((id, m, crate::bundle::async_scan(&c.code)))
                 };
-                if c.is_css {
-                    continue;
-                }
-                let (tla, specs) = crate::bundle::async_scan(&c.code);
+                self.modules.par_iter().filter_map(scan).collect()
+            });
+            for (id, m, (tla, specs)) in scanned {
                 let Some(key) = module_keys.get(id) else {
                     continue;
                 };
@@ -4666,12 +4673,32 @@ impl BuildEngine {
                 std::fs::create_dir_all(parent)?;
             }
 
+            // Written before its map is put together: the file system, and
+            // what checks new files on this computer, are the slower part.
+            let hidden_map = self.config.build.source_map_mode == "hidden";
+            let write_code = |has_map: bool| {
+                if has_map && !hidden_map {
+                    write_output_file(
+                        &chunk_path,
+                        &format!("{chunk_content}//# sourceMappingURL={chunk_filename}.map\n"),
+                    )
+                } else {
+                    write_output_file(&chunk_path, &chunk_content)
+                }
+            };
+            let map_expected = if code_rendered {
+                plugin_map.is_some()
+            } else {
+                !map_sections.is_empty()
+            };
+            write_code(map_expected)?;
+            open_ahead(&chunk_path);
+
             // Relative `sources`: no local paths in shipped maps, and the
             // same map in every checkout (goal 118 for the classic path).
             // `hidden` writes the map (for an error tracker) but leaves out the
             // `sourceMappingURL` comment, so browsers never fetch it.
             let map_dir = chunk_path.parent().unwrap_or(&self.config.out_dir);
-            let hidden_map = self.config.build.source_map_mode == "hidden";
             let chunk_map = if code_rendered {
                 plugin_map.map(|m| relative_map_sources(&m, map_dir))
             } else {
@@ -4682,13 +4709,9 @@ impl BuildEngine {
             };
             let write_map = chunk_map.is_some();
 
-            // Write the chunk file (the trailing comment is not part of the hash)
-            if write_map && !hidden_map {
-                let with_url =
-                    format!("{chunk_content}//# sourceMappingURL={chunk_filename}.map\n");
-                write_output_file(&chunk_path, &with_url)?;
-            } else {
-                write_output_file(&chunk_path, &chunk_content)?;
+            // None of its modules' maps could be used.
+            if write_map != map_expected {
+                write_code(write_map)?;
             }
             tracing::info!(
                 "Emitted chunk: {} ({} modules)",
@@ -4697,7 +4720,9 @@ impl BuildEngine {
             );
 
             if write_map && let Some(ref map) = chunk_map {
-                std::fs::write(out_dir.join(format!("{chunk_filename}.map")), map)?;
+                let map_path = out_dir.join(format!("{chunk_filename}.map"));
+                std::fs::write(&map_path, map)?;
+                open_ahead(&map_path);
             }
 
             // Write extracted CSS as a separate file if any
@@ -6474,6 +6499,13 @@ fn merge_chunk_source_maps(
 fn write_output_file(path: &std::path::Path, content: &str) -> Result<()> {
     std::fs::write(path, content)?;
     Ok(())
+}
+
+/// Opens a file just written, in the background. A virus scanner looks at a
+/// new file when it is first opened, and the secret scan opens it soon.
+fn open_ahead(path: &Path) {
+    let path = path.to_path_buf();
+    rayon::spawn(move || drop(std::fs::File::open(path)));
 }
 
 /// Extract the module specifier from an import statement

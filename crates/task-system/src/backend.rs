@@ -18,6 +18,45 @@ use std::sync::Mutex;
 use std::sync::RwLock;
 use tracing::{debug, trace};
 
+/// Bytes in one piece. What is written is what a list of numbers is written
+/// as, but bincode takes a `Vec<u8>` one byte at a time.
+mod whole_bytes {
+    use serde::de::{SeqAccess, Visitor};
+    use serde::{Deserializer, Serializer};
+
+    pub fn serialize<S: Serializer>(data: &[u8], to: S) -> Result<S::Ok, S::Error> {
+        to.serialize_bytes(data)
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(from: D) -> Result<Vec<u8>, D::Error> {
+        struct Bytes;
+        impl<'de> Visitor<'de> for Bytes {
+            type Value = Vec<u8>;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                f.write_str("bytes")
+            }
+
+            fn visit_bytes<E>(self, data: &[u8]) -> Result<Vec<u8>, E> {
+                Ok(data.to_vec())
+            }
+
+            fn visit_byte_buf<E>(self, data: Vec<u8>) -> Result<Vec<u8>, E> {
+                Ok(data)
+            }
+
+            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Vec<u8>, A::Error> {
+                let mut data = Vec::new();
+                while let Some(byte) = seq.next_element()? {
+                    data.push(byte);
+                }
+                Ok(data)
+            }
+        }
+        from.deserialize_byte_buf(Bytes)
+    }
+}
+
 /// A serialized task output stored in the backend.
 ///
 /// Outputs are stored as `serde_json` bytes (deterministic, debuggable) with a
@@ -29,6 +68,7 @@ pub struct StoredOutput {
     /// The task ID this output belongs to.
     pub task_id: TaskId,
     /// The serialized output bytes (serde_json).
+    #[serde(with = "whole_bytes")]
     pub data: Vec<u8>,
     /// blake3 hash of `data` — used for content-change detection.
     pub output_hash: [u8; 16],
@@ -182,10 +222,11 @@ impl MemoryBackend {
     }
 
     /// Store a task output. Overwrites if the task ID already exists.
-    pub fn store(&self, output: StoredOutput) {
+    pub fn store(&self, output: impl Into<Arc<StoredOutput>>) {
+        let output = output.into();
         let id = output.task_id;
         let hash = output.output_hash;
-        self.outputs.insert(id, Arc::new(output));
+        self.outputs.insert(id, output);
         self.output_hashes.insert(id, hash);
         self.touch_lru(id);
     }
@@ -502,12 +543,34 @@ fn valid_pack_stem(s: &str) -> bool {
 }
 
 fn decode_blob(compressed: &[u8]) -> std::io::Result<StoredOutput> {
-    let raw = zstd::stream::decode_all(compressed)
-        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
-    let (output, _): (StoredOutput, usize) =
-        bincode::serde::decode_from_slice(&raw, bincode::config::standard())
+    /// Fits nearly every module; a larger one gets a decoder of its own.
+    const ROOM: usize = 256 * 1024;
+    type Tools = (zstd::bulk::Decompressor<'static>, Vec<u8>);
+    thread_local! {
+        // Making a decoder takes longer than decoding a small module.
+        static TOOLS: std::cell::RefCell<Option<Tools>> = const { std::cell::RefCell::new(None) };
+    }
+    let decode = |raw: &[u8]| -> std::io::Result<StoredOutput> {
+        let (output, _) = bincode::serde::decode_from_slice(raw, bincode::config::standard())
             .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
-    Ok(output)
+        Ok(output)
+    };
+    TOOLS.with_borrow_mut(|tools| {
+        if tools.is_none() {
+            *tools = zstd::bulk::Decompressor::new()
+                .ok()
+                .map(|d| (d, Vec::with_capacity(ROOM)));
+        }
+        if let Some((decoder, raw)) = tools {
+            raw.clear();
+            if decoder.decompress_to_buffer(compressed, raw).is_ok() {
+                return decode(raw);
+            }
+        }
+        let raw = zstd::stream::decode_all(compressed)
+            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+        decode(&raw)
+    })
 }
 
 impl CasBackend {
@@ -1162,8 +1225,9 @@ impl TaskBackend {
             && let Ok(Some(output)) = disk.get(id)
         {
             // Promote to memory
+            let output = Arc::new(output);
             self.memory.store(output.clone());
-            return Some(Arc::new(output));
+            return Some(output);
         }
 
         // 3. Remote — async, so we can't do it here synchronously.
@@ -1375,6 +1439,53 @@ mod tests {
 
     fn tmpdir() -> tempfile::TempDir {
         tempfile::tempdir().unwrap()
+    }
+
+    #[test]
+    fn outputs_are_written_as_before() {
+        /// How the bytes were declared when the caches out there were written.
+        #[derive(serde::Serialize, serde::Deserialize)]
+        struct Old {
+            task_id: TaskId,
+            data: Vec<u8>,
+            output_hash: [u8; 16],
+            dependencies: Vec<TaskId>,
+            has_side_effects: bool,
+            expires_at: u64,
+            read_dependencies: Vec<String>,
+        }
+        // Around the lengths where the encoding and the buffer change.
+        for size in [0, 1, 250, 251, 65_535, 65_536, 300_000] {
+            let data: Vec<u8> = (0..size).map(|i| (i * 31 % 256) as u8).collect();
+            let now = StoredOutput {
+                data: data.clone(),
+                read_dependencies: vec!["a.ts".into()],
+                ..StoredOutput::new(TaskId::compute("t", b"x"), &1, vec![]).unwrap()
+            };
+            let old = Old {
+                task_id: now.task_id,
+                data,
+                output_hash: now.output_hash,
+                dependencies: vec![],
+                has_side_effects: false,
+                expires_at: 0,
+                read_dependencies: vec!["a.ts".into()],
+            };
+            let config = bincode::config::standard();
+            let binary = bincode::serde::encode_to_vec(&old, config).unwrap();
+            assert_eq!(bincode::serde::encode_to_vec(&now, config).unwrap(), binary);
+            let json = serde_json::to_vec(&old).unwrap();
+            assert_eq!(serde_json::to_vec(&now).unwrap(), json);
+            assert_eq!(
+                serde_json::from_slice::<StoredOutput>(&json).unwrap().data,
+                now.data
+            );
+            let blob = zstd::stream::encode_all(&binary[..], 3).unwrap();
+            assert_eq!(decode_blob(&blob).unwrap().data, now.data);
+            // A damaged blob is an error, and the next one still decodes.
+            assert!(decode_blob(&blob[..blob.len() / 2]).is_err());
+            assert_eq!(decode_blob(&blob).unwrap().data, now.data);
+        }
     }
 
     #[test]

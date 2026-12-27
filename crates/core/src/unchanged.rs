@@ -76,6 +76,25 @@ struct Outside {
     listings: BTreeMap<String, Listing>,
 }
 
+/// A finished build that [`Unchanged::look_again`] is looking at.
+pub struct Finished(std::thread::JoinHandle<(Unchanged, Option<Record>)>);
+
+impl Finished {
+    /// Remembers the build with what the command printed about it (`report`),
+    /// or drops what is known when there is nothing to remember it by.
+    pub fn remember(self, report: Option<serde_json::Value>) {
+        // A thread that panicked said so; the next build then runs, because
+        // the record of the one before does not fit this output.
+        let Ok((unchanged, record)) = self.0.join() else {
+            return;
+        };
+        unchanged.keep(record.zip(report).map(|(mut record, report)| {
+            record.built.report = report;
+            record
+        }));
+    }
+}
+
 /// One build that may turn out to be the last one again.
 pub struct Unchanged {
     file: PathBuf,
@@ -185,7 +204,21 @@ impl Unchanged {
 
     /// Remembers the build that just ended without a warning.
     pub fn remember(self, built: Built) {
-        if let Some(record) = self.record(built) {
+        let record = self.record(built);
+        self.keep(record);
+    }
+
+    /// [`remember`](Self::remember) in two steps: looks at what the build
+    /// read and wrote, in the background. All of it must be final.
+    pub fn look_again(self, built: Built) -> Finished {
+        Finished(std::thread::spawn(move || {
+            let record = self.record(built);
+            (self, record)
+        }))
+    }
+
+    fn keep(&self, record: Option<Record>) {
+        if let Some(record) = record {
             let payload = serde_json::to_vec(&record).unwrap_or_default();
             if let Some(dir) = self.file.parent()
                 && std::fs::create_dir_all(dir).is_ok()

@@ -18,6 +18,7 @@ use oxc::ast::ast::{
 };
 use oxc::parser::Parser;
 use oxc::span::SourceType;
+use rayon::prelude::*;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
@@ -216,21 +217,26 @@ pub fn analyze_module(source: &str, path: &Path) -> Option<ModuleInfo> {
 
 /// Verify imports across `modules` (path -> source). `resolve` maps
 /// `(specifier, importer)` to a module path (or `None` for externals /
-/// unresolved). Returns one diagnostic per bad import.
+/// unresolved). Returns one diagnostic per bad import. `parallel` is
+/// `build.parallel`.
 pub fn check_imports(
     modules: &[(PathBuf, String)],
     root: &Path,
+    parallel: Option<usize>,
     resolve: &mut dyn FnMut(&str, &Path) -> Option<PathBuf>,
 ) -> Vec<SourceDiagnostic> {
     let sources: HashMap<&Path, &str> = modules
         .iter()
         .map(|(p, s)| (p.as_path(), s.as_str()))
         .collect();
-    let infos: HashMap<&Path, ModuleInfo> = modules
-        .iter()
-        .filter(|(p, _)| is_checkable(p))
-        .filter_map(|(p, s)| analyze_module(s, p).map(|i| (p.as_path(), i)))
-        .collect();
+    // Parsing recurses, which takes the deep stacks of the build's threads.
+    let infos: HashMap<&Path, ModuleInfo> = crate::engine::on_deep_threads(parallel, || {
+        modules
+            .par_iter()
+            .filter(|(p, _)| is_checkable(p))
+            .filter_map(|(p, s)| analyze_module(s, p).map(|i| (p.as_path(), i)))
+            .collect()
+    });
 
     let mut ordered: Vec<&Path> = infos.keys().copied().collect();
     ordered.sort();
@@ -320,10 +326,17 @@ mod tests {
             }
             None
         };
-        check_imports(&modules, Path::new("/proj"), &mut resolve)
+        check_imports(&modules, Path::new("/proj"), None, &mut resolve)
             .into_iter()
             .map(|d| d.to_string())
             .collect()
+    }
+
+    #[test]
+    fn a_long_expression_does_not_use_up_the_stack() {
+        let sum = "1 + ".repeat(3000);
+        let long = format!("export const n = {sum}1;\n");
+        assert_eq!(run(&[("src/long.ts", &long)]), Vec::<String>::new());
     }
 
     #[test]

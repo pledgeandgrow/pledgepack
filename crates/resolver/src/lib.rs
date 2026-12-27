@@ -13,7 +13,7 @@ use dashmap::DashMap;
 use serde::Deserialize;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 /// `package.json` `exports`/`imports` map matching — pure matching logic,
 /// shared with `pledgepack-core` (which re-exports this module).
@@ -96,7 +96,7 @@ pub struct Resolver {
 #[derive(Default)]
 struct Folders {
     on: std::sync::atomic::AtomicBool,
-    seen: DashMap<PathBuf, Option<Arc<Folder>>>,
+    seen: DashMap<PathBuf, Arc<OnceLock<Option<Folder>>>>,
 }
 
 struct Folder {
@@ -870,14 +870,17 @@ impl Resolver {
         if !name.is_ascii() || name.contains(['~', ':']) || name.ends_with(['.', ' ']) {
             return Listed::Unknown;
         }
-        // Not `entry()`: that would hold the lock while the disk is read.
+        // The map is not locked while the disk is read, and a folder that
+        // many threads ask for at once is still read once.
         let known = self.folders.seen.get(dir).map(|f| f.clone());
         let folder = known.unwrap_or_else(|| {
-            let folder = Folder::read(dir).map(Arc::new);
-            self.folders.seen.insert(dir.to_path_buf(), folder.clone());
-            folder
+            self.folders
+                .seen
+                .entry(dir.to_path_buf())
+                .or_default()
+                .clone()
         });
-        let Some(folder) = folder else {
+        let Some(folder) = folder.get_or_init(|| Folder::read(dir)) else {
             return Listed::Unknown;
         };
         match folder.files.get(&name.to_ascii_lowercase()) {

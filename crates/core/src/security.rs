@@ -1623,6 +1623,64 @@ fn shannon_entropy(s: &str) -> f64 {
         .sum()
 }
 
+/// Text that must be there for the pattern of the same number in
+/// [`SECRET_PATTERNS`] to match. A pattern that ignores case has none.
+const SECRET_NEEDLES: &[&[&str]] = &[
+    &["PRIVATE KEY"],
+    &["AKIA", "ASIA", "ABIA", "ACCA"],
+    &["ghp_", "gho_", "ghu_", "ghs_", "ghr_", "ghv_"],
+    &["github_pat_"],
+    &["AIza"],
+    &["xoxb-", "xoxa-", "xoxp-", "xoxr-", "xoxs-"],
+    &["k_live_"],
+    &["npm_"],
+    &["SG."],
+    &[],
+];
+
+/// `"` or `'`, and in [`quoted_runs`] also a backtick.
+fn is_quote(b: u8) -> bool {
+    matches!(b, b'"' | b'\'' | b'`')
+}
+
+/// The matches of `["'`]([A-Za-z0-9+/=_\-]{24,})["'`]`, as the regex finds
+/// them, and whether a value stands where an assignment has one:
+/// `[:=]\s*["'][A-Za-z0-9_\-/.+=]{24,}["']`. One pass, without a regex: this
+/// looks at every byte of the output.
+fn quoted_runs(code: &str) -> (Vec<std::ops::Range<usize>>, bool) {
+    let bytes = code.as_bytes();
+    let mut runs = Vec::new();
+    let mut assigned = false;
+    // A quote that closed a match opens no other.
+    let mut free = 0;
+    let mut at = 0;
+    while let Some(quote) = bytes[at..].iter().position(|b| is_quote(*b)) {
+        let quote = at + quote;
+        let start = quote + 1;
+        let mut dots = false;
+        let mut end = start;
+        while let Some(b) = bytes.get(end) {
+            match b {
+                b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'+' | b'/' | b'=' | b'_' | b'-' => {}
+                b'.' => dots = true,
+                _ => break,
+            }
+            end += 1;
+        }
+        if end - start >= 24 && bytes.get(end).is_some_and(|b| is_quote(*b)) {
+            if !dots && quote >= free {
+                runs.push(start..end);
+                free = end + 1;
+            }
+            assigned |= bytes[quote] != b'`'
+                && bytes[end] != b'`'
+                && code[..quote].trim_end().ends_with([':', '=']);
+        }
+        at = end;
+    }
+    (runs, assigned)
+}
+
 /// Scan one emitted file's contents for embedded secrets.
 ///
 /// `leaked_env` is `(var_name, value)` pairs for `.env` variables that do
@@ -1652,9 +1710,6 @@ pub fn scan_code_for_secrets_full(
             .map(|(kind, p)| (*kind, regex::Regex::new(p).expect("static secret pattern")))
             .collect()
     });
-    static LITERAL: LazyLock<regex::Regex> = LazyLock::new(|| {
-        regex::Regex::new(r#"["'`]([A-Za-z0-9+/=_\-]{24,})["'`]"#).expect("static literal pattern")
-    });
     // Line starts computed once: counting newlines from the top for every
     // finding was quadratic on a large bundle.
     let line_starts: Vec<usize> = std::iter::once(0)
@@ -1662,11 +1717,29 @@ pub fn scan_code_for_secrets_full(
         .collect();
     let line_of = |pos: usize| line_starts.partition_point(|&s| s <= pos);
 
-    // One pass over the code per pattern: on every core when it is long.
+    let (literals, assigned) = quoted_runs(code);
+
+    // One pass over the code per pattern that can match at all: on every
+    // core when it is long.
+    static NEEDLES: LazyLock<regex::Regex> = LazyLock::new(|| {
+        let all: Vec<&str> = SECRET_NEEDLES.iter().copied().flatten().copied().collect();
+        regex::Regex::new(&all.join("|").replace('.', r"\.")).expect("static needles")
+    });
+    let any = NEEDLES.is_match(code);
+    let possible = |needles: &[&str]| match needles {
+        [] => assigned,
+        needles => any && needles.iter().any(|n| code.contains(n)),
+    };
     let patterns: Vec<(&str, &regex::Regex)> = extra_patterns
         .iter()
         .map(|re| ("custom secret pattern", re))
-        .chain(PATTERNS.iter().map(|(kind, re)| (*kind, re)))
+        .chain(
+            PATTERNS
+                .iter()
+                .zip(SECRET_NEEDLES)
+                .filter(|(_, needles)| possible(needles))
+                .map(|((kind, re), _)| (*kind, re)),
+        )
         .collect();
     let look = |(kind, re): &(&str, &regex::Regex)| -> Vec<SecretFinding> {
         re.find_iter(code)
@@ -1726,15 +1799,15 @@ pub fn scan_code_for_secrets_full(
     // Entropy tier: quoted literals that look random. Skip strings inside
     // sourcemap data URLs and integrity attributes — both are legitimately
     // high-entropy.
-    for cap in LITERAL.captures_iter(code) {
-        let s = cap.get(1).unwrap().as_str();
+    for literal in literals {
+        let pos = literal.start - 1;
+        let s = &code[literal];
         // SRI / CSP digests (`sha256-`/`sha384-`/`sha512-` + base64) are
         // public integrity metadata, not secrets.
         if s.starts_with("sha256-") || s.starts_with("sha384-") || s.starts_with("sha512-") {
             continue;
         }
         if shannon_entropy(s) > 4.5 {
-            let pos = cap.get(0).unwrap().start();
             let line = line_of(pos);
             let column = column_at(code, pos);
             findings.push(SecretFinding {
@@ -2768,6 +2841,95 @@ mod tests {
     fn test_base64_encode() {
         assert_eq!(base64_encode(b"hello"), "aGVsbG8=");
         assert_eq!(base64_encode(b"hi"), "aGk=");
+    }
+
+    #[test]
+    fn the_quick_look_finds_what_the_patterns_find() {
+        assert_eq!(SECRET_NEEDLES.len(), SECRET_PATTERNS.len());
+        let literal = regex::Regex::new(r#"["'`]([A-Za-z0-9+/=_\-]{24,})["'`]"#).unwrap();
+        let patterns: Vec<regex::Regex> = SECRET_PATTERNS
+            .iter()
+            .map(|(_, p)| regex::Regex::new(p).unwrap())
+            .collect();
+        // Pieces of secrets and of what surrounds them, put together at
+        // random (a fixed seed), so that most of the ends and edges occur.
+        let pieces = [
+            "\"",
+            "'",
+            "`",
+            "\"",
+            "'",
+            ":",
+            "=",
+            " ",
+            "\n",
+            "\u{a0}",
+            ".",
+            "é",
+            "k",
+            "_",
+            "-",
+            "/",
+            "api_key",
+            "API-Key",
+            "auth\u{212a}token",
+            "clientSecret",
+            "access_token",
+            "AKIA",
+            "ghp_",
+            "github_pat_",
+            "AIza",
+            "xoxb-",
+            "xoxq-",
+            "sk_live_",
+            "npm_",
+            "SG.",
+            "PRIVATE KEY",
+            "-----BEGIN ",
+            "-----",
+            "RSA ",
+            "ABCDEFGHIJ0123456789",
+            "abcdefghijklmnopqrstuvwx",
+            "abcdefghijklmnopqrstuvw",
+            "ABCDEFGHIJKLMNOP",
+            "abcdefghijklmnopqrstuvwxyz0123456789",
+            "a1.b2.c3.d4.e5.f6.g7.h8.i9",
+            "0123456789012345678901.0123456789012345678901234567890123456789012",
+        ];
+        let mut seed = 0x9e37_79b9_7f4a_7c15_u64;
+        let mut matched = vec![0; patterns.len()];
+        let mut literals = 0;
+        for _ in 0..60_000 {
+            let mut code = String::new();
+            for _ in 0..8 {
+                seed ^= seed << 13;
+                seed ^= seed >> 7;
+                seed ^= seed << 17;
+                code.push_str(pieces[(seed % pieces.len() as u64) as usize]);
+            }
+            let (runs, assigned) = quoted_runs(&code);
+            let expected: Vec<_> = literal
+                .captures_iter(&code)
+                .map(|c| c.get(1).unwrap().range())
+                .collect();
+            assert_eq!(runs, expected, "{code}");
+            literals += runs.len();
+            for (i, pattern) in patterns.iter().enumerate() {
+                if pattern.is_match(&code) {
+                    matched[i] += 1;
+                    let needles = SECRET_NEEDLES[i];
+                    let looked = match needles {
+                        [] => assigned,
+                        _ => needles.iter().any(|n| code.contains(n)),
+                    };
+                    assert!(looked, "{} in {code}", SECRET_PATTERNS[i].0);
+                }
+            }
+        }
+        assert!(
+            literals > 100 && matched.iter().filter(|n| **n > 0).count() >= 8,
+            "{literals} {matched:?}"
+        );
     }
 
     #[test]

@@ -2236,6 +2236,25 @@ async fn run(cli: Cli) -> Result<()> {
             // Post-build secret re-scan: the emit-time scan runs before sw.js,
             // the SRI-rewritten index.html, and the CSP _headers file exist —
             // re-scan now so files written by post-build steps are verified too.
+            // The files are final from here on.
+            let sizes = {
+                let out_dir = config.root.join(&config.out_dir);
+                std::thread::spawn(move || output_files(&out_dir))
+            };
+            let finished = unchanged.map(|unchanged| {
+                unchanged.look_again(pledgepack_core::unchanged::Built {
+                    read: engine.read_files(),
+                    modules: engine.modules().values().map(|m| m.path.clone()).collect(),
+                    also: Vec::new(),
+                    owned: vec![config.root.join(&config.out_dir)],
+                    files: Some(config.root.join("pledge-env.d.ts"))
+                        .filter(|p| config.env_dts && p.is_file())
+                        .into_iter()
+                        .collect(),
+                    shared: Vec::new(),
+                    report: serde_json::Value::Null,
+                })
+            });
             if config
                 .security
                 .as_ref()
@@ -2293,7 +2312,9 @@ async fn run(cli: Cli) -> Result<()> {
             }
             let output = {
                 let _p = pledgepack_core::profile::phase("finish_sizes");
-                output_files(&config.root.join(&config.out_dir))
+                sizes
+                    .join()
+                    .unwrap_or_else(|_| output_files(&config.root.join(&config.out_dir)))
             };
             print_output_files(&config, &output);
             let data = serde_json::json!({
@@ -2310,24 +2331,10 @@ async fn run(cli: Cli) -> Result<()> {
             // ROADMAP-2 goal 127: identical copies are bundled once; a
             // package bundled in several versions is reported.
             let duplicates = engine.duplicate_package_versions();
-            if let Some(unchanged) = unchanged {
+            if let Some(finished) = finished {
                 let _phase = pledgepack_core::profile::phase("remember_build");
-                if redact::warned() || !duplicates.is_empty() {
-                    unchanged.forget();
-                } else {
-                    unchanged.remember(pledgepack_core::unchanged::Built {
-                        read: engine.read_files(),
-                        modules: engine.modules().values().map(|m| m.path.clone()).collect(),
-                        also: Vec::new(),
-                        owned: vec![config.root.join(&config.out_dir)],
-                        files: Some(config.root.join("pledge-env.d.ts"))
-                            .filter(|p| config.env_dts && p.is_file())
-                            .into_iter()
-                            .collect(),
-                        shared: Vec::new(),
-                        report: data,
-                    });
-                }
+                let warned = redact::warned() || !duplicates.is_empty();
+                finished.remember((!warned).then_some(data));
             }
             for (name, versions) in duplicates {
                 let list = versions
