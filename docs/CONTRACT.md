@@ -6,6 +6,10 @@
 > write the problem in [CONTRACT-NOTES.md](CONTRACT-NOTES.md) (append-only,
 > dated, with repo name). At the end, each repo copies this file to
 > `docs/CONTRACT.md` unchanged.
+>
+> **Status 2026-12-27:** [CONTRACT-V3.md](CONTRACT-V3.md) (2026-12-12)
+> extends this contract — every v2 rule below stays in force unless v3
+> replaces it.
 
 ## 1. Versions
 
