@@ -31,5 +31,5 @@ fuzz_target!(|data: &[u8]| {
         (imported.clone(), imported_src),
     ];
     let mut resolve = move |_: &str, _: &Path| -> Option<PathBuf> { Some(imported.clone()) };
-    let _ = pledgepack_core::export_check::check_imports(&modules, root, &mut resolve);
+    let _ = pledgepack_core::export_check::check_imports(&modules, root, None, &mut resolve);
 });
