@@ -11,7 +11,7 @@
   "devDependencies": {
     "@rspack/cli": "^1.0.0",
     "@rspack/core": "^1.0.0",
-    "esbuild": "^0.25.0",
+    "esbuild": "^0.25.12",
     "rolldown": "^1.0.0-beta.1",
     "vite": "^7.0.0"
   }

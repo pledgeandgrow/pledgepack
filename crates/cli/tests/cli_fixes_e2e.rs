@@ -748,11 +748,7 @@ fn side_features_are_not_in_the_default_binary() {
         r#"{"entry":["src/main.ts"],"outDir":"dist"}"#,
     );
     write(r, "src/main.ts", "console.log(1);\n");
-    for args in [
-        &["test"][..],
-        &["playground"],
-        &["test", "--visual"],
-    ] {
+    for args in [&["test"][..], &["playground"], &["test", "--visual"]] {
         let o = pledge(r, args);
         let out = text(&o);
         assert!(!o.status.success(), "{args:?}: {out}");
@@ -780,13 +776,20 @@ fn side_features_are_not_in_the_default_binary() {
 fn slim_build_names_the_sass_feature() {
     let t = tempfile::tempdir().unwrap();
     let r = t.path();
-    write(r, "pledge.json", r#"{"entry":["src/main.ts"],"outDir":"dist"}"#);
+    write(
+        r,
+        "pledge.json",
+        r#"{"entry":["src/main.ts"],"outDir":"dist"}"#,
+    );
     write(r, "src/main.ts", "import './a.scss';\n");
     write(r, "src/a.scss", "$c: red;\nbody { color: $c; }\n");
     let o = pledge(r, &["build"]);
     let out = text(&o);
     assert!(!o.status.success(), "{out}");
-    assert!(out.contains("Sass is not built into") && out.contains("--features sass"), "{out}");
+    assert!(
+        out.contains("Sass is not built into") && out.contains("--features sass"),
+        "{out}"
+    );
 }
 
 #[test]
@@ -794,12 +797,19 @@ fn slim_build_names_the_sass_feature() {
 fn slim_build_names_the_images_feature() {
     let t = tempfile::tempdir().unwrap();
     let r = t.path();
-    write(r, "pledge.json", r#"{"entry":["src/main.ts"],"outDir":"dist","image":{"enabled":true}}"#);
+    write(
+        r,
+        "pledge.json",
+        r#"{"entry":["src/main.ts"],"outDir":"dist","image":{"enabled":true}}"#,
+    );
     write(r, "src/main.ts", "console.log(1);\n");
     let o = pledge(r, &["build"]);
     let out = text(&o);
     assert!(!o.status.success(), "{out}");
-    assert!(out.contains("image optimization is not built") && out.contains("--features images"), "{out}");
+    assert!(
+        out.contains("image optimization is not built") && out.contains("--features images"),
+        "{out}"
+    );
 }
 
 #[test]
@@ -807,13 +817,20 @@ fn slim_build_names_the_images_feature() {
 fn slim_build_names_the_js_plugins_feature() {
     let t = tempfile::tempdir().unwrap();
     let r = t.path();
-    write(r, "pledge.json", r#"{"entry":["src/main.ts"],"outDir":"dist","plugins":["plugins/p.js"]}"#);
+    write(
+        r,
+        "pledge.json",
+        r#"{"entry":["src/main.ts"],"outDir":"dist","plugins":["plugins/p.js"]}"#,
+    );
     write(r, "src/main.ts", "console.log(1);\n");
     write(r, "plugins/p.js", "export default { name: 'p' };\n");
     let o = pledge(r, &["build"]);
     let out = text(&o);
     assert!(!o.status.success(), "{out}");
-    assert!(out.contains("JS plugins are not built") && out.contains("--features js-plugins"), "{out}");
+    assert!(
+        out.contains("JS plugins are not built") && out.contains("--features js-plugins"),
+        "{out}"
+    );
 }
 
 /// The remote cache only speeds builds up, so a slim build warns and
@@ -843,7 +860,10 @@ fn removed_dashboard_command_says_so() {
     let o = pledge(t.path(), &["dashboard"]);
     let out = text(&o);
     assert_eq!(o.status.code(), Some(2), "{out}");
-    assert!(out.contains("`pledge dashboard`") && out.contains("removed in 0.5.0"), "{out}");
+    assert!(
+        out.contains("`pledge dashboard`") && out.contains("removed in 0.5.0"),
+        "{out}"
+    );
 }
 
 /// Every emitted `.js` file under `dir`, concatenated.

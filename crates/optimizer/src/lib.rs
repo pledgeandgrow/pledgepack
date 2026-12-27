@@ -461,9 +461,9 @@ impl Optimizer {
                     let path_str =
                         pledgepack_core::normalize_path_str(&module.path.to_string_lossy());
                     if glob_set.is_match(path_str.as_str())
-                        || patterns.iter().any(|pattern| {
-                            path_str.contains(pattern) || path_str.as_str() == pattern.as_str()
-                        })
+                        || patterns
+                            .iter()
+                            .any(|pattern| manual_chunk_path_matches(&path_str, pattern))
                     {
                         chunk_modules.push(id);
                     }
@@ -792,6 +792,53 @@ fn module_source_has_side_effects(source: &str) -> bool {
     }
 
     false
+}
+
+/// Non-glob `manualChunks` pattern match: the pattern must appear as whole
+/// path segments (`react` matches `…/node_modules/react/index.js` and
+/// `src/util.ts` matches `…/src/util.ts`). A raw substring test put every
+/// module of a project under `C:/work/react-app` into the `react` chunk.
+fn manual_chunk_path_matches(path: &str, pattern: &str) -> bool {
+    let pattern = pattern
+        .replace('\\', "/")
+        .trim_start_matches("./")
+        .trim_matches('/')
+        .to_string();
+    if pattern.is_empty() {
+        return false;
+    }
+    if path == pattern {
+        return true;
+    }
+    let path = format!("/{}/", path.trim_matches('/'));
+    path.contains(&format!("/{pattern}/"))
+}
+
+#[cfg(test)]
+mod manual_chunk_tests {
+    use super::manual_chunk_path_matches;
+
+    /// BUGS-2026-12-17 #49: patterns match whole path segments, not
+    /// substrings of the absolute path.
+    #[test]
+    fn manual_chunk_patterns_match_whole_segments() {
+        let app = "C:/work/react-app/src/main.tsx";
+        assert!(!manual_chunk_path_matches(app, "react"));
+        let dep = "C:/work/react-app/node_modules/react/index.js";
+        assert!(manual_chunk_path_matches(dep, "react"));
+        assert!(!manual_chunk_path_matches(
+            "C:/work/x/node_modules/react-dom/index.js",
+            "react"
+        ));
+        assert!(manual_chunk_path_matches(
+            "/p/node_modules/@scope/pkg/a.js",
+            "@scope/pkg"
+        ));
+        assert!(manual_chunk_path_matches("/p/src/util.ts", "src/util.ts"));
+        assert!(manual_chunk_path_matches("/p/src/util.ts", "./src/util.ts"));
+        assert!(!manual_chunk_path_matches("/p/src/util.tsx", "src/util.ts"));
+        assert!(!manual_chunk_path_matches("/p/src/a.ts", ""));
+    }
 }
 
 #[cfg(test)]

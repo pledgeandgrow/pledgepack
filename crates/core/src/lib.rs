@@ -102,6 +102,7 @@ pub mod prisma;
 pub mod profile;
 pub mod router;
 pub mod rtl;
+pub mod scope_hoist;
 pub mod security;
 pub mod service_worker;
 pub mod sourcemap_compose;

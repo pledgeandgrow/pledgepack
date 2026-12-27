@@ -558,6 +558,16 @@ pub const TaskGraph = struct {
         const from_idx = self.id_to_index.get(from) orelse return error.TaskNotFound;
         const to_idx = self.id_to_index.get(to) orelse return error.TaskNotFound;
 
+        // Edges are a set (same as the Rust HashSet backend): re-adding an
+        // existing edge is a no-op. The engine re-records every dependency on
+        // each recompute, so without this a watch session grew the segments
+        // until the packed counters hit their caps and the process aborted.
+        // Forward and reverse segments are always updated together, so the
+        // forward segment alone tells whether the edge exists.
+        for (self.getDependencyIndices(from_idx)) |existing| {
+            if (existing == to_idx) return;
+        }
+
         // The per-node edge counts live in 15/14-bit packed fields. Exceeding
         // them used to wrap silently (packNode masks), corrupting the node's
         // segment length. Check BOTH counters before mutating anything so a
@@ -1990,6 +2000,24 @@ test "addDependency rejects counts that would wrap the packed fields" {
         try g.addDependency(src, id);
     }
     try std.testing.expectError(error.TooManyDependencies, g.addDependency(src, extra));
+}
+
+test "addDependency is idempotent for an existing edge" {
+    var g: TaskGraph = undefined;
+    g.init();
+    defer g.deinit();
+    const a = [_]u8{1} ++ ([_]u8{0} ** 15);
+    const b = [_]u8{2} ++ ([_]u8{0} ** 15);
+    _ = try g.addTask(a);
+    _ = try g.addTask(b);
+    // More re-adds than either packed counter can hold.
+    var i: u32 = 0;
+    while (i < MAX_DEPS_PER_NODE + 10) : (i += 1) {
+        try g.addDependency(a, b);
+    }
+    try std.testing.expectEqual(@as(usize, 1), g.getDependencyIndices(g.getIndex(a).?).len);
+    var out: [4]u32 = undefined;
+    try std.testing.expectEqual(@as(usize, 1), g.getDependentIndices(g.getIndex(b).?, &out));
 }
 
 test "compactTaskGraph drops edges to evicted nodes and refreshes offsets" {

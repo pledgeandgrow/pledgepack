@@ -132,14 +132,72 @@ impl SideEffectDetector {
     }
 
     /// A class definition runs code at eval time through its `extends`
-    /// expression and its `static { }` blocks.
+    /// expression, its decorators (class, member and parameter decorators
+    /// are all called when the class is defined), computed member keys,
+    /// static field / accessor initializers and `static { }` blocks.
+    /// Instance field initializers only run on `new`, so they stay pure.
     fn classify_class(&mut self, class: &Class) {
+        if !class.decorators.is_empty() {
+            self.has_side_effects = true;
+            return;
+        }
         if let Some(sup) = &class.super_class {
             self.classify_expression(sup);
         }
         for el in &class.body.body {
-            if matches!(el, ClassElement::StaticBlock(_)) {
-                self.has_side_effects = true;
+            if self.has_side_effects {
+                return;
+            }
+            match el {
+                ClassElement::StaticBlock(_) => self.has_side_effects = true,
+                ClassElement::MethodDefinition(m) => {
+                    if !m.decorators.is_empty()
+                        || m.value
+                            .params
+                            .items
+                            .iter()
+                            .any(|p| !p.decorators.is_empty())
+                    {
+                        self.has_side_effects = true;
+                    } else if m.computed
+                        && let Some(key) = m.key.as_expression()
+                    {
+                        self.classify_expression(key);
+                    }
+                }
+                ClassElement::PropertyDefinition(p) => {
+                    if !p.decorators.is_empty() {
+                        self.has_side_effects = true;
+                        continue;
+                    }
+                    if p.computed
+                        && let Some(key) = p.key.as_expression()
+                    {
+                        self.classify_expression(key);
+                    }
+                    if p.r#static
+                        && let Some(value) = &p.value
+                    {
+                        self.classify_expression(value);
+                    }
+                }
+                ClassElement::AccessorProperty(p) => {
+                    if !p.decorators.is_empty() {
+                        self.has_side_effects = true;
+                        continue;
+                    }
+                    if p.computed
+                        && let Some(key) = p.key.as_expression()
+                    {
+                        self.classify_expression(key);
+                    }
+                    if p.r#static
+                        && let Some(value) = &p.value
+                    {
+                        self.classify_expression(value);
+                    }
+                }
+                ClassElement::TSIndexSignature(_) => {}
             }
         }
     }
@@ -183,6 +241,8 @@ impl SideEffectDetector {
                 self.classify_expression(&b.left);
                 self.classify_expression(&b.right);
             }
+            // `const A = class { static x = f() }` evaluates like a declaration.
+            Expression::ClassExpression(c) => self.classify_class(c),
             Expression::TSAsExpression(e) => self.classify_expression(&e.expression),
             Expression::TSSatisfiesExpression(e) => self.classify_expression(&e.expression),
             Expression::TSNonNullExpression(e) => self.classify_expression(&e.expression),
@@ -481,6 +541,29 @@ mod tests {
         assert!(has_sx("const x = tag`a`;"));
         assert!(has_sx("const x = a?.b();"));
         assert!(!has_sx("const x = (1 + 2) * 3;"));
+    }
+
+    /// BUGS-2026-12-17 #50: decorators and static initializers run when the
+    /// class is defined, so the module is not pure.
+    #[test]
+    fn decorators_and_static_initializers_are_side_effects() {
+        let ts = |s: &str| has_side_effects_ast(s, SourceType::ts());
+        assert!(ts("@Component({}) export class A {}"));
+        assert!(ts("export class A { @Input() x = 1; }"));
+        assert!(ts("export class A { @HostListener('x') m() {} }"));
+        assert!(ts("export class A { constructor(@Inject(T) t: any) {} }"));
+        assert!(ts("export class A { @observable accessor v = 1; }"));
+        assert!(has_sx("export class A { static registry = register(); }"));
+        assert!(has_sx("export class A { static accessor v = make(); }"));
+        assert!(has_sx("class A { [key()]() {} }"));
+        assert!(has_sx("class A { [key()] = 1; }"));
+        assert!(has_sx("const A = class { static x = f(); };"));
+        assert!(has_sx("export default class { static x = f(); }"));
+        // Still pure: instance initializers run only on `new`.
+        assert!(!has_sx(
+            "export class A { x = make(); static y = 1; m() { f(); } }"
+        ));
+        assert!(!has_sx("const A = class { x = f(); };"));
     }
 
     #[test]

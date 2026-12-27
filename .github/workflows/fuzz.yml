@@ -1,0 +1,104 @@
+# Continuous fuzzing, in public.
+#
+# ci.yml's fuzz-smoke job proves on every pull request that each libFuzzer
+# target under fuzz/ still builds and survives 30 seconds. This workflow is
+# the long run: every night each target fuzzes for 10 minutes, starting
+# from the corpus the previous nights found (kept in the Actions cache), so
+# coverage accumulates instead of starting over.
+#
+# A crash fails the run and uploads the reproducer as an artifact. Anyone
+# can read the run log and download it; fuzz/README.md says how to replay
+# one. Fix the bug, add the input as a regression test, and the next night
+# is green again.
+name: Fuzz (nightly)
+
+on:
+  schedule:
+    - cron: "17 2 * * *"
+  workflow_dispatch:
+    inputs:
+      seconds:
+        description: Seconds of fuzzing per target
+        default: "600"
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  fuzz:
+    name: Fuzz every target
+    runs-on: ubuntu-latest
+    timeout-minutes: 240
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+
+      - name: Install nightly Rust toolchain
+        uses: dtolnay/rust-toolchain@6a52aad76a94a5fbc50d567bb5be24419801c1fb # nightly
+
+      - name: Work around stale rustup directory override
+        run: rustup override unset || true
+
+      - name: Install Zig (pinned, sha256-verified; goal 178)
+        shell: bash
+        run: scripts/install-zig.sh
+
+      - name: Cache Zig build output
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: |
+            .zig-cache
+            zig-out
+          key: zig-${{ runner.os }}-${{ hashFiles('build.zig', 'build.zig.zon', 'native-sys/zig/**') }}
+          restore-keys: zig-${{ runner.os }}-
+
+      - name: Build native library (Zig)
+        run: zig build -Doptimize=ReleaseFast
+
+      - name: Install cargo-fuzz
+        # Prebuilt binary; see the audit job in ci.yml for why not `cargo install`.
+        uses: taiki-e/install-action@ab49d3c64680143e184118bed66a46419fc15519 # v2
+        with:
+          tool: cargo-fuzz
+
+      - name: Restore the corpus found so far
+        # A new key every run, restored from the newest earlier one: the
+        # cache is immutable per key, so this is how it grows.
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: fuzz/corpus
+          key: fuzz-corpus-${{ github.run_id }}
+          restore-keys: fuzz-corpus-
+
+      - name: Build fuzz targets
+        working-directory: fuzz
+        run: cargo +nightly fuzz build --target x86_64-unknown-linux-gnu
+
+      - name: Fuzz each target
+        working-directory: fuzz
+        env:
+          SECONDS_PER_TARGET: ${{ inputs.seconds || '600' }}
+        run: |
+          case "$SECONDS_PER_TARGET" in ''|*[!0-9]*) echo "seconds must be a number"; exit 2;; esac
+          failed=""
+          for t in $(cargo +nightly fuzz list); do
+            echo "::group::fuzz $t (${SECONDS_PER_TARGET}s)"
+            if ! cargo +nightly fuzz run --target x86_64-unknown-linux-gnu "$t" -- -max_total_time="$SECONDS_PER_TARGET"; then
+              failed="$failed $t"
+            fi
+            echo "::endgroup::"
+          done
+          if [ -n "$failed" ]; then
+            echo "::error::crash found in:$failed (reproducers are in the fuzz-crashes artifact)"
+            exit 1
+          fi
+
+      - name: Upload crash reproducers
+        if: failure()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: fuzz-crashes
+          path: fuzz/artifacts
+          if-no-files-found: ignore

@@ -413,6 +413,16 @@ fn tsconfig_extends_chain_and_jsconfig_fallback() {
         &r.resolve("@app/main", &importer).unwrap(),
         "app/main.ts"
     ));
+    // Like `tsc`: the child's own `paths` replaces the inherited map, so
+    // the base's `@core/*` is gone.
+    assert!(r.resolve("@core/kernel", &importer).is_err());
+
+    // A child that sets no `paths` inherits the base's.
+    w(
+        &root.join("tsconfig.json"),
+        r#"{"extends":"./tsconfig.base.json","compilerOptions":{"strict":true}}"#,
+    );
+    let r = Resolver::from_tsconfig(root.clone(), exts());
     assert!(ends_with(
         &r.resolve("@core/kernel", &importer).unwrap(),
         "core/kernel.ts"

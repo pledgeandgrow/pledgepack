@@ -625,6 +625,16 @@ pub struct BuildConfig {
     /// Only takes effect when legacy decorators are enabled.
     #[serde(default)]
     pub emit_decorator_metadata: bool,
+
+    /// Scope-hoisted ESM output (ROADMAP goal 61).
+    /// When true, chunks are emitted as plain ES modules with `import`/`export`
+    /// instead of `__pp.def`-wrapped module records. Local variables are renamed
+    /// with a per-module prefix inside each chunk to avoid collisions.
+    /// Significantly reduces output size (no `__pp` runtime per module, no
+    /// wrapper overhead) and matches esbuild/rollup output shape.
+    /// Default: false (webpack-style `__pp` registry).
+    #[serde(default)]
+    pub scope_hoist: bool,
 }
 
 /// CSS preprocessor configuration for multi-preprocessor support
@@ -732,6 +742,7 @@ impl Default for BuildConfig {
             target: None,
             experimental_decorators: false,
             emit_decorator_metadata: false,
+            scope_hoist: false,
         }
     }
 }
@@ -1897,7 +1908,12 @@ impl PledgeConfig {
         }
         // Goal 148: image optimization is an optional feature.
         #[cfg(not(feature = "images"))]
-        if raw.get("image").and_then(|i| i.get("enabled")).and_then(|v| v.as_bool()) == Some(true) {
+        if raw
+            .get("image")
+            .and_then(|i| i.get("enabled"))
+            .and_then(|v| v.as_bool())
+            == Some(true)
+        {
             anyhow::bail!(
                 "image.enabled: image optimization is not built into this pledgepack binary \
                  (an optional feature since 0.5.0). Install a build with it \

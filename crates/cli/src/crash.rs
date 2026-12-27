@@ -171,7 +171,12 @@ pub fn install() {
             .map(|s| s.to_string())
             .or_else(|| info.payload().downcast_ref::<String>().cloned())
             .unwrap_or_else(|| "non-string panic payload".into());
-        let env_values: Vec<String> = std::env::vars().map(|(_, v)| v).collect();
+        // Not `std::env::vars()`: it panics on a non-UTF-8 value, and a
+        // panic inside the panic hook aborts instead of exiting 101.
+        let env_values: Vec<String> = crate::redact::env_pairs_lossy()
+            .into_iter()
+            .map(|(_, v)| v)
+            .collect();
         let loc = info.location().map(|l| (l.file(), l.line(), l.column()));
         let text = report(&message, loc, &command_name(), &env_values);
         let dir = crash_dir();

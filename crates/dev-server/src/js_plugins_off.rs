@@ -61,7 +61,12 @@ impl PluginHooks for JsPluginHost {
     fn supports(&self, _plugin: usize, _hook: BuildHook) -> bool {
         match *self {}
     }
-    fn resolve_id(&self, _plugin: usize, _source: &str, _importer: Option<&str>) -> Result<Option<ResolvedId>> {
+    fn resolve_id(
+        &self,
+        _plugin: usize,
+        _source: &str,
+        _importer: Option<&str>,
+    ) -> Result<Option<ResolvedId>> {
         match *self {}
     }
     fn load(&self, _plugin: usize, _id: &str) -> Result<Option<CodeResult>> {
@@ -79,7 +84,12 @@ impl PluginHooks for JsPluginHost {
     ) -> Result<Option<CodeResult>> {
         match *self {}
     }
-    fn transform_index_html(&self, _plugin: usize, _html: &str, _filename: &str) -> Result<Option<HtmlResult>> {
+    fn transform_index_html(
+        &self,
+        _plugin: usize,
+        _html: &str,
+        _filename: &str,
+    ) -> Result<Option<HtmlResult>> {
         match *self {}
     }
 }

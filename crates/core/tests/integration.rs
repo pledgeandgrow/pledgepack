@@ -460,3 +460,64 @@ export default function App() { return helper(); }"#,
     );
     assert_eq!(third.modules_built, 1);
 }
+
+// BUGS-2026-12-17 pledgepack #23: CSS Modules in production emitted
+// unscoped CSS and an empty JS module, so `s.btn` was undefined.
+#[tokio::test]
+async fn production_css_modules_emit_scoped_css_and_class_map() {
+    let tmp = TempDir::new().unwrap();
+    let src = tmp.path().join("src");
+    fs::create_dir_all(&src).unwrap();
+    fs::write(
+        src.join("btn.module.css"),
+        ".btn { color: red; }\n.btn-primary { color: blue; }\n",
+    )
+    .unwrap();
+    fs::write(
+        src.join("index.ts"),
+        "import s from './btn.module.css';\nconsole.log(s.btn, s['btn-primary']);\n",
+    )
+    .unwrap();
+    let config = PledgeConfig {
+        root: tmp.path().to_path_buf(),
+        entry: vec!["src/index.ts".to_string()],
+        out_dir: tmp.path().join("dist"),
+        mode: BuildMode::Production,
+        framework: Framework::Pledge,
+        ..Default::default()
+    };
+    let out_dir = config.out_dir.clone();
+    let mut engine = BuildEngine::new(Arc::new(config));
+    engine.build().await.expect("build");
+    let mut modules: Vec<_> = engine.modules().keys().cloned().collect();
+    modules.sort_unstable();
+    engine
+        .emit_with_chunks(&[pledgepack_core::engine::EmitChunk {
+            id: "entry-0".to_string(),
+            modules,
+            is_entry: true,
+            is_async: false,
+            stubbed: Vec::new(),
+            export_demand: None,
+        }])
+        .expect("emit");
+
+    let (mut css, mut js) = (String::new(), String::new());
+    let mut stack = vec![out_dir];
+    while let Some(dir) = stack.pop() {
+        for e in fs::read_dir(&dir).into_iter().flatten().flatten() {
+            let p = e.path();
+            if p.is_dir() {
+                stack.push(p);
+            } else if p.extension().is_some_and(|x| x == "css") {
+                css.push_str(&fs::read_to_string(&p).unwrap());
+            } else if p.extension().is_some_and(|x| x == "js") {
+                js.push_str(&fs::read_to_string(&p).unwrap());
+            }
+        }
+    }
+    assert!(css.contains("._btn_"), "css not scoped: {css}");
+    assert!(css.contains("._btn-primary_"), "css not scoped: {css}");
+    assert!(!css.contains(".btn{") && !css.contains(".btn {"), "{css}");
+    assert!(js.contains("\"btn\":\"_btn_"), "class map missing: {js}");
+}

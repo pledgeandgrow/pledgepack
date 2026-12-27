@@ -65,6 +65,15 @@ project root.
 listed in `plugin_security.trustedKeys` (default: `requireSigned: true`; set it to `false`
 only for local development). See [STATUS.md](STATUS.md#known-limitations).
 
+The signature covers everything the sidecar grants, not just the plugin bytes. Sidecars
+written by `pledgepack plugin sign` use `format_version: 2`: the Ed25519 signature is over a
+deterministic encoding of the blake3 hash, plugin name, version, signer identity, the
+declared `capabilities` (sorted, de-duplicated) and the `wasm` policy (`preopens` and
+`limits`). Adding `fs:write` or a WASI preopen to a signed sidecar makes verification fail.
+Older sidecars (`format_version: 1` or no `format_version`) signed only the hash; they still
+load when they declare no capabilities and no `wasm` policy, and are otherwise refused with
+a message to re-sign the plugin with `pledgepack plugin sign`.
+
 **Plugin ordering** (`enforce`): for **WASM** plugins a plugin can declare
 `enforce: "pre"` to run before PledgePack's built-in transform, or
 `enforce: "post"` (the default) to run after. This only affects `transform`'s

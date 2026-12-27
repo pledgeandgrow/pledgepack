@@ -124,7 +124,10 @@ pub enum UrlTarget {
 /// more (unknown) text follows `prefix`, so a host that runs to the end of
 /// `prefix` is not trusted (`'https://api.x.com' + suffix`).
 pub fn url_target(prefix: &str, complete: bool) -> UrlTarget {
-    let lower = prefix.to_ascii_lowercase();
+    // WHATWG URL: for the special schemes handled here `\` is a separator
+    // exactly like `/`, so `https://evil.com\@allowed.com/` goes to evil.com
+    // and `/\evil.com` is protocol-relative (BUGS-2026-12-17 #7).
+    let lower = prefix.to_ascii_lowercase().replace('\\', "/");
     let (rest, default_port) = if let Some(r) = lower.strip_prefix("https://") {
         (r, "443")
     } else if let Some(r) = lower.strip_prefix("wss://") {
@@ -135,6 +138,12 @@ pub fn url_target(prefix: &str, complete: bool) -> UrlTarget {
         (r, "80")
     } else if lower.starts_with("//") {
         return UrlTarget::Unknown; // protocol-relative: scheme unknown, host may be
+    } else if ["https:", "wss:", "http:", "ws:"]
+        .iter()
+        .any(|s| lower.starts_with(s))
+    {
+        // `https:/evil.com`, `https:evil.com`: the host depends on the base.
+        return UrlTarget::Unknown;
     } else if lower.starts_with('/')
         || lower.starts_with("./")
         || lower.starts_with("../")
@@ -1852,6 +1861,24 @@ new Function("return 1");
         assert_eq!(url_target("https://", false), Unknown);
         assert_eq!(url_target("https://evil host/", true), Unknown);
         assert_eq!(url_target("//cdn.example.com/x", true), Unknown);
+    }
+
+    /// BUGS-2026-12-17 pledgepack #7: `\` ends the authority like `/` in
+    /// special-scheme URLs, so the real host is recorded.
+    #[test]
+    fn url_target_treats_backslash_as_slash() {
+        use UrlTarget::*;
+        assert_eq!(
+            url_target("https://evil.com\\@allowed.com/x", true),
+            Host("evil.com".into())
+        );
+        assert_eq!(
+            url_target("https:\\\\evil.com\\x", true),
+            Host("evil.com".into())
+        );
+        assert_eq!(url_target("/\\evil.com/x", true), Unknown);
+        assert_eq!(url_target("https:/evil.com/x", true), Unknown);
+        assert_eq!(url_target("https:evil.com", true), Unknown);
     }
 
     /// ROADMAP-2 goal 167 (CONTRACT-V3 §4): with a v2 policy the capability

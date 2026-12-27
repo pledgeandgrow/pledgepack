@@ -503,36 +503,107 @@ pub fn verify_cache_entry(entry: &SignedCacheEntry, trusted_keys: &[VerifyingKey
 
 // ─── G9.14: Air-gapped cache sync ────────────────────────────────────
 
-/// G9.14: Export cache to a compressed tar file for air-gapped transfer
+/// Magic of an export archive (after zstd decompression), format 2. The
+/// archive is `MAGIC || records || blake3(MAGIC || records)`; a record is
+/// `kind:u8 || name_len:u32 || name || len:u64 || data`.
+const EXPORT_MAGIC: &[u8; 8] = b"PLGXPRT2";
+/// A file copied as-is.
+const REC_RAW: u8 = 0;
+/// The payload of a `protect_blob` file (MAC stripped).
+const REC_BLOB: u8 = 1;
+/// A pack: `format:u32 || rows_len:u64 || rows || dat` (MAC stripped).
+const REC_PACK: u8 = 2;
+
+fn push_record(out: &mut Vec<u8>, kind: u8, name: &str, data: &[u8]) {
+    out.push(kind);
+    out.extend_from_slice(&(name.len() as u32).to_le_bytes());
+    out.extend_from_slice(name.as_bytes());
+    out.extend_from_slice(&(data.len() as u64).to_le_bytes());
+    out.extend_from_slice(data);
+}
+
+/// Archive names are untrusted: only a single plain file name, so an entry
+/// like "../../x" or "C:\x" cannot write outside the cache directory.
+fn safe_entry_name(name: &str) -> bool {
+    let mut comps = Path::new(name).components();
+    matches!(
+        (comps.next(), comps.next()),
+        (Some(std::path::Component::Normal(_)), None)
+    ) && !name.contains(['/', '\\', ':'])
+}
+
+/// G9.14: Export cache to a compressed file for air-gapped transfer.
+///
+/// Packs and other integrity-protected files are MAC'd with a key that is
+/// local to this machine and cache directory, so copying them elsewhere
+/// could never hit (BUGS-2026-12-17, pledgepack, left-out item). Each is
+/// verified here with the local key — a tampered file is not exported — and
+/// written without its MAC; [`import_cache`] MACs it again with the
+/// importing cache's own key. The archive ends with a BLAKE3 digest that the
+/// import checks, which catches a damaged transfer. It is not a signature:
+/// importing an archive is an explicit decision to trust its contents, like
+/// copying the build output itself.
 pub fn export_cache(cache_dir: &Path, output_path: &Path) -> Result<ExportStats> {
     let mut stats = ExportStats::default();
-    let mut archive_data = Vec::new();
 
     if !cache_dir.exists() {
         bail!("Cache directory does not exist: {}", cache_dir.display());
     }
+    let key = crate::local_integrity_key(cache_dir);
+    let mut archive_data = EXPORT_MAGIC.to_vec();
 
-    for entry in std::fs::read_dir(cache_dir)? {
-        let entry = entry?;
-        let path = entry.path();
-        if path.is_file() {
-            let data = std::fs::read(&path)?;
-            let filename = path
-                .file_name()
-                .map(|n| n.to_string_lossy().to_string())
-                .unwrap_or_default();
-
-            // Simple format: [filename_len:u32][filename][data_len:u32][data]
-            let fname_bytes = filename.as_bytes();
-            archive_data.extend_from_slice(&u32::try_from(fname_bytes.len())?.to_le_bytes());
-            archive_data.extend_from_slice(fname_bytes);
-            archive_data.extend_from_slice(&u32::try_from(data.len())?.to_le_bytes());
-            archive_data.extend_from_slice(&data);
-
-            stats.files += 1;
+    let mut paths: Vec<std::path::PathBuf> = std::fs::read_dir(cache_dir)?
+        .filter_map(|e| e.ok().map(|e| e.path()))
+        .filter(|p| p.is_file())
+        .collect();
+    paths.sort();
+    for path in paths {
+        let filename = path
+            .file_name()
+            .map(|n| n.to_string_lossy().to_string())
+            .unwrap_or_default();
+        let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("");
+        if ext == "dat" && path.with_extension("idx").is_file() {
+            continue; // exported with its index
+        }
+        let data = std::fs::read(&path)?;
+        if ext == "idx" {
+            let dat_path = path.with_extension("dat");
+            let (format, body) = crate::pack_header(&data);
+            let (Some((mac, rows)), Ok(dat)) = (body, std::fs::read(&dat_path)) else {
+                warn!("Not exporting cache pack {filename}: format {format} or no data file");
+                continue;
+            };
+            if !crate::ct_eq_32(
+                mac,
+                &crate::mac_bytes(&key, &[&format.to_le_bytes(), &dat, rows]),
+            ) {
+                warn!("Not exporting cache pack {filename}: integrity check failed");
+                continue;
+            }
+            let stem = filename.trim_end_matches(".idx");
+            let mut rec = Vec::with_capacity(12 + rows.len() + dat.len());
+            rec.extend_from_slice(&format.to_le_bytes());
+            rec.extend_from_slice(&(rows.len() as u64).to_le_bytes());
+            rec.extend_from_slice(rows);
+            rec.extend_from_slice(&dat);
+            push_record(&mut archive_data, REC_PACK, stem, &rec);
+            stats.uncompressed_size += (rows.len() + dat.len()) as u64;
+        } else if data.starts_with(crate::PROTECTED_MAGIC) {
+            let Some(payload) = crate::verify_blob(&key, &data) else {
+                warn!("Not exporting cache file {filename}: integrity check failed");
+                continue;
+            };
+            push_record(&mut archive_data, REC_BLOB, &filename, payload);
+            stats.uncompressed_size += payload.len() as u64;
+        } else {
+            push_record(&mut archive_data, REC_RAW, &filename, &data);
             stats.uncompressed_size += data.len() as u64;
         }
+        stats.files += 1;
     }
+    let digest = blake3::hash(&archive_data);
+    archive_data.extend_from_slice(digest.as_bytes());
 
     // Compress with zstd
     let compressed = zstd::stream::encode_all(&archive_data[..], 3)?;
@@ -547,15 +618,103 @@ pub fn export_cache(cache_dir: &Path, output_path: &Path) -> Result<ExportStats>
     Ok(stats)
 }
 
-/// G9.14: Import cache from a compressed tar file
+/// G9.14: Import cache from a file written by [`export_cache`]. Packs and
+/// protected files are MAC'd with this cache directory's local key so the
+/// cache can use them; see [`export_cache`] for the trust model. Archives of
+/// the first format (raw files, no digest) are still read, but their packs
+/// keep the exporter's MAC and are ignored by the cache.
 pub fn import_cache(input_path: &Path, cache_dir: &Path) -> Result<ImportStats> {
-    let mut stats = ImportStats::default();
-
     let compressed = std::fs::read(input_path)?;
     let archive_data = zstd::stream::decode_all(&compressed[..])?;
 
     std::fs::create_dir_all(cache_dir)?;
+    if archive_data.starts_with(EXPORT_MAGIC) {
+        return import_v2(&archive_data, cache_dir);
+    }
+    import_v1(&archive_data, cache_dir)
+}
 
+fn import_v2(archive: &[u8], cache_dir: &Path) -> Result<ImportStats> {
+    let mut stats = ImportStats::default();
+    if archive.len() < EXPORT_MAGIC.len() + 32 {
+        bail!("cache archive is truncated");
+    }
+    let (body, digest) = archive.split_at(archive.len() - 32);
+    if !crate::ct_eq_32(digest, blake3::hash(body).as_bytes()) {
+        bail!("cache archive is damaged (digest mismatch); nothing was imported");
+    }
+    // The key is derived from the canonical directory, so only after it
+    // exists (see `FunctionCache::open`).
+    let key = crate::local_integrity_key(cache_dir);
+    fn take<'a>(rest: &mut &'a [u8], n: usize) -> Result<&'a [u8]> {
+        if rest.len() < n {
+            bail!("cache archive is truncated");
+        }
+        let (a, b) = rest.split_at(n);
+        *rest = b;
+        Ok(a)
+    }
+    let mut rest = &body[EXPORT_MAGIC.len()..];
+    while !rest.is_empty() {
+        let kind = take(&mut rest, 1)?[0];
+        let name_len = u32::from_le_bytes(take(&mut rest, 4)?.try_into()?) as usize;
+        let name = String::from_utf8_lossy(take(&mut rest, name_len)?).to_string();
+        let len = usize::try_from(u64::from_le_bytes(take(&mut rest, 8)?.try_into()?))?;
+        let data = take(&mut rest, len)?;
+        let names_ok = match kind {
+            REC_PACK => safe_entry_name(&format!("{name}.idx")),
+            _ => safe_entry_name(&name),
+        };
+        if !names_ok {
+            warn!("Skipping unsafe cache archive entry name: {:?}", name);
+            continue;
+        }
+        match kind {
+            REC_RAW => crate::atomic_write(&cache_dir.join(&name), data)?,
+            REC_BLOB => {
+                crate::atomic_write(&cache_dir.join(&name), &crate::protect_blob(&key, data))?
+            }
+            REC_PACK => {
+                if data.len() < 12 {
+                    bail!("cache archive pack {name} is truncated");
+                }
+                let format = u32::from_le_bytes(data[..4].try_into()?);
+                let rows_len = usize::try_from(u64::from_le_bytes(data[4..12].try_into()?))?;
+                if data.len() < 12 + rows_len {
+                    bail!("cache archive pack {name} is truncated");
+                }
+                let (rows, dat) = data[12..].split_at(rows_len);
+                if format != crate::CACHE_FORMAT_VERSION {
+                    warn!(
+                        "Skipping cache pack {name}: format {format}, this build uses {}",
+                        crate::CACHE_FORMAT_VERSION
+                    );
+                    continue;
+                }
+                let mac = crate::mac_bytes(&key, &[&format.to_le_bytes(), dat, rows]);
+                let mut idx = Vec::with_capacity(12 + 32 + rows.len());
+                idx.extend_from_slice(crate::PACK_MAGIC);
+                idx.extend_from_slice(&format.to_le_bytes());
+                idx.extend_from_slice(&mac);
+                idx.extend_from_slice(rows);
+                // Data first, index last: a pack without an index is ignored.
+                crate::atomic_write(&cache_dir.join(format!("{name}.dat")), dat)?;
+                crate::atomic_write(&cache_dir.join(format!("{name}.idx")), &idx)?;
+            }
+            other => {
+                warn!("Skipping cache archive entry {name:?} of unknown kind {other}");
+                continue;
+            }
+        }
+        stats.files += 1;
+        stats.total_size += len as u64;
+    }
+    info!("Imported {} cache entries", stats.files);
+    Ok(stats)
+}
+
+fn import_v1(archive_data: &[u8], cache_dir: &Path) -> Result<ImportStats> {
+    let mut stats = ImportStats::default();
     let mut offset = 0;
     while offset < archive_data.len() {
         if offset + 4 > archive_data.len() {
@@ -593,14 +752,7 @@ pub fn import_cache(input_path: &Path, cache_dir: &Path) -> Result<ImportStats> 
         let data = &archive_data[offset..offset + data_len];
         offset += data_len;
 
-        // Archive names are untrusted: accept only a single plain file name so
-        // an entry like "../../x" or "C:\x" cannot write outside cache_dir.
-        let mut comps = Path::new(&filename).components();
-        let safe = matches!(
-            (comps.next(), comps.next()),
-            (Some(std::path::Component::Normal(_)), None)
-        ) && !filename.contains(['/', '\\', ':']);
-        if !safe {
+        if !safe_entry_name(&filename) {
             warn!("Skipping unsafe cache archive entry name: {:?}", filename);
             continue;
         }
@@ -889,6 +1041,76 @@ mod tests {
         dedup.store("k", &data, &dir).unwrap();
         assert_eq!(dedup.get("k").unwrap(), Some(data));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// BUGS-2026-12-17 (left out, pledgepack): an exported cache hits in
+    /// another cache directory (another local key); a pack tampered before
+    /// export is not carried over; a damaged archive imports nothing.
+    #[test]
+    fn exported_cache_hits_in_a_cache_with_another_key() {
+        use crate::{CACHE_FORMAT_VERSION, CacheEntry, FunctionCache, make_key};
+        let base_dir =
+            std::env::temp_dir().join(format!("pledgepack_xport_rekey_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base_dir);
+        std::fs::create_dir_all(&base_dir).unwrap();
+        struct Cleanup(std::path::PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                for d in ["a", "b", "c"] {
+                    // Key files of the test caches under ~/.pledge/keys
+                    // (before the dirs go: the key id is their real path).
+                    if let Some(k) = crate::local_key_path(&self.0.join(d)) {
+                        let _ = std::fs::remove_file(k);
+                    }
+                }
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let _cleanup = Cleanup(base_dir.clone());
+        let base = &base_dir;
+        let (a, b, c) = (base.join("a"), base.join("b"), base.join("c"));
+        let entry = |code: &str| CacheEntry {
+            code: code.to_string(),
+            source_map: None,
+            deps: Vec::new(),
+            created_at: 1,
+            version: CACHE_FORMAT_VERSION,
+        };
+        {
+            let cache = FunctionCache::new(a.clone(), true);
+            cache.set(make_key(1, "t", &"p"), entry("one"));
+            cache.set(make_key(2, "t", &"p"), entry("two"));
+        } // drop flushes a pack
+        std::fs::write(a.join("notes.txt"), b"raw").unwrap();
+        let archive = base.join("cache.zst");
+        let stats = export_cache(&a, &archive).unwrap();
+        assert_eq!(stats.files, 2, "one pack + one raw file");
+        import_cache(&archive, &b).unwrap();
+        let cache = FunctionCache::new(b.clone(), true);
+        assert_eq!(cache.get(&make_key(1, "t", &"p")).unwrap().code, "one");
+        assert_eq!(cache.get(&make_key(2, "t", &"p")).unwrap().code, "two");
+        assert_eq!(std::fs::read(b.join("notes.txt")).unwrap(), b"raw");
+        drop(cache);
+
+        // Tamper with A's pack data: export skips it.
+        let dat = std::fs::read_dir(&a)
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .find(|p| p.extension().is_some_and(|x| x == "dat"))
+            .unwrap();
+        let mut bytes = std::fs::read(&dat).unwrap();
+        bytes[0] ^= 1;
+        std::fs::write(&dat, bytes).unwrap();
+        let stats = export_cache(&a, &archive).unwrap();
+        assert_eq!(stats.files, 1, "the tampered pack is not exported");
+
+        // A damaged archive is refused as a whole.
+        let mut raw = zstd::stream::decode_all(&std::fs::read(&archive).unwrap()[..]).unwrap();
+        let n = raw.len();
+        raw[n - 40] ^= 1;
+        std::fs::write(&archive, zstd::stream::encode_all(&raw[..], 3).unwrap()).unwrap();
+        assert!(import_cache(&archive, &c).is_err());
+        assert!(std::fs::read_dir(&c).unwrap().next().is_none());
     }
 
     #[test]

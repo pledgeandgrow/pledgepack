@@ -2,7 +2,6 @@
 
 use crate::config::PledgeConfig;
 use crate::env::EnvVars;
-use globset::Glob;
 use oxc::ast::AstBuilder;
 use oxc::ast::ast::{Expression, Program};
 use oxc::ast_visit::VisitMut;
@@ -344,11 +343,12 @@ pub(super) fn apply_define(
 ) -> String {
     let mut result = code.to_string();
     for (key, value) in define {
-        let replacement = if value == "true"
-            || value == "false"
-            || value.parse::<f64>().is_ok()
-            || value.starts_with('"')
+        // A JSON value (number, boolean, null, string, object, array) is
+        // already an expression and goes in as written (BUGS-2026-12-17
+        // pledgepack #30: `{"a":1}` became the string "{\"a\":1}").
+        let replacement = if value.parse::<f64>().is_ok()
             || value.starts_with('\'')
+            || serde_json::from_str::<serde_json::Value>(value).is_ok()
         {
             value.clone()
         } else {
@@ -358,9 +358,38 @@ pub(super) fn apply_define(
         // or `myAPP` — the chars on both sides must not be identifier
         // characters. (Keys like `process.env.NODE_ID` contain dots, which
         // is why we don't require the key itself be a bare identifier.)
-        result = replace_ident_boundary(&result, key, &replacement);
+        // A property access is not the global either: `pkg.VERSION` keeps
+        // its `VERSION` (#30), while a spread `...VERSION` is replaced.
+        result = replace_define_boundary(&result, key, &replacement);
     }
     result
+}
+
+/// [`replace_ident_boundary`] that also skips a match that is a property
+/// name (preceded by `.` or `?.`, but not by the `...` spread).
+fn replace_define_boundary(code: &str, pattern: &str, replacement: &str) -> String {
+    let is_ident =
+        |c: Option<char>| c.is_some_and(|c| c.is_ascii_alphanumeric() || c == '_' || c == '$');
+    let mut out = String::with_capacity(code.len());
+    let mut rest = code;
+    let mut consumed = 0;
+    while let Some(pos) = rest.find(pattern) {
+        let end = pos + pattern.len();
+        let before_text = &code[..consumed + pos];
+        let before = before_text.chars().next_back();
+        let after = rest[end..].chars().next();
+        let member = before_text.ends_with('.') && !before_text.ends_with("...");
+        out.push_str(&rest[..pos]);
+        if is_ident(before) || is_ident(after) || member {
+            out.push_str(&rest[pos..end]);
+        } else {
+            out.push_str(replacement);
+        }
+        rest = &rest[end..];
+        consumed += end;
+    }
+    out.push_str(rest);
+    out
 }
 
 /// Replace `pattern` only where it is not immediately preceded or followed
@@ -448,13 +477,7 @@ pub(super) fn expand_import_meta_glob(
             "default"
         };
 
-        let glob_base = if glob_pattern.starts_with('/') {
-            root.join(glob_pattern.trim_start_matches('/'))
-        } else {
-            file_dir.join(&glob_pattern)
-        };
-
-        let matched_files = glob_files(&glob_base, root);
+        let matched_files = glob_files(&glob_pattern, file_dir, root);
 
         if matched_files.is_empty() {
             result.replace_range(pos..args_end + 1, "{}");
@@ -462,7 +485,7 @@ pub(super) fn expand_import_meta_glob(
         }
 
         let mut map_entries = Vec::new();
-        for (i, (rel_path, abs_path)) in matched_files.iter().enumerate() {
+        for (i, (rel_path, spec, abs_path)) in matched_files.iter().enumerate() {
             if eager {
                 let var_name = format!("__pledge_glob_{}", i);
                 if is_raw {
@@ -487,7 +510,7 @@ pub(super) fn expand_import_meta_glob(
                     imports_prefix.push_str(&format!(
                         "import * as {} from {};\n",
                         var_name,
-                        crate::bundle::js_str_pub(rel_path)
+                        crate::bundle::js_str_pub(spec)
                     ));
                 }
                 let export_value = if import_filter == "default" {
@@ -512,13 +535,13 @@ pub(super) fn expand_import_meta_glob(
                     map_entries.push(format!(
                         "{}: () => import({}).then(m => m.default)",
                         serde_json::to_string(rel_path).unwrap_or_else(|_| "\"\"".to_string()),
-                        crate::bundle::js_str_pub(&format!("{}?raw", rel_path))
+                        crate::bundle::js_str_pub(&format!("{}?raw", spec))
                     ));
                 } else {
                     map_entries.push(format!(
                         "{}: () => import({})",
                         serde_json::to_string(rel_path).unwrap_or_else(|_| "\"\"".to_string()),
-                        crate::bundle::js_str_pub(rel_path)
+                        crate::bundle::js_str_pub(spec)
                     ));
                 }
             }
@@ -570,36 +593,114 @@ fn extract_import_filter(args: &str) -> &str {
     "default"
 }
 
-/// Glob-match files against a pattern with * and ** wildcards using globset
-fn glob_files(pattern: &Path, root: &Path) -> Vec<(String, std::path::PathBuf)> {
-    let pattern_str = crate::normalize_path(pattern);
-    let mut results = Vec::new();
+/// One `import.meta.glob` match: `(map key, import specifier, absolute path)`.
+type GlobMatch = (String, String, std::path::PathBuf);
 
-    let parts: Vec<&str> = pattern_str.split('/').collect();
-    let mut base_dir = std::path::PathBuf::new();
-    let mut wildcard_start = 0;
-    for (i, part) in parts.iter().enumerate() {
-        if part.contains('*') || part.contains('?') || part.contains('{') {
-            wildcard_start = i;
-            break;
-        }
-        if !part.is_empty() {
-            base_dir = base_dir.join(part);
+/// Lexically resolve `.` / `..` components without touching the filesystem.
+/// Keeps the root / Windows drive prefix (BUGS-2026-12-17 pledgepack #22:
+/// rebuilding the base from non-empty string parts dropped it).
+fn lexical_normalize(p: &Path) -> std::path::PathBuf {
+    use std::path::Component;
+    let mut out = std::path::PathBuf::new();
+    for comp in p.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if !out.pop() {
+                    out.push("..");
+                }
+            }
+            other => out.push(other.as_os_str()),
         }
     }
+    out
+}
 
+/// Relative module specifier from `from_dir` to `to` (`./x` or `../x`).
+fn relative_specifier(from_dir: &Path, to: &Path) -> String {
+    let from: Vec<_> = from_dir.components().collect();
+    let to_c: Vec<_> = to.components().collect();
+    let common = from.iter().zip(&to_c).take_while(|(a, b)| a == b).count();
+    let mut parts: Vec<String> = vec!["..".to_string(); from.len() - common];
+    parts.extend(
+        to_c[common..]
+            .iter()
+            .map(|c| c.as_os_str().to_string_lossy().into_owned()),
+    );
+    let joined = parts.join("/");
+    if joined.starts_with("../") {
+        joined
+    } else {
+        format!("./{joined}")
+    }
+}
+
+/// Expand an `import.meta.glob` pattern. Relative patterns resolve against
+/// the importer's directory, `/`-patterns against the project root. The glob
+/// is matched against the path relative to its literal base directory with
+/// `*` not crossing `/` (only `**` recurses), like Vite. Keys and specifiers
+/// are relative to the importer (`./pages/x.tsx`); `/`-patterns keep
+/// root-relative keys (`/src/x.tsx`). Matches outside `root` are dropped.
+fn glob_files(pattern: &str, importer_dir: &Path, root: &Path) -> Vec<GlobMatch> {
+    let mut results = Vec::new();
+    let is_root_pattern = pattern.starts_with('/');
+    let importer_dir = lexical_normalize(importer_dir);
+    let root = lexical_normalize(root);
+    let base_root = if is_root_pattern {
+        root.clone()
+    } else {
+        importer_dir.clone()
+    };
+
+    let parts: Vec<&str> = pattern.trim_start_matches('/').split('/').collect();
+    let wildcard_start = parts
+        .iter()
+        .position(|p| p.contains(['*', '?', '{', '[']))
+        .unwrap_or(parts.len().saturating_sub(1));
+    let mut base_dir = base_root;
+    for part in &parts[..wildcard_start] {
+        base_dir.push(part);
+    }
+    let base_dir = lexical_normalize(&base_dir);
     if !base_dir.is_dir() {
         return results;
     }
 
     let glob_pattern = parts[wildcard_start..].join("/");
-    let glob = match Glob::new(&glob_pattern) {
-        Ok(g) => g,
+    let glob_matcher = match globset::GlobBuilder::new(&glob_pattern)
+        .literal_separator(true)
+        .build()
+    {
+        Ok(g) => g.compile_matcher(),
         Err(_) => return results,
     };
-    let glob_matcher = glob.compile_matcher();
 
-    glob_walk(&base_dir, &glob_matcher, root, &mut results);
+    // Without `**` a match can be at most as deep as the pattern.
+    let max_depth = if glob_pattern.contains("**") {
+        usize::MAX
+    } else {
+        parts.len() - wildcard_start
+    };
+    let mut files = Vec::new();
+    glob_walk(&base_dir, max_depth, &mut files);
+    for path in files {
+        let Ok(rel_to_base) = path.strip_prefix(&base_dir) else {
+            continue;
+        };
+        if !glob_matcher.is_match(crate::normalize_path(rel_to_base)) {
+            continue;
+        }
+        let Ok(rel_to_root) = path.strip_prefix(&root) else {
+            continue;
+        };
+        let specifier = relative_specifier(&importer_dir, &path);
+        let key = if is_root_pattern {
+            format!("/{}", crate::normalize_path(rel_to_root))
+        } else {
+            specifier.clone()
+        };
+        results.push((key, specifier, path));
+    }
     results.sort_by(|a, b| a.0.cmp(&b.0));
     results
 }
@@ -633,13 +734,13 @@ pub fn generate_env_dts(env_vars: &[(String, String)]) -> String {
     content
 }
 
-/// Recursively walk a directory and collect files matching a globset matcher
-fn glob_walk(
-    current_dir: &Path,
-    matcher: &globset::GlobMatcher,
-    root: &Path,
-    results: &mut Vec<(String, std::path::PathBuf)>,
-) {
+/// Recursively collect files under `current_dir`, at most `max_depth` levels
+/// deep (skipping symlinks,
+/// `node_modules`, `target` and dot-directories).
+fn glob_walk(current_dir: &Path, max_depth: usize, results: &mut Vec<std::path::PathBuf>) {
+    if max_depth == 0 {
+        return;
+    }
     if let Ok(entries) = std::fs::read_dir(current_dir) {
         for entry in entries.flatten() {
             let path = entry.path();
@@ -659,15 +760,9 @@ fn glob_walk(
                 if name == "node_modules" || name == "target" || name.starts_with('.') {
                     continue;
                 }
-                glob_walk(&path, matcher, root, results);
+                glob_walk(&path, max_depth - 1, results);
             } else if ft.is_file() {
-                let name = entry.file_name().to_string_lossy().to_string();
-                if matcher.is_match(&name)
-                    && let Ok(rel) = path.strip_prefix(root)
-                {
-                    let rel_str = crate::normalize_path(rel);
-                    results.push((rel_str, path));
-                }
+                results.push(path);
             }
         }
     }
@@ -675,6 +770,28 @@ fn glob_walk(
 
 #[cfg(test)]
 mod tests {
+    /// BUGS-2026-12-17 pledgepack #30: `define` leaves property names alone
+    /// and keeps JSON values as written.
+    #[test]
+    fn define_skips_member_access_and_keeps_json() {
+        let mut define = std::collections::HashMap::new();
+        define.insert("VERSION".to_string(), "\"1.0\"".to_string());
+        define.insert("CFG".to_string(), r#"{"a":[1,null]}"#.to_string());
+        define.insert("FLAG".to_string(), "null".to_string());
+        let out = super::apply_define(
+            "a(VERSION, pkg.VERSION, o?.VERSION, [...VERSION], CFG.a, FLAG);",
+            &define,
+        );
+        assert_eq!(
+            out,
+            r#"a("1.0", pkg.VERSION, o?.VERSION, [..."1.0"], {"a":[1,null]}.a, null);"#
+        );
+        // Non-JSON text is still a string literal.
+        let mut d = std::collections::HashMap::new();
+        d.insert("MODE".to_string(), "staging".to_string());
+        assert_eq!(super::apply_define("x=MODE", &d), r#"x="staging""#);
+    }
+
     /// PJ-74 contract: process.env.* inlining honors the internal denylist —
     /// `process.env.PLEDGE_DIST_SIGN_KEY` must stay a runtime-undefined read,
     /// never a baked-in seed. `inline_process_env` reads the OS env directly,
@@ -700,5 +817,88 @@ mod tests {
         let out = super::inline_process_env(&code, false, &["PLEDGE_".to_string()]);
         unsafe { std::env::remove_var(KEY) };
         assert!(out.contains("https://api.example"), "got: {out}");
+    }
+
+    /// BUGS-2026-12-17 pledgepack #22: absolute importer paths expanded to
+    /// `{}`; `*` must not cross `/`; keys are importer-relative like Vite.
+    #[test]
+    fn import_meta_glob_absolute_importer() {
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::write(tmp.path().join("secret.txt"), "").unwrap();
+        let root = tmp.path().join("proj");
+        let pages = root.join("src/pages");
+        std::fs::create_dir_all(pages.join("blog")).unwrap();
+        std::fs::write(pages.join("a.tsx"), "").unwrap();
+        std::fs::write(pages.join("blog/page.tsx"), "").unwrap();
+        std::fs::write(pages.join("blog/other.tsx"), "").unwrap();
+        let importer = root.join("src/main.tsx");
+        let importer = importer.to_str().unwrap();
+        let config = crate::config::PledgeConfig {
+            root: root.clone(),
+            ..Default::default()
+        };
+        let run = |pat: &str| {
+            super::expand_import_meta_glob(
+                &format!("const m = import.meta.glob('{pat}');"),
+                importer,
+                &config,
+            )
+        };
+
+        let flat = run("./pages/*.tsx");
+        assert!(
+            flat.contains(r#""./pages/a.tsx": () => import("./pages/a.tsx")"#),
+            "{flat}"
+        );
+        assert!(!flat.contains("blog"), "{flat}");
+
+        let nested = run("./pages/*/page.tsx");
+        assert!(nested.contains(r#""./pages/blog/page.tsx""#), "{nested}");
+        assert!(
+            !nested.contains("other") && !nested.contains("a.tsx"),
+            "{nested}"
+        );
+
+        let deep = run("./pages/**/*.tsx");
+        for f in ["a.tsx", "blog/page.tsx", "blog/other.tsx"] {
+            assert!(deep.contains(&format!("\"./pages/{f}\"")), "{deep}");
+        }
+
+        let rooted = run("/src/pages/*.tsx");
+        assert!(
+            rooted.contains(r#""/src/pages/a.tsx": () => import("./pages/a.tsx")"#),
+            "{rooted}"
+        );
+
+        let up = super::expand_import_meta_glob(
+            "const m = import.meta.glob('../src/pages/*.tsx');",
+            root.join("lib/x.ts").to_str().unwrap(),
+            &config,
+        );
+        assert!(up.contains(r#""../src/pages/a.tsx""#), "{up}");
+
+        // Outside the project root: dropped.
+        let escape = super::expand_import_meta_glob(
+            "const m = import.meta.glob('../../*');",
+            importer,
+            &config,
+        );
+        assert!(escape.contains("const m = {}"), "{escape}");
+        assert!(!escape.contains("secret"), "{escape}");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn import_meta_glob_windows_paths_keep_drive() {
+        use std::path::Path;
+        let base = super::lexical_normalize(Path::new(r"C:\proj\src\..\src\pages"));
+        assert_eq!(base, Path::new(r"C:\proj\src\pages"));
+        assert_eq!(
+            super::relative_specifier(
+                Path::new(r"C:\proj\src"),
+                Path::new(r"C:\proj\src\pages\a.tsx")
+            ),
+            "./pages/a.tsx"
+        );
     }
 }

@@ -666,7 +666,7 @@ fn check_project_structure(
             name: "TypeScript config".to_string(),
             message: "No tsconfig.json — TypeScript path aliases won't be resolved".to_string(),
             suggestion: Some(
-                "Run `pledgepack create` to generate tsconfig.json or create one manually"
+                "Run `pledgepack init` to generate tsconfig.json or create one manually"
                     .to_string(),
             ),
         });

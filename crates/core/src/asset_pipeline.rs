@@ -125,11 +125,18 @@ fn markdown_to_jsx(md: &str, _file_path: &str) -> String {
         // Code block fence
         if line.trim_start().starts_with("```") {
             if in_code_block {
-                // End code block
+                // End code block. The text goes in as a JS string expression:
+                // JSX collapses the newlines of literal text, so fences
+                // rendered on one line (BUGS-2026-12-17 pledgepack #38).
+                let lang: String = code_block_lang
+                    .chars()
+                    .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '+'))
+                    .collect();
                 jsx.push_str(&format!(
-                    "<pre><code class=\"language-{}\">{}</code></pre>\n",
-                    code_block_lang,
-                    escape_jsx(&code_block_content)
+                    "<pre><code className=\"language-{}\">{{{}}}</code></pre>\n",
+                    lang,
+                    serde_json::to_string(&code_block_content)
+                        .unwrap_or_else(|_| "\"\"".to_string())
                 ));
                 in_code_block = false;
                 code_block_content.clear();
@@ -220,7 +227,23 @@ fn markdown_to_jsx(md: &str, _file_path: &str) -> String {
 
 /// Process inline markdown (bold, italic, code, links)
 fn inline_markdown(text: &str) -> String {
-    let mut result = text.to_string();
+    // Code spans first, parked behind placeholders: their content is
+    // literal, so `**x**` inside backticks must not become <strong>
+    // (BUGS-2026-12-17 pledgepack #38).
+    let mut spans: Vec<String> = Vec::new();
+    let mut result = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(start) = rest.find('`') {
+        let Some(len) = rest[start + 1..].find('`') else {
+            break;
+        };
+        result.push_str(&rest[..start]);
+        let inner = &rest[start + 1..start + 1 + len];
+        result.push_str(&format!("\u{E000}{}\u{E001}", spans.len()));
+        spans.push(format!("<code>{}</code>", escape_jsx(inner)));
+        rest = &rest[start + 1 + len + 1..];
+    }
+    result.push_str(rest);
 
     // Bold: **text** or __text__
     while let Some(start) = result.find("**") {
@@ -238,17 +261,6 @@ fn inline_markdown(text: &str) -> String {
         if let Some(end) = result[start + 1..].find('*') {
             let inner = &result[start + 1..start + 1 + end];
             let replacement = format!("<em>{}</em>", escape_jsx(inner));
-            result.replace_range(start..start + 1 + end + 1, &replacement);
-        } else {
-            break;
-        }
-    }
-
-    // Inline code: `code`
-    while let Some(start) = result.find('`') {
-        if let Some(end) = result[start + 1..].find('`') {
-            let inner = &result[start + 1..start + 1 + end];
-            let replacement = format!("<code>{}</code>", escape_jsx(inner));
             result.replace_range(start..start + 1 + end + 1, &replacement);
         } else {
             break;
@@ -287,6 +299,9 @@ fn inline_markdown(text: &str) -> String {
         }
     }
 
+    for (i, span) in spans.iter().enumerate() {
+        result = result.replace(&format!("\u{E000}{i}\u{E001}"), span);
+    }
     result
 }
 
@@ -964,6 +979,21 @@ fn guess_mime(path: &str) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mdx_code_fences_keep_newlines_and_inline_code_is_literal() {
+        let mdx = "Use `**x**` and **bold**\n\n```js\nconst a = 1;\nif (a) {}\n```\n";
+        let code = compile_mdx(mdx, "t.mdx").code;
+        assert!(
+            code.contains(r#"<code className="language-js">{"const a = 1;\nif (a) {}\n"}</code>"#),
+            "{code}"
+        );
+        assert!(code.contains("<code>**x**</code>"), "{code}");
+        assert!(code.contains("<strong>bold</strong>"), "{code}");
+        let alloc = oxc::allocator::Allocator::default();
+        let ret = oxc::parser::Parser::new(&alloc, &code, oxc::span::SourceType::jsx()).parse();
+        assert!(!ret.diagnostics.has_errors(), "{code}");
+    }
 
     #[test]
     fn test_compile_mdx_simple() {

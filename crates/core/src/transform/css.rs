@@ -270,6 +270,73 @@ fn generate_css_module_map(css: &str, file_path: &str) -> Vec<(String, String)> 
     mappings
 }
 
+/// Rewrite the class selectors of a CSS Module to their scoped names
+/// (production emit; BUGS-2026-12-17 pledgepack #23). Whole identifiers are
+/// looked up in `map`, so `.btn` never rewrites the prefix of `.btn-primary`.
+/// Strings, `url(...)` and numbers (`1.5em`, `.5em`) are left alone.
+pub fn scope_css_module_classes(css: &str, map: &[(String, String)]) -> String {
+    let lookup: std::collections::HashMap<&str, &str> =
+        map.iter().map(|(o, s)| (o.as_str(), s.as_str())).collect();
+    let bytes = css.as_bytes();
+    let mut out = String::with_capacity(css.len() + map.len() * 8);
+    let mut i = 0;
+    let mut copied = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            q @ (b'"' | b'\'') => {
+                i += 1;
+                while i < bytes.len() && bytes[i] != q {
+                    i += if bytes[i] == b'\\' { 2 } else { 1 };
+                }
+                i += 1;
+            }
+            b'u' if css[i..].starts_with("url(") => {
+                i += css[i..].find(')').map_or(bytes.len() - i, |p| p + 1);
+            }
+            b'.' if i == 0 || !bytes[i - 1].is_ascii_digit() => {
+                let start = i + 1;
+                let mut end = start;
+                while end < bytes.len() {
+                    let c = bytes[end];
+                    if c == b'\\' && end + 1 < bytes.len() {
+                        end += 2;
+                    } else if c.is_ascii_alphanumeric() || c == b'-' || c == b'_' || c >= 0x80 {
+                        end += 1;
+                    } else {
+                        break;
+                    }
+                }
+                let name = css.get(start..end).unwrap_or("");
+                let numeric = name
+                    .trim_start_matches('-')
+                    .starts_with(|c: char| c.is_ascii_digit());
+                if !numeric && let Some(scoped) = lookup.get(name) {
+                    out.push_str(&css[copied..start]);
+                    out.push_str(scoped);
+                    copied = end;
+                }
+                i = end.max(i + 1);
+            }
+            _ => i += 1,
+        }
+    }
+    out.push_str(&css[copied.min(css.len())..]);
+    out
+}
+
+/// Module body (bundle runtime `exports` form) for a CSS Module: the class
+/// map as the default export plus one named export per class.
+pub fn css_module_js_body(map: &[(String, String)]) -> String {
+    let mut obj = serde_json::Map::new();
+    for (original, scoped) in map {
+        obj.insert(original.clone(), serde_json::Value::String(scoped.clone()));
+    }
+    format!(
+        "Object.defineProperty(exports,\"__esModule\",{{value:!0}});\nvar __m={};\nexports.default=__m;\nfor(var __k in __m)if(__k!==\"default\")exports[__k]=__m[__k];\n",
+        serde_json::Value::Object(obj)
+    )
+}
+
 /// Process CSS through a PostCSS-like pipeline
 /// Supports Tailwind directives (@tailwind base/components/utilities)
 /// and basic PostCSS plugins (autoprefixer is handled by Lightning CSS)

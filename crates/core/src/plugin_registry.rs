@@ -726,8 +726,9 @@ pub fn list_pinned_plugins(cache_dir: &std::path::Path) -> Result<Vec<PinnedWasm
 /// the plugin hosts verify at load time (see `plugin_security` config).
 ///
 /// `secret_key_hex` is a 32-byte Ed25519 secret key (hex); the signature
-/// covers the plugin's blake3 hash, exactly what
-/// `PluginSigningVerifier::verify` checks. The signer identity +
+/// covers `PluginTrustSidecar::signed_message` (format 2: the plugin's
+/// blake3 hash plus the declared capabilities and WASM policy), exactly
+/// what `PluginSigningVerifier::verify_sidecar` checks. The signer identity +
 /// public key are embedded in the sidecar — consumers must add that pair
 /// to `plugin_security.trusted_keys` for the plugin to load.
 pub fn sign_plugin(
@@ -768,7 +769,6 @@ pub fn sign_plugin(
         .try_into()
         .map_err(|_| anyhow::anyhow!("Signing key must be 32 bytes (64 hex chars)"))?;
     let signing_key = SigningKey::from_bytes(&secret_bytes);
-    let signature = signing_key.sign(hash_hex.as_bytes());
 
     let plugin_name = path
         .file_stem()
@@ -780,7 +780,7 @@ pub fn sign_plugin(
         .map(|d| d.as_secs())
         .unwrap_or(0);
 
-    let sidecar = crate::plugin_system::PluginTrustSidecar {
+    let mut sidecar = crate::plugin_system::PluginTrustSidecar {
         format_version: crate::plugin_system::SIDECAR_FORMAT_VERSION,
         algorithm: crate::plugin_system::SIDECAR_ALGORITHM.to_string(),
         signature: crate::plugin_system::PluginSignature {
@@ -788,7 +788,7 @@ pub fn sign_plugin(
             version: "0.0.0".to_string(),
             wasm_hash: hash_hex,
             signer_public_key: hex::encode(signing_key.verifying_key().to_bytes()),
-            signature: hex::encode(signature.to_bytes()),
+            signature: String::new(),
             signer_identity: identity.to_string(),
             timestamp,
             verified: false,
@@ -796,6 +796,10 @@ pub fn sign_plugin(
         capabilities: capabilities.to_vec(),
         wasm: wasm_policy.clone(),
     };
+    // Sign everything the sidecar grants, not just the hash
+    // (BUGS-2026-12-17 pledgepack #4).
+    let signature = signing_key.sign(&sidecar.signed_message());
+    sidecar.signature.signature = hex::encode(signature.to_bytes());
 
     let sidecar_path = {
         let mut s = path.as_os_str().to_os_string();
@@ -881,15 +885,27 @@ pub fn save_keyring_key(name: &str, secret_hex: &str) -> Result<std::path::PathB
         !path.exists(),
         "keyring key {name:?} already exists — pick a new name rather than overwriting"
     );
-    // Write via a fresh file handle so we can force owner-only perms
-    // atomically on unix (create + set mode before content lands).
-    std::fs::write(&path, format!("{}\n", secret_hex.trim()))?;
+    write_new_owner_only(&path, format!("{}\n", secret_hex.trim()).as_bytes())?;
+    Ok(path)
+}
+
+/// Create `path` (never overwriting — `create_new` also closes the race
+/// with the `exists` check) with owner-only mode 0600 from the moment it
+/// exists on unix. `std::fs::write` + `set_permissions` left the secret
+/// key world-readable (umask 022 → 0644) until the chmod landed.
+fn write_new_owner_only(path: &std::path::Path, contents: &[u8]) -> Result<()> {
+    use std::io::Write;
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create_new(true);
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))?;
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
     }
-    Ok(path)
+    let mut file = opts.open(path)?;
+    file.write_all(contents)?;
+    file.sync_all()?;
+    Ok(())
 }
 
 /// Load keyring key `name` → (secret_hex, path). `None` → error when absent.
@@ -1045,6 +1061,24 @@ mod tests {
 
     use super::*;
 
+    /// BUGS-2026-12-17 (left out): the key file is created owner-only (no
+    /// world-readable window) and never overwrites an existing file.
+    #[test]
+    fn keyring_file_is_created_owner_only_and_never_overwritten() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("plugin-x.key");
+        write_new_owner_only(&p, b"secret\n").unwrap();
+        assert_eq!(std::fs::read(&p).unwrap(), b"secret\n");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&p).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+        assert!(write_new_owner_only(&p, b"other\n").is_err());
+        assert_eq!(std::fs::read(&p).unwrap(), b"secret\n");
+    }
+
     /// SECURITY-100 goal 37: the keyring stores secret keys owner-only,
     /// resolves a default when exactly one exists, refuses ambiguous
     /// picks, and appends revocations the verifier then consults.
@@ -1119,6 +1153,93 @@ mod tests {
         assert!(v.verify(&sig_b), "unrevoked B still verifies");
 
         unsafe { std::env::remove_var("PLEDGE_KEYRING_DIR") };
+    }
+
+    /// BUGS-2026-12-17 pledgepack #4: the signature covers the declared
+    /// capabilities and WASI policy, so editing them in `*.sig.json` breaks
+    /// verification; a legacy hash-only signature that grants anything must
+    /// be re-signed.
+    #[test]
+    fn sidecar_signature_covers_capabilities_and_preopens() {
+        use crate::plugin_system::{
+            PluginCapability, PluginSigningVerifier, PluginTrustSidecar, WasmSidecarPolicy,
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let plugin = dir.path().join("p.wasm");
+        std::fs::write(&plugin, b"\0asm").unwrap();
+        let (secret, public) = generate_signing_key();
+        let policy = WasmSidecarPolicy {
+            preopens: vec!["assets".into()],
+            ..Default::default()
+        };
+        let sidecar_path = sign_plugin(
+            &plugin,
+            "@me",
+            &secret,
+            &[PluginCapability::FileSystemRead],
+            &policy,
+        )
+        .unwrap();
+        let read = || -> PluginTrustSidecar {
+            serde_json::from_slice(&std::fs::read(&sidecar_path).unwrap()).unwrap()
+        };
+        let mut v = PluginSigningVerifier::new();
+        v.trust_key("@me", &public);
+
+        let good = read();
+        assert_eq!(good.format_version, 2);
+        assert!(v.verify_sidecar(&good).is_ok());
+        // Capability order is not part of the signed content.
+        let mut reordered = good.clone();
+        reordered.capabilities = vec![
+            PluginCapability::FileSystemRead,
+            PluginCapability::FileSystemRead,
+        ];
+        assert!(v.verify_sidecar(&reordered).is_ok());
+
+        let mut more_caps = read();
+        more_caps
+            .capabilities
+            .push(PluginCapability::FileSystemWrite);
+        assert!(v.verify_sidecar(&more_caps).is_err());
+
+        let mut custom = read();
+        custom.capabilities = vec![PluginCapability::Custom("fs:read".into())];
+        assert!(v.verify_sidecar(&custom).is_err());
+
+        let mut more_preopens = read();
+        more_preopens.wasm.preopens.push("..".into());
+        assert!(v.verify_sidecar(&more_preopens).is_err());
+
+        let mut no_fuel_cap = read();
+        no_fuel_cap.wasm.limits.lifetime_fuel = Some(0);
+        assert!(v.verify_sidecar(&no_fuel_cap).is_err());
+
+        // Downgrading to the legacy format does not help the attacker.
+        let mut legacy = read();
+        legacy.format_version = 1;
+        let err = v.verify_sidecar(&legacy).unwrap_err();
+        assert!(err.contains("re-sign"), "{err}");
+
+        // A legacy hash-only signature still verifies when it grants nothing.
+        use ed25519_dalek::Signer;
+        let sk = ed25519_dalek::SigningKey::from_bytes(
+            &<[u8; 32]>::try_from(hex::decode(&secret).unwrap().as_slice()).unwrap(),
+        );
+        let mut bare = read();
+        bare.format_version = 1;
+        bare.capabilities.clear();
+        bare.wasm = WasmSidecarPolicy::default();
+        bare.signature.signature =
+            hex::encode(sk.sign(bare.signature.wasm_hash.as_bytes()).to_bytes());
+        assert!(v.verify_sidecar(&bare).is_ok());
+        let mut bare_plus = bare.clone();
+        bare_plus.capabilities.push(PluginCapability::Network);
+        assert!(
+            v.verify_sidecar(&bare_plus)
+                .unwrap_err()
+                .contains("re-sign")
+        );
     }
 
     /// SECURITY-100 goal 40: near-miss package names within edit

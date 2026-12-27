@@ -359,6 +359,8 @@ Legend: `[ ]` open · `[~]` partial · `[x]` done.
     (`cli/main.rs:1932` uses the raw name as a `Path`); `sitemap.xml`/`robots`
     XML-escape emitted URLs (`advanced.rs:481` interpolates raw).
     Done: tests `create_rejects_path_like_project_names`, `sitemap_escapes_hostile_page_names`.
+    Update (Unreleased): `pledgepack create` was removed, and its name check
+    with it; scaffolding is `create-pledge-app`'s job.
 68. [x] **i18n locale file containment.** Locale loading constrained to the
     locales dir; file format validated before codegen.
     Done: locale tags, contained `./` pattern. Test: `i18n_locale_files_are_contained_in_the_project`.

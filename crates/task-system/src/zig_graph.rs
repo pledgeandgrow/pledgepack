@@ -277,4 +277,27 @@ mod tests {
         zig_list.sort();
         assert_eq!(rust_list, zig_list);
     }
+
+    /// Regression: the engine re-records a task's edges on every recompute.
+    /// The Zig backend used to append a duplicate each time, so a long watch
+    /// session pushed a node past 16383 dependents and aborted the process.
+    /// Edges are a set on both backends.
+    #[test]
+    fn re_adding_the_same_edge_is_idempotent() {
+        let rust = crate::graph::DependencyGraph::new();
+        let zig = ZigTaskGraph::new();
+        let parent = TaskId::compute("dup-edge", b"parent");
+        let child = TaskId::compute("dup-edge", b"child");
+        for _ in 0..20_000 {
+            rust.add_edges(parent, &[child]);
+            zig.add_edges(parent, &[child]);
+        }
+        assert_eq!(zig.dependencies(&parent), rust.dependencies(&parent));
+        assert_eq!(zig.dependents(&child), rust.dependents(&child));
+        assert_eq!(zig.dependents(&child).len(), 1);
+        // A new edge after the repeats still lands.
+        let other = TaskId::compute("dup-edge", b"other");
+        zig.add_edge(other, child);
+        assert_eq!(zig.dependents(&child).len(), 2);
+    }
 }

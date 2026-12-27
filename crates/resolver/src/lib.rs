@@ -150,6 +150,29 @@ pub fn resolve_workspace_import(
     packages: &HashMap<String, WorkspacePackage>,
     extensions: &[String],
 ) -> Option<PathBuf> {
+    let dotted: Vec<String> = extensions
+        .iter()
+        .map(|e| {
+            if e.starts_with('.') {
+                e.clone()
+            } else {
+                format!(".{e}")
+            }
+        })
+        .collect();
+    let probe = Resolver::new(PathBuf::new(), dotted, Vec::new());
+    resolve_workspace_with(specifier, packages, &probe)
+}
+
+/// [`resolve_workspace_import`] with the resolver whose conditions and
+/// extensions apply — the same `exports` / probing machinery as
+/// node_modules packages: condition objects, `*` patterns, appended (never
+/// replaced) extensions.
+fn resolve_workspace_with(
+    specifier: &str,
+    packages: &HashMap<String, WorkspacePackage>,
+    probe: &Resolver,
+) -> Option<PathBuf> {
     // Scoped names are two path segments: "@scope/name[/sub…]".
     let (pkg_name, subpath) = if let Some(rest) = specifier.strip_prefix('@') {
         match rest.find('/') {
@@ -169,31 +192,21 @@ pub fn resolve_workspace_import(
     };
 
     let pkg = packages.get(pkg_name)?;
-    if let Some(sub) = subpath {
+    if let Some(exports) = &pkg.exports {
+        if let Ok(Some(p)) = probe.resolve_exports(exports, subpath, &pkg.path) {
+            return Some(p);
+        }
         // `exports` encapsulates the package: an unlisted subpath must not
         // probe files directly (Node's PACKAGE_PATH_NOT_EXPORTED).
-        if let Some(exports) = &pkg.exports {
-            if let Some(obj) = exports.as_object() {
-                let key = format!("./{}", sub);
-                if let Some(v) = obj.get(&key).and_then(|v| v.as_str()) {
-                    let p = pkg.path.join(v);
-                    if p.is_file() {
-                        return Some(p);
-                    }
-                }
-            }
+        if subpath.is_some() {
             return None;
         }
-        let direct = pkg.path.join(sub);
-        if direct.is_file() {
-            return Some(direct);
-        }
-        for ext in extensions {
-            let ext = ext.trim_start_matches('.');
-            let p = direct.with_extension(ext);
-            if p.is_file() {
-                return Some(p);
-            }
+    }
+    if let Some(sub) = subpath {
+        // Append, never replace: `button.styles` → `button.styles.ts`, not
+        // `button.ts`.
+        if let Ok(Some(p)) = probe.try_resolve_path(&pkg.path.join(sub)) {
+            return Some(p);
         }
     } else {
         if let Some(m) = &pkg.module {
@@ -239,7 +252,27 @@ pub struct ResolveContext {
 #[serde(rename_all = "camelCase")]
 struct TsConfig {
     compiler_options: Option<CompilerOptions>,
-    extends: Option<String>,
+    extends: Option<TsExtends>,
+}
+
+/// `extends`: a single config, or (TS 5.0+) an array applied in order, later
+/// entries overriding earlier ones.
+#[derive(Debug, Deserialize)]
+#[serde(untagged)]
+enum TsExtends {
+    One(String),
+    Many(Vec<String>),
+}
+
+/// Compiler options merged across an `extends` chain, with every relative
+/// path already anchored to the config file that declared it.
+#[derive(Debug, Default)]
+struct MergedTsOptions {
+    /// Absolute `baseUrl` (relative to its declaring config's directory).
+    base_url: Option<PathBuf>,
+    /// `paths` entries, each with the directory of the config that declared
+    /// it — the base for its targets when no `baseUrl` is in effect (TS 4.1+).
+    paths: Vec<(String, Vec<String>, PathBuf)>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -447,81 +480,72 @@ impl Resolver {
     }
 
     /// Parse a tsconfig/jsconfig file and populate aliases.
-    /// Handles `extends` by recursively parsing parent configs.
+    ///
+    /// Follows `extends` (string or TS 5 array) first, then applies this
+    /// config's options on top, like `tsc`: `baseUrl` is relative to the
+    /// config that declares it, and `paths` targets are relative to the
+    /// effective `baseUrl`, or to the declaring config's directory when no
+    /// `baseUrl` is set. A config's own `paths` replaces the inherited map
+    /// as a whole, as in `tsc`; a config without `paths` inherits it.
     fn parse_tsconfig(config_path: &Path, root: &Path, aliases: &mut Vec<Alias>) {
-        let content = match std::fs::read_to_string(config_path) {
-            Ok(c) => c,
-            Err(_) => return,
-        };
+        let mut merged = MergedTsOptions::default();
+        Self::merge_tsconfig(config_path, root, &mut merged, 0);
 
-        // Strip JSON comments (tsconfig allows // and /* */ comments)
+        for (from, tos, paths_dir) in merged.paths {
+            let base = merged.base_url.as_deref().unwrap_or(&paths_dir);
+            for to in tos {
+                // The alias.from without '*' acts as prefix, and the rest of
+                // the specifier resolves as a subpath under alias.to.
+                let from_clean = from.replace('*', "");
+                let to_clean = to.replace('*', "");
+                let to_path = base.join(&to_clean);
+
+                aliases.push(Alias {
+                    from: from_clean,
+                    to: to_path.to_string_lossy().to_string(),
+                });
+            }
+        }
+    }
+
+    /// Fold `config_path` (and, first, everything it extends) into `merged`.
+    fn merge_tsconfig(config_path: &Path, root: &Path, merged: &mut MergedTsOptions, depth: u32) {
+        // `extends` cycles (a → b → a) must not recurse forever.
+        if depth > 32 {
+            return;
+        }
+        let Ok(content) = std::fs::read_to_string(config_path) else {
+            return;
+        };
+        // tsconfig allows // and /* */ comments and trailing commas.
         let clean_json = strip_json_comments(&content);
-
-        let tsconfig: TsConfig = match serde_json::from_str(&clean_json) {
-            Ok(t) => t,
-            Err(_) => return,
+        let Ok(tsconfig) = serde_json::from_str::<TsConfig>(&clean_json) else {
+            return;
         };
+        let config_dir = config_path.parent().unwrap_or(root).to_path_buf();
 
-        // Handle `extends` — parse parent config first, then override
-        if let Some(ref extends) = tsconfig.extends {
-            let parent_path = if extends.starts_with('.') {
-                // Relative path
-                config_path
-                    .parent()
-                    .map(|p| p.join(extends))
-                    .filter(|p| p.exists())
-            } else {
-                // Could be a node_modules package like "@tsconfig/strict"
-                root.join("node_modules")
-                    .join(extends)
-                    .join("tsconfig.json")
-                    .exists()
-                    .then(|| {
-                        root.join("node_modules")
-                            .join(extends)
-                            .join("tsconfig.json")
-                    })
-            };
-
-            if let Some(ref parent) = parent_path {
-                Self::parse_tsconfig(parent, root, aliases);
+        let extends = match tsconfig.extends {
+            None => Vec::new(),
+            Some(TsExtends::One(s)) => vec![s],
+            Some(TsExtends::Many(v)) => v,
+        };
+        for spec in &extends {
+            if let Some(parent) = resolve_tsconfig_extends(spec, &config_dir, root) {
+                Self::merge_tsconfig(&parent, root, merged, depth + 1);
             }
         }
 
-        // Apply this config's compiler options (overrides parent)
         if let Some(opts) = tsconfig.compiler_options {
-            let base_url = opts.base_url.unwrap_or_else(|| ".".to_string());
-            let base = root.join(&base_url);
-
+            if let Some(base_url) = opts.base_url {
+                merged.base_url = Some(config_dir.join(base_url));
+            }
             if let Some(paths) = opts.paths {
-                // Clear parent aliases that conflict (paths override extends)
-                let new_froms: Vec<String> = paths.keys().cloned().collect();
-                aliases.retain(|a| {
-                    !new_froms
-                        .iter()
-                        .any(|nf| nf.starts_with(&a.from) || a.from.starts_with(nf))
-                });
-
+                // Like `tsc`: a config's own `paths` replaces the inherited
+                // map as a whole (compilerOptions merge per option, not per
+                // key), so a parent alias the child doesn't repeat is gone.
+                merged.paths.clear();
                 for (from, tos) in paths {
-                    for to in tos {
-                        // Preserve wildcard info for pattern matching
-                        let has_wildcard = from.contains('*');
-                        let from_clean = from.replace('*', "");
-                        let to_clean = to.replace('*', "");
-                        let to_path = base.join(&to_clean);
-
-                        aliases.push(Alias {
-                            from: from_clean,
-                            to: to_path.to_string_lossy().to_string(),
-                        });
-
-                        // If wildcard, also add the pattern for matching
-                        if has_wildcard {
-                            // Store wildcard pattern separately for pattern matching
-                            // The alias.from without '*' acts as prefix, and we resolve
-                            // the rest as a subpath under alias.to
-                        }
-                    }
+                    merged.paths.push((from, tos, config_dir.clone()));
                 }
             }
         }
@@ -622,7 +646,7 @@ impl Resolver {
 
         // 5. Bare specifier → workspace packages (#98)
         if let Some(ref ws) = self.workspace
-            && let Some(resolved) = resolve_workspace_import(specifier, ws, &self.extensions)
+            && let Some(resolved) = resolve_workspace_with(specifier, ws, self)
         {
             return Ok(resolved);
         }
@@ -1573,9 +1597,70 @@ fn conditions_for_context(
     conditions
 }
 
-/// Strip JSON comments (// and /* */) that are valid in tsconfig.json files.
-/// Also strips trailing commas which are allowed in tsconfig.
+/// Locate the file an `extends` entry names: a path relative to the
+/// declaring config (`./base`, `../tsconfig.base.json`), an absolute path, or
+/// a package in `node_modules` (`@tsconfig/strictest`,
+/// `@tsconfig/node20/tsconfig.json`) looked up from the config's directory
+/// upwards, then from the project root. A missing `.json` is appended, like
+/// `tsc` does.
+fn resolve_tsconfig_extends(spec: &str, config_dir: &Path, root: &Path) -> Option<PathBuf> {
+    let file_or_json = |p: PathBuf| -> Option<PathBuf> {
+        if p.is_file() {
+            return Some(p);
+        }
+        let with_json = PathBuf::from(format!("{}.json", p.display()));
+        with_json.is_file().then_some(with_json)
+    };
+    let as_path = Path::new(spec);
+    if spec.starts_with('.') || as_path.is_absolute() {
+        return file_or_json(config_dir.join(spec));
+    }
+    config_dir
+        .ancestors()
+        .chain(std::iter::once(root))
+        .map(|dir| dir.join("node_modules").join(spec))
+        .find_map(|p| file_or_json(p.clone()).or_else(|| file_or_json(p.join("tsconfig.json"))))
+}
+
+/// Strip JSON comments (// and /* */) that are valid in tsconfig.json files,
+/// then trailing commas (also allowed). Commas are removed in a second pass so
+/// that a comma followed by a comment and then `}` (`true, // x\n}`) is
+/// recognised as trailing.
 fn strip_json_comments(content: &str) -> String {
+    strip_trailing_commas(&strip_comments_only(content))
+}
+
+/// Remove `,` when the next non-whitespace character is `}` or `]`,
+/// leaving string contents untouched.
+fn strip_trailing_commas(content: &str) -> String {
+    let chars: Vec<char> = content.chars().collect();
+    let mut result = String::with_capacity(content.len());
+    let mut in_string = false;
+    let mut escape = false;
+    for (i, &c) in chars.iter().enumerate() {
+        if in_string {
+            if escape {
+                escape = false;
+            } else if c == '\\' {
+                escape = true;
+            } else if c == '"' {
+                in_string = false;
+            }
+        } else if c == '"' {
+            in_string = true;
+        } else if c == ',' {
+            let next = chars[i + 1..].iter().find(|ch| !ch.is_whitespace());
+            if matches!(next, Some('}' | ']')) {
+                continue;
+            }
+        }
+        result.push(c);
+    }
+    result
+}
+
+/// String-aware removal of `//` and `/* */` comments.
+fn strip_comments_only(content: &str) -> String {
     let mut result = String::with_capacity(content.len());
     let mut in_string = false;
     let mut escape = false;
@@ -1618,18 +1703,6 @@ fn strip_json_comments(content: &str) -> String {
                 }
                 i += 2; // skip */
                 continue;
-            }
-            ',' if i + 1 < chars.len() => {
-                // Check if next non-whitespace is } or ]
-                let mut j = i + 1;
-                while j < chars.len() && chars[j].is_whitespace() {
-                    j += 1;
-                }
-                if j < chars.len() && (chars[j] == '}' || chars[j] == ']') {
-                    // Trailing comma — skip it
-                } else {
-                    result.push(c);
-                }
             }
             _ => {
                 result.push(c);
@@ -1732,6 +1805,85 @@ mod tests {
         let cleaned = strip_json_comments(input);
         let parsed: serde_json::Value = serde_json::from_str(&cleaned).unwrap();
         assert_eq!(parsed["compilerOptions"]["baseUrl"], ".");
+    }
+
+    #[test]
+    fn trailing_comma_before_a_comment_is_stripped() {
+        let input = "{\n  \"compilerOptions\": {\n    \"strict\": true,\n    // x\n  },\n  \"files\": [\"a.ts\", /* c */ ],\n  \"s\": \"keep ,} and // and /* */\"\n}";
+        let cleaned = strip_json_comments(input);
+        let parsed: serde_json::Value =
+            serde_json::from_str(&cleaned).unwrap_or_else(|e| panic!("{e}: {cleaned}"));
+        assert_eq!(parsed["compilerOptions"]["strict"], true);
+        assert_eq!(parsed["files"][0], "a.ts");
+        assert_eq!(parsed["s"], "keep ,} and // and /* */");
+    }
+
+    fn write(path: &Path, body: &str) {
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, body).unwrap();
+    }
+
+    #[test]
+    fn extends_resolves_base_url_from_the_declaring_config() {
+        let dir = tempfile::tempdir().unwrap();
+        let mono = dir.path().canonicalize().unwrap();
+        write(
+            &mono.join("tsconfig.base.json"),
+            r#"{ "compilerOptions": { "baseUrl": ".", "paths": { "@shared/*": ["packages/shared/src/*"] }, }, }"#,
+        );
+        write(&mono.join("packages/shared/src/util.ts"), "");
+        let app = mono.join("apps/web");
+        write(
+            &app.join("tsconfig.json"),
+            r#"{ "extends": "../../tsconfig.base", "compilerOptions": { "strict": true, // x
+            } }"#,
+        );
+        let r = Resolver::from_tsconfig(app.clone(), vec![".ts".to_string()]);
+        let got = r.resolve("@shared/util", &app.join("src/main.ts")).unwrap();
+        assert_eq!(got, mono.join("packages/shared/src/util.ts"));
+    }
+
+    #[test]
+    fn array_extends_later_entry_wins_and_paths_are_relative_to_their_config() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        write(
+            &root.join("configs/a.json"),
+            r#"{ "compilerOptions": { "paths": { "@x/*": ["a/*"] } } }"#,
+        );
+        // No baseUrl anywhere: `paths` resolve from the declaring file (TS 4.1+).
+        write(
+            &root.join("configs/b.json"),
+            r#"{ "compilerOptions": { "paths": { "@x/*": ["b/*"] } } }"#,
+        );
+        write(&root.join("configs/a/foo.ts"), "");
+        write(&root.join("configs/b/foo.ts"), "");
+        write(
+            &root.join("tsconfig.json"),
+            r#"{ "extends": ["./configs/a.json", "./configs/b"] }"#,
+        );
+        let r = Resolver::from_tsconfig(root.clone(), vec![".ts".to_string()]);
+        let got = r.resolve("@x/foo", &root.join("src/main.ts")).unwrap();
+        assert_eq!(got, root.join("configs/b/foo.ts"));
+    }
+
+    #[test]
+    fn inherited_paths_follow_a_child_base_url() {
+        // Child sets only baseUrl; inherited `paths` resolve against it.
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        write(
+            &root.join("base/tsconfig.json"),
+            r#"{ "compilerOptions": { "baseUrl": ".", "paths": { "~/*": ["lib/*"] } } }"#,
+        );
+        write(
+            &root.join("tsconfig.json"),
+            r#"{ "extends": "./base/tsconfig.json", "compilerOptions": { "baseUrl": "src" } }"#,
+        );
+        write(&root.join("src/lib/x.ts"), "");
+        let r = Resolver::from_tsconfig(root.clone(), vec![".ts".to_string()]);
+        let got = r.resolve("~/x", &root.join("src/main.ts")).unwrap();
+        assert_eq!(got, root.join("src/lib/x.ts"));
     }
 
     #[test]
@@ -2071,6 +2223,47 @@ mod resolution_tests {
         );
         assert!(r.resolve("#dep", &importer).unwrap().ends_with("m.js"));
         assert!(r.resolve("#cond", &importer).unwrap().ends_with("d.js"));
+    }
+
+    /// BUGS-2026-12-17 #46: workspace subpaths append the extension, and
+    /// workspace `exports` honour condition objects and `*` patterns.
+    #[test]
+    fn workspace_subpaths_append_extensions_and_use_full_exports() {
+        let (_d, root) = setup();
+        let ui = root.join("packages/ui");
+        w(&ui.join("button.ts"), "");
+        w(&ui.join("button.styles.ts"), "");
+        let mut packages = HashMap::new();
+        packages.insert(
+            "@acme/ui".to_string(),
+            WorkspacePackage {
+                path: ui.clone(),
+                ..WorkspacePackage::default()
+            },
+        );
+        let exts: Vec<String> = ["ts", "tsx", "js"].iter().map(|s| s.to_string()).collect();
+        let got = resolve_workspace_import("@acme/ui/button.styles", &packages, &exts).unwrap();
+        assert!(got.ends_with("button.styles.ts"), "{got:?}");
+
+        let kit = root.join("packages/kit");
+        w(&kit.join("dist/index.mjs"), "");
+        w(&kit.join("dist/icons/star.mjs"), "");
+        packages.insert(
+            "kit".to_string(),
+            WorkspacePackage {
+                path: kit.clone(),
+                exports: Some(serde_json::json!({
+                    ".": { "import": "./dist/index.mjs", "require": "./dist/index.cjs" },
+                    "./icons/*": { "import": "./dist/icons/*.mjs" }
+                })),
+                ..WorkspacePackage::default()
+            },
+        );
+        let got = resolve_workspace_import("kit", &packages, &exts).unwrap();
+        assert!(got.ends_with("index.mjs"), "{got:?}");
+        let got = resolve_workspace_import("kit/icons/star", &packages, &exts).unwrap();
+        assert!(got.ends_with("star.mjs"), "{got:?}");
+        assert!(resolve_workspace_import("kit/dist/index.mjs", &packages, &exts).is_none());
     }
 
     #[test]

@@ -797,10 +797,22 @@ impl_task_input_serde!(
     String, &str, bool, u8, u16, u32, u64, u128, usize, i8, i16, i32, i64, i128, isize, f32, f64,
 );
 
+/// Append one input's pre-image behind an 8-byte little-endian length
+/// prefix. Without framing, adjacent inputs ran together: `(12, 3)` and
+/// `(1, 23)` both hashed the bytes `123` and shared a task ID.
+fn push_framed(buf: &mut Vec<u8>, write: impl FnOnce(&mut Vec<u8>)) {
+    let at = buf.len();
+    buf.extend_from_slice(&[0; 8]);
+    write(buf);
+    let len = (buf.len() - at - 8) as u64;
+    buf[at..at + 8].copy_from_slice(&len.to_le_bytes());
+}
+
 impl<T: TaskInput> TaskInput for Vec<T> {
     fn input_hash(&self, buf: &mut Vec<u8>) {
+        buf.extend_from_slice(&(self.len() as u64).to_le_bytes());
         for item in self {
-            item.input_hash(buf);
+            push_framed(buf, |b| item.input_hash(b));
         }
     }
 }
@@ -819,8 +831,8 @@ impl<T: TaskInput> TaskInput for Option<T> {
 
 impl<T: TaskInput, U: TaskInput> TaskInput for (T, U) {
     fn input_hash(&self, buf: &mut Vec<u8>) {
-        self.0.input_hash(buf);
-        self.1.input_hash(buf);
+        push_framed(buf, |b| self.0.input_hash(b));
+        push_framed(buf, |b| self.1.input_hash(b));
     }
 }
 
@@ -832,7 +844,7 @@ impl<T: TaskInput, U: TaskInput> TaskInput for (T, U) {
 pub fn compute_task_id(function_id: &str, inputs: &[&dyn TaskInput]) -> TaskId {
     let mut buf = Vec::new();
     for input in inputs {
-        input.input_hash(&mut buf);
+        push_framed(&mut buf, |b| input.input_hash(b));
     }
     TaskId::compute(function_id, &buf)
 }
@@ -931,6 +943,35 @@ mod tests {
         let t1: Task<u32> = Task::from_id(id);
         let t2: Task<u32> = Task::from_id(id);
         assert_eq!(t1, t2);
+    }
+
+    /// BUGS-2026-12-17 #48: inputs are framed, so splitting the same bytes
+    /// differently across arguments (or Vec items / tuple fields) can't
+    /// collide, while identical inputs stay deterministic.
+    #[test]
+    fn compute_task_id_frames_each_input() {
+        let (a, b, c, d) = (12u32, 3u32, 1u32, 23u32);
+        assert_ne!(
+            compute_task_id("f", &[&a, &b]),
+            compute_task_id("f", &[&c, &d])
+        );
+        assert_eq!(
+            compute_task_id("f", &[&a, &b]),
+            compute_task_id("f", &[&a, &b])
+        );
+        let (s1, s2) = (String::from("ab"), String::from("c"));
+        let (s3, s4) = (String::from("a"), String::from("bc"));
+        assert_ne!(
+            compute_task_id("f", &[&s1, &s2]),
+            compute_task_id("f", &[&s3, &s4])
+        );
+        let v1: Vec<u32> = vec![12, 3];
+        let v2: Vec<u32> = vec![1, 23];
+        assert_ne!(compute_task_id("f", &[&v1]), compute_task_id("f", &[&v2]));
+        assert_ne!(
+            compute_task_id("f", &[&(12u32, 3u32)]),
+            compute_task_id("f", &[&(1u32, 23u32)])
+        );
     }
 
     #[test]

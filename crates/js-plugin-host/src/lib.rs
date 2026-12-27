@@ -429,9 +429,10 @@ impl JsPluginHost {
                     actual_hash
                 );
             }
-            if !verifier.verify(sig) {
+            // The signature must cover the capabilities/policy too (#4).
+            if let Err(e) = verifier.verify_sidecar(&sidecar) {
                 anyhow::bail!(
-                    "Signature verification FAILED for plugin {} — refusing to load",
+                    "Signature verification FAILED for plugin {}: {e} — refusing to load",
                     path.display()
                 );
             }
@@ -1657,6 +1658,29 @@ fn strip_esm_and_assign(source: &str, global_name: &str) -> String {
             continue;
         }
 
+        // A regex literal (`/\/\//g`, `/["']/`) is copied verbatim: its
+        // `//` is not a comment and its quotes don't open strings.
+        if ch == '/' && !matches!(chars.peek(), Some('/') | Some('*')) && regex_can_start(&result) {
+            result.push(ch);
+            let mut in_class = false;
+            while let Some(c) = chars.next() {
+                result.push(c);
+                match c {
+                    '\\' => {
+                        if let Some(next) = chars.next() {
+                            result.push(next);
+                        }
+                    }
+                    '[' => in_class = true,
+                    ']' => in_class = false,
+                    '/' if !in_class => break,
+                    '\n' => break,
+                    _ => {}
+                }
+            }
+            continue;
+        }
+
         if ch == '/' && chars.peek() == Some(&'/') {
             while let Some(&c) = chars.peek() {
                 if c == '\n' {
@@ -1709,6 +1733,47 @@ fn strip_esm_and_assign(source: &str, global_name: &str) -> String {
         .join("\n")
 }
 
+/// Whether a `/` after the already-emitted `prefix` starts a regex literal
+/// rather than a division: at the start, after an operator or opening
+/// punctuation, or after a keyword such as `return`.
+fn regex_can_start(prefix: &str) -> bool {
+    let trimmed = prefix.trim_end();
+    let Some(last) = trimmed.chars().last() else {
+        return true;
+    };
+    if "(,=:[!&|?{};+-*%<>~^".contains(last) {
+        return true;
+    }
+    if last.is_alphanumeric() || last == '_' || last == '$' {
+        let word: String = trimmed
+            .chars()
+            .rev()
+            .take_while(|c| c.is_alphanumeric() || *c == '_' || *c == '$')
+            .collect::<Vec<_>>()
+            .into_iter()
+            .rev()
+            .collect();
+        return matches!(
+            word.as_str(),
+            "return"
+                | "typeof"
+                | "case"
+                | "do"
+                | "else"
+                | "in"
+                | "of"
+                | "new"
+                | "delete"
+                | "void"
+                | "throw"
+                | "yield"
+                | "await"
+                | "instanceof"
+        );
+    }
+    false
+}
+
 /// Whether this host (the QuickJS-backed JS plugin host) genuinely executes
 /// a plugin's implementation of `hook_name` when present — not merely
 /// whether a *plugin* can declare the hook. See
@@ -1734,6 +1799,20 @@ pub fn hook_support_matrix() -> Vec<(&'static str, bool)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// BUGS-2026-12-17 (left out): `//` inside a regex literal was treated
+    /// as a line comment and cut the rest of the line; a quote inside a
+    /// regex opened a "string" that swallowed the following code.
+    #[test]
+    fn regex_literals_survive_esm_stripping() {
+        let src = "export default { name: 'p', transform(code) { return code.replace(/\\/\\//g, '/'); } };\nconst q = /[\"']/;\nconst half = a / 2; // note\n";
+        let out = strip_esm_and_assign(src, "__p");
+        assert!(out.contains("code.replace(/\\/\\//g, '/'); } };"), "{out}");
+        assert!(out.contains("const q = /[\"']/;"), "{out}");
+        assert!(out.contains("const half = a / 2;"), "{out}");
+        assert!(!out.contains("note"), "{out}");
+        assert!(out.starts_with("globalThis['__p'] ="), "{out}");
+    }
 
     #[test]
     fn hook_support_matrix_has_no_gaps() {
