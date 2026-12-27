@@ -5386,42 +5386,15 @@ impl BuildEngine {
             Ok(crate::security::generate_sri_hash_with(&bytes, &alg))
         };
 
+        // Fixed lazy-map name (goal 283): content is built after all chunks
+        // are emitted so CSS URLs are known. Entry chunks import this fixed
+        // name; the file is rewritten once with the complete map.
+        if plan.has_lazy() && !server {
+            result.lazy_map = Some(format!("{sub}/__pp_lazy.js"));
+        }
+
         for (i, pc) in plan.chunks.iter().enumerate() {
             let policy_entry = pc.owner.filter(|&e| !plan.entry_points[e].lazy);
-            if policy_entry.is_some() && plan.has_lazy() && result.lazy_map.is_none() {
-                let mut map: Vec<(String, Vec<(String, String)>)> = Vec::new();
-                for (e, ep) in plan.entry_points.iter().enumerate() {
-                    if !ep.lazy {
-                        continue;
-                    }
-                    let Some(key) = module_keys.get(&ep.module) else {
-                        continue;
-                    };
-                    let own = plan.own_chunk[e];
-                    let mut list = Vec::new();
-                    for c in std::iter::once(own).chain(plan.chunks[own].imports.iter().copied()) {
-                        let f = files.get(c).ok_or_else(|| {
-                            anyhow::anyhow!("lazy chunk {c} emitted out of order")
-                        })?;
-                        list.push((f.clone(), sri_of(f)?));
-                    }
-                    map.push((key.clone(), list));
-                }
-                map.sort();
-                let code = crate::bundle::lazy_map_code(&map);
-                let name = format!(
-                    "__pp_lazy.{}.js",
-                    &blake3::hash(code.as_bytes()).to_hex()[..8]
-                );
-                write_output_file(&client_dir.join(&name), &code)?;
-                if self.bare_chunk_imports && !server {
-                    result.import_map.insert(
-                        format!("{CHUNK_SPECIFIER_PREFIX}{}", chunk_stem(&name)),
-                        format!("{sub}/{name}"),
-                    );
-                }
-                result.lazy_map = Some(format!("{sub}/{name}"));
-            }
 
             let rendered = self.render_chunk_with(
                 &emit_chunks[i],
@@ -5567,6 +5540,50 @@ impl BuildEngine {
             });
             files.push(filename);
         }
+
+        // Build the complete lazy map with CSS URLs (goal 283) now that all
+        // chunks are emitted and their CSS filenames are known.
+        if let Some(lazy_map_path) = &result.lazy_map {
+            let mut map: Vec<(String, Vec<(Option<String>, Option<String>, Option<String>, Option<String>)>)> = Vec::new();
+            for (e, ep) in plan.entry_points.iter().enumerate() {
+                if !ep.lazy {
+                    continue;
+                }
+                let Some(key) = module_keys.get(&ep.module) else {
+                    continue;
+                };
+                let own = plan.own_chunk[e];
+                let mut list = Vec::new();
+                let sub_prefix = format!("{sub}/");
+                for c in std::iter::once(own).chain(plan.chunks[own].imports.iter().copied()) {
+                    let chunk = &result.chunks[c];
+                    let js_rel = &chunk.file[sub_prefix.len()..];
+                    let js_sri = sri_of(js_rel).ok();
+                    let (css_rel, css_sri) = chunk.css.as_ref().map(|css| {
+                        let rel = &css[sub_prefix.len()..];
+                        (format!("./{rel}"), sri_of(rel).ok())
+                    }).unwrap_or_else(|| (String::new(), None));
+                    list.push((
+                        Some(format!("./{js_rel}")),
+                        js_sri,
+                        if css_rel.is_empty() { None } else { Some(css_rel) },
+                        css_sri,
+                    ));
+                }
+                map.push((key.clone(), list));
+            }
+            map.sort();
+            let code = crate::bundle::lazy_map_code(&map);
+            let lazy_map_path = client_dir.join(lazy_map_path.strip_prefix(&format!("{sub}/")).unwrap_or(lazy_map_path));
+            write_output_file(&lazy_map_path, &code)?;
+            if self.bare_chunk_imports && !server {
+                result.import_map.insert(
+                    format!("{CHUNK_SPECIFIER_PREFIX}__pp_lazy"),
+                    format!("{sub}/__pp_lazy.js"),
+                );
+            }
+        }
+
         Ok(result)
     }
 

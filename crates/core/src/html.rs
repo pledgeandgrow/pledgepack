@@ -15,7 +15,7 @@
 use anyhow::Result;
 use scraper::{Html, Selector};
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use tracing::info;
 
 /// Parsed HTML entry point information
@@ -337,8 +337,9 @@ pub struct Page {
 }
 
 /// The pages of a project: the main one first, then every other `*.html` in
-/// the root or `src/` that loads one of the project's modules. The dev server
-/// serves the same ones.
+/// the root, `src/`, or any subfolder that loads one of the project's modules.
+/// A page at `admin/index.html` writes to `admin/index.html` in the output.
+/// The dev server serves the same ones.
 pub fn pages(config: &crate::config::PledgeConfig) -> Vec<Page> {
     let main = config.html_page();
     let mut out: Vec<Page> = main
@@ -352,18 +353,36 @@ pub fn pages(config: &crate::config::PledgeConfig) -> Vec<Page> {
     if config.html_entry.is_some() {
         return out;
     }
-    let mut others: Vec<PathBuf> = [config.root.clone(), config.root.join("src")]
-        .iter()
-        .filter_map(|dir| std::fs::read_dir(dir).ok())
-        .flat_map(|dir| dir.flatten().map(|e| e.path()))
-        .filter(|p| p.extension().is_some_and(|e| e == "html") && p.is_file())
+
+    // Recursively collect every *.html under root (skipping out_dir, cache,
+    // public dir and node_modules).  index.html at root stays "index.html";
+    // admin/index.html stays "admin/index.html"; about.html at root stays
+    // "about.html".
+    let mut html_files: Vec<PathBuf> = Vec::new();
+    let skipped: Vec<PathBuf> = [config.out_dir.as_path(), &config.cache.dir]
+        .into_iter()
+        .map(|dir| config.root.join(dir))
+        .chain([config.root.join(&config.dev_server.public_dir)])
         .collect();
-    others.sort();
-    for file in others {
-        let output = match file.file_name().and_then(|n| n.to_str()) {
-            Some("index.html") | None => continue,
-            Some(name) => name.to_string(),
-        };
+    collect_html_files(&config.root, &skipped, &mut html_files);
+    html_files.sort();
+
+    for file in html_files {
+        // Skip files already covered by the main entry (root index.html).
+        if let Some(main_file) = main.first() {
+            if &file == main_file {
+                continue;
+            }
+        }
+        let rel = file.strip_prefix(&config.root).unwrap_or(&file);
+        let output = crate::normalize_path(rel);
+        // Skip root index.html (handled by main entry) and html files that
+        // don't load any module.
+        let is_root_index = output == "index.html"
+            && file.parent().is_some_and(|p| p == config.root.as_path());
+        if is_root_index {
+            continue;
+        }
         let scripts = page_scripts(config, &file);
         if !scripts.is_empty() && out.iter().all(|p| p.output != output) {
             out.push(Page {
@@ -374,6 +393,33 @@ pub fn pages(config: &crate::config::PledgeConfig) -> Vec<Page> {
         }
     }
     out
+}
+
+/// Recursively collect every `*.html` file under `root`, skipping `skipped`
+/// directories and anything below a nested `package.json` (a project of its
+/// own).
+fn collect_html_files(
+    dir: &Path,
+    skipped: &[PathBuf],
+    out: &mut Vec<PathBuf>,
+) {
+    let Ok(entries) = std::fs::read_dir(dir) else { return };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if let Ok(ft) = entry.file_type() {
+            if ft.is_dir() {
+                if !path.join("package.json").is_file()
+                    && !skipped.iter().any(|s| path.starts_with(s))
+                    && !path.file_name().is_some_and(|n| n.to_string_lossy().starts_with('.'))
+                    && path.file_name().is_some_and(|n| n != "node_modules")
+                {
+                    collect_html_files(&path, skipped, out);
+                }
+            } else if path.extension().is_some_and(|e| e == "html") {
+                out.push(path);
+            }
+        }
+    }
 }
 
 /// The pages below other folders (`admin/index.html`) that load a module of

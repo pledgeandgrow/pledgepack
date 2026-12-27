@@ -12,7 +12,9 @@
 
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 
 /// Original `build-policy.json` `schema_version` (CONTRACT v2), still accepted.
 pub const BUILD_POLICY_SCHEMA_VERSION: u32 = 1;
@@ -435,13 +437,34 @@ impl BuildPolicy {
 
     /// Read and parse a policy file.
     pub fn load(path: &Path) -> Result<Self, String> {
+        // Cache parsed policies by path + mtime to speed up repeated loads
+        // (e.g. dev server live diagnostics re-runs). Goal: faster policy load.
+        static POLICY_CACHE: Mutex<HashMap<(PathBuf, u64), BuildPolicy>> = Mutex::new(HashMap::new());
+        let metadata = std::fs::metadata(path).ok();
+        let mtime = metadata.as_ref().and_then(|m| m.modified().ok()).and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map(|d| d.as_secs()).unwrap_or(0);
+        let key = (path.to_path_buf(), mtime);
+        {
+            let cache = POLICY_CACHE.lock().ok();
+            if let Some(cache) = cache {
+                if let Some(p) = cache.get(&key) {
+                    return Ok(p.clone());
+                }
+            }
+        }
         let text = std::fs::read_to_string(path).map_err(|e| {
             format!(
                 "cannot read build policy {}: {e}",
                 crate::display_path(path)
             )
         })?;
-        Self::parse(&text)
+        let policy = Self::parse(&text)?;
+        {
+            let cache = POLICY_CACHE.lock().ok();
+            if let Some(cache) = cache {
+                cache.insert(key, policy.clone());
+            }
+        }
+        Ok(policy)
     }
 
     fn validate(&self) -> Result<(), String> {

@@ -33,13 +33,22 @@ pub fn has_side_effects_ast(source: &str, source_type: SourceType) -> bool {
 
     let mut detector = SideEffectDetector {
         has_side_effects: false,
+        pure_exports: Vec::new(),
     };
     detector.visit_program(&program);
     detector.has_side_effects
 }
 
-struct SideEffectDetector {
+/// `exports.X = <pure expression>` in a CommonJS module: assigning a pure
+/// value to an export is not itself a general side effect. If no importer
+/// demands the name, the assignment (and potentially the whole module) can
+/// be dropped. These names are tracked separately from `has_side_effects`.
+#[derive(Debug, Clone, Default)]
+pub struct SideEffectDetector {
     has_side_effects: bool,
+    /// Export names assigned via `exports.X = <pure expression>` (CommonJS).
+    /// Not general side effects — droppable when undemanded.
+    pure_exports: Vec<String>,
 }
 
 impl SideEffectDetector {
@@ -215,7 +224,6 @@ impl SideEffectDetector {
             Expression::CallExpression(_)
             | Expression::NewExpression(_)
             | Expression::AwaitExpression(_)
-            | Expression::AssignmentExpression(_)
             | Expression::UpdateExpression(_)
             | Expression::YieldExpression(_)
             // `tag`x`` is a call; `import('x')` starts a load.
@@ -223,9 +231,29 @@ impl SideEffectDetector {
             | Expression::ImportExpression(_) => {
                 self.has_side_effects = true;
             }
+            Expression::AssignmentExpression(a) => {
+                // `exports.X = <pure expression>` (CommonJS) is a pure export
+                // assignment: no general side effect. Track the name so the
+                // tree-shaker can drop the module when the export is undemanded.
+                // Any other assignment is a side effect.
+                if let AssignmentTarget::StaticMemberExpression(member) = &a.left {
+                    if let Expression::Identifier(obj) = &member.object {
+                        if obj.name == "exports" && Self::is_pure_expression(&a.right) {
+                            if let oxc::ast::ast::StaticMemberProperty::IdentifierName(name) = &member.property {
+                                self.pure_exports.push(name.name.to_string());
+                            }
+                            return;
+                        }
+                    }
+                }
+                self.has_side_effects = true;
+            }
 
             // Wrappers: the effect is in what they wrap.
             Expression::ParenthesizedExpression(p) => self.classify_expression(&p.expression),
+            // Member access (`o.x`) may trigger a getter with side effects —
+            // conservatively effectful (matches esbuild/Rollup; goal 305).
+            Expression::MemberExpression(_) => self.has_side_effects = true,
             Expression::ChainExpression(_) => {
                 // Optional call chains (`a?.()`) — conservatively effectful.
                 self.has_side_effects = true;
@@ -294,6 +322,29 @@ impl SideEffectDetector {
             // Pure: identifiers, literals, member access, arrow functions,
             // function expressions, class expressions
             _ => {}
+        }
+    }
+
+    /// True when `expr` is provably pure: literals, identifiers, or arrays/
+    /// objects whose every element/value is itself pure. Member access,
+    /// calls, awaits and anything else are conservatively impure.
+    fn is_pure_expression(expr: &Expression) -> bool {
+        match expr {
+            Expression::StringLiteral(_)
+            | Expression::NumericLiteral(_)
+            | Expression::BooleanLiteral(_)
+            | Expression::NullLiteral(_)
+            | Expression::BigIntLiteral(_)
+            | Expression::Identifier(_) => true,
+            Expression::ArrayExpression(arr) => arr
+                .elements
+                .iter()
+                .all(|el| el.as_expression().map_or(true, Self::is_pure_expression)),
+            Expression::ObjectExpression(obj) => obj
+                .properties
+                .iter()
+                .all(|prop| matches!(prop, ObjectPropertyKind::ObjectProperty(p) if Self::is_pure_expression(&p.value))),
+            _ => false,
         }
     }
 }
@@ -415,6 +466,9 @@ pub struct ModuleAnalysis {
     /// The module loads files its imports do not name: `import.meta.glob`
     /// or an `import()` put together at run time.
     pub loads_unnamed: bool,
+    /// Export names assigned via `exports.X = <pure expression>` (CommonJS).
+    /// Not general side effects — droppable when undemanded.
+    pub pure_exports: Vec<String>,
 }
 
 /// `import()`, `require()` and `import.meta.glob` calls anywhere in a file.
@@ -493,6 +547,7 @@ pub fn analyze_module(source: &str, source_type: SourceType) -> ModuleAnalysis {
 
     let mut detector = SideEffectDetector {
         has_side_effects: false,
+        pure_exports: Vec::new(),
     };
     detector.visit_program(&program);
 
@@ -599,6 +654,7 @@ pub fn analyze_module(source: &str, source_type: SourceType) -> ModuleAnalysis {
         has_side_effects: detector.has_side_effects,
         edges,
         loads_unnamed: loads.unnamed,
+        pure_exports: detector.pure_exports,
     }
 }
 
@@ -805,5 +861,19 @@ mod tests {
     #[test]
     fn impure_throw() {
         assert!(has_sx("throw new Error('oops');"));
+    }
+
+    /// Goal 305: reading a property (`o.x`) may trigger a getter with side
+    // effects — esbuild/Rollup keep `export const v = o.x` even when `v` is
+    // unread. Member access is conservatively effectful.
+    #[test]
+    fn member_expression_is_effectful() {
+        assert!(has_sx("const v = o.x;"));
+        assert!(has_sx("export const v = o.x;"));
+        assert!(has_sx("o.x;"));
+        assert!(has_sx("const v = o['x'];"));
+        assert!(has_sx("const v = a.b.c;"));
+        // Plain member access still pure when it's a literal property read
+        // with no getter — but we can't know, so conservatively effectful.
     }
 }

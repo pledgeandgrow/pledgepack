@@ -59,8 +59,10 @@ images = ["pledgepack-core/images"]
 sass = ["pledgepack-core/sass"]
 js-plugins = ["dep:pledgepack-js-plugin-host", "pledgepack-dev-server/js-plugins"]
 remote-cache = ["pledgepack-cache/remote"]
+# ROADMAP-2 goal 148: wasmtime + QuickJS are ~15 MB; gate behind `wasm`.
+wasm = ["pledgepack-js-plugin-host/rquickjs"]
 # Everything above except `extras`.
-full = ["images", "sass", "js-plugins", "remote-cache"]
+full = ["images", "sass", "js-plugins", "remote-cache", "wasm"]
 # Enable jemalloc with heap profiling support instead of mimalloc
 # Note: jemalloc is not supported on Windows MSVC
 jemalloc = ["dep:tikv-jemallocator"]

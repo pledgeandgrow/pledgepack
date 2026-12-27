@@ -196,12 +196,19 @@ pub const RUNTIME_PRELUDE_V3: &str = concat!(
     "    if(k!==\"default\"&&k!==\"__esModule\"&&!Object.prototype.hasOwnProperty.call(e,k))\n",
     "      (function(k){P.live(e,k,function(){return m[k]})})(k)\n",
     "};\n",
-    "P.pre=function(e){var d=globalThis.document;\n",
-    "  if(!d||!d.head||!e[1])return;\n",
-    "  return new Promise(function(ok,no){var l=d.createElement(\"link\");\n",
-    "    l.rel=\"modulepreload\";l.crossOrigin=\"anonymous\";l.integrity=e[1];\n",
-    "    l.onload=ok;l.onerror=function(){no(new Error(\"[pledgepack] integrity check failed: \"+e[0]))};\n",
-    "    l.href=e[0];d.head.appendChild(l)})\n",
+    "P.pre=function(p){var d=globalThis.document;\n",
+    "  if(!d||!d.head)return Promise.resolve();\n",
+    "  var js=p[0],jsi=p[1],css=p[2],csi=p[3];\n",
+    "  var ps=[];\n",
+    "  if(js){ps.push(new Promise(function(ok,no){var l=d.createElement(\"link\");\n",
+    "    l.rel=\"modulepreload\";l.crossOrigin=\"anonymous\";l.integrity=jsi||\"\";\n",
+    "    l.onload=ok;l.onerror=function(){no(new Error(\"[pledgepack] integrity check failed: \"+js))};\n",
+    "    l.href=u(js);d.head.appendChild(l)}))};\n",
+    "  if(css){ps.push(new Promise(function(ok,no){var l=d.createElement(\"link\");\n",
+    "    l.rel=\"stylesheet\";l.crossOrigin=\"anonymous\";l.integrity=csi||\"\";\n",
+    "    l.onload=ok;l.onerror=function(){no(new Error(\"[pledgepack] CSS load failed: \"+css))};\n",
+    "    l.href=u(css);d.head.appendChild(l)}))};\n",
+    "  return Promise.all(ps)}\n",
     "};\n",
     "P.dyn=function(id){\n",
     "  if(P.m[id])return Promise.resolve().then(function(){return P.req(id)});\n",
@@ -326,17 +333,26 @@ pub fn runtime_prelude_v3_with(
 }
 
 /// The CONTRACT-V3 lazy-chunk map, an ES module under `client/`:
-/// module key → `[[url, integrity], …]` (the lazy chunk first, then the
-/// chunks it imports). URLs resolve against the map's own URL, so the
-/// client directory can be served under any prefix.
-pub fn lazy_map_code(map: &[(String, Vec<(String, String)>)]) -> String {
+/// module key → `[[js_url, js_integrity, css_url, css_integrity], …]`.
+/// `css_url`/`css_integrity` are `null` when the chunk has no CSS. URLs
+/// resolve against the map's own URL, so the client directory can be served
+/// under any prefix (goal 283: lazy CSS loads with its chunk).
+pub fn lazy_map_code(map: &[(String, Vec<(Option<String>, Option<String>, Option<String>, Option<String>)>)]) -> String {
     let mut s = String::from(
         "// pledgepack lazy-chunk map (integrity-checked loads)\nvar P=globalThis.__pp||Object.defineProperty(globalThis,\"__pp\",{value:{m:{},c:{},chunks:{}}}).__pp;\nP.chunks=P.chunks||{};\nvar u=function(f){return new URL(f,import.meta.url).href};\n",
     );
     for (k, files) in map {
         let list: Vec<String> = files
             .iter()
-            .map(|(f, i)| format!("[u({}),{}]", js_str(&format!("./{f}")), js_str(i)))
+            .map(|(js, jsi, css, csi)| {
+                format!(
+                    "[{},{},{},{}]",
+                    js.as_ref().map_or("null".to_string(), |v| js_str(v)),
+                    jsi.as_ref().map_or("null".to_string(), |v| js_str(v)),
+                    css.as_ref().map_or("null".to_string(), |v| js_str(v)),
+                    csi.as_ref().map_or("null".to_string(), |v| js_str(v))
+                )
+            })
             .collect();
         s.push_str(&format!("P.chunks[{}]=[{}];\n", js_str(k), list.join(",")));
     }

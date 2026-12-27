@@ -188,8 +188,10 @@ fn bare_package_name(spec: &str) -> Option<&str> {
 /// Map one parsed specifier to the dep ModuleId it resolved to.
 ///
 /// Relative specifiers are probed against dep paths directly; bare specifiers
-/// match the unique dep inside `node_modules/<pkg>/`. Aliases and ambiguous
-/// matches return `None` — treated as unconditionally-keeping edges.
+/// match by package name plus subpath when the specifier names one
+/// (`pkg/styles` → `node_modules/pkg/styles.*`), otherwise by package name
+/// alone. Aliases and ambiguous matches return `None` — treated as
+/// unconditionally-keeping edges.
 fn match_dep(
     spec: &str,
     importer_dir: &Path,
@@ -231,7 +233,30 @@ fn match_dep(
             .find(|id| dep_paths.get(id).is_some_and(|p| is_candidate(p)))
             .copied()
     } else if let Some(pkg) = bare_package_name(spec) {
-        let needle = format!("/node_modules/{}/", pkg.to_lowercase());
+        let pkg_lower = pkg.to_lowercase();
+        // Split off any subpath: `pkg` or `pkg/styles` or `@scope/pkg/styles`.
+        let (_, subpath) = split_pkg_subpath(spec);
+        // Exact-subpath match first: `pkg/styles` → a file under `node_modules/pkg/styles/`
+        // or `node_modules/pkg/styles.js` etc.
+        if let Some(sub) = &subpath {
+            let sub_norm = normalize(&PathBuf::from(sub));
+            let mut hits = dep_ids.iter().filter(|id| {
+                dep_paths.get(id).is_some_and(|p| {
+                    let np = normalize(Path::new(p));
+                    // Match `.../node_modules/<pkg>/<subpath>` or
+                    // `.../node_modules/<pkg>/<subpath>.js` etc.
+                    let needle = format!("/node_modules/{}/{}", pkg_lower, sub_norm);
+                    np.contains(&needle)
+                        || np.contains(&format!("{}{}", needle, "."))
+                })
+            });
+            match (hits.next(), hits.next()) {
+                (Some(id), None) => return Some(*id),
+                _ => {} // fall through to package-level match
+            }
+        }
+        // Package-level match: all files under `node_modules/<pkg>/`.
+        let needle = format!("/node_modules/{}/", pkg_lower);
         let mut hits = dep_ids
             .iter()
             .filter(|id| dep_paths.get(id).is_some_and(|p| p.contains(&needle)));
@@ -242,6 +267,32 @@ fn match_dep(
     } else {
         // Absolute and `#`-imports never reach bare-specifier dep edges.
         None
+    }
+}
+
+/// Split a bare specifier into `(package, optional subpath)`.
+///
+/// `pkg` → `(pkg, None)`, `pkg/styles` → `(pkg, Some("styles"))`,
+/// `@scope/pkg` → `(@scope/pkg, None)`, `@scope/pkg/styles` → `(@scope/pkg, Some("styles"))`.
+fn split_pkg_subpath(spec: &str) -> (String, Option<String>) {
+    if spec.starts_with('@') {
+        let mut slashes = spec.match_indices('/');
+        let scope_sep = slashes.next(); // first '/' after @scope
+        let name_end = slashes.next(); // second '/' starts the subpath
+        match (scope_sep, name_end) {
+            (Some((scope_end, _)), Some((sub_start, _))) => {
+                let pkg = &spec[..sub_start];
+                let sub = &spec[sub_start + 1..];
+                (pkg.to_string(), if sub.is_empty() { None } else { Some(sub.to_string()) })
+            }
+            (Some((name_end, _)), None) => (spec[..name_end].to_string(), None),
+            _ => (spec.to_string(), None),
+        }
+    } else {
+        let mut parts = spec.splitn(2, '/');
+        let pkg = parts.next().unwrap_or(spec);
+        let sub = parts.next();
+        (pkg.to_string(), sub.map(|s| s.to_string()))
     }
 }
 
@@ -737,6 +788,69 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// `match_dep` matches bare specifiers with subpaths precisely:
+    /// `pkg/styles` → the `styles` file under `pkg`, not the whole package.
+    #[test]
+    fn match_dep_subpath_matches_only_that_subpath() {
+        let files = [
+            "/app/node_modules/pkg/index.js",
+            "/app/node_modules/pkg/styles.js",
+            "/app/node_modules/pkg/css.js",
+            "/app/node_modules/other/index.js",
+        ];
+        let dep_paths: HashMap<ModuleId, String> = files
+            .iter()
+            .enumerate()
+            .map(|(i, f)| (i as ModuleId, normalize(Path::new(f))))
+            .collect();
+        let ids: Vec<ModuleId> = (0..files.len() as ModuleId).collect();
+        let importer = Path::new("/app/src");
+
+        // Bare package name → matches the whole package (first/only hit).
+        assert_eq!(
+            match_dep("pkg", importer, &ids, &dep_paths),
+            Some(0),
+            "pkg matches pkg/index.js"
+        );
+
+        // Subpath specifier → matches only that subpath file.
+        assert_eq!(
+            match_dep("pkg/styles", importer, &ids, &dep_paths),
+            Some(1),
+            "pkg/styles matches pkg/styles.js"
+        );
+        assert_eq!(
+            match_dep("pkg/css", importer, &ids, &dep_paths),
+            Some(2),
+            "pkg/css matches pkg/css.js"
+        );
+
+        // Unknown subpath → no match (package-level keeps whole pkg, but
+        // subpath has no hit, so None → opaque/keep-all).
+        assert_eq!(
+            match_dep("pkg/unknown", importer, &ids, &dep_paths),
+            None,
+            "pkg/unknown matches nothing"
+        );
+
+        // Scoped package with subpath.
+        let scoped_files = [
+            "/app/node_modules/@scope/pkg/index.js",
+            "/app/node_modules/@scope/pkg/styles.js",
+        ];
+        let scoped_paths: HashMap<ModuleId, String> = scoped_files
+            .iter()
+            .enumerate()
+            .map(|(i, f)| (i as ModuleId, normalize(Path::new(f))))
+            .collect();
+        let scoped_ids: Vec<ModuleId> = (0..scoped_files.len() as ModuleId).collect();
+        assert_eq!(
+            match_dep("@scope/pkg/styles", importer, &scoped_ids, &scoped_paths),
+            Some(1),
+            "@scope/pkg/styles matches @scope/pkg/styles.js"
+        );
     }
 
     #[test]

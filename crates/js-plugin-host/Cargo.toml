@@ -15,7 +15,9 @@ serde = { workspace = true }
 serde_json = { workspace = true }
 anyhow = { workspace = true }
 tracing = { workspace = true }
-rquickjs = "0.15"
+# ROADMAP-2 goal 148: gate QuickJS behind `rquickjs` feature so the default
+# binary excludes it. Enabled via workspace `wasm` or cli `full` feature.
+rquickjs = { version = "0.15", optional = true }
 pledgepack-core = { workspace = true }
 # Parses transformed test modules to rewrite ESM imports/exports for the test bundle.
 oxc = { workspace = true }
@@ -25,7 +27,8 @@ blake3 = { workspace = true }
 [features]
 default = []
 # ROADMAP goal 25: `pledge test`'s runner is optional (CLI feature `extras`).
-test-runner = []
+test-runner = ["dep:rquickjs"]
+rquickjs = ["dep:rquickjs"]
 
 [dev-dependencies]
 tempfile = "3"

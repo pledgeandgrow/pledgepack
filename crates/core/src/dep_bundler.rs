@@ -563,12 +563,16 @@ fn scan_project(
     // refresh runtime the dev server serves. Without them these fall
     // back to per-file serving and a second copy of React.
     let mut implied: Vec<&str> = Vec::new();
-    if crate::transform::jsx_import_source(config) == "react"
-        && out
-            .keys()
-            .any(|i| i == "react" || i.starts_with("react/") || i.starts_with("react-dom"))
-    {
+    let has_react = out.keys().any(|i| i == "react" || i.starts_with("react/"));
+    let has_react_dom = out.keys().any(|i| i == "react-dom" || i.starts_with("react-dom/"));
+    if crate::transform::jsx_import_source(config) == "react" && (has_react || has_react_dom) {
         implied.extend(["react/jsx-dev-runtime", "react/jsx-runtime"]);
+    }
+    // Pre-bundle ReactDOM alongside React so dev never needs esm.sh for it.
+    // `react-dom/client` is what `pledgestack/client` and hydration code import.
+    if has_react {
+        implied.push("react-dom");
+        implied.push("react-dom/client");
     }
     if crate::refresh::enabled(config) {
         implied.push("react-refresh/runtime");

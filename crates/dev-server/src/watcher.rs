@@ -77,6 +77,7 @@ impl Default for WatcherConfig {
                 "node_modules".into(),
                 ".git".into(),
                 "dist".into(),
+                ".pledge".into(),
                 ".pledge-cache".into(),
                 "target".into(),
             ],
