@@ -52,6 +52,8 @@ pub struct V3Summary {
     pub warnings: Vec<Diagnostic>,
     /// Every file that became a client or server module.
     pub module_paths: Vec<PathBuf>,
+    /// Hashes of the files read.
+    pub read_files: pledgepack_core::unchanged::ReadFiles,
     /// Packages the server loads from `node_modules`.
     pub externals: Vec<String>,
     /// Size and module count of each server entry (goal 122), when the
@@ -380,6 +382,7 @@ pub fn build(b: V3Build<'_>) -> Result<V3Summary> {
     let cache_dir = cache_dir_of(config);
 
     let mut module_paths: Vec<PathBuf> = Vec::new();
+    let mut read_files = pledgepack_core::unchanged::ReadFiles::new();
     let mut diagnostics: Vec<Diagnostic> = Vec::new();
     let mut plan = ChunkPlan::default();
     let mut emit = ClientEmit::default();
@@ -423,6 +426,7 @@ pub fn build(b: V3Build<'_>) -> Result<V3Summary> {
         drop(plan_phase);
         emit = e.emit_client_v3(&plan, Some(demand), b.hooks)?;
         module_paths = e.modules().values().map(|m| m.path.clone()).collect();
+        read_files = e.read_files();
         if let Ok((entries, deps, keys, _)) = plan_parts(&e, policy) {
             css_order_input = Some((entries.into_iter().collect(), deps, keys));
         }
@@ -449,6 +453,7 @@ pub fn build(b: V3Build<'_>) -> Result<V3Summary> {
     };
     if let Some(sb) = &server {
         module_paths.extend(sb.module_paths.iter().cloned());
+        read_files.extend(sb.read_files.clone());
         // Goal 121: no server-only module is registered in a client chunk.
         // Client entry files are never server-only (PP-BND-002 rule).
         let entry_files: HashSet<&str> = policy.entries.iter().map(|e| e.file.as_str()).collect();
@@ -808,6 +813,7 @@ pub fn build(b: V3Build<'_>) -> Result<V3Summary> {
         chunks: emit.chunks.len(),
         warnings: file.diagnostics,
         module_paths,
+        read_files,
         externals,
         server_report,
     })
@@ -874,6 +880,7 @@ fn server_keys_in_client_chunks(
 
 /// Result of the server build.
 struct ServerBuild {
+    read_files: pledgepack_core::unchanged::ReadFiles,
     entries: BTreeMap<String, ServerEntryV3>,
     externals: Vec<String>,
     module_paths: Vec<PathBuf>,
@@ -1041,6 +1048,7 @@ fn build_server(
         entries: out,
         externals: e.externals_used(),
         module_paths: e.modules().values().map(|m| m.path.clone()).collect(),
+        read_files: e.read_files(),
         server_only_keys,
         report,
     })

@@ -31,18 +31,26 @@ const KEEP_RECORDS: usize = 16;
 /// Length and time of change of each file, by path.
 type Listing = BTreeMap<String, (u64, u128)>;
 type Hashes = BTreeMap<String, String>;
+/// Hashes of files the build has read, by normalized path.
+pub type ReadFiles = std::collections::HashMap<String, String>;
 
 /// What a finished build says about itself.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct Built {
+    /// What the build read, so that it is not read once more.
+    #[serde(skip)]
+    pub read: ReadFiles,
     /// Every file that became a module.
     pub modules: Vec<PathBuf>,
     /// Files and packages read without being a module.
     pub also: Vec<PathBuf>,
-    /// Folders the build empties first: they must hold what it wrote only.
+    /// Folders the build empties first. They must still hold what it wrote;
+    /// what others added since goes, as it would in a build.
     pub owned: Vec<PathBuf>,
     /// Other files it wrote.
     pub files: Vec<PathBuf>,
+    /// Files other builds write too, with their text: written again.
+    pub shared: Vec<(PathBuf, String)>,
     /// What the command prints about the build.
     pub report: serde_json::Value,
 }
@@ -168,11 +176,11 @@ impl Unchanged {
             || {
                 rayon::join(
                     || self.outside(&last.built).is_some_and(|o| o == last.outside),
-                    || output_of(&last.built).is_some_and(|o| o == last.output),
+                    || output_as_before(&last.output),
                 )
             },
         );
-        (project && outside && output).then_some(&last.built)
+        (project && outside && output && restore(last).is_some()).then_some(&last.built)
     }
 
     /// Remembers the build that just ended without a warning.
@@ -201,9 +209,17 @@ impl Unchanged {
     fn record(&self, built: Built) -> Option<Record> {
         let (hashes, (outside, output)) = rayon::join(
             || {
+                let root = crate::normalize_path(&self.root);
                 self.before
                     .par_iter()
-                    .map(|(name, _)| Some((name.clone(), hash_of(&self.root.join(name))?)))
+                    .map(|(name, _)| {
+                        let read = built.read.get(&format!("{root}/{name}"));
+                        let hash = match read {
+                            Some(hash) => hash.clone(),
+                            None => hash_of(&self.root.join(name))?,
+                        };
+                        Some((name.clone(), hash))
+                    })
                     .collect::<Option<Hashes>>()
             },
             || rayon::join(|| self.outside(&built), || output_of(&built)),
@@ -269,16 +285,27 @@ impl Unchanged {
         }
         files.extend(pledgepack_resolver::tsconfig_files(&self.root));
 
-        for path in built.modules.iter().chain(&built.also) {
-            let path = canonical(&crate::module::file_of(path));
-            if path.is_dir() {
-                folders.insert(path);
-                continue;
-            }
-            // Gone since: not what the build used.
-            if !path.is_file() {
-                return None;
-            }
+        // Looking up a real path takes longer than reading a small file, so
+        // it is done only for what is not simply in the project.
+        let root = format!("{}/", crate::normalize_path(&self.root));
+        let elsewhere: BTreeSet<PathBuf> = built
+            .modules
+            .iter()
+            .chain(&built.also)
+            .map(|path| crate::module::file_of(path).into_owned())
+            .filter(|path| {
+                let path = crate::normalize_path(path);
+                let own = path.strip_prefix(&root);
+                own.is_none_or(|name| !self.before.contains_key(name))
+            })
+            .collect();
+        // Gone since: not what the build used.
+        let elsewhere: Vec<PathBuf> = elsewhere
+            .into_par_iter()
+            .map(|path| Some(canonical(&path)).filter(|p| p.is_file()))
+            .collect::<Option<_>>()?;
+        let mut seen_dirs: BTreeSet<PathBuf> = BTreeSet::new();
+        for path in elsewhere {
             let own = path
                 .strip_prefix(&self.root)
                 .ok()
@@ -296,7 +323,11 @@ impl Unchanged {
                 continue;
             }
             // Its package, and the packages that one can see.
-            let mut package = path.parent()?;
+            let dir = path.parent()?;
+            if seen_dirs.contains(dir) {
+                continue;
+            }
+            let mut package = dir;
             while !package.join("package.json").is_file() {
                 if package.file_name().is_some_and(|n| n == "node_modules") {
                     return None;
@@ -313,6 +344,7 @@ impl Unchanged {
                     .map(Path::to_path_buf),
             );
             folders.insert(package.to_path_buf());
+            seen_dirs.insert(dir.to_path_buf());
         }
 
         let mut listings: BTreeMap<String, Listing> = folders
@@ -522,6 +554,32 @@ fn installed_in(dir: &Path) -> Option<Listing> {
         add(&dir.join(&scope), &format!("{scope}/"))?;
     }
     Some(names)
+}
+
+fn output_as_before(output: &Hashes) -> bool {
+    output
+        .par_iter()
+        .all(|(file, hash)| hash_of(Path::new(file)).as_ref() == Some(hash))
+}
+
+/// Leaves the output folders as the build did.
+fn restore(last: &Record) -> Option<()> {
+    for dir in &last.built.owned {
+        for name in list(dir, &[], false)?.keys() {
+            let file = dir.join(name);
+            if !last.output.contains_key(&crate::normalize_path(&file))
+                && !file.ends_with(crate::security::DIST_MANIFEST_NAME)
+            {
+                std::fs::remove_file(file).ok()?;
+            }
+        }
+    }
+    for (file, text) in &last.built.shared {
+        if std::fs::read_to_string(file).ok().as_ref() != Some(text) {
+            std::fs::write(file, text).ok()?;
+        }
+    }
+    Some(())
 }
 
 /// The content of everything a build wrote; `None` when a file is missing.

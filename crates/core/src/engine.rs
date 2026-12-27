@@ -461,6 +461,8 @@ pub struct BuildEngine {
     /// Output files the secret scan found nothing in, with their hash: the
     /// second scan of a build reads only what changed since the first.
     clean_output: DashMap<PathBuf, blake3::Hash>,
+    /// Content of the files read ahead, for [`crate::unchanged`].
+    read_files: DashMap<PathBuf, blake3::Hash>,
 }
 
 #[derive(Debug, Clone)]
@@ -985,6 +987,7 @@ impl BuildEngine {
             fetched: DashMap::new(),
             transformed: DashMap::new(),
             clean_output: DashMap::new(),
+            read_files: DashMap::new(),
         }
     }
 
@@ -2173,6 +2176,7 @@ impl BuildEngine {
             return;
         };
         let file_hash = blake3::hash(&source);
+        self.read_files.insert(file.to_path_buf(), file_hash);
         let source = self.precompiled_css(&path).unwrap_or(source);
         let content_hash = module_content_hash(&source, &path, &self.config);
         let deps = self.look_ahead(scope, seen, engine, config_hash, &path, &source);
@@ -2191,6 +2195,20 @@ impl BuildEngine {
     /// stacks are deep enough to parse anything.
     fn on_every_core<R: Send>(&self, work: impl FnOnce() -> R + Send) -> R {
         on_deep_threads(self.config.build.parallel, work)
+    }
+
+    /// Files this build read, with a hash of what was in them. Not all of
+    /// them: what is missing has to be read again.
+    pub fn read_files(&self) -> crate::unchanged::ReadFiles {
+        let files = self.read_files.iter();
+        files
+            .map(|f| {
+                (
+                    crate::normalize_path(f.key()),
+                    f.value().to_hex().to_string(),
+                )
+            })
+            .collect()
     }
 
     /// Starts on the modules `source` imports, then transforms it.

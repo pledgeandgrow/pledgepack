@@ -233,7 +233,7 @@ fn an_output_that_is_not_what_was_written_is_built_again() {
     std::fs::remove_file(app.root.join("dist").join(&script)).unwrap();
     app.changed("a script that was deleted");
     app.write("dist/extra.js", "alert('not ours')");
-    app.changed("a file that was added");
+    assert!(app.build(), "a file that was added");
     assert!(good == app.out());
 
     // The record is signed: neither damaged nor rewritten ones count.

@@ -747,13 +747,14 @@ fn output_files(out_dir: &std::path::Path) -> Vec<(String, u64, Option<u64>)> {
 
 /// Stylesheets PledgeJS compiled for this build (`css.precompiledDir`).
 fn precompiled_styles(config: &PledgeConfig) -> Vec<PathBuf> {
-    let mut folders: Vec<PathBuf> = config
-        .css
-        .precompiled_dir
-        .iter()
-        .filter(|d| !d.is_empty())
-        .map(|d| config.root.join(d))
-        .collect();
+    match config.css.precompiled_dir.as_deref() {
+        Some(dir) if !dir.is_empty() => files_under(&config.root.join(dir)),
+        _ => Vec::new(),
+    }
+}
+
+fn files_under(dir: &std::path::Path) -> Vec<PathBuf> {
+    let mut folders = vec![dir.to_path_buf()];
     let mut files = Vec::new();
     while let Some(folder) = folders.pop() {
         for entry in std::fs::read_dir(folder).into_iter().flatten().flatten() {
@@ -1679,17 +1680,20 @@ async fn run(cli: Cli) -> Result<()> {
                                 .map(|name| packages.join(name).join("package.json"))
                                 .filter(|p| p.is_file()),
                         );
+                        let diagnostics = config.root.join(".pledge/build-diagnostics.json");
                         unchanged.remember(pledgepack_core::unchanged::Built {
+                            read: summary.read_files,
                             modules: summary.module_paths,
                             also,
-                            owned: [out_dir_full.join("client"), out_dir_full.join("server")]
+                            owned: vec![out_dir_full.join("client")],
+                            files: files_under(&out_dir_full.join("server"))
                                 .into_iter()
-                                .filter(|d| d.is_dir())
+                                .chain([out_dir_full.join("__pledge_ps_manifest.json")])
                                 .collect(),
-                            files: vec![
-                                out_dir_full.join("__pledge_ps_manifest.json"),
-                                config.root.join(".pledge/build-diagnostics.json"),
-                            ],
+                            shared: std::fs::read_to_string(&diagnostics)
+                                .map(|text| (diagnostics, text))
+                                .into_iter()
+                                .collect(),
                             report: data,
                         });
                     }
@@ -2312,6 +2316,7 @@ async fn run(cli: Cli) -> Result<()> {
                     unchanged.forget();
                 } else {
                     unchanged.remember(pledgepack_core::unchanged::Built {
+                        read: engine.read_files(),
                         modules: engine.modules().values().map(|m| m.path.clone()).collect(),
                         also: Vec::new(),
                         owned: vec![config.root.join(&config.out_dir)],
@@ -2319,6 +2324,7 @@ async fn run(cli: Cli) -> Result<()> {
                             .filter(|p| config.env_dts && p.is_file())
                             .into_iter()
                             .collect(),
+                        shared: Vec::new(),
                         report: data,
                     });
                 }

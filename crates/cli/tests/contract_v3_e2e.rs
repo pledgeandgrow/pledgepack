@@ -2689,9 +2689,18 @@ fn v3_unchanged_build_is_skipped_and_a_changed_one_is_not() {
     changed("the policy");
     std::fs::remove_dir_all(dir.join(".pledge/client")).unwrap();
     changed("the client output");
-    write(dir, ".pledge/build-diagnostics.json", "{}");
-    changed("the diagnostics");
-    // PledgeJS adds files of its own beside the output.
+    // PledgeJS adds files of its own to the output, and builds the styles in
+    // a run that writes the same diagnostics file.
+    let good = output();
+    let diagnostics = dir.join(".pledge/build-diagnostics.json");
+    let text = std::fs::read_to_string(&diagnostics).unwrap();
     write(dir, ".pledge/index.html", "<!doctype html>");
-    assert!(skipped("a page beside the output"));
+    write(dir, ".pledge/client/styles.css", "a{}");
+    write(dir, ".pledge/build-diagnostics.json", "{}");
+    assert!(skipped("files beside the output"));
+    assert!(
+        good == output(),
+        "the added style is gone, as after a build"
+    );
+    assert_eq!(std::fs::read_to_string(&diagnostics).unwrap(), text);
 }
